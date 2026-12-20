@@ -8148,17 +8148,17 @@ static PyObject *mps_overlap(PyObject *self, PyObject *args)
     (void)self;
     PyObject *seq_a = NULL, *seq_b = NULL;
     PyObject *result = NULL;
-    int trusted = 0;
+    int trusted = 0, scaled = 0;
     int finite = 1;
     int alloc_ok = 1;
     Py_buffer *buf_a = NULL;
     Py_buffer *buf_b = NULL;
     size_t n_sites = 0;
     size_t n_acq_a = 0, n_acq_b = 0;
-    double out_re = 0.0, out_im = 0.0;
+    double out_re = 0.0, out_im = 0.0, log_scale = 0.0;
     const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
 
-    if (!PyArg_ParseTuple(args, "OO|p", &seq_a, &seq_b, &trusted)) {
+    if (!PyArg_ParseTuple(args, "OO|pp", &seq_a, &seq_b, &trusted, &scaled)) {
         return NULL;
     }
     Py_ssize_t len_a = PySequence_Length(seq_a);
@@ -8281,6 +8281,25 @@ static PyObject *mps_overlap(PyObject *self, PyObject *args)
                         }
                     }
                 }
+                if (scaled) {
+                    double peak = 0.0;
+                    for (size_t j = 0; j < ar * br; ++j) {
+                        if (!isfinite(nxt[j].real) || !isfinite(nxt[j].imag)) {
+                            finite = 0;
+                            break;
+                        }
+                        double local = fmax(fabs(nxt[j].real), fabs(nxt[j].imag));
+                        if (local > peak) peak = local;
+                    }
+                    if (!finite) break;
+                    if (peak > 0.0 && (peak < 1e-100 || peak > 1e100)) {
+                        for (size_t j = 0; j < ar * br; ++j) {
+                            nxt[j].real /= peak;
+                            nxt[j].imag /= peak;
+                        }
+                        log_scale += log(peak);
+                    }
+                }
                 Complex *sw = cur; cur = nxt; nxt = sw;
             }
             out_re = cur[0].real;
@@ -8301,6 +8320,9 @@ static PyObject *mps_overlap(PyObject *self, PyObject *args)
         goto cleanup;
     }
     result = PyComplex_FromDoubles(out_re, out_im);
+    if (scaled && result != NULL) {
+        result = Py_BuildValue("(Nd)", result, log_scale);
+    }
 
 cleanup:
     if (buf_a != NULL) {

@@ -1,12 +1,20 @@
 """Routed matrix-product simulation with exact or canonical Schmidt readouts."""
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel
-from ..errors import NumericalError, ResourceError, ValidationError
+from ..errors import (
+    BackendError,
+    MissingDependencyError,
+    NumericalError,
+    ResourceError,
+    ValidationError,
+)
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import GATES, UNITARY_GATES, _require_circuit, integer
 from ..ir.observables import (
@@ -71,6 +79,7 @@ def _contract_2q_block(left: np.ndarray, right: np.ndarray, matrix: np.ndarray) 
         and isinstance(right, np.ndarray)
         and left.dtype == np.complex128
         and right.dtype == np.complex128
+        and max(left.shape + right.shape) <= 24
     ):
         left_c = np.ascontiguousarray(left, dtype=np.complex128)
         right_c = np.ascontiguousarray(right, dtype=np.complex128)
@@ -238,6 +247,59 @@ def _layout(circuit, max_bond_dimension, max_work, *, truncate=False, initial_or
     }, "Routed MPS tensor shapes and workspace admitted."
 
 
+_FACTORIZATION_TORCH = ContextVar("openqml_mps_factorization_torch", default=None)
+
+
+@contextmanager
+def mps_factorization_device(device: str):
+    """Optionally offload large local factorizations; MPS remains host-resident."""
+    torch = None
+    if device == "cuda":
+        try:
+            import torch
+        except ImportError as exc:
+            raise MissingDependencyError(
+                "Install openqml[gpu] for CUDA MPS factorization."
+            ) from exc
+        if not torch.cuda.is_available():
+            raise BackendError("CUDA MPS factorization requires an available NVIDIA GPU.")
+    elif device != "cpu":
+        raise ValidationError("MPS factorization device must be 'cpu' or 'cuda'.")
+    token = _FACTORIZATION_TORCH.set(torch)
+    try:
+        yield
+    finally:
+        _FACTORIZATION_TORCH.reset(token)
+
+
+def _mps_cuda_factor(matrix: np.ndarray, method: str):
+    torch = _FACTORIZATION_TORCH.get()
+    # Transfer and launch overhead dominates small local factors. Small or
+    # highly rectangular matrices retain the native CPU/BLAS execution path.
+    if torch is None or min(matrix.shape) < 64 or matrix.size < 32768:
+        return None
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if 32 * matrix.nbytes > free_bytes:
+        return None
+    try:
+        device = torch.as_tensor(matrix, device="cuda", dtype=torch.complex128)
+        kernel = get_compute_kernel()
+        if method == "svd":
+            factors = kernel.svd(device, xp=torch, backend="torch", full_matrices=False)
+        else:
+            factors = kernel.qr(device, xp=torch, backend="torch", mode="reduced")
+        return tuple(t.detach().resolve_conj().resolve_neg().cpu().numpy() for t in factors)
+    except torch.cuda.OutOfMemoryError:
+        # The host working-memory policy has already admitted the operation.
+        # A transient device allocation failure is not a width restriction.
+        return None
+
+
+def _mps_qr(matrix):
+    result = _mps_cuda_factor(matrix, "qr")
+    return np.linalg.qr(matrix, mode="reduced") if result is None else result
+
+
 _SCIPY_SVD = None
 
 
@@ -252,6 +314,9 @@ def _get_scipy_svd():
 
 def _svd_gesdd(block: np.ndarray, *, recompute=None):
     """Fast LAPACK gesdd SVD with automatic gesvd fallback on convergence failure."""
+    result = _mps_cuda_factor(block, "svd")
+    if result is not None:
+        return result
     svd = _get_scipy_svd()
 
     try:
@@ -379,7 +444,7 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance, *, center_left: bool =
                 u, remainder = np.eye(rows, dtype=block.dtype), block
             else:
                 try:
-                    u, remainder = np.linalg.qr(block, mode="reduced")
+                    u, remainder = _mps_qr(block)
                 except np.linalg.LinAlgError as exc:
                     raise NumericalError("MPS QR decomposition did not converge.") from exc
         else:
@@ -387,7 +452,7 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance, *, center_left: bool =
                 u, remainder = block, np.eye(columns, dtype=block.dtype)
             else:
                 try:
-                    q, r = np.linalg.qr(block.T, mode="reduced")
+                    q, r = _mps_qr(block.T)
                 except np.linalg.LinAlgError as exc:
                     raise NumericalError("MPS QR decomposition did not converge.") from exc
                 u, remainder = r.T, q.T
@@ -452,7 +517,15 @@ def _move_center(sites, center, target):
         cur = sites[center]
         nxt = sites[center + 1]
         left, _, right = cur.shape
-        if 2 * left <= right:
+        if right == 1:
+            norm = float(np.linalg.norm(cur))
+            if norm > 0.0:
+                sites[center] = cur / norm
+                sites[center + 1] = nxt * norm
+            else:
+                sites[center] = np.eye(2 * left, 1, dtype=cur.dtype).reshape(left, 2, 1)
+                sites[center + 1] = np.zeros_like(nxt)
+        elif 2 * left <= right:
             # Left index space already fits on the bond: I is left-isometric without QR.
             k = 2 * left
             sites[center] = np.eye(k, dtype=cur.dtype).reshape(left, 2, k)
@@ -476,7 +549,7 @@ def _move_center(sites, center, target):
             sites[center] = out_cur
             sites[center + 1] = out_nxt
         else:
-            q, r = np.linalg.qr(cur.reshape(2 * left, right), mode="reduced")
+            q, r = _mps_qr(cur.reshape(2 * left, right))
             k = q.shape[1]
             sites[center] = np.ascontiguousarray(q).reshape(left, 2, k)
             sites[center + 1] = (r @ nxt.reshape(right, -1)).reshape(k, 2, nxt.shape[2])
@@ -485,7 +558,15 @@ def _move_center(sites, center, target):
         cur = sites[center]
         prv = sites[center - 1]
         left, _, right = cur.shape
-        if 2 * right <= left:
+        if left == 1:
+            norm = float(np.linalg.norm(cur))
+            if norm > 0.0:
+                sites[center] = cur / norm
+                sites[center - 1] = prv * norm
+            else:
+                sites[center] = np.eye(1, 2 * right, dtype=cur.dtype).reshape(1, 2, right)
+                sites[center - 1] = np.zeros_like(prv)
+        elif 2 * right <= left:
             # Right index space already fits on the bond: I is right-isometric without QR.
             k = 2 * right
             sites[center] = np.eye(k, dtype=cur.dtype).reshape(k, 2, right)
@@ -509,7 +590,7 @@ def _move_center(sites, center, target):
             sites[center] = out_cur
             sites[center - 1] = out_prv
         else:
-            q, r = np.linalg.qr(cur.reshape(left, 2 * right).T, mode="reduced")
+            q, r = _mps_qr(cur.reshape(left, 2 * right).T)
             k = q.shape[1]
             sites[center] = np.ascontiguousarray(q.T).reshape(k, 2, right)
             sites[center - 1] = (prv.reshape(-1, left) @ r.T).reshape(prv.shape[0], 2, k)
@@ -540,12 +621,12 @@ class MPSReadout:
 
 @dataclass(frozen=True)
 class MPSBackend:
-    """Route unitary one/two-wire gates on an MPS starting in the zero product state."""
+    """Route unitary gates on an MPS; None bond limit derives capacity from memory."""
 
     name: str = "mps"
-    max_bond_dimension: int = 256
-    max_operations: int = 100_000
-    max_work: int = 1_000_000
+    max_bond_dimension: int | None = 256
+    max_operations: int | None = 100_000
+    max_work: int | None = 1_000_000
     capabilities: BackendCapabilities = BackendCapabilities(
         gates=frozenset(g for g in UNITARY_GATES if GATES[g][0] in {1, 2, None}),
         native_expectations=True,
@@ -559,8 +640,11 @@ class MPSBackend:
     def __post_init__(self):
         if self.layout not in ("source", "auto"):
             raise ValidationError("MPS layout must be source or auto.")
-        for name in ("max_bond_dimension", "max_operations", "max_work"):
-            integer(getattr(self, name), name, 1)
+        if self.max_bond_dimension is not None:
+            integer(self.max_bond_dimension, "max_bond_dimension", 1)
+        for name in ("max_operations", "max_work"):
+            if getattr(self, name) is not None:
+                integer(getattr(self, name), name, 1)
         if self.max_discarded_weight is not None:
             tolerance = real(self.max_discarded_weight)
             if not 0 <= tolerance < 1:
@@ -569,6 +653,15 @@ class MPSBackend:
             object.__setattr__(
                 self, "capabilities", replace(self.capabilities, exact_expectations=False)
             )
+
+    def _effective_bond_limit(self, budget: int) -> int:
+        # Every admitted plan reserves at least 256 bytes per bond-square
+        # entry for transfer workspaces. The planner also budgets every site
+        # and factorization; this ceiling is derived, not a fixed rank/width.
+        budget_rank = max(1, math.isqrt(budget // 256))
+        if self.max_bond_dimension is None:
+            return budget_rank
+        return self.max_bond_dimension
 
     def readout(self, circuit, observables, *, options=None, absolute_error=None, strict=True):
         """Reduce sparse readouts to their union cone and optionally bound Schmidt loss."""
@@ -580,24 +673,33 @@ class MPSBackend:
         options = ExecutionOptions() if options is None else options
         if not isinstance(options, ExecutionOptions):
             raise ValidationError("options must be ExecutionOptions.")
-        _check_circuit_limits(circuit, max_operations=self.max_operations)
+        if circuit.has_effects or circuit.has_runtime_control:
+            raise ResourceError("MPS requires a unitary circuit.")
+        operations_limit = self.max_operations
+        if operations_limit is None:
+            operations_limit = max(1, len(circuit.operations))
+        _check_circuit_limits(circuit, max_operations=operations_limit)
         if circuit.parameters:
             raise ValidationError("Bind parameters before numeric MPS execution.")
         if options.max_qubits is not None and circuit.num_qubits > options.max_qubits:
             raise ResourceError("MPS source exceeds the explicit max_qubits limit.")
         budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
+        bond_limit = self._effective_bond_limit(budget)
+        work_limit = math.inf if self.max_work is None else self.max_work
+        if self.max_operations is None and 512 * len(circuit.operations) > budget:
+            raise ResourceError("MPS circuit planning exceeds max_memory_mb.")
         observables = _observables(
-            observables, (circuit,), max_items=min(self.max_work, budget // 8), allow_sparse=True
+            observables, (circuit,), max_items=min(work_limit, budget // 8), allow_sparse=True
         )
         simulated_wires = None
         if any(isinstance(ob, (SparsePauliString, SparseHamiltonian)) for ob in observables):
             circuit, observables, simulated_wires, budget = sparse_readout_cone(
                 circuit,
                 observables,
-                max_work=self.max_work,
+                max_work=work_limit,
                 budget=budget,
             )
-        elif sum(len(_pauli_terms(o)) for o in observables) * circuit.num_qubits > self.max_work:
+        elif sum(len(_pauli_terms(o)) for o in observables) * circuit.num_qubits > work_limit:
             raise ResourceError("MPS readout descriptions exceed max_work.")
         # Allow for order/inverse maps, bond counts and site references before planning.
         if 256 * circuit.num_qubits > budget:
@@ -607,22 +709,20 @@ class MPSBackend:
             raise ValidationError("strict must be boolean.")
         if absolute_error is not None and tolerance is None:
             tolerance = 1.0
-        profile, reason = _layout(
-            circuit, self.max_bond_dimension, self.max_work, truncate=tolerance is not None
-        )
+        profile, reason = _layout(circuit, bond_limit, work_limit, truncate=tolerance is not None)
         initial_order = range(circuit.num_qubits)
         inputs = len(circuit.operations)
         if (
             self.layout == "auto"
             and 384 * (circuit.num_qubits + inputs) <= budget
-            and 4 * circuit.num_qubits + inputs * (4 + inputs.bit_length()) <= self.max_work
+            and 4 * circuit.num_qubits + inputs * (4 + inputs.bit_length()) <= work_limit
         ):
             candidate = _interaction_order(circuit)
             if any(q != i for i, q in enumerate(candidate)):
                 trial, trial_reason = _layout(
                     circuit,
-                    self.max_bond_dimension,
-                    self.max_work,
+                    bond_limit,
+                    work_limit,
                     truncate=tolerance is not None,
                     initial_order=candidate,
                 )
@@ -653,7 +753,7 @@ class MPSBackend:
                 observables,
                 absolute_error,
                 profile["splits"],
-                self.max_work,
+                work_limit,
                 budget - profile["workspace_bytes"],
                 initial_order,
             )
@@ -683,7 +783,7 @@ class MPSBackend:
                 cutoff = (
                     min(tolerance, controller.cutoff()) if controller is not None else tolerance
                 )
-                weight, size = _two_site(sites, wires, matrix, self.max_bond_dimension, cutoff)
+                weight, size = _two_site(sites, wires, matrix, bond_limit, cutoff)
                 if controller is not None:
                     controller.record(weight)
                 total_discarded += max(float(weight), 0.0)
@@ -705,7 +805,7 @@ class MPSBackend:
                     if term.coefficient and (word := readout_word(term)):
                         words[word] = None
         cache, transfers = read_words(
-            sites, order, words, budget - profile["workspace_bytes"], max_work=self.max_work
+            sites, order, words, budget - profile["workspace_bytes"], max_work=work_limit
         )
         values, bounds = [], []
         for terms, projector in zip(terms_by_output, projectors, strict=True):
@@ -826,17 +926,26 @@ def mps_entanglement_report(
     opts = options if options is not None else ExecutionOptions()
     if not isinstance(opts, ExecutionOptions):
         raise ValidationError("options must be ExecutionOptions.")
-    _check_circuit_limits(circ, max_operations=mps.max_operations)
+    operations_limit = mps.max_operations
+    if operations_limit is None:
+        operations_limit = max(1, len(circ.operations))
+    _check_circuit_limits(circ, max_operations=operations_limit)
     if opts.max_qubits is not None and circ.num_qubits > opts.max_qubits:
         raise ResourceError("MPS source exceeds the explicit max_qubits limit.")
     tolerance = mps.max_discarded_weight
     budget = get_compute_kernel()._prepare_budget(opts.max_memory_mb).max_bytes
+    if 256 * circ.num_qubits > budget:
+        raise ResourceError("MPS site bookkeeping exceeds max_memory_mb.")
+    bond_limit = mps._effective_bond_limit(budget)
+    work_limit = math.inf if mps.max_work is None else mps.max_work
+    if mps.max_operations is None and 512 * len(circ.operations) > budget:
+        raise ResourceError("MPS circuit planning exceeds max_memory_mb.")
 
     initial_order = tuple(range(circ.num_qubits))
     profile, reason = _layout(
         circ,
-        mps.max_bond_dimension,
-        mps.max_work,
+        bond_limit,
+        work_limit,
         truncate=tolerance is not None,
         initial_order=initial_order,
     )
@@ -844,14 +953,14 @@ def mps_entanglement_report(
     if (
         mps.layout == "auto"
         and 384 * (circ.num_qubits + inputs) <= budget
-        and 4 * circ.num_qubits + inputs * (4 + inputs.bit_length()) <= mps.max_work
+        and 4 * circ.num_qubits + inputs * (4 + inputs.bit_length()) <= work_limit
     ):
         candidate = _interaction_order(circ)
         if any(q != i for i, q in enumerate(candidate)):
             trial, trial_reason = _layout(
                 circ,
-                mps.max_bond_dimension,
-                mps.max_work,
+                bond_limit,
+                work_limit,
                 truncate=tolerance is not None,
                 initial_order=candidate,
             )
@@ -901,7 +1010,7 @@ def mps_entanglement_report(
                 a_w = min(wires)
                 _shift_center_to_pair(sites, center, a_w, a_w + 1)
                 center = a_w + 1
-            weight, size = _two_site(sites, wires, matrix, mps.max_bond_dimension, tolerance)
+            weight, size = _two_site(sites, wires, matrix, bond_limit, tolerance)
             if weight > 0.0:
                 discarded_weights.append(float(min(max(weight, 0.0), 1.0)))
             angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
@@ -1204,8 +1313,14 @@ def _mps_inner_product(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray])
         _MPS_OVERLAP_C is not None
         and len(bra_sites) > 0
         and len(bra_sites) == len(ket_sites)
-        and all(isinstance(b, np.ndarray) and b.dtype == np.complex128 for b in bra_sites)
-        and all(isinstance(k, np.ndarray) and k.dtype == np.complex128 for k in ket_sites)
+        and all(
+            isinstance(b, np.ndarray) and b.dtype == np.complex128 and max(b.shape) <= 24
+            for b in bra_sites
+        )
+        and all(
+            isinstance(k, np.ndarray) and k.dtype == np.complex128 and max(k.shape) <= 24
+            for k in ket_sites
+        )
     ):
         bra_c = [np.ascontiguousarray(b, dtype=np.complex128) for b in bra_sites]
         ket_c = [np.ascontiguousarray(k, dtype=np.complex128) for k in ket_sites]
@@ -1306,7 +1421,7 @@ def _mps_compress(
     n = len(sites)
     if n <= 1:
         return sites
-    out = [s.copy() for s in sites]
+    out = list(sites)
     # Right-to-left QR sweep puts orthogonality center at site 0
     for k in range(n - 1, 0, -1):
         cur = out[k]
@@ -1319,21 +1434,27 @@ def _mps_compress(
                 prv.shape[0], phys, rk
             )
         else:
-            q, r = np.linalg.qr(cur.reshape(chi_l, phys * chi_r).T, mode="reduced")
+            q, r = _mps_qr(cur.reshape(chi_l, phys * chi_r).T)
             rk = q.shape[1]
             out[k] = np.ascontiguousarray(q.T).reshape(rk, phys, chi_r)
             out[k - 1] = (prv.reshape(-1, chi_l) @ r.T).reshape(prv.shape[0], phys, rk)
     # Left-to-right SVD truncation preserving norm (no renormalization!)
-    tol = 1e-14 if tolerance is None else max(float(tolerance), 1e-15)
+    tol = 1e-14 if tolerance is None else float(tolerance)
     for k in range(n - 1):
         chi_l, phys, chi_r = out[k].shape
         mat = out[k].reshape(chi_l * phys, chi_r)
+        if chi_r == 1:
+            norm = float(np.linalg.norm(mat))
+            if norm > 0.0:
+                out[k] = (mat / norm).reshape(chi_l, phys, 1)
+                out[k + 1] = out[k + 1] * norm
+                continue
         u, s, vh = _svd_gesdd(mat)
         total = float(np.dot(s, s))
         if total <= 0.0:
             keep = 1
         else:
-            tail = np.cumsum(np.square(s[::-1]))
+            tail = _schmidt_tail(s)
             drop = int(np.searchsorted(tail, tol * total, side="right"))
             keep = min(max_bond, max(1, len(s) - drop))
         out[k] = np.ascontiguousarray(u[:, :keep]).reshape(chi_l, phys, keep)
@@ -1952,6 +2073,52 @@ def mps_inner_product(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray]) 
             "bra_sites and ket_sites must be non-empty sequences of equal length."
         )
     return _mps_inner_product(bra_sites, ket_sites)
+
+
+def mps_log_inner_product(
+    bra_sites: list[np.ndarray], ket_sites: list[np.ndarray]
+) -> tuple[complex, float]:
+    """Return (unit phase, log absolute overlap), including subnormal overlaps.
+
+    The environment is power-of-magnitude rescaled only when necessary.
+    This keeps the contraction finite on long registers without 2**n storage.
+    """
+    if len(bra_sites) == 0 or len(bra_sites) != len(ket_sites):
+        raise ValidationError("MPS sequences must have equal nonzero length.")
+    if _MPS_OVERLAP_C is not None and all(
+        isinstance(t, np.ndarray) and t.dtype == np.complex128 and max(t.shape) <= 24
+        for row in (bra_sites, ket_sites)
+        for t in row
+    ):
+        bra = [np.ascontiguousarray(t) for t in bra_sites]
+        ket = [np.ascontiguousarray(t) for t in ket_sites]
+        try:
+            z, log_scale = _MPS_OVERLAP_C(bra, ket, True, True)
+        except TypeError:
+            pass  # An older optional extension may not expose scaled overlap.
+        else:
+            mag = abs(z)
+            return (z / mag, log_scale + math.log(mag)) if mag else (0j, -math.inf)
+    env = np.ones((1, 1), dtype=np.complex128)
+    log_scale = 0.0
+    for b, k in zip(bra_sites, ket_sites, strict=True):
+        bl, _, br = b.shape
+        kl, _, kr = k.shape
+        tmp = (env.T @ b.conj().reshape(bl, 2 * br)).reshape(kl * 2, br)
+        env = tmp.T @ k.reshape(kl * 2, kr)
+        peak = float(max(np.max(np.abs(env.real)), np.max(np.abs(env.imag))))
+        if not math.isfinite(peak):
+            raise NumericalError("MPS overlap contraction is not finite.")
+        if peak == 0:
+            return 0j, -math.inf
+        if peak < 1e-100 or peak > 1e100:
+            env = env / peak
+            log_scale += math.log(peak)
+    z = complex(env[0, 0])
+    mag = abs(z)
+    if mag == 0:
+        return 0j, -math.inf
+    return z / mag, log_scale + math.log(mag)
 
 
 def mps_fidelity(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray]) -> float:

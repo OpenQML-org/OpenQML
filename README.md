@@ -40,6 +40,11 @@ python -m openqml doctor --table
 
 `openqml.quantum_ai` builds learning and inference primitives directly from quantum information objects rather than wrapping classical attention layers with small circuit add-ons. Pure states and density matrices represent data and class prototypes, completely positive trace-preserving (CPTP) Kraus maps govern evolution and noise recovery, and Born-rule POVMs produce class probabilities.
 
+
+**Trainable quantum-state sequence model.** `QuantumStateSequenceAI` encodes input directly into an MPS quantum state, learns normalized complex amplitudes of a joint input/output quantum register, and measures the conditional output state as a complete UTF-8 sequence. It has no learned classical embedding matrix, Transformer, token predictor, or response lookup table. `NativeQuantumStateAI` remains available for quantum-state prototype classification.
+
+The state-weight models accept independent register widths without a fixed qubit ceiling. A specified memory budget admits their working tensors, and an optional bond dimension limits entanglement when approximation is desired. They use OpenQML's C99 MPS kernels, BLAS/LAPACK for larger bonds, and optional CUDA offload for large local factorizations. These are simulated quantum states; the sequence model is a research implementation, not a pretrained general-purpose language model or a demonstrated quantum speedup.
+
 Key components in `openqml.quantum_ai`:
 
 - **Encoders, classifiers, and readouts**: `QuantumStateClassifier` classifies labeled statevectors, density matrices, or parameterized circuit outputs (`oq.QuantumStateClassifier().fit(X, y)`). `CharacterQuantumEncoder`, `CharacterQuantumVocabulary`, and `BornRulePOVMDecoder` handle sequence-ordered symbol encoding and POVM decoding, while `export_to_openqml_circuit` converts parameterized layers back into standard `openqml.Circuit` objects.

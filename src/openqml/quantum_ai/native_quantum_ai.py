@@ -8,13 +8,13 @@ A genuinely quantum-native AI architecture where:
      quantum states ``{|omega_c>}`` (``<omega_c|omega_c> = 1``), never as classical
      dense weight matrices.
   3. Inference runs via one-shot parallel Hilbert-space quantum interference
-     ``alpha_c = <omega_c|psi_in>`` and p-copy coherent Born-rule collapse
+     ``alpha_c = <omega_c|psi_in>`` and normalized fidelity measurement scores
      ``P(c) = |alpha_c|^(2p) / sum_k |alpha_k|^(2p)`` — zero Transformer self-attention,
-     zero classical softmax, and zero autoregressive token-by-token generation.
+     no learned classical softmax head or autoregressive generation.
   4. Training optimizes the quantum weight states directly on the normalized MPS /
      Fubini-Study manifold via exact MPS linear combinations (``_mps_add``) and
      QR+SVD compression (``_mps_compress``), scaling polynomially in O(n * chi^3)
-     with no hardcoded qubit ceiling (bounded only by ``max_bond_dim`` and RAM).
+     with no hardcoded qubit ceiling (subject to the memory budget and optional bond truncation).
 """
 
 from __future__ import annotations
@@ -24,38 +24,48 @@ import json
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from zipfile import ZipFile
 
 import numpy as np
 
 from ..errors import ValidationError
-from ..ir.core import Circuit, Operation
+from ..ir.core import Circuit, Operation, integer
 from ..sim._mps import (
     _apply_1q_site,
     _move_center,
-    _mps_add,
-    _mps_compress,
     _two_site,
     mps_inner_product,
+    mps_log_inner_product,
+)
+from ._state_workspace import (
+    budget_bytes,
+    coherent_sum,
+    normalize_state,
+    require_bytes,
+    state_bytes,
+    state_factorization,
 )
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
+_TOKEN_RE = re.compile(
+    r"[\u3400-\u9fff\u3040-\u30ff]|(?:(?![\u3400-\u9fff\u3040-\u30ff])\w)+|[^\w\s]"
+)
 
 
-def _extract_tokens(text: str) -> list[str]:
-    """Extract ordered multilingual semantic tokens (words, CJK chars, bigrams)."""
-    raw = _TOKEN_RE.findall(text.lower())
-    if not raw:
-        return ["<empty>"]
-    units: list[str] = []
-    for i, tok in enumerate(raw):
-        units.append(tok)
-        if i + 1 < len(raw):
-            units.append(f"{tok}:{raw[i + 1]}")
-    return units
+def _extract_tokens(text: str):
+    """Stream ordered multilingual tokens and bigrams without storing the corpus."""
+    prior = None
+    for match in _TOKEN_RE.finditer(text):
+        token = match.group().lower()
+        if prior is not None:
+            yield f"{prior}:{token}"
+        yield token
+        prior = token
+    if prior is None:
+        yield "<empty>"
 
 
 @lru_cache(maxsize=16384)
@@ -96,24 +106,6 @@ def _rzz_mat(theta: float) -> np.ndarray:
     e_neg = complex(math.cos(0.5 * theta), -math.sin(0.5 * theta))
     e_pos = complex(math.cos(0.5 * theta), math.sin(0.5 * theta))
     return np.diag(np.array([e_neg, e_pos, e_pos, e_neg], dtype=np.complex128))
-
-
-def _mps_scale(sites: list[np.ndarray], factor: complex) -> list[np.ndarray]:
-    """Scale an MPS state by a complex scalar factor on site 0."""
-    out = [s.copy() for s in sites]
-    out[0] = out[0] * complex(factor)
-    return out
-
-
-def _mps_normalize(sites: list[np.ndarray]) -> list[np.ndarray]:
-    """Normalize an MPS state in place to exact unit norm <psi|psi> = 1."""
-    norm_sq = float(np.real(mps_inner_product(sites, sites)))
-    if not math.isfinite(norm_sq) or norm_sq <= 1e-30:
-        raise ValidationError("Cannot normalize a zero or non-finite MPS quantum state.")
-    inv_norm = 1.0 / math.sqrt(norm_sq)
-    out = [s.copy() for s in sites]
-    out[0] = out[0] * inv_norm
-    return out
 
 
 def _mps_center_entropy_bits(sites: list[np.ndarray]) -> float:
@@ -157,25 +149,29 @@ class NativeQuantumAIConfig:
     """Configuration for the trainable Native Quantum-State-Weight AI model."""
 
     num_qubits: int = 16
-    max_bond_dim: int = 16
+    max_bond_dim: int | None = None
     svd_tolerance: float = 1e-10
     born_order: int = 2
     encoding_layers: int = 2
-    max_encoded_tokens: int = 64
+    max_encoded_tokens: int | None = None
+    max_memory_mb: float | None = None
+    factorization_device: str = "cpu"
 
     def __post_init__(self) -> None:
-        if isinstance(self.num_qubits, bool) or self.num_qubits < 2:
-            raise ValidationError(f"num_qubits must be >= 2; got {self.num_qubits!r}.")
-        if isinstance(self.max_bond_dim, bool) or self.max_bond_dim < 1:
-            raise ValidationError(f"max_bond_dim must be >= 1; got {self.max_bond_dim!r}.")
-        if not math.isfinite(self.svd_tolerance) or self.svd_tolerance < 0.0:
-            raise ValidationError("svd_tolerance must be finite and >= 0.")
-        if isinstance(self.born_order, bool) or self.born_order < 1:
-            raise ValidationError(f"born_order must be >= 1; got {self.born_order!r}.")
-        if isinstance(self.encoding_layers, bool) or self.encoding_layers < 1:
-            raise ValidationError(f"encoding_layers must be >= 1; got {self.encoding_layers!r}.")
-        if isinstance(self.max_encoded_tokens, bool) or self.max_encoded_tokens < 1:
-            raise ValidationError("max_encoded_tokens must be >= 1.")
+        if self.factorization_device not in ("cpu", "cuda"):
+            raise ValidationError("factorization_device must be 'cpu' or 'cuda'.")
+        integer(self.num_qubits, "num_qubits", 1)
+        if self.max_bond_dim is not None:
+            integer(self.max_bond_dim, "max_bond_dim", 1)
+        if not math.isfinite(self.svd_tolerance) or not 0.0 <= self.svd_tolerance < 1.0:
+            raise ValidationError("svd_tolerance must be finite and in [0, 1).")
+        integer(self.born_order, "born_order", 1)
+        integer(self.encoding_layers, "encoding_layers", 1)
+        if self.max_encoded_tokens is not None:
+            integer(self.max_encoded_tokens, "max_encoded_tokens", 1)
+        if self.max_memory_mb is not None:
+            if not math.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0:
+                raise ValidationError("max_memory_mb must be finite and positive.")
 
 
 @dataclass(slots=True)
@@ -200,7 +196,7 @@ class QuantumWeightState:
 
 @dataclass(frozen=True, slots=True)
 class NativeQuantumPrediction:
-    """Result of one-shot parallel quantum interference & Born-rule collapse."""
+    """Result of normalized quantum-state overlap scoring."""
 
     predicted_label: str
     response: str | None
@@ -237,13 +233,15 @@ class NativeQuantumStateAI:
         via coherent attractive + orthogonal repulsive MPS superposition and SVD
         compression.
       - Inference executes one-shot parallel quantum fidelity interference and
-        p-copy Born-rule collapse (zero attention, zero softmax, zero autoregression).
+        normalized fidelity measurement scores (zero attention, zero softmax, zero autoregression).
     """
 
     def __init__(self, config: NativeQuantumAIConfig | None = None) -> None:
         self.config: NativeQuantumAIConfig = config or NativeQuantumAIConfig()
         self._weights: list[QuantumWeightState] = []
         self._label_to_idx: dict[str, int] = {}
+        self._cached_bytes = 0
+        self._budget = budget_bytes(self.config.max_memory_mb)
 
     @property
     def num_qubits(self) -> int:
@@ -265,92 +263,115 @@ class NativeQuantumStateAI:
         ket0 = np.array([1.0, 0.0], dtype=np.complex128).reshape(1, 2, 1)
         return [ket0.copy() for _ in range(self.config.num_qubits)]
 
-    def _vector_angles(self, vector: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        x = np.asarray(vector, dtype=np.float64).reshape(-1)
+    def _resident_bytes(self) -> int:
+        return self._cached_bytes + sum(state_bytes(w.sites) for w in self._weights)
+
+    def _encoding_plan(self, user_input):
+        """Yield fused local rotations and nearest-neighbour interactions."""
+        n = self.num_qubits
+        if isinstance(user_input, str):
+            limit = self.config.max_encoded_tokens
+            for pos, tok in enumerate(_extract_tokens(user_input)):
+                if limit is not None and pos >= limit:
+                    raise ValidationError("Input exceeds the explicitly configured token budget.")
+                wires, ry_vals, rz_vals, bonds = _token_gate_spec(tok, n)
+                phase = 1.0 + 0.08 * math.sin(0.7 * (pos + 1))
+                for w, ry_a, rz_a in zip(wires, ry_vals, rz_vals, strict=True):
+                    yield w, ry_a * phase, rz_a * phase
+                for b, angle in bonds:
+                    yield b, angle, None
+            return
+        x = np.asarray(user_input, dtype=np.float64).reshape(-1)
+        require_bytes(
+            self._resident_bytes() + 32 * x.size + 64 * n, self._budget, "Vector encoding workspace"
+        )
         if x.size == 0 or not np.all(np.isfinite(x)):
             raise ValidationError("Input vector must be non-empty and finite.")
-        n = self.config.num_qubits
-        layers = self.config.encoding_layers
-        scale = float(np.linalg.norm(x))
-        x_norm = x / scale if scale > 1e-12 else x
-        ry = np.zeros((layers, n), dtype=np.float64)
-        rz = np.zeros((layers, n), dtype=np.float64)
-        rzz = np.zeros((layers, max(1, n - 1)), dtype=np.float64)
+        scale = float(np.max(np.abs(x)))
+        if scale:
+            x = x / scale
+            x = x / np.linalg.norm(x)
+        # Extra encoding layers consume every feature instead of silently
+        # dropping a suffix when the input is longer than the register.
+        layers = max(self.config.encoding_layers, (x.size + n - 1) // n)
+        indices = np.arange(n, dtype=np.int64)
         for ell in range(layers):
+            a = x[(ell * n + indices) % x.size]
+            b = x[(ell * n + indices + 1) % x.size]
+            ry = np.pi * np.tanh(1.5 * a + 0.35 * (ell % 5 + 1))
+            rz = np.pi * np.tanh(1.2 * b - 0.25 * (indices % 5))
             for q in range(n):
-                idx_a = (ell * n + q) % x_norm.size
-                idx_b = (ell * n + q + 1) % x_norm.size
-                ry[ell, q] = math.pi * math.tanh(1.5 * x_norm[idx_a] + 0.35 * (ell + 1))
-                rz[ell, q] = math.pi * math.tanh(1.2 * x_norm[idx_b] - 0.25 * (q % 5))
-            for b in range(n - 1):
-                idx_c = (ell * (n - 1) + b) % x_norm.size
-                idx_d = (idx_c + 1) % x_norm.size
-                rzz[ell, b] = 0.75 * math.tanh(x_norm[idx_c] * x_norm[idx_d] + 0.2 * (ell + 1))
-        return ry, rz, rzz
+                yield q, float(ry[q]), float(rz[q])
+            for q in range(ell % 2, n - 1, 2):
+                i = (ell * (n - 1) + q) % x.size
+                angle = 0.75 * math.tanh(x[i] * x[(i + 1) % x.size] + 0.2 * (ell % 5 + 1))
+                yield q, angle, None
 
+    @state_factorization
     def encode_input(self, user_input: str | Sequence[float] | np.ndarray) -> list[np.ndarray]:
-        """Encode raw user text or continuous vector directly into a normalized n-qubit MPS."""
-        n = self.config.num_qubits
-        chi = self.config.max_bond_dim
-        tol = self.config.svd_tolerance
+        """Encode raw text or a vector into a normalized MPS under the memory budget."""
+        n = self.num_qubits
+        resident = self._resident_bytes()
+        # Reserve initial sites, Python overhead and vector angle workspace.
+        require_bytes(resident + n * 448, self._budget, "Input encoding")
         sites = self._init_zero_mps()
-        center = 0
+        allocated = state_bytes(sites)
+        # Maintain a separate canonical center in each connected component.
+        # Sparse text can touch distant wires without sweeping inactive sites.
+        parent: dict[int, int] = {}
+        centers: dict[int, int] = {}
+        sizes: dict[int, int] = {}
 
-        if isinstance(user_input, str):
-            tokens = _extract_tokens(user_input)[: self.config.max_encoded_tokens]
-            for pos, tok in enumerate(tokens):
-                wires, ry_vals, rz_vals, bonds = _token_gate_spec(tok, n)
-                pos_phase = 1.0 + 0.08 * math.sin(0.7 * (pos + 1))
-                for w, ry_a, rz_a in zip(wires, ry_vals, rz_vals, strict=True):
-                    sites[w] = _apply_1q_site(sites[w], _ry_mat(ry_a * pos_phase))
-                    sites[w] = _apply_1q_site(sites[w], _rz_mat(rz_a * pos_phase))
-                for b, rzz_a in bonds:
-                    if center != b:
-                        _move_center(sites, center, b)
-                        center = b
-                    _two_site(sites, (b, b + 1), _rzz_mat(rzz_a), chi, tol)
-                    center = b + 1
-            return _mps_normalize(sites)
+        def root(q):
+            r = q
+            while parent.get(r, r) != r:
+                r = parent[r]
+            while q != r:
+                nxt = parent[q]
+                parent[q] = r
+                q = nxt
+            return r
 
-        ry, rz, rzz = self._vector_angles(np.asarray(user_input, dtype=np.float64))
-        for ell in range(self.config.encoding_layers):
-            for q in range(n):
-                sites[q] = _apply_1q_site(sites[q], _ry_mat(float(ry[ell, q])))
-                sites[q] = _apply_1q_site(sites[q], _rz_mat(float(rz[ell, q])))
-            parity = ell % 2
-            for b in range(parity, n - 1, 2):
-                if center != b:
-                    _move_center(sites, center, b)
-                    center = b
-                _two_site(sites, (b, b + 1), _rzz_mat(float(rzz[ell, b])), chi, tol)
-                center = b + 1
-        return _mps_normalize(sites)
+        for wire, angle, phase in self._encoding_plan(user_input):
+            if phase is not None:
+                sites[wire] = _apply_1q_site(sites[wire], _rz_mat(phase) @ _ry_mat(angle))
+                continue
+            a, b = root(wire), root(wire + 1)
+            _move_center(sites, centers.get(a, a), wire)
+            if a != b:
+                _move_center(sites, centers.get(b, b), wire + 1)
+            left, right = sites[wire], sites[wire + 1]
+            rows, cols = 2 * left.shape[0], 2 * right.shape[2]
+            rank = min(rows, cols)
+            chi = rank if self.config.max_bond_dim is None else min(rank, self.config.max_bond_dim)
+            require_bytes(
+                resident + allocated + 16 * (24 * rows * cols + (rows + cols) * chi),
+                self._budget,
+                "Input entangling gate",
+            )
+            before = left.nbytes + right.nbytes
+            _two_site(sites, (wire, wire + 1), _rzz_mat(angle), chi, self.config.svd_tolerance)
+            allocated += sites[wire].nbytes + sites[wire + 1].nbytes - before
+            if a != b:
+                if sizes.get(a, 1) < sizes.get(b, 1):
+                    a, b = b, a
+                parent[b] = a
+                sizes[a] = sizes.get(a, 1) + sizes.pop(b, 1)
+                centers.pop(b, None)
+            centers[a] = wire + 1
+        return normalize_state(sites)
 
     def to_circuit(self, user_input: str | Sequence[float] | np.ndarray) -> Circuit:
-        """Export the exact OpenQML quantum circuit encoding ``user_input``."""
-        n = self.config.num_qubits
+        """Export the untruncated unitary encoding circuit in OpenQML wire order."""
         ops: list[Operation] = []
-        if isinstance(user_input, str):
-            tokens = _extract_tokens(user_input)[: self.config.max_encoded_tokens]
-            for pos, tok in enumerate(tokens):
-                wires, ry_vals, rz_vals, bonds = _token_gate_spec(tok, n)
-                pos_phase = 1.0 + 0.08 * math.sin(0.7 * (pos + 1))
-                for w, ry_a, rz_a in zip(wires, ry_vals, rz_vals, strict=True):
-                    ops.append(Operation("ry", (w,), (ry_a * pos_phase,)))
-                    ops.append(Operation("rz", (w,), (rz_a * pos_phase,)))
-                for b, rzz_a in bonds:
-                    ops.append(Operation("rzz", (b, b + 1), (rzz_a,)))
-            return Circuit(n, tuple(ops))
-
-        ry, rz, rzz = self._vector_angles(np.asarray(user_input, dtype=np.float64))
-        for ell in range(self.config.encoding_layers):
-            for q in range(n):
-                ops.append(Operation("ry", (q,), (float(ry[ell, q]),)))
-                ops.append(Operation("rz", (q,), (float(rz[ell, q]),)))
-            parity = ell % 2
-            for b in range(parity, n - 1, 2):
-                ops.append(Operation("rzz", (b, b + 1), (float(rzz[ell, b]),)))
-        return Circuit(n, tuple(ops))
+        for wire, angle, phase in self._encoding_plan(user_input):
+            if phase is None:
+                ops.append(Operation("rzz", (wire, wire + 1), (angle,)))
+            else:
+                ops.append(Operation("ry", (wire,), (angle,)))
+                ops.append(Operation("rz", (wire,), (phase,)))
+            require_bytes(len(ops) * 512, self._budget, "Encoding circuit")
+        return Circuit(self.num_qubits, tuple(ops))
 
     # ------------------------------------------------------------------
     # 2. One-Shot Parallel Quantum Interference & Born-Rule Collapse
@@ -362,15 +383,22 @@ class NativeQuantumStateAI:
             raise ValidationError(
                 "Model has no trained quantum weight states yet. Call fit() first."
             )
-        amps = [complex(mps_inner_product(w.sites, psi_sites)) for w in self._weights]
-        fids = [min(1.0, float(abs(a) ** 2)) for a in amps]
-        p = self.config.born_order
-        raw = [max(f, 0.0) ** p for f in fids]
-        total = float(sum(raw))
-        if total <= 1e-30:
-            probs = [1.0 / len(raw)] * len(raw)
+        log_overlaps = [mps_log_inner_product(w.sites, psi_sites) for w in self._weights]
+        mags = [min(0.0, log_mag) for _, log_mag in log_overlaps]
+        amps = [
+            phase * math.exp(log_mag)
+            for (phase, _), log_mag in zip(log_overlaps, mags, strict=True)
+        ]
+        fids = [math.exp(2.0 * log_mag) for log_mag in mags]
+        peak = max(mags)
+        if peak == -math.inf:
+            probs = [1.0 / len(fids)] * len(fids)
         else:
-            probs = [r / total for r in raw]
+            # Subtract before multiplying by the Born order to avoid overflow
+            # or underflow from forming the absolute power.
+            raw = [math.exp(2.0 * self.config.born_order * (m - peak)) for m in mags]
+            denom = math.fsum(raw)
+            probs = [r / denom for r in raw]
         return amps, fids, probs
 
     def predict(
@@ -393,11 +421,11 @@ class NativeQuantumStateAI:
             amplitudes={w.label: amps[i] for i, w in enumerate(self._weights)},
             input_entanglement_bits=ent,
             num_qubits=self.config.num_qubits,
-            max_bond_dim=self.config.max_bond_dim,
+            max_bond_dim=max(max(s.shape[0], s.shape[2]) for s in psi),
         )
 
     def ask(self, user_input: str) -> NativeQuantumPrediction:
-        """One-shot non-autoregressive quantum response collapse for natural language input."""
+        """Score text against quantum-state prototypes and return its associated label."""
         return self.predict(user_input, compute_entropy=True)
 
     # ------------------------------------------------------------------
@@ -414,6 +442,11 @@ class NativeQuantumStateAI:
             if response is not None:
                 self._weights[idx].response = response
             return idx
+        require_bytes(
+            self._resident_bytes() + 2 * state_bytes(init_psi),
+            self._budget,
+            "Quantum weight initialization",
+        )
         idx = len(self._weights)
         self._label_to_idx[label] = idx
         self._weights.append(
@@ -425,6 +458,7 @@ class NativeQuantumStateAI:
         )
         return idx
 
+    @state_factorization
     def _mps_geodesic_attract(
         self, weight_sites: list[np.ndarray], target_psi: list[np.ndarray], step: float
     ) -> list[np.ndarray]:
@@ -434,12 +468,20 @@ class NativeQuantumStateAI:
             return weight_sites
         overlap = complex(mps_inner_product(weight_sites, target_psi))
         phase_align = np.conj(overlap) / abs(overlap) if abs(overlap) > 1e-12 else 1.0 + 0.0j
-        a = _mps_scale(weight_sites, 1.0 - eta)
-        b = _mps_scale(target_psi, eta * phase_align)
-        combined = _mps_add(a, b)
-        compressed = _mps_compress(combined, self.config.max_bond_dim, self.config.svd_tolerance)
-        return _mps_normalize(compressed)
+        # A retraction of the phase-aligned tangent direction (not a
+        # classical dense parameter update).
+        return coherent_sum(
+            weight_sites,
+            target_psi,
+            1.0 - eta,
+            eta * phase_align,
+            max_bond=self.config.max_bond_dim,
+            tolerance=self.config.svd_tolerance,
+            budget=self._budget,
+            resident=self._resident_bytes() + state_bytes(target_psi),
+        )
 
+    @state_factorization
     def _mps_geodesic_repel(
         self, weight_sites: list[np.ndarray], away_psi: list[np.ndarray], step: float
     ) -> list[np.ndarray]:
@@ -450,13 +492,44 @@ class NativeQuantumStateAI:
         overlap = complex(mps_inner_product(away_psi, weight_sites))
         if abs(overlap) <= 1e-10:
             return weight_sites
-        b = _mps_scale(away_psi, -eta * overlap)
-        combined = _mps_add(weight_sites, b)
-        norm_sq = float(np.real(mps_inner_product(combined, combined)))
-        if not math.isfinite(norm_sq) or norm_sq <= 1e-14:
-            return weight_sites
-        compressed = _mps_compress(combined, self.config.max_bond_dim, self.config.svd_tolerance)
-        return _mps_normalize(compressed)
+        # For normalized states the norm of w - eta <psi|w> psi is
+        # 1 - eta(2-eta)|<psi|w>|², so it cannot vanish for eta < 1.
+        return coherent_sum(
+            weight_sites,
+            away_psi,
+            1.0,
+            -eta * overlap,
+            max_bond=self.config.max_bond_dim,
+            tolerance=self.config.svd_tolerance,
+            budget=self._budget,
+            resident=self._resident_bytes() + state_bytes(away_psi),
+        )
+
+    @staticmethod
+    def _validate_optimizer(learning_rate, repulsion_scale, lr_decay=1.0):
+        if not math.isfinite(learning_rate) or learning_rate <= 0:
+            raise ValidationError("learning_rate must be finite and positive.")
+        if not math.isfinite(repulsion_scale) or repulsion_scale < 0:
+            raise ValidationError("repulsion_scale must be finite and non-negative.")
+        if not math.isfinite(lr_decay) or not 0 < lr_decay <= 1:
+            raise ValidationError("lr_decay must be in (0, 1].")
+
+    def _update_encoded(self, psi, tgt_idx, learning_rate, repulsion_scale):
+        _, fids, probs = self._interference_from_mps(psi)
+        p_tgt = probs[tgt_idx]
+        loss = -math.log(max(p_tgt, 1e-300))
+        correct = int(np.argmax(probs)) == tgt_idx
+        self._weights[tgt_idx].sites = self._mps_geodesic_attract(
+            self._weights[tgt_idx].sites,
+            psi,
+            learning_rate * max(1.0 - p_tgt, 0.2 * (1.0 - fids[tgt_idx])),
+        )
+        for k, w_state in enumerate(self._weights):
+            if k != tgt_idx and probs[k] >= 1e-3:
+                w_state.sites = self._mps_geodesic_repel(
+                    w_state.sites, psi, learning_rate * repulsion_scale * probs[k]
+                )
+        return loss, correct, fids[tgt_idx]
 
     def train_step(
         self,
@@ -468,27 +541,10 @@ class NativeQuantumStateAI:
         response: str | None = None,
     ) -> tuple[float, bool, float]:
         """Execute one online quantum-state weight update on the MPS manifold."""
+        self._validate_optimizer(learning_rate, repulsion_scale)
         psi = self.encode_input(user_input)
-        tgt_idx = self._ensure_weight_state(label, psi, response=response)
-        _, fids, probs = self._interference_from_mps(psi)
-        p_tgt = probs[tgt_idx]
-        loss = -math.log(max(p_tgt, 1e-12))
-        correct = int(np.argmax(probs)) == tgt_idx
-
-        # Attractive update on target quantum weight state |omega_y>
-        attract_step = learning_rate * (1.0 - p_tgt)
-        self._weights[tgt_idx].sites = self._mps_geodesic_attract(
-            self._weights[tgt_idx].sites, psi, attract_step
-        )
-
-        # Orthogonal repulsive update on competing quantum weight states |omega_k> (k != y)
-        for k, w_state in enumerate(self._weights):
-            if k == tgt_idx or probs[k] < 1e-3:
-                continue
-            repel_step = learning_rate * repulsion_scale * probs[k]
-            w_state.sites = self._mps_geodesic_repel(w_state.sites, psi, repel_step)
-
-        return loss, correct, fids[tgt_idx]
+        tgt_idx = self._ensure_weight_state(str(label), psi, response=response)
+        return self._update_encoded(psi, tgt_idx, learning_rate, repulsion_scale)
 
     def fit(
         self,
@@ -505,56 +561,47 @@ class NativeQuantumStateAI:
         """Train normalized MPS quantum weight states directly from raw inputs & labels."""
         if len(inputs) == 0 or len(inputs) != len(labels):
             raise ValidationError("inputs and labels must be non-empty and have equal length.")
-        if epochs < 1:
-            raise ValidationError("epochs must be >= 1.")
-        if not math.isfinite(learning_rate) or learning_rate <= 0.0:
-            raise ValidationError("learning_rate must be finite and positive.")
-
+        integer(epochs, "epochs", 1)
+        self._validate_optimizer(learning_rate, repulsion_scale, lr_decay)
         resp_map = responses or {}
-        # Pre-encode all user inputs immediately into n-qubit MPS quantum states
-        encoded_states = [self.encode_input(x) for x in inputs]
         str_labels = [str(lb) for lb in labels]
-
-        # Initialize each unseen concept's quantum weight state from its first input state
-        for psi, lb in zip(encoded_states, str_labels, strict=True):
-            self._ensure_weight_state(lb, psi, response=resp_map.get(lb))
-
         rng = np.random.default_rng(seed)
-        n_samples = len(encoded_states)
+        n_samples = len(inputs)
         loss_hist: list[float] = []
         acc_hist: list[float] = []
         fid_hist: list[float] = []
-
-        lr = float(learning_rate)
-        for _ in range(epochs):
-            order = rng.permutation(n_samples)
-            ep_loss = 0.0
-            ep_correct = 0
-            ep_fid = 0.0
-            for idx in order:
-                psi = encoded_states[int(idx)]
-                tgt_idx = self._label_to_idx[str_labels[int(idx)]]
-                _, fids, probs = self._interference_from_mps(psi)
-                p_tgt = probs[tgt_idx]
-                ep_loss += -math.log(max(p_tgt, 1e-12))
-                ep_correct += int(int(np.argmax(probs)) == tgt_idx)
-                ep_fid += fids[tgt_idx]
-
-                self._weights[tgt_idx].sites = self._mps_geodesic_attract(
-                    self._weights[tgt_idx].sites, psi, lr * (1.0 - p_tgt)
-                )
-                for k, w_state in enumerate(self._weights):
-                    if k == tgt_idx or probs[k] < 1e-3:
-                        continue
-                    w_state.sites = self._mps_geodesic_repel(
-                        w_state.sites, psi, lr * repulsion_scale * probs[k]
+        # Cache only within one eighth of the budget, including Python object
+        # overhead. Every other example is encoded on demand in each epoch.
+        cache: dict[int, list[np.ndarray]] = {}
+        try:
+            for i, (x, label) in enumerate(zip(inputs, str_labels, strict=True)):
+                psi = self.encode_input(x)
+                self._ensure_weight_state(label, psi, response=resp_map.get(label))
+                size = state_bytes(psi)
+                if self._cached_bytes + size <= self._budget // 8:
+                    cache[i] = psi
+                    self._cached_bytes += size
+            lr = float(learning_rate)
+            for _ in range(epochs):
+                ep_loss = ep_correct = ep_fid = 0.0
+                for idx in rng.permutation(n_samples):
+                    i = int(idx)
+                    psi = cache.get(i)
+                    if psi is None:
+                        psi = self.encode_input(inputs[i])
+                    loss, correct, fid = self._update_encoded(
+                        psi, self._label_to_idx[str_labels[i]], lr, repulsion_scale
                     )
-
-            loss_hist.append(ep_loss / float(n_samples))
-            acc_hist.append(ep_correct / float(n_samples))
-            fid_hist.append(ep_fid / float(n_samples))
-            lr *= float(lr_decay)
-
+                    ep_loss += loss
+                    ep_correct += int(correct)
+                    ep_fid += fid
+                loss_hist.append(ep_loss / n_samples)
+                acc_hist.append(ep_correct / n_samples)
+                fid_hist.append(ep_fid / n_samples)
+                lr *= lr_decay
+        finally:
+            cache.clear()
+            self._cached_bytes = 0
         max_err = max(abs(w.norm_squared() - 1.0) for w in self._weights)
         return NativeQuantumTrainReport(
             epochs=epochs,
@@ -600,6 +647,20 @@ class NativeQuantumStateAI:
         max_err = 0.0
         max_chi = 1
         for w in self._weights:
+            if len(w.sites) != self.num_qubits:
+                raise ValidationError("Quantum weight has a different register width.")
+            previous = 1
+            for site in w.sites:
+                if (
+                    site.ndim != 3
+                    or site.shape[:2] != (previous, 2)
+                    or site.shape[2] < 1
+                    or not np.isfinite(site).all()
+                ):
+                    raise ValidationError("Invalid quantum weight MPS tensor or bond.")
+                previous = site.shape[2]
+            if previous != 1:
+                raise ValidationError("MPS must have open boundary bonds of dimension one.")
             nsq = w.norm_squared()
             err = abs(nsq - 1.0)
             norms[w.label] = nsq
@@ -621,6 +682,7 @@ class NativeQuantumStateAI:
     def weight_fidelity_matrix(self) -> np.ndarray:
         """Compute the C x C quantum fidelity matrix |<omega_i | omega_j>|^2."""
         c = len(self._weights)
+        require_bytes(self._resident_bytes() + 8 * c * c, self._budget, "Weight fidelity matrix")
         mat = np.zeros((c, c), dtype=np.float64)
         for i in range(c):
             mat[i, i] = 1.0
@@ -636,47 +698,68 @@ class NativeQuantumStateAI:
         return {w.label: _mps_center_entropy_bits(w.sites) for w in self._weights}
 
     def save_quantum_weights(self, path: str | Path) -> Path:
-        """Persist all trained MPS quantum weight states & config to a ``.npz`` checkpoint."""
+        """Persist complex MPS amplitudes and configuration in a pickle-free checkpoint."""
         target = Path(path)
         meta = {
-            "config": {
-                "num_qubits": self.config.num_qubits,
-                "max_bond_dim": self.config.max_bond_dim,
-                "svd_tolerance": self.config.svd_tolerance,
-                "born_order": self.config.born_order,
-                "encoding_layers": self.config.encoding_layers,
-                "max_encoded_tokens": self.config.max_encoded_tokens,
-            },
+            "format": 2,
+            "config": asdict(self.config),
             "weights": [
                 {"label": w.label, "response": w.response, "num_sites": len(w.sites)}
                 for w in self._weights
             ],
         }
-        arrays: dict[str, np.ndarray] = {"__meta__": np.array(json.dumps(meta), dtype=object)}
+        arrays: dict[str, np.ndarray] = {"__meta__": np.array(json.dumps(meta))}
         for wi, w in enumerate(self._weights):
             for si, site in enumerate(w.sites):
                 arrays[f"w{wi}_s{si}"] = np.asarray(site, dtype=np.complex128)
+        target = target if target.suffix == ".npz" else Path(str(target) + ".npz")
         np.savez(target, **arrays)
-        return target if target.suffix == ".npz" else target.with_suffix(".npz")
+        return target
 
     @classmethod
-    def load_quantum_weights(cls, path: str | Path) -> NativeQuantumStateAI:
-        """Load a trained ``NativeQuantumStateAI`` with all normalized MPS quantum weights."""
-        data = np.load(Path(path), allow_pickle=True)
-        meta = json.loads(str(data["__meta__"].item()))
-        cfg = NativeQuantumAIConfig(**meta["config"])
-        model = cls(cfg)
-        for wi, w_info in enumerate(meta["weights"]):
-            n_sites = int(w_info["num_sites"])
-            sites = [np.asarray(data[f"w{wi}_s{si}"], dtype=np.complex128) for si in range(n_sites)]
-            model._label_to_idx[w_info["label"]] = len(model._weights)
-            model._weights.append(
-                QuantumWeightState(
-                    label=str(w_info["label"]),
-                    sites=sites,
-                    response=w_info.get("response"),
+    def load_quantum_weights(
+        cls,
+        path: str | Path,
+        *,
+        max_memory_mb: float | None = None,
+        trusted_legacy: bool = False,
+        factorization_device: str | None = None,
+    ) -> NativeQuantumStateAI:
+        """Load state amplitudes, refusing pickled legacy metadata by default."""
+        limit = budget_bytes(max_memory_mb)
+        with ZipFile(path) as archive:
+            archive_bytes = sum(item.file_size + 256 for item in archive.infolist())
+            require_bytes(archive_bytes, limit, "Quantum checkpoint")
+        with np.load(Path(path), allow_pickle=trusted_legacy) as data:
+            try:
+                meta = json.loads(str(data["__meta__"].item()))
+            except ValueError as exc:
+                raise ValidationError(
+                    "Cannot load pickled or malformed quantum checkpoint metadata. "
+                    "Use trusted_legacy=True only for a trusted old checkpoint."
+                ) from exc
+            config = dict(meta["config"])
+            if factorization_device is not None:
+                config["factorization_device"] = factorization_device
+            if max_memory_mb is not None:
+                config["max_memory_mb"] = max_memory_mb
+            model = cls(NativeQuantumAIConfig(**config))
+            require_bytes(archive_bytes, model._budget, "Quantum checkpoint")
+            for wi, info in enumerate(meta["weights"]):
+                n_sites = integer(info["num_sites"], "num_sites", 1)
+                label = str(info["label"])
+                if n_sites != model.num_qubits or label in model._label_to_idx:
+                    raise ValidationError("Invalid or duplicate checkpoint weight register.")
+                sites = [
+                    np.asarray(data[f"w{wi}_s{si}"], dtype=np.complex128) for si in range(n_sites)
+                ]
+                require_bytes(
+                    model._resident_bytes() + state_bytes(sites),
+                    model._budget,
+                    "Quantum checkpoint",
                 )
-            )
+                model._label_to_idx[label] = len(model._weights)
+                model._weights.append(QuantumWeightState(label, sites, info.get("response")))
         model.verify_quantum_weights()
         return model
 

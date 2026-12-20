@@ -17,6 +17,99 @@ exports can be used directly in its common execution and conversion layer.
 
 [Python API](api.md#quantum-ai-research-apis)
 
+## Trainable quantum-state sequence model
+
+`QuantumStateSequenceAI` learns a pure joint state $|W\rangle$ on an input
+register and an independently sized output register. Its only learned
+parameter is the set of complex MPS site tensors of $|W\rangle$. The
+input encoder converts text or numerical vectors directly to $|x\rangle$;
+there is no trained classical embedding. The encoder is a feature map,
+not an injective representation of arbitrary inputs.
+
+The unnormalized conditional output is
+$|v_x\rangle=(\langle x|\otimes I)|W\rangle$. Its squared norm is the
+success probability of that projection. After normalization, measuring
+the output register gives a joint distribution over framed UTF-8
+bitstrings. A simulator can sample that single joint distribution by
+conditional measurements; it does not invoke an autoregressive model
+or feed generated text back into the model.
+
+Training uses the conditional fidelity
+$F=|\langle y|v_x/\|v_x\|\rangle|^2$. A phase-aligned tangent update
+moves the joint state toward the target output, then compresses the
+result with QR/SVD and restores its unit norm. Checkpoints store the
+complex amplitudes and the configuration, not the training answers.
+
+```python
+from openqml import (
+    NativeQuantumAIConfig,
+    QuantumSequenceConfig,
+    QuantumStateSequenceAI,
+)
+
+model = QuantumStateSequenceAI(
+    QuantumSequenceConfig(
+        input=NativeQuantumAIConfig(
+            num_qubits=128,
+            max_memory_mb=256,
+            max_bond_dim=None,
+        ),
+        output_qubits=73,
+    )
+)
+report = model.fit(
+    ["quantum entanglement", "portfolio risk"],
+    ["quantum", "finance"],
+    epochs=12,
+    learning_rate=0.5,
+)
+answer = model.generate("quantum entanglement", seed=7)
+conditional = model.condition("quantum entanglement")
+print(answer, conditional.log_success_probability)
+print(report.loss_history)
+model.save_quantum_weights("joint-state.npz")
+```
+
+The output register uses nine bits per UTF-8 byte and one termination
+bit, so configure its width for the desired answer length. Invalid
+measured frames raise a validation error. The model does not yet provide
+general reasoning, unconstrained text generation, or a physically
+prepared QPU state. Very low projection success probabilities also
+make direct hardware postselection impractical.
+
+**Resources and performance.** Both register widths accept positive
+integers. `max_bond_dim=None` permits rank growth subject to the memory
+policy; an explicit value caps MPS bond rank, not qubit count. Dense
+states still require exponential storage and highly entangled MPS can
+also grow exponentially. Memory admission estimates tensor and local
+factorization storage rather than enforcing an operating-system RSS
+limit. By default, the available-memory policy is used, unless
+`max_memory_mb` is set. CPU kernels handle small bonds, while larger
+contractions use BLAS and LAPACK; set `factorization_device="cuda"` to
+offload sufficiently large local QR/SVD factorizations through the
+shared Torch compute kernel (the MPS itself remains host-resident).
+Use `openqml.sim.MPSBackend(max_bond_dimension=None, max_operations=None,
+max_work=None)` to opt into memory-derived general MPS execution without
+fixed rank, operation-count or work-count limits. The default general
+backend retains configurable work policies for callers that prefer them.
+
+The earlier `NativeQuantumStateAI` API provides a separate supervised
+prototype model with normalized fidelity scores and label-associated
+responses. It now supports streamed text, bounded training caches,
+stable logarithmic overlaps, and pickle-free checkpoints. It does not
+produce novel answer text. Older object-metadata checkpoints can be
+loaded with `trusted_legacy=True` only when their origin is trusted.
+An explicitly configured token limit now raises an error rather than
+silently dropping the suffix; the improved Unicode encoder may change
+predictions from older checkpoints.
+
+Related methods: Stoudenmire and Schwab,
+[Supervised Learning with Tensor Networks](https://arxiv.org/abs/1605.05775)
+(2016); Han et al.,
+[Unsupervised Generative Modeling Using Matrix Product States](https://doi.org/10.1103/PhysRevX.8.031012)
+(2018). The conditional state update above is OpenQML's implementation;
+these papers describe the broader tensor-network learning approach.
+
 ## Architectural principles
 
 The proposed research architecture separates four roles: state preparation,

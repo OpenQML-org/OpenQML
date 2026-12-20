@@ -6,8 +6,10 @@ from collections.abc import Iterator
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
+from ..errors import ResourceError, ValidationError
 from ..ir import Circuit, CircuitBuilder
+from ..ir.core import integer
 
 try:
     from ..sim import _cpu_kernels as _ck
@@ -94,16 +96,20 @@ def kron_all(matrices: list[np.ndarray]) -> np.ndarray:
     return out
 
 
-def zero_state(num_qubits: int) -> np.ndarray:
+def zero_state(num_qubits: int, *, max_memory_mb: float | None = None) -> np.ndarray:
     """Return |0...0> statevector of dimension 2**num_qubits."""
+    num_qubits = integer(num_qubits, "num_qubits", 0)
+    check_qubit_memory_budget(num_qubits, max_memory_mb=max_memory_mb, label="Dense zero state")
     psi = np.zeros(1 << num_qubits, dtype=np.complex128)
     psi[0] = 1.0
     return psi
 
 
-def state_to_density(psi: np.ndarray) -> np.ndarray:
+def state_to_density(psi: np.ndarray, *, max_memory_mb: float | None = None) -> np.ndarray:
     """Convert pure statevector |psi> to density matrix |psi><psi|."""
     psi_c = np.asarray(psi, dtype=np.complex128).reshape(-1)
+    if 16 * (psi_c.size**2 + 2 * psi_c.size) > resolve_memory_budget_bytes(max_memory_mb):
+        raise ResourceError("Density matrix exceeds the quantum memory budget.")
     return np.outer(psi_c, np.conj(psi_c))
 
 
@@ -139,10 +145,9 @@ def apply_single_qubit_gate_to_state(
         out = np.empty_like(state_c)
         _ck.apply(state_c, gate_c, out, 1 << (num_qubits - 1 - wire), 0, True)
         return out
-    tensor = psi.reshape((2,) * num_qubits)
-    tensor = np.tensordot(gate, tensor, axes=([1], [wire]))
-    tensor = np.moveaxis(tensor, 0, wire)
-    return tensor.reshape(-1)
+    # Three axes suffice for any width; no NumPy rank-dependent limit.
+    tensor = psi.reshape(1 << wire, 2, 1 << (num_qubits - wire - 1))
+    return np.matmul(gate, tensor).reshape(-1)
 
 
 def apply_cnot_to_state(
@@ -152,13 +157,17 @@ def apply_cnot_to_state(
     num_qubits: int,
 ) -> np.ndarray:
     """Apply CNOT(control -> target) in big-endian wire order."""
-    tensor = psi.reshape((2,) * num_qubits).copy()
-    idx_c1 = [slice(None)] * num_qubits
-    idx_c1[control] = 1
-    sub = tensor[tuple(idx_c1)]
-    t_axis = target if target < control else target - 1
-    sub = np.flip(sub, axis=t_axis)
-    tensor[tuple(idx_c1)] = sub
+    if control == target:
+        raise ValidationError("CNOT control and target must be distinct.")
+    a, b = sorted((control, target))
+    tensor = np.array(psi, copy=True).reshape(
+        1 << a, 2, 1 << (b - a - 1), 2, 1 << (num_qubits - b - 1)
+    )
+    left = (slice(None), 1, slice(None), 0) if control == a else (slice(None), 0, slice(None), 1)
+    right = (slice(None), 1, slice(None), 1)
+    tmp = tensor[left].copy()
+    tensor[left] = tensor[right]
+    tensor[right] = tmp
     return tensor.reshape(-1)
 
 
@@ -176,13 +185,18 @@ def apply_rzz_to_state(
         mask_b = 1 << (num_qubits - 1 - wire_b)
         _ck.apply_rzz(out, mask_a, mask_b, float(theta), True)
         return out
-    dim = 1 << num_qubits
-    indices = np.arange(dim, dtype=np.int64)
-    bit_a = (indices >> (num_qubits - 1 - wire_a)) & 1
-    bit_b = (indices >> (num_qubits - 1 - wire_b)) & 1
-    parity = 1.0 - 2.0 * (bit_a ^ bit_b)
-    phases = np.exp(-0.5j * theta * parity)
-    return psi * phases
+    if wire_a == wire_b:
+        return psi * np.exp(-0.5j * theta)
+    a, b = sorted((wire_a, wire_b))
+    tensor = np.array(psi, dtype=np.complex128, copy=True).reshape(
+        1 << a, 2, 1 << (b - a - 1), 2, 1 << (num_qubits - b - 1)
+    )
+    same = np.exp(-0.5j * theta)
+    different = same.conjugate()
+    for i in range(2):
+        for j in range(2):
+            tensor[:, i, :, j, :] *= same if i == j else different
+    return tensor.reshape(-1)
 
 
 def _ring_cnot_pairs(num_qubits: int) -> Iterator[tuple[int, int]]:
@@ -191,8 +205,16 @@ def _ring_cnot_pairs(num_qubits: int) -> Iterator[tuple[int, int]]:
             yield control, (control + 1) % num_qubits
 
 
-def build_ring_cnot_unitary(num_qubits: int) -> np.ndarray:
+def build_ring_cnot_unitary(num_qubits: int, *, max_memory_mb: float | None = None) -> np.ndarray:
     """Construct the exact 2^n x 2^n ring-entangling CNOT ladder unitary in O(n 2^n)."""
+    num_qubits = integer(num_qubits, "num_qubits", 0)
+    check_qubit_memory_budget(
+        num_qubits,
+        exponent_scale=2,
+        copies=3,
+        max_memory_mb=max_memory_mb,
+        label="Dense CNOT unitary",
+    )
     dim = 1 << num_qubits
     cols = np.arange(dim, dtype=np.int64)
     rows = cols.copy()
@@ -205,15 +227,25 @@ def build_ring_cnot_unitary(num_qubits: int) -> np.ndarray:
     return u
 
 
-def build_hardware_efficient_unitary(params: np.ndarray, num_qubits: int) -> np.ndarray:
+def build_hardware_efficient_unitary(
+    params: np.ndarray, num_qubits: int, *, max_memory_mb: float | None = None
+) -> np.ndarray:
     """Build an L-layer strongly entangling unitary U(params) of shape (2^n, 2^n).
 
     ``params`` has shape ``(layers, num_qubits, 3)`` corresponding to
     ``rot3(phi, theta, omega)`` per qubit followed by a ring CNOT ladder.
     """
     layers = params.shape[0]
+    num_qubits = integer(num_qubits, "num_qubits", 0)
+    check_qubit_memory_budget(
+        num_qubits,
+        exponent_scale=2,
+        copies=5,
+        max_memory_mb=max_memory_mb,
+        label="Dense hardware-efficient unitary",
+    )
     dim = 1 << num_qubits
-    ring_cnot = build_ring_cnot_unitary(num_qubits)
+    ring_cnot = build_ring_cnot_unitary(num_qubits, max_memory_mb=max_memory_mb)
     rot_mats = _rot3_batch(np.asarray(params, dtype=np.float64))
     u = np.eye(dim, dtype=np.complex128)
     for layer in range(layers):
@@ -278,19 +310,32 @@ def partial_trace(
     num_qubits: int,
 ) -> np.ndarray:
     """Compute exact partial trace Tr_{complement(keep_wires)}(rho) in big-endian order."""
-    keep = sorted(keep_wires)
-    trace_out = [w for w in range(num_qubits) if w not in keep]
-    reshaped = rho.reshape((2,) * (2 * num_qubits))
-
-    bra_idx = list(range(num_qubits))
-    ket_idx = list(range(num_qubits, 2 * num_qubits))
-    for w in trace_out:
-        ket_idx[w] = bra_idx[w]
-
-    out_idx = [bra_idx[w] for w in keep] + [ket_idx[w] for w in keep]
-    reduced = np.einsum(reshaped, bra_idx + ket_idx, out_idx)
-    out_dim = 1 << len(keep)
-    return reduced.reshape((out_dim, out_dim))
+    keep = set(keep_wires)
+    if any(q < 0 or q >= num_qubits for q in keep):
+        raise ValidationError("Partial trace wire outside the register.")
+    if 2 * num_qubits <= 52:
+        # einsum's label space is finite; this is a fast path, not a width cap.
+        reshaped = rho.reshape((2,) * (2 * num_qubits))
+        bra = list(range(num_qubits))
+        ket = list(range(num_qubits, 2 * num_qubits))
+        for q in range(num_qubits):
+            if q not in keep:
+                ket[q] = bra[q]
+        labels = [bra[q] for q in sorted(keep)] + [ket[q] for q in sorted(keep)]
+        return np.einsum(reshaped, bra + ket, labels).reshape(1 << len(keep), 1 << len(keep))
+    reduced = rho
+    width = num_qubits
+    # Descending indices retain the original ordering of the remaining wires.
+    for q in range(num_qubits - 1, -1, -1):
+        if q in keep:
+            continue
+        left, right = 1 << q, 1 << (width - q - 1)
+        view = reduced.reshape(left, 2, right, left, 2, right)
+        reduced = (view[:, 0, :, :, 0, :] + view[:, 1, :, :, 1, :]).reshape(
+            left * right, left * right
+        )
+        width -= 1
+    return reduced.reshape(1 << width, 1 << width)
 
 
 def single_qubit_bloch_vectors(

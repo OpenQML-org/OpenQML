@@ -1,6 +1,15 @@
 """Lazy public APIs; implementation modules live in responsibility packages."""
 
 EXPORTS = {
+    "QuantumSequenceConfig": (".quantum_ai", "QuantumSequenceConfig"),
+    "QuantumSequenceOutput": (".quantum_ai", "QuantumSequenceOutput"),
+    "QuantumSequenceTrainReport": (".quantum_ai", "QuantumSequenceTrainReport"),
+    "QuantumStateSequenceAI": (".quantum_ai", "QuantumStateSequenceAI"),
+    "NativeQuantumAIConfig": (".quantum_ai", "NativeQuantumAIConfig"),
+    "NativeQuantumPrediction": (".quantum_ai", "NativeQuantumPrediction"),
+    "NativeQuantumStateAI": (".quantum_ai", "NativeQuantumStateAI"),
+    "NativeQuantumTrainReport": (".quantum_ai", "NativeQuantumTrainReport"),
+    "QuantumWeightState": (".quantum_ai", "QuantumWeightState"),
     "QuantumStateClassifier": (".quantum_ai", "QuantumStateClassifier"),
     "QuantumOmegaClosedLoopV21": (".quantum_ai", "QuantumOmegaClosedLoopV21"),
     "OmegaClosedLoopV21Report": (".quantum_ai", "OmegaClosedLoopV21Report"),

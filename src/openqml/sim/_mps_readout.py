@@ -183,30 +183,39 @@ def read_words(sites, order, words, workspace, *, max_work=None):
     if (
         not sparse
         and _MPS_PAULI_BATCH_C is not None
-        and all(isinstance(s, np.ndarray) and s.dtype == np.complex128 for s in sites)
+        and (max_work is None or n_words * width <= max_work)
+        and 4 * n_words * width + 32 * n_words + 32 * width <= workspace
+        and width <= np.iinfo(np.int32).max
+        and all(
+            isinstance(s, np.ndarray) and s.dtype == np.complex128 and max(s.shape) <= 24
+            for s in sites
+        )
     ):
         codes = np.empty((n_words, width), dtype=np.int32)
         starts = np.empty(n_words, dtype=np.int32)
         stops = np.empty(n_words, dtype=np.int32)
         inner_steps = 0
+        lookup = np.zeros(256, dtype=np.int32)
+        for char, code in _PAULI_CODES.items():
+            lookup[ord(char)] = code
+        natural_order = all(q == j for j, q in enumerate(order))
+        permutation = None if natural_order else np.asarray(order, dtype=np.intp)
         for idx, word in enumerate(words_list):
-            first = -1
-            last = -1
-            for j, q in enumerate(order):
-                code = _PAULI_CODES[word[q]]
-                codes[idx, j] = code
-                if code != 0:
-                    if first < 0:
-                        first = j
-                    last = j
-            if first < 0:
+            raw = np.frombuffer(word.encode("ascii"), dtype=np.uint8)
+            if permutation is not None:
+                raw = raw[permutation]
+            row = lookup[raw]
+            codes[idx] = row
+            if row.any():
+                first = int(np.argmax(row != 0))
+                last = width - int(np.argmax(row[::-1] != 0))
+                starts[idx] = first
+                stops[idx] = last
+                inner_steps += last - first
+            else:
                 starts[idx] = 0
                 stops[idx] = 1
                 inner_steps += 1
-            else:
-                starts[idx] = first
-                stops[idx] = last + 1
-                inner_steps += last + 1 - first
         sites_c = [np.ascontiguousarray(s, dtype=np.complex128) for s in sites]
         out = np.empty(n_words, dtype=np.float64)
         _MPS_PAULI_BATCH_C(sites_c, codes, starts, stops, out, True)

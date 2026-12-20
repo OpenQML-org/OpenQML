@@ -556,6 +556,10 @@ from .shadows_mitigation import factorized_povm_rem as factorized_povm_rem
 from .shadows_mitigation import project_probability_simplex as project_probability_simplex
 from .shadows_mitigation import robust_classical_shadows_mom as robust_classical_shadows_mom
 from .shadows_mitigation import zne_extrapolate as zne_extrapolate
+from .state_sequence import QuantumSequenceConfig as QuantumSequenceConfig
+from .state_sequence import QuantumSequenceOutput as QuantumSequenceOutput
+from .state_sequence import QuantumSequenceTrainReport as QuantumSequenceTrainReport
+from .state_sequence import QuantumStateSequenceAI as QuantumStateSequenceAI
 from .topological_semantic_braiding import JONES_T as JONES_T
 from .topological_semantic_braiding import KAUFFMAN_A as KAUFFMAN_A
 from .topological_semantic_braiding import PHI as PHI

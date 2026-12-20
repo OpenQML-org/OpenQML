@@ -699,3 +699,12 @@ from .qml.mps_layer import jax_mps_layer as jax_mps_layer
 from .qml.mps_layer import (
     mps_layer_forward as mps_layer_forward,
 )
+from .quantum_ai import NativeQuantumAIConfig as NativeQuantumAIConfig
+from .quantum_ai import NativeQuantumPrediction as NativeQuantumPrediction
+from .quantum_ai import NativeQuantumStateAI as NativeQuantumStateAI
+from .quantum_ai import NativeQuantumTrainReport as NativeQuantumTrainReport
+from .quantum_ai import QuantumSequenceConfig as QuantumSequenceConfig
+from .quantum_ai import QuantumSequenceOutput as QuantumSequenceOutput
+from .quantum_ai import QuantumSequenceTrainReport as QuantumSequenceTrainReport
+from .quantum_ai import QuantumStateSequenceAI as QuantumStateSequenceAI
+from .quantum_ai import QuantumWeightState as QuantumWeightState

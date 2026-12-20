@@ -59,6 +59,9 @@ through `openqml.quantum_ai`.
 
 | Symbol | Input and result |
 | --- | --- |
+| `NativeQuantumAIConfig(num_qubits=16, max_bond_dim=None, max_memory_mb=None, factorization_device="cpu")` | Configure the shared MPS input encoder, optional rank cap and memory budget. |
+| `QuantumStateSequenceAI(config=QuantumSequenceConfig())` | Fit input/target text pairs with `.fit(inputs, targets)` or `.train_step(query, target)`. `.condition(query)` returns the normalized output MPS and log projection probability; `.generate(query, seed=...)` samples a whole output sequence. Save/load normalized joint-state checkpoints with `.save_quantum_weights(path)` and `.load_quantum_weights(path)`. |
+| `NativeQuantumStateAI(config=None)` | Fit normalized class-prototype quantum states with `.fit(inputs, labels)`, score with `.predict(input)`, and inspect or save the learned MPS tensors. |
 | `QuantumStateClassifier(circuit=None, *, wires=None, backend="auto", max_memory_mb=256)` | Fit states or parameter rows with `.fit(X, y)`. Use `.predict(X)` for labels, `.score(X, y)` for accuracy and `.transform(X)` for squared Bures distances in `classes_` order. |
 | `hardware_efficient_layer_spec(num_qubits, layers=1, *, input_layers=0, observables=None, max_operations=100_000)` | Return a `LayerSpec` for the same angle order as `export_to_openqml_circuit`. The first `input_layers` take features and the rest take weights. |
 | `QuantumOmegaClosedLoopV21(backend="auto")` | `.backend` reports the selected execution path. `.run_full_closedloop_benchmark(seed=21)` returns an `OmegaClosedLoopV21Report` with recovery, continual-learning, transfer, and readout metrics. |
