@@ -560,10 +560,11 @@ class UnifiedFusedQuantumBrain:
             tgt_protos=tgt_protos,
             steps=steps,
         )
+        # U_hat maps source to target. Retain source-frame prototypes so
+        # inference can pull target inputs back exactly once.
         self.domain_unitary = U_hat
         self.class_prototypes = [
-            QuantumStatePacket(rho=U_hat @ rs @ U_hat.conj().T, dirty=True, eta=self.eta)
-            for rs in src_protos
+            QuantumStatePacket(rho=rs, dirty=True, eta=self.eta) for rs in src_protos
         ]
         self._rebuild_pgm()
         return rep.bw_reduction_ratio
@@ -603,13 +604,16 @@ class UnifiedFusedQuantumBrain:
             state.apply_kraus(noise_kraus)
             if self.use_petz_healing:
                 ref_rho = np.mean([p.rho for p in self.class_prototypes], axis=0)
+                if self.use_domain_adapter and self.domain_unitary is not None:
+                    u = self.domain_unitary
+                    ref_rho = u @ ref_rho @ u.conj().T
                 ref_pkt = QuantumStatePacket(rho=ref_rho, dirty=True, eta=self.eta)
                 heal_res = petz_self_heal(state, noise_kraus, ref_pkt)
                 state = heal_res.healed_packet
 
         # Stage 2: Unitary domain alignment on zero-eigh fast path
         if self.use_domain_adapter and self.domain_unitary is not None:
-            state.apply_unitary(self.domain_unitary)
+            state.apply_unitary(self.domain_unitary.conj().T)
 
         # Stage 3a: Fused Stiefel Kraus knowledge channel (identity fast-path when rank-1 unitary)
         if len(self.fused_kg_kraus) == 1 and np.allclose(
@@ -703,7 +707,7 @@ class UnifiedFusedQuantumBrain:
             # Compute cached-basis SLD QFIM importance per prototype to protect high-Fisher
             # directions
             pauli_gens = []
-            for k in range(min(4, self.dim - 1)):
+            for k in range(self.dim - 1):
                 H = np.zeros((self.dim, self.dim), dtype=np.complex128)
                 H[k, k + 1] = 1.0
                 H[k + 1, k] = 1.0

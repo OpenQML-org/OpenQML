@@ -25,8 +25,15 @@ from typing import Any
 
 import numpy as np
 
-from ..ir.core import Circuit, Operation
-from ..sim._mps import _apply_1q_site, _move_center, _two_site, mps_inner_product
+from ..ir.core import Circuit, Operation, integer
+from ..sim._mps import (
+    _apply_1q_site,
+    _move_center,
+    _shift_center_to_pair,
+    _two_site,
+    mps_inner_product,
+)
+from ._state_workspace import budget_bytes, require_bytes, state_bytes, state_factorization
 from .associative_flow import QuantumEntangledDAM
 from .qsvt_lchs import GQSPFitResult, fit_gqsp_angles, gqsvt_apply_operator
 
@@ -40,8 +47,6 @@ _OBS_2Q = (
     np.kron(_PAULI_Y, _PAULI_Z),
     np.kron(_PAULI_Z, _PAULI_Y),
 )
-
-_ACTIVE_SUBSPACE_LIMIT = 64
 
 
 def _extract_semantic_units(text: str) -> list[str]:
@@ -104,17 +109,44 @@ def _rzz_mat(theta: float) -> np.ndarray:
     return np.diag(np.array([e_neg, e_pos, e_pos, e_neg], dtype=np.complex128))
 
 
+def _diagonal_gibbs(state: np.ndarray, beta: float, p_body: int) -> np.ndarray:
+    state = state / np.linalg.norm(state)
+    couplings = np.ones(state.size) if p_body == 2 else np.abs(state) ** (p_body - 2)
+    out = state * np.exp(0.5 * beta * (couplings - np.max(couplings)))
+    return out / np.linalg.norm(out)
+
+
 @dataclass(frozen=True, slots=True)
 class FullQuantumAIConfig:
     """Configuration for the scalable Full-Quantum AI engine."""
 
     num_qubits: int = 16
-    max_bond_dim: int = 16
+    max_bond_dim: int | None = None
     svd_tolerance: float = 1e-10
-    max_encoded_units: int = 48
+    max_encoded_units: int | None = None
     gibbs_beta: float = 14.0
     p_body: int = 4
     gqsvt_coeffs: tuple[complex, ...] = (0.36, 0.30, 0.16, -0.07, 0.03)
+    max_memory_mb: float | None = None
+    factorization_device: str = "cpu"
+
+    def __post_init__(self) -> None:
+        integer(self.num_qubits, "num_qubits", 2)
+        if self.max_bond_dim is not None:
+            integer(self.max_bond_dim, "max_bond_dim", 1)
+        if self.max_encoded_units is not None:
+            integer(self.max_encoded_units, "max_encoded_units", 1)
+        integer(self.p_body, "p_body", 2)
+        if not math.isfinite(self.svd_tolerance) or not 0 <= self.svd_tolerance < 1:
+            raise ValueError("svd_tolerance must be finite and in [0, 1).")
+        if not math.isfinite(self.gibbs_beta) or self.gibbs_beta < 0:
+            raise ValueError("gibbs_beta must be finite and nonnegative.")
+        if self.factorization_device not in ("cpu", "cuda"):
+            raise ValueError("factorization_device must be 'cpu' or 'cuda'.")
+        if self.max_memory_mb is not None and (
+            not math.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0
+        ):
+            raise ValueError("max_memory_mb must be finite and positive.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,14 +186,9 @@ class FullQuantumAI:
 
     def __init__(self, config: FullQuantumAIConfig | None = None) -> None:
         self.config = config or FullQuantumAIConfig()
-        if self.config.num_qubits < 2:
-            raise ValueError("num_qubits must be >= 2.")
-        if self.config.max_bond_dim < 2:
-            raise ValueError("max_bond_dim must be >= 2.")
-        if self.config.p_body < 2:
-            raise ValueError("p_body must be >= 2.")
-
         n = self.config.num_qubits
+        self._budget = budget_bytes(self.config.max_memory_mb)
+        require_bytes(448 * n, self._budget, "Full quantum register")
         self.phase_weights = np.ones((3, n), dtype=np.float64)
         self._gqsp_fit: GQSPFitResult = fit_gqsp_angles(
             np.asarray(self.config.gqsvt_coeffs, dtype=np.complex128)
@@ -176,18 +203,68 @@ class FullQuantumAI:
     def num_knowledge_entries(self) -> int:
         return len(self._knowledge)
 
+    def _resident_bytes(self) -> int:
+        size = self.phase_weights.nbytes + getattr(self, "_pending_vector_bytes", 0)
+        for entry in self._knowledge:
+            size += state_bytes(entry.mps_sites) + entry.pauli_observables.nbytes
+            size += 4 * (len(entry.text) + len(entry.topic)) + 256
+        for sites in getattr(self, "_vector_sites", ()):
+            size += state_bytes(sites)
+        for name in (
+            "_pauli_matrix",
+            "_knowledge_gram",
+            "_vector_inputs",
+            "_vector_targets",
+            "_vector_obs_matrix",
+        ):
+            array = getattr(self, name, None)
+            if array is not None:
+                size += array.nbytes
+        return size
+
     def _select_units(self, text: str) -> list[str]:
+        require_bytes(
+            self._resident_bytes() + 256 * max(1, len(text)),
+            self._budget,
+            "Text encoding workspace",
+        )
         units = _extract_semantic_units(text)
         limit = self.config.max_encoded_units
-        if len(units) <= limit:
-            return units
-        idx = np.linspace(0, len(units) - 1, limit, dtype=int)
-        return [units[int(i)] for i in idx]
+        if limit is not None and len(units) > limit:
+            raise ValueError("Text exceeds the explicitly configured max_encoded_units.")
+        return units
+
+    def _admit_pair(self, sites, bond, allocated, resident):
+        rows, cols = 2 * sites[bond].shape[0], 2 * sites[bond + 1].shape[2]
+        rank = min(rows, cols)
+        limit = self.config.max_bond_dim
+        if limit is not None:
+            rank = min(rank, limit)
+        require_bytes(
+            resident + 3 * allocated + 16 * (24 * rows * cols + (rows + cols) * rank),
+            self._budget,
+            "Full quantum MPS split",
+        )
+        return rank
+
+    def _admit_gram(self, count: int, *, extra: int = 0) -> None:
+        # GQSVT, eigensystems, and associative retrieval may retain several
+        # complex square matrices. Refuse rather than silently omit entries.
+        require_bytes(
+            self._resident_bytes() + extra + 512 * count * count + 128 * count,
+            self._budget,
+            "Full knowledge subspace",
+        )
 
     def to_circuit(self, text: str) -> Circuit:
         """Compile arbitrary user text into a non-commuting multi-qubit OpenQML Circuit."""
         n = self.config.num_qubits
         units = self._select_units(text)
+        require_bytes(
+            self._resident_bytes() + 512 * (n + 12 * len(units)),
+            self._budget,
+            "Encoding circuit",
+        )
         ops: list[Operation] = [Operation("h", (q,)) for q in range(n)]
 
         w_ry = self.phase_weights[0]
@@ -212,6 +289,7 @@ class FullQuantumAI:
                         ops.append(Operation("rzz", (bond, bond + 1), (rzz_ang,)))
         return Circuit(n, operations=tuple(ops))
 
+    @state_factorization
     def encode_to_mps(self, text: str) -> tuple[list[np.ndarray], np.ndarray, float, int]:
         """Encode arbitrary text into a normalized n-qubit MPS state via OpenQML's MPS engine.
 
@@ -221,10 +299,13 @@ class FullQuantumAI:
         """
         n = self.config.num_qubits
         units = self._select_units(text)
+        resident = self._resident_bytes()
+        require_bytes(resident + 448 * n, self._budget, "Full text MPS")
         h_val = 1.0 / math.sqrt(2.0)
         sites: list[np.ndarray] = [
             np.array([[[h_val], [h_val]]], dtype=np.complex128).reshape(1, 2, 1) for _ in range(n)
         ]
+        allocated = state_bytes(sites)
         center = 0
         w_ry = self.phase_weights[0]
         w_rz = self.phase_weights[1]
@@ -247,17 +328,18 @@ class FullQuantumAI:
                 rzz_ang = rzz_v * float(w_rzz[bond]) * scale_norm
                 if abs(rzz_ang) <= 1e-12:
                     continue
-                if center != bond:
-                    _move_center(sites, center, bond)
-                    center = bond
+                self._admit_pair(sites, bond, allocated, resident)
+                _shift_center_to_pair(sites, center, bond, bond + 1)
+                rank = self._admit_pair(sites, bond, allocated, resident)
+                before = sites[bond].nbytes + sites[bond + 1].nbytes
                 _two_site(
                     sites,
                     (bond, bond + 1),
                     _rzz_mat(rzz_ang),
-                    self.config.max_bond_dim,
+                    rank,
                     self.config.svd_tolerance,
-                    center_left=False,
                 )
+                allocated += sites[bond].nbytes + sites[bond + 1].nbytes - before
                 center = bond + 1
 
         if center != 0:
@@ -273,6 +355,12 @@ class FullQuantumAI:
         self, sites: list[np.ndarray], center: int
     ) -> tuple[list[np.ndarray], np.ndarray, float, int]:
         n = self.config.num_qubits
+        max_bond = max(max(site.shape[0], site.shape[2]) for site in sites)
+        require_bytes(
+            self._resident_bytes() + 3 * state_bytes(sites) + 256 * max_bond**2 + 64 * n,
+            self._budget,
+            "Full quantum local readout",
+        )
         obs_1q = np.empty(2 * n, dtype=np.float64)
         obs_2q = np.empty(4 * (n - 1), dtype=np.float64)
         ent_bits = 0.0
@@ -324,10 +412,8 @@ class FullQuantumAI:
             self._pauli_matrix = None
             self._knowledge_gram = None
             return
+        self._admit_gram(k_count, extra=8 * k_count * (6 * self.config.num_qubits - 4))
         self._pauli_matrix = np.vstack([e.pauli_observables for e in self._knowledge])
-        if k_count > _ACTIVE_SUBSPACE_LIMIT:
-            self._knowledge_gram = None
-            return
         if self._knowledge_gram is not None and self._knowledge_gram.shape == (
             old_count,
             old_count,
@@ -363,31 +449,38 @@ class FullQuantumAI:
             (documents,) if isinstance(documents, str) else documents
         )
         old_count = len(self._knowledge)
-        added = 0
-        for item in items:
-            if isinstance(item, tuple):
-                topic, text = str(item[0]).strip(), str(item[1]).strip()
-            else:
-                text = str(item).strip()
-                topic = ""
-            if not text:
-                continue
-            full_text = f"{topic}: {text}" if topic else text
-            sites, pauli_obs, ent_bits, _ = self.encode_to_mps(full_text)
-            p_norm = float(np.linalg.norm(pauli_obs))
-            unit_obs = pauli_obs / p_norm if p_norm > 1e-12 else np.zeros_like(pauli_obs)
-            self._knowledge.append(
-                _QuantumKnowledgeEntry(
-                    text=text,
-                    topic=topic,
-                    mps_sites=sites,
-                    pauli_observables=unit_obs,
-                    entanglement_bits=ent_bits,
+        old_pauli, old_gram = self._pauli_matrix, self._knowledge_gram
+        try:
+            added = 0
+            for item in items:
+                if isinstance(item, tuple):
+                    topic, text = str(item[0]).strip(), str(item[1]).strip()
+                else:
+                    text = str(item).strip()
+                    topic = ""
+                if not text:
+                    continue
+                full_text = f"{topic}: {text}" if topic else text
+                sites, pauli_obs, ent_bits, _ = self.encode_to_mps(full_text)
+                p_norm = float(np.linalg.norm(pauli_obs))
+                unit_obs = pauli_obs / p_norm if p_norm > 1e-12 else np.zeros_like(pauli_obs)
+                self._admit_gram(len(self._knowledge) + 1, extra=state_bytes(sites))
+                self._knowledge.append(
+                    _QuantumKnowledgeEntry(
+                        text=text,
+                        topic=topic,
+                        mps_sites=sites,
+                        pauli_observables=unit_obs,
+                        entanglement_bits=ent_bits,
+                    )
                 )
-            )
-            added += 1
-        if added > 0:
-            self._update_knowledge_index(old_count)
+                added += 1
+            if added > 0:
+                self._update_knowledge_index(old_count)
+        except Exception:
+            del self._knowledge[old_count:]
+            self._pauli_matrix, self._knowledge_gram = old_pauli, old_gram
+            raise
         return added
 
     def _query_amplitudes_subset(
@@ -439,25 +532,15 @@ class FullQuantumAI:
         w, u = np.linalg.eigh(g_herm)
         keep = w > 1e-10
         if not np.any(keep) or np.allclose(g_herm, np.eye(m, dtype=np.complex128), atol=1e-12):
-            dam = QuantumEntangledDAM(
-                np.eye(m, dtype=np.complex128), beta=beta, p_body=self.config.p_body
-            )
-            res = dam.quantum_gibbs_retrieve(
-                psi, inverse_temperature=beta, p_body=self.config.p_body
-            )
-            return res.retrieved_state, res.matched_index
+            out = _diagonal_gibbs(psi, beta, self.config.p_body)
+            return out, int(np.argmax(np.abs(out)))
         u_k = u[:, keep]
         s_k = np.sqrt(w[keep])
         mem_embed = (u_k * s_k[None, :]).conj()
         row_norms = np.linalg.norm(mem_embed, axis=1, keepdims=True)
         if np.any(row_norms <= 1e-12):
-            dam = QuantumEntangledDAM(
-                np.eye(m, dtype=np.complex128), beta=beta, p_body=self.config.p_body
-            )
-            res = dam.quantum_gibbs_retrieve(
-                psi, inverse_temperature=beta, p_body=self.config.p_body
-            )
-            return res.retrieved_state, res.matched_index
+            out = _diagonal_gibbs(psi, beta, self.config.p_body)
+            return out, int(np.argmax(np.abs(out)))
         dam = QuantumEntangledDAM(mem_embed, beta=beta, p_body=self.config.p_body)
         # Biorthogonal (Tikhonov) dual embedding: M^* q_embed = G (G + reg I)^-1 psi ~= psi
         dual_scale = s_k / (s_k * s_k + 1e-4)
@@ -513,14 +596,9 @@ class FullQuantumAI:
         else:
             all_pauli_corrs = np.zeros(k_count, dtype=np.float64)
 
-        if k_count <= _ACTIVE_SUBSPACE_LIMIT:
-            active_idx = np.arange(k_count, dtype=np.int64)
-            active_corrs = all_pauli_corrs
-        else:
-            m_sub = max(_ACTIVE_SUBSPACE_LIMIT, min(int(top_k), k_count))
-            part = np.argpartition(all_pauli_corrs, -m_sub)[-m_sub:]
-            active_idx = np.sort(part)
-            active_corrs = all_pauli_corrs[active_idx]
+        self._admit_gram(k_count, extra=state_bytes(q_sites))
+        active_idx = np.arange(k_count, dtype=np.int64)
+        active_corrs = all_pauli_corrs
 
         m = active_idx.size
         q_amps = self._query_amplitudes_subset(q_sites, q_obs, active_idx, active_corrs)
@@ -546,26 +624,7 @@ class FullQuantumAI:
         if multi_hop and k_count >= 2:
             hop_global = int(active_idx[hop_local])
             hop_entry = self._knowledge[hop_global]
-            if k_count > _ACTIVE_SUBSPACE_LIMIT and self._pauli_matrix is not None:
-                hop_all_corrs = self._pauli_matrix @ hop_entry.pauli_observables
-                bridge_top = np.argpartition(hop_all_corrs, -min(16, k_count))[-min(16, k_count) :]
-                merged_idx = np.unique(np.concatenate([active_idx, bridge_top]))
-                if merged_idx.size > active_idx.size:
-                    prev_map = {int(g): i for i, g in enumerate(active_idx)}
-                    expanded_state = np.zeros(merged_idx.size, dtype=np.complex128)
-                    for new_pos, g in enumerate(merged_idx):
-                        old_pos = prev_map.get(int(g))
-                        if old_pos is not None:
-                            expanded_state[new_pos] = evolved_state[old_pos]
-                    active_idx = merged_idx
-                    m = active_idx.size
-                    evolved_state = expanded_state
-                    gram = self._subspace_gram(active_idx)
-                    hop_corrs = hop_all_corrs[active_idx]
-                else:
-                    hop_corrs = self._pauli_matrix[active_idx] @ hop_entry.pauli_observables
-            else:
-                hop_corrs = self._pauli_matrix[active_idx] @ hop_entry.pauli_observables
+            hop_corrs = self._pauli_matrix[active_idx] @ hop_entry.pauli_observables
             hop_amps = self._query_amplitudes_subset(
                 hop_entry.mps_sites, hop_entry.pauli_observables, active_idx, hop_corrs
             )
@@ -598,13 +657,14 @@ class FullQuantumAI:
         stage5_iters = 0
         if 0.0 < p_marked < 0.5 and m >= 2:
             theta = math.asin(min(math.sqrt(p_marked), 1.0))
-            opt_iters = max(0, int(math.floor(math.pi / (4.0 * max(theta, 1e-12)) - 0.5)))
-            stage5_iters = min(opt_iters, 8)
-            psi0 = amp_state.copy()
-            for _ in range(stage5_iters):
-                amp_state[marked_mask] = -amp_state[marked_mask]
-                overlap_0 = np.vdot(psi0, amp_state)
-                amp_state = 2.0 * overlap_0 * psi0 - amp_state
+            stage5_iters = max(0, int(math.floor(math.pi / (4.0 * theta) - 0.5)))
+            # The Grover iterate is an exact rotation in the marked/unmarked
+            # subspace. Evaluate all iterations in closed form.
+            angle = (2 * stage5_iters + 1) * theta
+            amp_state[marked_mask] = amp_state[marked_mask] / math.sqrt(p_marked) * math.sin(angle)
+            amp_state[~marked_mask] = (
+                amp_state[~marked_mask] / math.sqrt(1.0 - p_marked) * math.cos(angle)
+            )
         sub_probs = np.abs(amp_state) ** 2
         sub_probs = sub_probs / max(float(np.sum(sub_probs)), 1e-15)
         stage5_marked_prob = float(np.sum(sub_probs[marked_mask]))
@@ -769,42 +829,15 @@ class FullQuantumAI:
         w_rz = self.phase_weights[1]
         w_rzz = self.phase_weights[2]
         d = x.size
-        if d > 2 * n * layers:
-            # Spread coordinates across all (layer, qubit) slots so no tail features are dropped
-            layers_eff = (d + 2 * n - 1) // (2 * n)
-            shifts = (np.arange(layers_eff, dtype=np.intp) * (2 * n)) % d
-            q_idx = np.arange(n, dtype=np.intp)[None, :]
-            i0 = (2 * q_idx + shifts[:, None]) % d
-            i1 = (2 * q_idx + 1 + shifts[:, None]) % d
-            mapped_ext = mapped
-            ry_full = (0.35 + 0.85 * mapped_ext[i0]) * w_ry[None, :]
-            rz_full = (0.25 + 0.75 * mapped_ext[i1]) * w_rz[None, :]
-            ry = (
-                ry_full[:layers]
-                if layers_eff == layers
-                else np.mean(np.array_split(ry_full, layers, axis=0), axis=1)
-            )
-            rz = (
-                rz_full[:layers]
-                if layers_eff == layers
-                else np.mean(np.array_split(rz_full, layers, axis=0), axis=1)
-            )
-            if n > 1:
-                b_idx = np.arange(n - 1, dtype=np.intp)[None, :]
-                ia = (2 * b_idx + shifts[:, None]) % d
-                ib = (2 * b_idx + 2 + shifts[:, None]) % d
-                rzz_full = 0.55 * np.tanh(mapped_ext[ia] * mapped_ext[ib]) * w_rzz[None, : n - 1]
-                rzz = (
-                    rzz_full[:layers]
-                    if layers_eff == layers
-                    else np.mean(np.array_split(rzz_full, layers, axis=0), axis=1)
-                )
-            else:
-                rzz = np.zeros((layers, 0), dtype=np.float64)
-            return ry, rz, rzz
-        shifts = (np.arange(layers, dtype=np.intp) * 7) % d
+        layers_eff = max(layers, (d + 2 * n - 1) // (2 * n))
+        require_bytes(
+            self._resident_bytes() + 128 * n * layers_eff + 32 * d,
+            self._budget,
+            "Vector angle workspace",
+        )
+        shifts = (np.arange(layers_eff, dtype=np.intp) * (2 * n if d > n else 7)) % d
         q_idx = np.arange(n, dtype=np.intp)[None, :]
-        i0 = (q_idx + shifts[:, None]) % d
+        i0 = ((2 if d > n else 1) * q_idx + shifts[:, None]) % d
         i1 = (2 * q_idx + 1 + shifts[:, None]) % d
         ry = (0.35 + 0.85 * mapped[i0]) * w_ry[None, :]
         rz = (0.25 + 0.75 * mapped[i1]) * w_rz[None, :]
@@ -814,22 +847,27 @@ class FullQuantumAI:
             ib = (b_idx + 1 + shifts[:, None]) % d
             rzz = 0.55 * np.tanh(mapped[ia] * mapped[ib]) * w_rzz[None, : n - 1]
         else:
-            rzz = np.zeros((layers, 0), dtype=np.float64)
+            rzz = np.zeros((layers_eff, 0), dtype=np.float64)
         return ry, rz, rzz
 
+    @state_factorization
     def encode_vector_to_mps(
         self, vector: np.ndarray, *, layers: int = 2
     ) -> tuple[list[np.ndarray], np.ndarray, float, int]:
         """Encode an arbitrary-dimension real vector directly into an n-qubit MPS quantum state."""
         n = self.config.num_qubits
+        resident = self._resident_bytes()
+        require_bytes(resident + 448 * n, self._budget, "Full vector MPS")
         ry_ang, rz_ang, rzz_ang = self._vector_angles(vector, layers=layers)
+        resident += ry_ang.nbytes + rz_ang.nbytes + rzz_ang.nbytes
         sites: list[np.ndarray] = []
         for _ in range(n):
             t = np.zeros((1, 2, 1), dtype=np.complex128)
             t[0, 0, 0] = 1.0
             sites.append(t)
+        allocated = state_bytes(sites)
         center = 0
-        for layer in range(layers):
+        for layer in range(ry_ang.shape[0]):
             for q in range(n):
                 gate = _rz_mat(float(rz_ang[layer, q])) @ _ry_mat(float(ry_ang[layer, q]))
                 sites[q] = _apply_1q_site(sites[q], gate, in_place=True)
@@ -837,17 +875,18 @@ class FullQuantumAI:
                 ang = float(rzz_ang[layer, bond])
                 if abs(ang) <= 1e-12:
                     continue
-                if center != bond:
-                    _move_center(sites, center, bond)
-                    center = bond
+                self._admit_pair(sites, bond, allocated, resident)
+                _shift_center_to_pair(sites, center, bond, bond + 1)
+                rank = self._admit_pair(sites, bond, allocated, resident)
+                before = sites[bond].nbytes + sites[bond + 1].nbytes
                 _two_site(
                     sites,
                     (bond, bond + 1),
                     _rzz_mat(ang),
-                    self.config.max_bond_dim,
+                    rank,
                     self.config.svd_tolerance,
-                    center_left=False,
                 )
+                allocated += sites[bond].nbytes + sites[bond + 1].nbytes - before
                 center = bond + 1
         if center != 0:
             _move_center(sites, center, 0)
@@ -902,10 +941,20 @@ class FullQuantumAI:
             y_clean = y_arr.copy()
         new_sites: list[list[np.ndarray]] = []
         obs_rows: list[np.ndarray] = []
-        for i in range(x_arr.shape[0]):
-            sites, pauli_obs, _, _ = self.encode_vector_to_mps(x_arr[i])
-            new_sites.append(sites)
-            obs_rows.append(pauli_obs)
+        retained = x_arr.nbytes + y_clean.nbytes
+        try:
+            for i in range(x_arr.shape[0]):
+                self._pending_vector_bytes = retained
+                sites, pauli_obs, _, _ = self.encode_vector_to_mps(x_arr[i])
+                retained += state_bytes(sites) + 2 * pauli_obs.nbytes
+                self._pending_vector_bytes = 0
+                require_bytes(
+                    self._resident_bytes() + retained, self._budget, "Vector training states"
+                )
+                new_sites.append(sites)
+                obs_rows.append(pauli_obs)
+        finally:
+            self._pending_vector_bytes = 0
         self._vector_task = task
         self._vector_targets = y_clean
         self._vector_inputs = x_arr.copy()
@@ -921,15 +970,12 @@ class FullQuantumAI:
             raise ValueError("No vector dataset ingested. Call ingest_vectors(X, y) first.")
         q_sites, q_obs, ent_bits, max_bond = self.encode_vector_to_mps(vector)
         k_count = len(self._vector_sites)
-        if k_count <= _ACTIVE_SUBSPACE_LIMIT:
-            active_idx = np.arange(k_count, dtype=np.intp)
-        else:
-            q_nrm = max(float(np.linalg.norm(q_obs)), 1e-12)
-            k_nrms = np.maximum(np.linalg.norm(self._vector_obs_matrix, axis=1), 1e-12)
-            cos_sim = (self._vector_obs_matrix @ q_obs) / (k_nrms * q_nrm)
-            top_m = min(_ACTIVE_SUBSPACE_LIMIT, k_count)
-            active_idx = np.argpartition(cos_sim, -top_m)[-top_m:]
-            active_idx = active_idx[np.argsort(cos_sim[active_idx])[::-1]]
+        require_bytes(
+            self._resident_bytes() + state_bytes(q_sites) + 128 * k_count,
+            self._budget,
+            "Vector retrieval workspace",
+        )
+        active_idx = np.arange(k_count, dtype=np.intp)
         if _exclude_index is not None and active_idx.size > 1:
             active_idx = active_idx[active_idx != int(_exclude_index)]
 
@@ -944,26 +990,10 @@ class FullQuantumAI:
             else np.full(m, 1.0 / math.sqrt(m), dtype=np.complex128)
         )
 
-        # p-body Quantum Gibbs DAM in orthonormal MPS overlap subspace (cached per subspace rank m)
-        dam_cache = getattr(self, "_identity_dam_cache", None)
-        if dam_cache is None:
-            dam_cache = {}
-            self._identity_dam_cache = dam_cache
-        dam_key = (m, self.config.gibbs_beta, self.config.p_body)
-        dam = dam_cache.get(dam_key)
-        if dam is None:
-            dam = QuantumEntangledDAM(
-                np.eye(m, dtype=np.complex128),
-                beta=self.config.gibbs_beta,
-                p_body=self.config.p_body,
-            )
-            if len(dam_cache) >= 32:
-                dam_cache.clear()
-            dam_cache[dam_key] = dam
-        dam_res = dam.quantum_gibbs_retrieve(
-            q_sub, inverse_temperature=self.config.gibbs_beta, p_body=self.config.p_body
-        )
-        born_sub = np.abs(dam_res.retrieved_state) ** 2
+        # The identity-basis Hamiltonian is diagonal. Apply the same
+        # normalized Gibbs state in O(m) space without a dense identity/Gram.
+        evolved = _diagonal_gibbs(q_sub, self.config.gibbs_beta, self.config.p_body)
+        born_sub = np.abs(evolved) ** 2
         born_sub /= max(float(np.sum(born_sub)), 1e-15)
 
         targets_sub = self._vector_targets[active_idx]

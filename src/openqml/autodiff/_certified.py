@@ -50,7 +50,9 @@ def certified_vjp(
     source = plan.source_circuit
     if options.max_qubits is not None and source.num_qubits > options.max_qubits:
         raise ResourceError("Certified source exceeds max_qubits.")
-    if len(source.operations) > engine.max_operations:
+    budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
+    max_operations = engine._effective_operation_limit(budget)
+    if len(source.operations) > max_operations:
         raise ResourceError("Certified gradient exceeds max_operations.")
     names = _names(parameters, source.parameters)
     local = plan._binding_values(bindings)
@@ -59,7 +61,7 @@ def certified_vjp(
         raise ResourceError("Gradient observable descriptions exceed max_memory_mb.")
     vector = _real_array(cotangents, (len(plan.observables),), "Cotangents")
     objective = _linear_observable(plan.observables, enumerate(vector))
-    cone = plan_readout(plan.circuit, (objective,), max_operations=engine.max_operations)
+    cone = plan_readout(plan.circuit, (objective,), max_operations=max_operations)
     active = tuple(name for name in names if name in cone.circuit.parameters)
     values = np.zeros(len(names))
     errors = np.zeros_like(values)
@@ -68,7 +70,7 @@ def certified_vjp(
     positions = [i for i, name in enumerate(names) if name in active]
     restricted = {name: local[name] for name in cone.circuit.parameters}
     shift = ShiftPlan(cone.circuit, cone.observables, parameters=active, backend="numpy")
-    if shift.shift_evaluations * max(1, len(cone.circuit.operations)) > engine.max_work:
+    if shift.shift_evaluations * max(1, len(cone.circuit.operations)) > engine._work_limit:
         raise ResourceError("Certified shift evaluations exceed max_work.")
     _, occurrences = shift._selection(active)
     masses = np.zeros(len(active))

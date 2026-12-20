@@ -37,6 +37,7 @@ from ..ir.core import Circuit, Operation, integer
 from ..sim._mps import (
     _apply_1q_site,
     _move_center,
+    _shift_center_to_pair,
     _two_site,
     mps_inner_product,
     mps_log_inner_product,
@@ -105,7 +106,16 @@ def _rz_mat(theta: float) -> np.ndarray:
 def _rzz_mat(theta: float) -> np.ndarray:
     e_neg = complex(math.cos(0.5 * theta), -math.sin(0.5 * theta))
     e_pos = complex(math.cos(0.5 * theta), math.sin(0.5 * theta))
-    return np.diag(np.array([e_neg, e_pos, e_pos, e_neg], dtype=np.complex128))
+    return np.array(
+        [[e_neg, 0, 0, 0], [0, e_pos, 0, 0], [0, 0, e_pos, 0], [0, 0, 0, e_neg]],
+        dtype=np.complex128,
+    )
+
+
+def _ry_rz_mat(ry: float, rz: float) -> np.ndarray:
+    c, s = math.cos(0.5 * ry), math.sin(0.5 * ry)
+    e = complex(math.cos(0.5 * rz), -math.sin(0.5 * rz))
+    return np.array([[e * c, -e * s], [e.conjugate() * s, e.conjugate() * c]])
 
 
 def _mps_center_entropy_bits(sites: list[np.ndarray]) -> float:
@@ -113,9 +123,20 @@ def _mps_center_entropy_bits(sites: list[np.ndarray]) -> float:
     n = len(sites)
     if n < 2:
         return 0.0
-    work = [s.copy() for s in sites]
-    # Left-canonicalize up to mid-1, right-canonicalize from mid
     mid = n // 2
+    if sites[mid - 1].shape[2] == 1:
+        return 0.0
+    # Unit bonds separate tensor-product components. Only the component
+    # spanning the requested cut contributes to its normalized spectrum.
+    start, stop = mid - 1, mid + 1
+    while start > 0 and sites[start].shape[0] != 1:
+        start -= 1
+    while stop < n and sites[stop - 1].shape[2] != 1:
+        stop += 1
+    work = [s.copy() for s in sites[start:stop]]
+    mid -= start
+    n = len(work)
+    # Left-canonicalize up to mid-1, right-canonicalize from mid
     for k in range(mid - 1):
         chi_l, phys, chi_r = work[k].shape
         q, r = np.linalg.qr(work[k].reshape(chi_l * phys, chi_r), mode="reduced")
@@ -260,8 +281,10 @@ class NativeQuantumStateAI:
     # 1. Input-to-Quantum-State Encoding (Text or Continuous Vector)
     # ------------------------------------------------------------------
     def _init_zero_mps(self) -> list[np.ndarray]:
-        ket0 = np.array([1.0, 0.0], dtype=np.complex128).reshape(1, 2, 1)
-        return [ket0.copy() for _ in range(self.config.num_qubits)]
+        # One contiguous allocation, disjoint writable site views.
+        payload = np.zeros((self.config.num_qubits, 1, 2, 1), dtype=np.complex128)
+        payload[:, 0, 0, 0] = 1
+        return list(payload)
 
     def _resident_bytes(self) -> int:
         return self._cached_bytes + sum(state_bytes(w.sites) for w in self._weights)
@@ -315,7 +338,8 @@ class NativeQuantumStateAI:
         # Reserve initial sites, Python overhead and vector angle workspace.
         require_bytes(resident + n * 448, self._budget, "Input encoding")
         sites = self._init_zero_mps()
-        allocated = state_bytes(sites)
+        # Initial product sites all have the same shape; avoid an extra scan.
+        allocated = n * state_bytes(sites[:1])
         # Maintain a separate canonical center in each connected component.
         # Sparse text can touch distant wires without sweeping inactive sites.
         parent: dict[int, int] = {}
@@ -334,11 +358,14 @@ class NativeQuantumStateAI:
 
         for wire, angle, phase in self._encoding_plan(user_input):
             if phase is not None:
-                sites[wire] = _apply_1q_site(sites[wire], _rz_mat(phase) @ _ry_mat(angle))
+                sites[wire] = _apply_1q_site(sites[wire], _ry_rz_mat(angle, phase))
                 continue
             a, b = root(wire), root(wire + 1)
-            _move_center(sites, centers.get(a, a), wire)
-            if a != b:
+            if a == b:
+                # A canonical center on either of the gate's sites is sufficient.
+                _shift_center_to_pair(sites, centers.get(a, a), wire, wire + 1)
+            else:
+                _move_center(sites, centers.get(a, a), wire)
                 _move_center(sites, centers.get(b, b), wire + 1)
             left, right = sites[wire], sites[wire + 1]
             rows, cols = 2 * left.shape[0], 2 * right.shape[2]

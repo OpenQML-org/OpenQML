@@ -88,10 +88,17 @@ limit. By default, the available-memory policy is used, unless
 contractions use BLAS and LAPACK; set `factorization_device="cuda"` to
 offload sufficiently large local QR/SVD factorizations through the
 shared Torch compute kernel (the MPS itself remains host-resident).
-Use `openqml.sim.MPSBackend(max_bond_dimension=None, max_operations=None,
-max_work=None)` to opt into memory-derived general MPS execution without
-fixed rank, operation-count or work-count limits. The default general
-backend retains configurable work policies for callers that prefer them.
+The default `openqml.sim.MPSBackend()` uses memory-derived limits rather than
+fixed rank, operation-count or work-count ceilings. Callers may set explicit
+limits for bounded execution.
+
+`FullQuantumAIConfig` no longer silently subsamples input text or limits
+the knowledge subspace to 64 entries. Its exact dense knowledge retrieval
+requires quadratic workspace in the number of entries and raises a resource
+error if that workspace does not fit. The vector path applies the diagonal
+Gibbs operator directly, without constructing an identity or Gram matrix.
+The standalone Magnus and Riemannian semantic learners accept a configurable
+Hilbert dimension; their dense Lie basis and QFIM remain memory-intensive.
 
 The earlier `NativeQuantumStateAI` API provides a separate supervised
 prototype model with normalized fidelity scores and label-associated

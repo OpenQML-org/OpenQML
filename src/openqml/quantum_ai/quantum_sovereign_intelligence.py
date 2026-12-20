@@ -45,13 +45,22 @@ Time Ordering):
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.linalg import eigh, expm, solve
+
+from ..ir.core import integer
+from ._lie_basis import (
+    admit_tokens,
+    hermitian_basis,
+    lie_workspace,
+    reference_ket,
+    token_coordinates,
+)
+from ._state_workspace import budget_bytes
 
 
 def _dag(mat: np.ndarray) -> np.ndarray:
@@ -99,12 +108,12 @@ def _su4_basis() -> np.ndarray:
 
 
 class NonCommutativeQuantumTextEncoder:
-    """Trainable character/word Magnus-expansion SU(4) text encoder (arXiv:2608.29314).
+    """Trainable character/word Magnus-expansion SU(d) text encoder (arXiv:2608.29314).
 
-    Every token w maps to a trainable traceless Hermitian generator H_w in i*su(4).
+    Every token w maps to a trainable traceless Hermitian generator H_w in i*su(d).
     A text (w_1, ..., w_L) compiles into the exact second-order Magnus time-ordered Hamiltonian:
       H_text = (1/sqrt(L)) sum_k H_{w_k} + (gamma_nc / L) sum_{j < k} i [H_{w_j}, H_{w_k}]
-      U_text = exp(-i H_text) in SU(4).
+      U_text = exp(-i H_text) in SU(d).
     """
 
     def __init__(
@@ -113,14 +122,15 @@ class NonCommutativeQuantumTextEncoder:
         init_scale: float = 0.95,
         gamma_nc: float = 0.85,
         max_token_norm: float = 1.80,
+        *,
+        max_memory_mb: float | None = None,
     ) -> None:
-        if dim != 4:
-            raise ValueError("NonCommutativeQuantumTextEncoder operates in exact SU(4).")
-        self.dim = dim
+        self._budget = budget_bytes(max_memory_mb)
+        self.dim = lie_workspace(dim, self._budget)
         self.init_scale = float(init_scale)
         self.gamma_nc = float(gamma_nc)
         self.max_token_norm = float(max_token_norm)
-        self.generators = _su4_basis()
+        self.generators = _su4_basis() if self.dim == 4 else hermitian_basis(self.dim)
         self.token_hermitians: dict[str, np.ndarray] = {}
 
     @staticmethod
@@ -142,17 +152,15 @@ class NonCommutativeQuantumTextEncoder:
         return tokens if tokens else ["<empty>"]
 
     def token_hamiltonian(self, token: str) -> np.ndarray:
-        """Return token's current traceless Hermitian generator H_w in i*su(4)."""
+        """Return token's current traceless Hermitian generator H_w in i*su(d)."""
         cached = self.token_hermitians.get(token)
         if cached is not None:
             return cached
-        digest = hashlib.sha256(token.encode("utf-8")).digest()
-        raw = np.frombuffer(digest[:30], dtype=np.uint16).astype(np.float64)
-        coeffs = (raw / 32767.5) - 1.0
-        coeffs /= max(float(np.linalg.norm(coeffs)), 1e-12)
+        admit_tokens(self, len(self.token_hermitians) + 1)
+        coeffs = token_coordinates(token, len(self.generators))
         h_w = self.init_scale * np.tensordot(coeffs, self.generators, axes=([0], [0]))
         h_w = 0.5 * (h_w + _dag(h_w))
-        h_w -= (np.trace(h_w) / 4.0) * np.eye(4, dtype=np.complex128)
+        h_w -= (np.trace(h_w) / self.dim) * np.eye(self.dim, dtype=np.complex128)
         self.token_hermitians[token] = h_w
         return h_w
 
@@ -162,8 +170,8 @@ class NonCommutativeQuantumTextEncoder:
         hs = [self.token_hamiltonian(t) for t in toks]
         n_tok = len(hs)
         inv_sqrt_l = 1.0 / np.sqrt(float(n_tok))
-        h_sum = np.zeros((4, 4), dtype=np.complex128)
-        prefix = np.zeros((4, 4), dtype=np.complex128)
+        h_sum = np.zeros((self.dim, self.dim), dtype=np.complex128)
+        prefix = np.zeros((self.dim, self.dim), dtype=np.complex128)
         scale_nc = self.gamma_nc / float(n_tok) if n_tok > 1 else 0.0
         for h_w in hs:
             h_sum += inv_sqrt_l * h_w
@@ -171,18 +179,18 @@ class NonCommutativeQuantumTextEncoder:
                 h_sum += scale_nc * 1j * (prefix @ h_w - h_w @ prefix)
             prefix = prefix + h_w
         h_sum = 0.5 * (h_sum + _dag(h_sum))
-        h_sum -= (np.trace(h_sum) / 4.0) * np.eye(4, dtype=np.complex128)
+        h_sum -= (np.trace(h_sum) / self.dim) * np.eye(self.dim, dtype=np.complex128)
         return h_sum, toks
 
     def encode_unitary(self, text: str) -> np.ndarray:
-        """Unitary text operator U_text = exp(-i H_text) in SU(4)."""
+        """Unitary text operator U_text = exp(-i H_text) in SU(d)."""
         h_text, _ = self.compose_hamiltonian(text)
         lam, v = eigh(h_text)
         return (v * np.exp(-1j * lam)) @ _dag(v)
 
     def encode_state(self, text: str) -> np.ndarray:
         """Encode raw text directly into pure Hilbert-space state |psi_text> = U_text |0>."""
-        ket0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+        ket0 = reference_ket(self.dim)
         psi = self.encode_unitary(text) @ ket0
         return psi / max(float(np.linalg.norm(psi)), 1e-15)
 
@@ -193,17 +201,21 @@ class NonCommutativeQuantumTextEncoder:
 
 
 class RiemannianSemanticHamiltonianLearner:
-    """Autonomous Lie-algebra SU(4) learner via exact Daleckii-Krein matrix-exponential Frechet
+    """Autonomous Lie-algebra SU(d) learner via exact Daleckii-Krein matrix-exponential Frechet
     gradients.
     """
 
-    def __init__(self, n_classes: int = 4) -> None:
-        self.dim = 4
-        if not isinstance(n_classes, int) or n_classes < 1 or n_classes > self.dim:
+    def __init__(
+        self, n_classes: int = 4, *, dim: int = 4, max_memory_mb: float | None = None
+    ) -> None:
+        self._budget = budget_bytes(max_memory_mb)
+        self.dim = lie_workspace(dim, self._budget)
+        integer(n_classes, "n_classes", 1)
+        if n_classes > self.dim:
             raise ValueError(f"n_classes must be an integer in [1, {self.dim}]; got {n_classes!r}.")
         self.n_classes = n_classes
-        self.generators = _su4_basis()
-        self.theta = np.zeros(15, dtype=np.float64)
+        self.generators = _su4_basis() if self.dim == 4 else hermitian_basis(self.dim)
+        self.theta = np.zeros(len(self.generators), dtype=np.float64)
         self.u_sem = np.eye(self.dim, dtype=np.complex128)
         self.povms: list[np.ndarray] = []
         for c in range(n_classes):
@@ -255,15 +267,17 @@ class RiemannianSemanticHamiltonianLearner:
         lr_sem: float = 0.45,
         lie_decay: float = 0.90,
     ) -> tuple[float, float]:
-        """Train token Hermitian generators H_w in i*su(4) + semantic H_sem(theta) via Frechet
+        """Train token Hermitian generators H_w in i*su(d) + semantic H_sem(theta) via Frechet
         gradients.
         """
+        if encoder.dim != self.dim:
+            raise ValueError("Encoder and learner must share a Hilbert dimension.")
         for txt, _ in corpus:
             for t in encoder.tokenize_text(txt):
                 encoder.token_hamiltonian(t)
 
         initial_risk = self.povm_risk_texts(encoder, corpus)
-        ket0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+        ket0 = reference_ket(self.dim)
         rho0 = np.outer(ket0, ket0.conj())
         n_samples = max(len(corpus), 1)
 
@@ -284,8 +298,8 @@ class RiemannianSemanticHamiltonianLearner:
                 inv_sqrt_l = 1.0 / np.sqrt(float(n_tok))
                 scale_nc = encoder.gamma_nc / float(n_tok) if n_tok > 1 else 0.0
 
-                total_h = sum(hs, np.zeros((4, 4), dtype=np.complex128))
-                prefix = np.zeros((4, 4), dtype=np.complex128)
+                total_h = sum(hs, np.zeros((self.dim, self.dim), dtype=np.complex128))
+                prefix = np.zeros((self.dim, self.dim), dtype=np.complex128)
                 for k, tok in enumerate(toks):
                     suffix = total_h - prefix - hs[k]
                     g_k = inv_sqrt_l * m_h_text
@@ -293,7 +307,7 @@ class RiemannianSemanticHamiltonianLearner:
                         diff_h = suffix - prefix
                         g_k = g_k + scale_nc * 1j * (diff_h @ m_h_text - m_h_text @ diff_h)
                     g_k = 0.5 * (g_k + _dag(g_k))
-                    g_k -= (np.trace(g_k) / 4.0) * np.eye(4, dtype=np.complex128)
+                    g_k -= (np.trace(g_k) / self.dim) * np.eye(self.dim, dtype=np.complex128)
                     if tok not in grad_acc:
                         grad_acc[tok] = g_k
                         tok_counts[tok] = 1
@@ -307,7 +321,7 @@ class RiemannianSemanticHamiltonianLearner:
                     g_sum / float(tok_counts[tok])
                 )
                 h_new = 0.5 * (h_new + _dag(h_new))
-                h_new -= (np.trace(h_new) / 4.0) * np.eye(4, dtype=np.complex128)
+                h_new -= (np.trace(h_new) / self.dim) * np.eye(self.dim, dtype=np.complex128)
                 norm_h = float(np.linalg.norm(h_new, ord="fro"))
                 if norm_h > encoder.max_token_norm:
                     h_new = h_new * (encoder.max_token_norm / norm_h)
@@ -316,7 +330,7 @@ class RiemannianSemanticHamiltonianLearner:
             h_sem = np.tensordot(self.theta, self.generators, axes=([0], [0]))
             h_sem = 0.5 * (h_sem + _dag(h_sem))
             u_h, _, _ = self._hamiltonian_unitary(self.theta)
-            g_u_sem = np.zeros((4, 4), dtype=np.complex128)
+            g_u_sem = np.zeros((self.dim, self.dim), dtype=np.complex128)
             for txt, y in corpus:
                 rho_t = encoder.encode_density(txt)
                 g_u_sem -= (self.povms[y] @ u_h @ rho_t) / n_samples

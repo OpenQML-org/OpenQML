@@ -57,6 +57,9 @@ from scipy.special import factorial
 # ---------------------------------------------------------------------------
 # Pure-Quantum Linear-Algebra & Information Primitives
 # ---------------------------------------------------------------------------
+from ..ir.core import integer
+from ._lie_basis import hermitian_basis, lie_workspace
+from ._state_workspace import budget_bytes, require_bytes
 
 
 def _herm(M: np.ndarray) -> np.ndarray:
@@ -119,29 +122,6 @@ def _random_su(d: int, rng: np.random.Generator) -> np.ndarray:
     u = q * ph
     det = np.linalg.det(u)
     return u * (det ** (-1.0 / d))
-
-
-def _su4_gellmann_basis() -> list[np.ndarray]:
-    basis: list[np.ndarray] = []
-    d = 4
-    for j in range(d):
-        for k in range(j + 1, d):
-            sym = np.zeros((d, d), dtype=np.complex128)
-            sym[j, k] = 1.0
-            sym[k, j] = 1.0
-            basis.append(sym)
-            asym = np.zeros((d, d), dtype=np.complex128)
-            asym[j, k] = -1j
-            asym[k, j] = 1j
-            basis.append(asym)
-    for m in range(1, d):
-        diag = np.zeros((d, d), dtype=np.complex128)
-        for j in range(m):
-            diag[j, j] = 1.0
-        diag[m, m] = -float(m)
-        diag *= np.sqrt(2.0 / (m * (m + 1.0)))
-        basis.append(diag)
-    return basis
 
 
 def _su2_gate(theta: float, phi: float, lam: float) -> np.ndarray:
@@ -457,7 +437,7 @@ class BiconvexStiefelBlindQEC:
 
 
 class MultiscaleMagnusSU4Encoder:
-    """Multi-scale word + ordered character n-gram Lie-algebraic Magnus SU(4)
+    """Multi-scale word + ordered character n-gram Lie-algebraic Magnus SU(d)
     semantic encoder with:
       - O(L d^3) 2nd/3rd-order Magnus expansion + Blanes-Casas convergence budget
         sum_k ||A_k||_2 < pi (arXiv:0810.5488, arXiv:2608.29314)
@@ -475,13 +455,23 @@ class MultiscaleMagnusSU4Encoder:
         n_word_buckets: int = 256,
         n_subword_buckets: int = 128,
         seed: int = 2026,
+        *,
+        max_memory_mb: float | None = None,
     ) -> None:
-        self.d = d
+        self._budget = budget_bytes(max_memory_mb)
+        self.d = lie_workspace(d, self._budget)
+        integer(n_word_buckets, "n_word_buckets", 1)
+        integer(n_subword_buckets, "n_subword_buckets", 1)
+        require_bytes(
+            128 * (n_word_buckets + n_subword_buckets) * (d**2 - 1) + 128 * d**4,
+            self._budget,
+            "Multiscale Lie parameters",
+        )
         self.gamma = magnus_gamma
         self.n_word_buckets = n_word_buckets
         self.n_subword_buckets = n_subword_buckets
-        self.basis = _su4_gellmann_basis()
-        self.n_gen = len(self.basis)  # 15
+        self.basis = hermitian_basis(d, normalized=False)
+        self.n_gen = len(self.basis)
         self.rng = np.random.default_rng(seed)
         # Learnable word generators + morphological subword trigram generators
         self.theta_word = 0.06 * self.rng.normal(size=(n_word_buckets, self.n_gen))
@@ -525,6 +515,9 @@ class MultiscaleMagnusSU4Encoder:
         Hs: list[np.ndarray] = []
         for w_raw, (wb, sbs) in zip(words, token_info, strict=False):
             active_sbs = [sb for sb in sbs if (not self.seen_subs) or (sb in self.seen_subs)]
+            # An unseen token with no observed trigrams still has its
+            # initialized subword state, rather than the zero Hamiltonian.
+            active_sbs = active_sbs or sbs
             if active_sbs:
                 sub_mean = np.mean([self.theta_sub[sb] for sb in active_sbs], axis=0)
             else:
@@ -578,6 +571,7 @@ class MultiscaleMagnusSU4Encoder:
         is_in_vocab_list: list[bool] = []
         for w_raw, (wb, sbs) in zip(words, token_info, strict=False):
             active_sbs = [sb for sb in sbs if (not self.seen_subs) or (sb in self.seen_subs)]
+            active_sbs = active_sbs or sbs
             active_sbs_list.append(active_sbs)
             if active_sbs:
                 sub_mean = np.mean([self.theta_sub[sb] for sb in active_sbs], axis=0)
@@ -671,10 +665,14 @@ class MultiscaleMagnusSU4Encoder:
 
         # (b) Polysemous mixed state rho_bank = 0.5 |river><river| + 0.5 |finance><finance|
         #     with non-commuting context projectors P_x (financial) and Q_y (geographical-tilted)
-        rho_poly = np.diag([0.45, 0.45, 0.05, 0.05]).astype(np.complex128)
-        v_x = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+        diagonal = np.full(self.d, 0.1 / max(1, self.d - 2), dtype=np.float64)
+        diagonal[:2] = 0.5 if self.d == 2 else 0.45
+        rho_poly = np.diag(diagonal).astype(np.complex128)
+        v_x = np.zeros(self.d, dtype=np.complex128)
+        v_x[0] = 1
         P_x = np.outer(v_x, v_x.conj())
-        v_y = np.array([np.cos(0.65), np.sin(0.65), 0.0, 0.0], dtype=np.complex128)
+        v_y = np.zeros(self.d, dtype=np.complex128)
+        v_y[:2] = np.cos(0.65), np.sin(0.65)
         Q_y = np.outer(v_y, v_y.conj())
 
         p_xy = float(np.real(np.trace(Q_y @ P_x @ rho_poly @ P_x @ Q_y)))
@@ -682,7 +680,8 @@ class MultiscaleMagnusSU4Encoder:
         luders_order_witness = abs(p_xy - p_yx)
 
         # Also test coherent superposition polysemy state |psi> = (|0> + |1>)/sqrt(2)
-        psi_coh = np.array([1.0, 1.0, 0.0, 0.0], dtype=np.complex128) / np.sqrt(2.0)
+        psi_coh = np.zeros(self.d, dtype=np.complex128)
+        psi_coh[:2] = 1 / np.sqrt(2.0)
         rho_coh = np.outer(psi_coh, psi_coh.conj())
         p_xy_c = float(np.real(np.trace(Q_y @ P_x @ rho_coh @ P_x @ Q_y)))
         p_yx_c = float(np.real(np.trace(P_x @ Q_y @ rho_coh @ Q_y @ P_x)))
@@ -799,7 +798,7 @@ class ExactAnalyticGQSPBlock:
 
 
 class FullSLDQFIMContinualLearner:
-    """Pure-Quantum 3-Task Continual Learning Benchmark (T1 -> T2 -> T3) on SU(4).
+    """Pure-Quantum 3-Task Continual Learning Benchmark (T1 -> T2 -> T3) on SU(d).
 
     Implements exact full P x P Symmetric Logarithmic Derivative Quantum Fisher
     Information Matrix F_Q(theta) via spectral Lie-algebraic pullback
@@ -812,17 +811,18 @@ class FullSLDQFIMContinualLearner:
     with exact ACC, BWT, FWT, and Average Forgetting metrics!
     """
 
-    def __init__(self, d: int = 4, seed: int = 2026) -> None:
-        self.d = d
-        self.basis = _su4_gellmann_basis()
-        self.P = len(self.basis)  # 15 parameters of SU(4)
+    def __init__(self, d: int = 4, seed: int = 2026, *, max_memory_mb: float | None = None) -> None:
+        self._budget = budget_bytes(max_memory_mb)
+        self.d = lie_workspace(d, self._budget, copies=16)
+        self.basis = hermitian_basis(d, normalized=False)
+        self.P = len(self.basis)
         self.rng = np.random.default_rng(seed)
 
     def _exp_and_pullback_generators(
         self, theta: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Returns U(theta), evals, evecs, and exact pullback generators
-        G_i(theta) = i (d_i U) U^dag in i*su(4) via Loewner divided differences.
+        G_i(theta) = i (d_i U) U^dag in i*su(d) via Loewner divided differences.
         """
         H = sum(theta[a] * self.basis[a] for a in range(self.P))
         evals, evecs = eigh(_herm(H))
@@ -844,7 +844,7 @@ class FullSLDQFIMContinualLearner:
     def full_sld_qfim(
         self, theta: np.ndarray, dataset: Sequence[tuple[np.ndarray, int]], eps: float = 1e-10
     ) -> np.ndarray:
-        """Exact task-averaged full P x P SLD-QFIM on SU(4):
+        """Exact task-averaged full P x P SLD-QFIM on SU(d):
         [F_Q]_{ij} = 2 sum_{a,b: la+lb>eps} ((la-lb)^2 / (la+lb)) Re(<a|G_i|b><b|G_j|a>)
         """
         U, _, _, G_list = self._exp_and_pullback_generators(theta)
@@ -917,29 +917,29 @@ class FullSLDQFIMContinualLearner:
 
     def run_3task_continual_benchmark(self) -> dict[str, dict[str, float]]:
         """Runs a genuine 3-task sequential quantum classification stream
-        (T1 -> T2 -> T3) in C^4 with shared SU(4) unitary U(theta), where each
+        (T1 -> T2 -> T3) in C^d with shared SU(d) unitary U(theta), where each
         task maps a distinct pair of noisy quantum states to orthogonal readout
         projectors (creating genuine parameter interference under naive updates).
         """
 
-        # 3 tasks with overlapping support in C^4 so naive fine-tuning causes real forgetting
+        # 3 tasks with overlapping support in C^d so naive fine-tuning causes real forgetting
         def _noisy_state(psi: np.ndarray, p_mix: float = 0.08) -> np.ndarray:
             v = psi / np.linalg.norm(psi)
-            return _herm((1.0 - p_mix) * np.outer(v, v.conj()) + p_mix * np.eye(4) / 4.0)
+            return _herm((1.0 - p_mix) * np.outer(v, v.conj()) + p_mix * np.eye(self.d) / self.d)
 
         # Task-specific readout projectors (binary task-incremental heads on 2 orthogonal 2D
         # subspaces)
-        P_top = np.diag([1.0, 1.0, 0.0, 0.0]).astype(np.complex128)
-        P_bot = np.diag([0.0, 0.0, 1.0, 1.0]).astype(np.complex128)
+        P_top = np.diag((np.arange(self.d) < self.d // 2).astype(np.complex128))
+        P_bot = np.eye(self.d, dtype=np.complex128) - P_top
 
         # Shared readout head across all 3 domain-incremental tasks (strong interference under
         # naive updates!)
         proj_maps = [(P_top, P_bot), (P_top, P_bot), (P_top, P_bot)]
 
         # Distinct rotated state clusters for each task (6 samples per task)
-        U_t1 = _random_su(4, np.random.default_rng(101))
-        U_t2 = _random_su(4, np.random.default_rng(202))
-        U_t3 = _random_su(4, np.random.default_rng(303))
+        U_t1 = _random_su(self.d, np.random.default_rng(101))
+        U_t2 = _random_su(self.d, np.random.default_rng(202))
+        U_t3 = _random_su(self.d, np.random.default_rng(303))
 
         tasks: list[list[tuple[np.ndarray, int]]] = []
         for idx, Ut in enumerate((U_t1, U_t2, U_t3)):
@@ -947,14 +947,14 @@ class FullSLDQFIMContinualLearner:
             ds = []
             for cls in (0, 1):
                 for _ in range(4):
-                    base = np.zeros(4, dtype=np.complex128)
+                    base = np.zeros(self.d, dtype=np.complex128)
                     if idx == 0:
-                        base[0 if cls == 0 else 2] = 1.0
+                        base[0 if cls == 0 else 1 + (1 % (self.d - 1))] = 1.0
                     elif idx == 1:
                         base[0 if cls == 0 else 1] = 1.0
                     else:
-                        base[0 if cls == 0 else 3] = 1.0
-                    pert = 0.14 * (rng_t.normal(size=4) + 1j * rng_t.normal(size=4))
+                        base[0 if cls == 0 else 1 + (2 % (self.d - 1))] = 1.0
+                    pert = 0.14 * (rng_t.normal(size=self.d) + 1j * rng_t.normal(size=self.d))
                     ds.append((_noisy_state(Ut @ (base + pert)), cls))
             tasks.append(ds)
 

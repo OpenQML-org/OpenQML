@@ -100,9 +100,13 @@ def test_dynamic_lowering_deep_nesting_rejected():
 
 def test_dynamic_lowering_register_and_loop_bounds():
     with pytest.raises(ValidationError, match="max_register_bits"):
-        DynamicProgramIR.from_openqasm3("OPENQASM 3.0;\nqubit[1000000000] q;\nx q[0];\n")
+        DynamicProgramIR.from_openqasm3(
+            "OPENQASM 3.0;\nqubit[1000000000] q;\nx q[0];\n", max_register_bits=1_000_000
+        )
     with pytest.raises(ValidationError, match="max_register_bits"):
-        DynamicProgramIR.from_openqasm3("OPENQASM 3.0;\nqubit[1] q;\nbit[1000000000] c;\nx q[0];\n")
+        DynamicProgramIR.from_openqasm3(
+            "OPENQASM 3.0;\nqubit[1] q;\nbit[1000000000] c;\nx q[0];\n", max_register_bits=1_000_000
+        )
 
     # Huge loop unrolling must hit max_unroll_ops without hanging
     prog = DynamicProgramIR(

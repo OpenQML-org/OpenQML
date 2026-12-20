@@ -23,6 +23,10 @@ Use Python 3.10 or later. Choose the installation that matches your workflow.
 | Flax layers | `python -m pip install -U 'openqml[flax]'` |
 | HQ-QID on a supported CUDA device | `python -m pip install -U 'openqml[gpu]'` |
 
+Supported release wheels include the C99 CPU kernels. Source installations
+attempt the same extension and can fall back to NumPy/SciPy if the compiler
+is unavailable. Use `--only-binary=openqml` to require a precompiled wheel.
+
 Run `python -m openqml doctor --table` to check your installation. Use
 `python -m openqml doctor --check-imports` to test imports, including SciPy.
 For SDK-specific installation commands, see

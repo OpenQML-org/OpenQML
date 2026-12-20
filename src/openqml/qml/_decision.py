@@ -57,7 +57,7 @@ def certify_class(
         raise ValidationError("Classification requires at least two class scores.")
     size = sum(len(_pauli_terms(o)) for o in obs)
     if (
-        classes * size > backend.max_work
+        classes * size > backend._work_limit
         or classes * _observable_storage(obs)
         > get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
     ):

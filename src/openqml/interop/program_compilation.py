@@ -1019,7 +1019,8 @@ def _try_fast_parse_flat_qasm3(cleaned, *, max_operations, max_depth, max_matrix
     if _FAST_QASM3_REJECT_RE.search(cleaned) is not None:
         return None
 
-    from ._qasm import DEFAULT_MAX_REGISTER_BITS, validate_header
+    from ..ir._serialization import register_bit_budget
+    from ._qasm import validate_header
     from .adapters._common import dependency
     from .program import QuantumProgram
 
@@ -1048,6 +1049,7 @@ def _try_fast_parse_flat_qasm3(cleaned, *, max_operations, max_depth, max_matrix
     qbit_single = {}
     cbit_single = {}
     total_bits = 0
+    register_limit = register_bit_budget()
     op_count = 0
     seen_header = False
 
@@ -1171,7 +1173,7 @@ def _try_fast_parse_flat_qasm3(cleaned, *, max_operations, max_depth, max_matrix
                     if size <= 0:
                         return None
                     total_bits += size
-                    if total_bits > DEFAULT_MAX_REGISTER_BITS:
+                    if total_bits > register_limit:
                         raise conversion_error(
                             "REGISTER_LIMIT", "SDK register sizes exceed the configured limit."
                         )
@@ -1185,7 +1187,7 @@ def _try_fast_parse_flat_qasm3(cleaned, *, max_operations, max_depth, max_matrix
                         creg_bits[name] = tuple(reg)
                 else:
                     total_bits += 1
-                    if total_bits > DEFAULT_MAX_REGISTER_BITS:
+                    if total_bits > register_limit:
                         raise conversion_error(
                             "REGISTER_LIMIT", "SDK register sizes exceed the configured limit."
                         )

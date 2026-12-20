@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 from ..errors import ValidationError
+from ..ir._serialization import register_bit_budget
 from ..ir.core import CHANNEL_GATES, GATES, LOOP_OPERATIONS, Circuit, Operation
 from .qasm31 import _emit_ctrl_1q_unitary, _emit_multi_ctrl_1q_unitary, _op_unitary
 
@@ -40,7 +41,6 @@ _UNSUPPORTED_DYNAMIC_OPS = (
 
 _MAX_UNROLL_OPS = 100_000
 _MAX_SOURCE_BYTES = 2_000_000
-_MAX_REGISTER_BITS = 1_000_000
 _MAX_CONTROL_DEPTH = 64
 _MAX_EXPR_LENGTH = 16_384
 _MAX_EXPR_DEPTH = 64
@@ -519,9 +519,13 @@ class DynamicProgramIR:
         )
 
     @classmethod
-    def from_openqasm3(cls, source: str) -> DynamicProgramIR:
+    def from_openqasm3(
+        cls, source: str, *, max_register_bits: int | None = None
+    ) -> DynamicProgramIR:
         """Parse an OpenQASM 3.0/3.1 source string into a DynamicProgramIR."""
-        return DynamicControlFlowLowerer().parse_openqasm3(source)
+        return DynamicControlFlowLowerer().parse_openqasm3(
+            source, max_register_bits=max_register_bits
+        )
 
 
 @dataclass(frozen=True)
@@ -611,7 +615,7 @@ class _Qasm3Parser:
         source: str,
         *,
         max_source_bytes: int = _MAX_SOURCE_BYTES,
-        max_register_bits: int = _MAX_REGISTER_BITS,
+        max_register_bits: int | None = None,
         max_depth: int = _MAX_CONTROL_DEPTH,
     ) -> None:
         if not isinstance(source, str):
@@ -621,7 +625,7 @@ class _Qasm3Parser:
             or len(source.encode("utf-8", errors="replace")) > max_source_bytes
         ):
             raise ValidationError(f"OpenQASM 3 source exceeds max_source_bytes={max_source_bytes}.")
-        self.max_register_bits = _validate_int(max_register_bits, "max_register_bits", minimum=1)
+        self.max_register_bits = register_bit_budget(max_register_bits)
         self.max_depth = _validate_int(max_depth, "max_depth", minimum=1)
         self.clean = _strip_qasm_comments(source).strip()
         self.pos = 0
@@ -841,7 +845,7 @@ class _Qasm3Parser:
         if is_quantum:
             if name in self.qregs:
                 raise ValidationError(f"Duplicate quantum register {name!r}.")
-            if self.num_qubits + size > self.max_register_bits:
+            if self.num_qubits + self.num_clbits + size > self.max_register_bits:
                 raise ValidationError(
                     f"Quantum register size exceeds max_register_bits={self.max_register_bits}."
                 )
@@ -852,7 +856,7 @@ class _Qasm3Parser:
         else:
             if name in self.cregs:
                 raise ValidationError(f"Duplicate classical register {name!r}.")
-            if self.num_clbits + size > self.max_register_bits:
+            if self.num_qubits + self.num_clbits + size > self.max_register_bits:
                 raise ValidationError(
                     f"Classical register size exceeds max_register_bits={self.max_register_bits}."
                 )
@@ -1362,9 +1366,11 @@ class DynamicControlFlowLowerer:
     def __init__(self, *, max_unroll_ops: int = _MAX_UNROLL_OPS) -> None:
         self.max_unroll_ops = _validate_int(max_unroll_ops, "max_unroll_ops", minimum=1)
 
-    def parse_openqasm3(self, source: str) -> DynamicProgramIR:
+    def parse_openqasm3(
+        self, source: str, *, max_register_bits: int | None = None
+    ) -> DynamicProgramIR:
         """Parse OpenQASM 3.0/3.1 dynamic control flow source into DynamicProgramIR."""
-        return _Qasm3Parser(source).parse()
+        return _Qasm3Parser(source, max_register_bits=max_register_bits).parse()
 
     def unroll_loops(self, program: DynamicProgramIR) -> DynamicProgramIR:
         """Unroll all bounded ForLoopBlock statements into flat concrete operations/conditionals."""

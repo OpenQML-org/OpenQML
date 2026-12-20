@@ -144,7 +144,9 @@ def test_unsigned_and_bit_declarations_have_disjoint_storage():
     with pytest.raises(ConversionError, match="REGISTER_LIMIT"):
         from_openqasm("OPENQASM 3.0; qubit q; bit[1_000_000] data;", max_register_bits=1_000_000)
     with pytest.raises(ConversionError, match="REGISTER_LIMIT"):
-        QuantumProgram.from_qasm("OPENQASM 3.0; qubit q; bit[1_000_000] data;")
+        QuantumProgram.from_qasm(
+            "OPENQASM 3.0; qubit q; bit[1_000_000] data;", max_register_bits=1_000_000
+        )
     with pytest.raises(ConversionError):
         from_openqasm("OPENQASM 3.0; qubit q; uint[2] index = 3; bit[2] b_α;")
 

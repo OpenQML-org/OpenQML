@@ -15,7 +15,6 @@ from ..errors import (
 )
 from ..ir.core import Circuit
 from ..ir.parameters import real
-from ._qasm import DEFAULT_MAX_REGISTER_BITS
 
 
 def detect_framework(value):
@@ -85,7 +84,7 @@ class QuantumProgram:
         include_paths=(),
         max_source_bytes=2_000_000,
         max_operations=100_000,
-        max_register_bits=DEFAULT_MAX_REGISTER_BITS,
+        max_register_bits=None,
         max_depth=64,
         max_matrix_qubits=10,
         max_include_depth=16,
@@ -102,7 +101,7 @@ class QuantumProgram:
         source = expand_includes(
             source, include_paths, version, max_source_bytes, max_include_depth
         )
-        check_literal_registers(source, max_register_bits)
+        max_register_bits = check_literal_registers(source, max_register_bits)
         dependency("qiskit", "qasm")
         try:
             if version == 2:

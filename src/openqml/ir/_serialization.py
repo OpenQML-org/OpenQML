@@ -6,7 +6,19 @@ import math
 from ..errors import ValidationError
 
 DEFAULT_CIRCUIT_DEPTH = 128
-DEFAULT_MAX_REGISTER_BITS = 1_048_576
+
+
+def register_bit_budget(max_register_bits=None):
+    """Derive a conservative register-storage limit from the active memory policy."""
+    from ..compute.kernel import resolve_memory_budget_bytes
+    from .core import integer
+
+    # SDK imports may materialize per-wire objects and index tables. Charge a
+    # conservative amount even for sparse IR so subsequent conversions fit.
+    capacity = resolve_memory_budget_bytes() // 512
+    if max_register_bits is not None:
+        capacity = min(capacity, integer(max_register_bits, "max_register_bits", 1))
+    return capacity
 
 
 def load_json(text, max_bytes, *, label="IR"):
@@ -85,10 +97,10 @@ def check_ir_payload(
     max_depth = integer(max_depth, "max_depth")
     max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits")
     max_matrix_entries = integer(max_matrix_entries, "max_matrix_entries")
+    # Sparse IR stores only declared widths and active indices, not one
+    # object per register bit. A caller may still impose an explicit limit.
     effective_register_bits = (
-        DEFAULT_MAX_REGISTER_BITS
-        if max_register_bits is None
-        else integer(max_register_bits, "max_register_bits", 1)
+        None if max_register_bits is None else integer(max_register_bits, "max_register_bits", 1)
     )
 
     def fail(limit, location):
@@ -104,7 +116,7 @@ def check_ir_payload(
         width = integer(body.get("num_qubits"), "num_qubits", 1) + integer(
             body.get("num_clbits"), "num_clbits"
         )
-        if width > effective_register_bits:
+        if effective_register_bits is not None and width > effective_register_bits:
             fail("max_register_bits", prefix or "circuit")
         check_expression_payload(body.get("global_phase"), prefix + "global_phase")
         for index, op in enumerate(body["operations"]):

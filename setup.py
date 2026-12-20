@@ -70,8 +70,6 @@ def _detect_simd_flags(compiler, compiler_type: str) -> list[str]:
 
 
 def _detect_openmp_flags(compiler, compiler_type: str) -> tuple[list[str], list[str]]:
-    if os.environ.get("OPENQML_NO_OPENMP", "").strip().lower() in {"1", "true", "yes"}:
-        return [], []
     if _env_disabled("OPENQML_NO_OPENMP"):
         return [], []
     # Match the unsigned loop indices and atomic writes in the native kernels.
@@ -179,9 +177,12 @@ class _OptionalBuildExt(build_ext):
             raise
 
 
-build_native = sys.implementation.name == "cpython" and os.environ.get(
-    "OPENQML_PURE_PYTHON", ""
-).strip().lower() not in {"1", "true", "yes"}
+require_native = _env_disabled("OPENQML_REQUIRE_NATIVE")
+build_native = sys.implementation.name == "cpython" and not _env_disabled("OPENQML_PURE_PYTHON")
+if require_native and not build_native:
+    raise RuntimeError("OPENQML_REQUIRE_NATIVE requires CPython and a native-enabled build.")
+if require_native and _env_disabled("OPENQML_NATIVE_ARCH"):
+    raise RuntimeError("Distribution wheels must not use machine-specific compiler flags.")
 stable_abi = sys.version_info >= (3, 11) and not sysconfig.get_config_var("Py_GIL_DISABLED")
 extensions = (
     [
@@ -190,7 +191,7 @@ extensions = (
             ["src/openqml/sim/_cpu_kernels.c"],
             define_macros=[("Py_LIMITED_API", "0x030B0000")] if stable_abi else [],
             py_limited_api=stable_abi,
-            optional=True,
+            optional=not require_native,
         )
     ]
     if build_native

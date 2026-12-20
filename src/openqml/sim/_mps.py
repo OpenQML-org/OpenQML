@@ -301,6 +301,9 @@ def _mps_qr(matrix):
 
 
 _SCIPY_SVD = None
+_LAPACK_ZGESDD = None
+_FLOAT64_TINY = np.finfo(np.float64).tiny
+_SQRT_FLOAT64_TINY = math.sqrt(_FLOAT64_TINY)
 
 
 def _get_scipy_svd():
@@ -317,10 +320,24 @@ def _svd_gesdd(block: np.ndarray, *, recompute=None):
     result = _mps_cuda_factor(block, "svd")
     if result is not None:
         return result
+    global _LAPACK_ZGESDD
     svd = _get_scipy_svd()
 
     try:
         if min(block.shape) < 32:
+            if block.dtype == np.complex128:
+                if _LAPACK_ZGESDD is None:
+                    from scipy.linalg.lapack import zgesdd
+
+                    _LAPACK_ZGESDD = zgesdd
+                # The direct LAPACK entry avoids NumPy's generalized ufunc
+                # dispatch for frequent small MPS factorizations.
+                u, singular, vh, info = _LAPACK_ZGESDD(
+                    block, compute_uv=1, full_matrices=0, overwrite_a=0
+                )
+                if info == 0:
+                    return u, singular, vh
+                raise np.linalg.LinAlgError(f"gesdd failed with info={info}")
             return np.linalg.svd(block, full_matrices=False)
         return svd(
             block,
@@ -345,10 +362,10 @@ def _svd_gesdd(block: np.ndarray, *, recompute=None):
 def _schmidt_tail(singular):
     """Accumulate the smallest weights first and preserve nonzero subnormal tails."""
     ascending = singular[::-1]
-    if ascending.size and ascending[0] < math.sqrt(np.finfo(float).tiny):
+    if ascending.size and ascending[0] < _SQRT_FLOAT64_TINY:
         with np.errstate(under="ignore"):
             weights = np.square(ascending, dtype=np.float64)
-            tiny = (weights < np.finfo(float).tiny) & (ascending != 0)
+            tiny = (weights < _FLOAT64_TINY) & (ascending != 0)
             np.nextafter(weights, np.inf, out=weights, where=tiny)
     else:
         weights = np.square(ascending, dtype=np.float64)
@@ -411,9 +428,7 @@ def _hmt_qb_svd(
     # Tail weights include the exact orthogonal complement weight ||M - Q B||_F^2.
     tail = _schmidt_tail(singular) + residual_weight
     drop = (
-        0
-        if tolerance is None
-        else int(np.searchsorted(tail, tolerance * total_weight, side="right"))
+        0 if tolerance is None else int(tail.searchsorted(tolerance * total_weight, side="right"))
     )
     size = min(max_bond, max(1, len(singular) - drop))
     kept = singular[:size]
@@ -484,7 +499,7 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance, *, center_left: bool =
             drop = (
                 0
                 if tolerance is None
-                else int(np.searchsorted(tail, tolerance * total_weight, side="right"))
+                else int(tail.searchsorted(tolerance * total_weight, side="right"))
             )
             size = min(max_bond, max(1, len(singular) - drop))
             discarded = (
@@ -624,9 +639,9 @@ class MPSBackend:
     """Route unitary gates on an MPS; None bond limit derives capacity from memory."""
 
     name: str = "mps"
-    max_bond_dimension: int | None = 256
-    max_operations: int | None = 100_000
-    max_work: int | None = 1_000_000
+    max_bond_dimension: int | None = None
+    max_operations: int | None = None
+    max_work: int | None = None
     capabilities: BackendCapabilities = BackendCapabilities(
         gates=frozenset(g for g in UNITARY_GATES if GATES[g][0] in {1, 2, None}),
         native_expectations=True,
@@ -661,7 +676,15 @@ class MPSBackend:
         budget_rank = max(1, math.isqrt(budget // 256))
         if self.max_bond_dimension is None:
             return budget_rank
-        return self.max_bond_dimension
+        return min(self.max_bond_dimension, budget_rank)
+
+    def _effective_operation_limit(self, budget: int) -> int:
+        capacity = max(1, budget // 512)
+        return capacity if self.max_operations is None else min(capacity, self.max_operations)
+
+    @property
+    def _work_limit(self):
+        return math.inf if self.max_work is None else self.max_work
 
     def readout(self, circuit, observables, *, options=None, absolute_error=None, strict=True):
         """Reduce sparse readouts to their union cone and optionally bound Schmidt loss."""
@@ -685,7 +708,7 @@ class MPSBackend:
             raise ResourceError("MPS source exceeds the explicit max_qubits limit.")
         budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
         bond_limit = self._effective_bond_limit(budget)
-        work_limit = math.inf if self.max_work is None else self.max_work
+        work_limit = self._work_limit
         if self.max_operations is None and 512 * len(circuit.operations) > budget:
             raise ResourceError("MPS circuit planning exceeds max_memory_mb.")
         observables = _observables(
@@ -850,6 +873,9 @@ class MPSBackend:
         observables = _observables(observables, circuits, allow_sparse=True)
         if not circuits:
             return np.empty((0, len(observables)))
+        budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
+        if len(circuits) * len(observables) * 48 > budget:
+            raise ResourceError("MPS batch readout output exceeds max_memory_mb.")
         values = []
         for circuit in circuits:
             result = self.readout(circuit, observables, options=options)
@@ -937,7 +963,7 @@ def mps_entanglement_report(
     if 256 * circ.num_qubits > budget:
         raise ResourceError("MPS site bookkeeping exceeds max_memory_mb.")
     bond_limit = mps._effective_bond_limit(budget)
-    work_limit = math.inf if mps.max_work is None else mps.max_work
+    work_limit = mps._work_limit
     if mps.max_operations is None and 512 * len(circ.operations) > budget:
         raise ResourceError("MPS circuit planning exceeds max_memory_mb.")
 

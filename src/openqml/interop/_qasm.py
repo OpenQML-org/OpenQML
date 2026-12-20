@@ -3,9 +3,9 @@
 import re
 
 from ..errors import conversion_error
+from ..ir._serialization import register_bit_budget
 from ..ir.core import integer
 
-DEFAULT_MAX_REGISTER_BITS = 1_000_000
 _DECIMAL = r"[0-9](?:_?[0-9])*"
 _UNSIGNED_LITERAL = (
     rf"(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|"
@@ -115,9 +115,7 @@ def check_literal_registers(text, max_register_bits):
     SDK-resolved constant/expression sizes also receive a post-parse width check.
     SDK parsing runs within the caller's separate process-memory budget.
     """
-    if max_register_bits is None:
-        return
-    integer(max_register_bits, "max_register_bits", 1)
+    max_register_bits = register_bit_budget(max_register_bits)
     code = re.sub(_STRING, '""', text)
     declarations = re.finditer(
         rf"\b(?:qreg|creg)\s+[^\W\d]\w*\s*\[\s*({_DECIMAL})\s*\]"
@@ -129,6 +127,7 @@ def check_literal_registers(text, max_register_bits):
         total += decimal_integer(declaration[1] or declaration[2] or "1")
         if total > max_register_bits:
             raise conversion_error("REGISTER_LIMIT", "Register size exceeds the configured limit.")
+    return max_register_bits
 
 
 def expand_includes(text, include_paths, version, max_source_bytes, max_include_depth):

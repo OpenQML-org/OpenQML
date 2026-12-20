@@ -35,13 +35,22 @@ Multi-Hop Analogy:
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.linalg import eigh, expm, null_space, solve, svd
+
+from ..ir.core import integer
+from ._lie_basis import (
+    admit_tokens,
+    hermitian_basis,
+    lie_workspace,
+    reference_ket,
+    token_coordinates,
+)
+from ._state_workspace import budget_bytes
 
 
 def _dag(mat: np.ndarray) -> np.ndarray:
@@ -88,16 +97,23 @@ def _su4_basis() -> np.ndarray:
 
 
 class MagnusLieTextEncoder:
-    """Second-order Magnus time-ordered SU(4) encoder with exact prefix/suffix adjoint."""
+    """Second-order Magnus time-ordered SU(d) encoder with exact prefix/suffix adjoint."""
 
     def __init__(
-        self, init_scale: float = 0.95, gamma_nc: float = 0.85, max_token_norm: float = 1.80
+        self,
+        init_scale: float = 0.95,
+        gamma_nc: float = 0.85,
+        max_token_norm: float = 1.80,
+        *,
+        dim: int = 4,
+        max_memory_mb: float | None = None,
     ) -> None:
-        self.dim = 4
+        self._budget = budget_bytes(max_memory_mb)
+        self.dim = lie_workspace(dim, self._budget)
         self.init_scale = float(init_scale)
         self.gamma_nc = float(gamma_nc)
         self.max_token_norm = float(max_token_norm)
-        self.generators = _su4_basis()
+        self.generators = _su4_basis() if self.dim == 4 else hermitian_basis(self.dim)
         self.token_hermitians: dict[str, np.ndarray] = {}
 
     @staticmethod
@@ -121,13 +137,11 @@ class MagnusLieTextEncoder:
         cached = self.token_hermitians.get(token)
         if cached is not None:
             return cached
-        digest = hashlib.sha256(token.encode("utf-8")).digest()
-        raw = np.frombuffer(digest[:30], dtype=np.uint16).astype(np.float64)
-        coeffs = (raw / 32767.5) - 1.0
-        coeffs /= max(float(np.linalg.norm(coeffs)), 1e-12)
+        admit_tokens(self, len(self.token_hermitians) + 1)
+        coeffs = token_coordinates(token, len(self.generators))
         h_w = self.init_scale * np.tensordot(coeffs, self.generators, axes=([0], [0]))
         h_w = 0.5 * (h_w + _dag(h_w))
-        h_w -= (np.trace(h_w) / 4.0) * np.eye(4, dtype=np.complex128)
+        h_w -= (np.trace(h_w) / self.dim) * np.eye(self.dim, dtype=np.complex128)
         self.token_hermitians[token] = h_w
         return h_w
 
@@ -137,15 +151,15 @@ class MagnusLieTextEncoder:
         n_tok = len(hs)
         inv_sqrt_l = 1.0 / np.sqrt(float(n_tok))
         scale_nc = self.gamma_nc / float(n_tok) if n_tok > 1 else 0.0
-        h_sum = np.zeros((4, 4), dtype=np.complex128)
-        prefix = np.zeros((4, 4), dtype=np.complex128)
+        h_sum = np.zeros((self.dim, self.dim), dtype=np.complex128)
+        prefix = np.zeros((self.dim, self.dim), dtype=np.complex128)
         for h_w in hs:
             h_sum += inv_sqrt_l * h_w
             if scale_nc != 0.0:
                 h_sum += scale_nc * 1j * (prefix @ h_w - h_w @ prefix)
             prefix = prefix + h_w
         h_sum = 0.5 * (h_sum + _dag(h_sum))
-        h_sum -= (np.trace(h_sum) / 4.0) * np.eye(4, dtype=np.complex128)
+        h_sum -= (np.trace(h_sum) / self.dim) * np.eye(self.dim, dtype=np.complex128)
         return h_sum, toks
 
     def encode_unitary(self, text: str) -> np.ndarray:
@@ -154,7 +168,7 @@ class MagnusLieTextEncoder:
         return (v * np.exp(-1j * lam)) @ _dag(v)
 
     def encode_state(self, text: str) -> np.ndarray:
-        ket0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+        ket0 = reference_ket(self.dim)
         psi = self.encode_unitary(text) @ ket0
         return psi / max(float(np.linalg.norm(psi)), 1e-15)
 
@@ -168,12 +182,16 @@ class QuotientQNGRiemannianLearner:
     learner.
     """
 
-    def __init__(self, n_classes: int = 4) -> None:
-        self.dim = 4
-        if not isinstance(n_classes, int) or n_classes < 1 or n_classes > self.dim:
+    def __init__(
+        self, n_classes: int = 4, *, dim: int = 4, max_memory_mb: float | None = None
+    ) -> None:
+        self._budget = budget_bytes(max_memory_mb)
+        self.dim = lie_workspace(dim, self._budget)
+        integer(n_classes, "n_classes", 1)
+        if n_classes > self.dim:
             raise ValueError(f"n_classes must be an integer in [1, {self.dim}]; got {n_classes!r}.")
         self.n_classes = n_classes
-        self.generators = _su4_basis()
+        self.generators = _su4_basis() if self.dim == 4 else hermitian_basis(self.dim)
         self.u_sem = np.eye(self.dim, dtype=np.complex128)
         self.povms: list[np.ndarray] = []
         for c in range(n_classes):
@@ -205,18 +223,15 @@ class QuotientQNGRiemannianLearner:
         return 1.0 - total / max(len(corpus), 1)
 
     def _compute_quotient_qfim(self, states: Sequence[np.ndarray]) -> np.ndarray:
-        """Exact averaged pure-state Fubini-Study / QFIM in local su(4) tangent coordinates
+        """Exact averaged pure-state Fubini-Study / QFIM in local su(d) tangent coordinates
         (arXiv:2608.29350).
         """
         n_gen = len(self.generators)
         f_mat = np.zeros((n_gen, n_gen), dtype=np.float64)
         for psi in states:
-            d_psis = [-1j * (t_a @ psi) for t_a in self.generators]
-            overlaps = np.array([np.vdot(psi, dp) for dp in d_psis], dtype=np.complex128)
-            gram = np.array(
-                [[np.vdot(d_psis[a], d_psis[b]) for b in range(n_gen)] for a in range(n_gen)],
-                dtype=np.complex128,
-            )
+            d_psis = -1j * (self.generators @ psi)
+            overlaps = d_psis @ psi.conj()
+            gram = d_psis.conj() @ d_psis.T
             f_mat += 4.0 * np.real(gram - np.outer(overlaps.conj(), overlaps))
         return f_mat / max(len(states), 1)
 
@@ -229,10 +244,10 @@ class QuotientQNGRiemannianLearner:
         """Exact mixed-state SLD QFIM for QEWC continual learning (arXiv:2607.16030)."""
         n_gen = len(self.generators)
         f_q = np.zeros((n_gen, n_gen), dtype=np.float64)
-        eye4 = np.eye(4, dtype=np.complex128)
+        eye = np.eye(self.dim, dtype=np.complex128)
         for txt, _ in corpus:
             psi = self.u_sem @ encoder.encode_state(txt)
-            rho = (1.0 - depol_p) * np.outer(psi, psi.conj()) + depol_p * (eye4 / 4.0)
+            rho = (1.0 - depol_p) * np.outer(psi, psi.conj()) + depol_p * (eye / self.dim)
             evals, evecs = eigh(rho)
             drhos = [-1j * (t_a @ rho - rho @ t_a) for t_a in self.generators]
             drho_eig = [_dag(evecs) @ dr @ evecs for dr in drhos]
@@ -261,13 +276,15 @@ class QuotientQNGRiemannianLearner:
         qewc_token_anchor: dict[str, np.ndarray] | None = None,
         qewc_token_lambda: float = 0.0,
     ) -> tuple[float, float]:
-        """Train H_w in i*su(4) via Riemannian CG + U_sem via Horizontal-Projected Quotient QNG."""
+        """Train H_w in i*su(d) via Riemannian CG + U_sem via Horizontal-Projected Quotient QNG."""
+        if encoder.dim != self.dim:
+            raise ValueError("Encoder and learner must share a Hilbert dimension.")
         for txt, _ in corpus:
             for t in encoder.tokenize(txt):
                 encoder.token_hamiltonian(t)
 
         initial_risk = self.povm_risk(encoder, corpus)
-        ket0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+        ket0 = reference_ket(self.dim)
         rho0 = np.outer(ket0, ket0.conj())
         n_samples = max(len(corpus), 1)
 
@@ -291,8 +308,8 @@ class QuotientQNGRiemannianLearner:
                 inv_sqrt_l = 1.0 / np.sqrt(float(n_tok))
                 scale_nc = encoder.gamma_nc / float(n_tok) if n_tok > 1 else 0.0
 
-                total_h = sum(hs, np.zeros((4, 4), dtype=np.complex128))
-                prefix = np.zeros((4, 4), dtype=np.complex128)
+                total_h = sum(hs, np.zeros((self.dim, self.dim), dtype=np.complex128))
+                prefix = np.zeros((self.dim, self.dim), dtype=np.complex128)
                 for k, tok in enumerate(toks):
                     suffix = total_h - prefix - hs[k]
                     g_k = inv_sqrt_l * m_h_text
@@ -300,7 +317,7 @@ class QuotientQNGRiemannianLearner:
                         diff_h = suffix - prefix
                         g_k = g_k + scale_nc * 1j * (diff_h @ m_h_text - m_h_text @ diff_h)
                     g_k = 0.5 * (g_k + _dag(g_k))
-                    g_k -= (np.trace(g_k) / 4.0) * np.eye(4, dtype=np.complex128)
+                    g_k -= (np.trace(g_k) / self.dim) * np.eye(self.dim, dtype=np.complex128)
                     if tok not in grad_acc:
                         grad_acc[tok] = g_k
                         tok_counts[tok] = 1
@@ -309,7 +326,7 @@ class QuotientQNGRiemannianLearner:
                         tok_counts[tok] += 1
                     prefix = prefix + hs[k]
 
-            # Riemannian Polak-Ribiere Conjugate Gradient update on i*su(4)
+            # Riemannian Polak-Ribiere Conjugate Gradient update on i*su(d)
             for tok, g_sum in grad_acc.items():
                 g_cur = g_sum / float(tok_counts[tok])
                 if (
@@ -338,20 +355,20 @@ class QuotientQNGRiemannianLearner:
                 )
                 h_new = decay_use * encoder.token_hermitians[tok] + lr_token * d_cur
                 h_new = 0.5 * (h_new + _dag(h_new))
-                h_new -= (np.trace(h_new) / 4.0) * np.eye(4, dtype=np.complex128)
+                h_new -= (np.trace(h_new) / self.dim) * np.eye(self.dim, dtype=np.complex128)
                 norm_h = float(np.linalg.norm(h_new, ord="fro"))
                 if norm_h > encoder.max_token_norm:
                     h_new = h_new * (encoder.max_token_norm / norm_h)
                 encoder.token_hermitians[tok] = h_new
 
-            # Horizontal-Projected Quotient-Space Quantum Natural Gradient on SU(4)
+            # Horizontal-Projected Quotient-Space Quantum Natural Gradient on SU(d)
             # (arXiv:2608.29350)
             psis = [self.u_sem @ encoder.encode_state(txt) for txt, _ in corpus]
-            g_lie = np.zeros(15, dtype=np.float64)
+            g_lie = np.zeros(len(self.generators), dtype=np.float64)
             for (_, y), psi in zip(corpus, psis, strict=False):
                 rho_out = np.outer(psi, psi.conj())
                 comm_pi_rho = self.povms[y] @ rho_out - rho_out @ self.povms[y]
-                for a in range(15):
+                for a in range(len(self.generators)):
                     g_lie[a] += (
                         float(np.real(1j * np.trace(self.generators[a] @ comm_pi_rho))) / n_samples
                     )
@@ -362,7 +379,10 @@ class QuotientQNGRiemannianLearner:
                 h_disp = (u_rel - _dag(u_rel)) / (2.0j)
                 h_disp = 0.5 * (h_disp + _dag(h_disp))
                 delta_coords = np.array(
-                    [float(np.real(np.trace(self.generators[a] @ h_disp))) for a in range(15)],
+                    [
+                        float(np.real(np.trace(self.generators[a] @ h_disp)))
+                        for a in range(len(self.generators))
+                    ],
                     dtype=np.float64,
                 )
                 # Exact Riemannian Natural-Gradient QEWC: (F_B + lambda F_A + gamma I)^{-1} (g_B +

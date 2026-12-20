@@ -5,7 +5,7 @@
 
 OpenQML is an open-source Python library for quantum AI, quantum-classical hybrid deep learning, quantitative finance, and cross-framework quantum programming.
 
-The core package depends only on NumPy, SciPy, `packaging`, and `psutil`, backed by an optional C99 CPU extension and optional Triton CUDA / NVIDIA cuQuantum execution. All top-level symbols are lazily loaded from nine subpackages (`quantum_ai`, `qml`, `autodiff`, `finance`, `ir`, `interop`, `sim`, `compute`, `runtime`), so importing `openqml` stays lightweight even when optional SDKs are installed.
+The core package depends only on NumPy, SciPy, `packaging`, and `psutil`, backed by a C99 CPU extension in supported binary distributions and optional Triton CUDA / NVIDIA cuQuantum execution. All top-level symbols are lazily loaded from nine subpackages (`quantum_ai`, `qml`, `autodiff`, `finance`, `ir`, `interop`, `sim`, `compute`, `runtime`), so importing `openqml` stays lightweight even when optional SDKs are installed.
 
 ## Installation
 
@@ -14,6 +14,20 @@ Python 3.10+ is required.
 ```bash
 python -m pip install -U openqml
 ```
+
+Release wheels include the native CPU kernels on supported CPython/Linux,
+macOS, and Windows architectures. If no compatible wheel is available, pip
+builds from the source distribution; a missing or incompatible compiler leaves
+the NumPy/SciPy implementation available. To require a precompiled OpenQML wheel:
+
+```bash
+python -m pip install --only-binary=openqml openqml
+```
+
+Source builds try the native extension by default. Set
+`OPENQML_REQUIRE_NATIVE=1` to fail rather than fall back, or
+`OPENQML_PURE_PYTHON=1` for an explicitly portable source build. Check the
+selected execution path with `python -m openqml doctor --table`.
 
 Install optional extras for the frameworks or backends you use:
 

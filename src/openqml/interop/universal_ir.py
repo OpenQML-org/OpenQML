@@ -24,7 +24,7 @@ from ..errors import (
     _require_mapping,
 )
 from ..ir._control import flatten_static_control
-from ..ir._serialization import load_json
+from ..ir._serialization import load_json, register_bit_budget
 from ..ir.core import (
     CHANNEL_GATES,
     LOOP_OPERATIONS,
@@ -32,7 +32,7 @@ from ..ir.core import (
     Operation,
 )
 from ..ir.parameters import Expression
-from ._qasm import DEFAULT_MAX_REGISTER_BITS, clean_source, validate_header
+from ._qasm import clean_source, validate_header
 from .portable import PortableProgram
 from .qasm31 import (
     GateModifier,
@@ -994,6 +994,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
     qreg_sizes: dict[str, int] = {}
     qreg_spans: list[tuple[int, int, str, bool]] = []
     total_qubits = 0
+    register_limit = register_bit_budget()
     for line in lines:
         stmt = line.strip().rstrip(";").strip()
         if not stmt:
@@ -1005,7 +1006,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 if size_str is not None and len(size_str) > 16:
                     raise ValidationError("Qubit register size exceeds the configured limit.")
                 size = int(size_str) if size_str is not None else 1
-                if size < 1 or total_qubits + size > DEFAULT_MAX_REGISTER_BITS:
+                if size < 1 or total_qubits + size > register_limit:
                     raise ValidationError("Qubit register size exceeds the configured limit.")
                 name = m_new.group(2)
                 if name not in qreg_offsets:
@@ -1021,7 +1022,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 if len(size_str) > 16:
                     raise ValidationError("Qubit register size exceeds the configured limit.")
                 size = int(size_str)
-                if size < 1 or total_qubits + size > DEFAULT_MAX_REGISTER_BITS:
+                if size < 1 or total_qubits + size > register_limit:
                     raise ValidationError("Qubit register size exceeds the configured limit.")
                 if name not in qreg_offsets:
                     qreg_offsets[name] = total_qubits

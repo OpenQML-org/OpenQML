@@ -79,7 +79,12 @@ class ReadoutPlan:
             raise ValidationError("Specify an MPSBackend and ExecutionOptions.")
         if options.max_qubits is not None and self.source_circuit.num_qubits > options.max_qubits:
             raise ResourceError("Certified source exceeds max_qubits.")
-        _check_circuit_limits(self.source_circuit, max_operations=backend.max_operations)
+        from ..compute.kernel import get_compute_kernel
+
+        budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
+        _check_circuit_limits(
+            self.source_circuit, max_operations=backend._effective_operation_limit(budget)
+        )
         local = self._binding_values(bindings)
         circuit = self.circuit.bind(local) if local else self.circuit
         result = backend.readout(
@@ -178,7 +183,7 @@ def _causal_cone(circuit, live):
     return tuple(reversed(indices)), tuple(sorted(live))
 
 
-def plan_readout(circuit, observables, *, max_operations=100_000):
+def plan_readout(circuit, observables, *, max_operations=None):
     """Trace a conservative backward cone, then compact its wires and readouts.
 
     A retained gate makes every operand live before that gate. Disjoint gates
@@ -188,6 +193,10 @@ def plan_readout(circuit, observables, *, max_operations=100_000):
     intact. Channels, measurements and classical feedback fail explicitly.
     Full-program conversion never invokes this pass implicitly.
     """
+    if max_operations is None:
+        from ..compute.kernel import resolve_memory_budget_bytes
+
+        max_operations = max(1, resolve_memory_budget_bytes() // 512)
     _check_circuit_limits(circuit, max_operations=max_operations)
     if circuit.has_effects:
         raise conversion_error(
@@ -253,7 +262,7 @@ def plan_readout(circuit, observables, *, max_operations=100_000):
     )
 
 
-def _readout_source(program, use_tape_outputs, source_options, backend, options, limit):
+def _readout_source(program, use_tape_outputs, source_options, backend, options, limit, budget):
     from ..interop.program import QuantumProgram
     from ..ir.core import integer
 
@@ -264,17 +273,16 @@ def _readout_source(program, use_tape_outputs, source_options, backend, options,
     if p.framework == "ir" and settings:
         raise ValidationError("Native importer options require an SDK source.")
     if p.framework in {"qiskit", "cirq", "pennylane"}:
-        requested = integer(
-            settings.get("max_operations", backend.max_operations), "max_operations"
-        )
-        settings["max_operations"] = min(requested, backend.max_operations)
+        capacity = backend._effective_operation_limit(budget)
+        requested = integer(settings.get("max_operations", capacity), "max_operations")
+        settings["max_operations"] = min(requested, capacity)
     if p.framework == "pennylane" and use_tape_outputs and getattr(p.native, "measurements", ()):
         from ..interop.adapters.pennylane import _expectation_readout
 
         return _expectation_readout(
             p.native,
             description_limit=limit,
-            wire_limit=min(backend.max_work, options.max_qubits or backend.max_work),
+            wire_limit=min(backend._work_limit, options.max_qubits or budget // 512),
             **settings,
         )
     return p.to_ir(**settings), None
@@ -310,7 +318,7 @@ def certified_readout(
     if not isinstance(backend, MPSBackend) or not isinstance(options, ExecutionOptions):
         raise ValidationError("Certified readouts require an MPSBackend and ExecutionOptions.")
     budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
-    limit = min(backend.max_work, budget // 8)
+    limit = min(backend._work_limit, budget // 8)
     if isinstance(program, Circuit) and source_options is None:
         circuit = program
     else:
@@ -321,10 +329,11 @@ def certified_readout(
             backend,
             options,
             limit,
+            budget,
         )
         if native_outputs is not None:
             observables = native_outputs
-    _check_circuit_limits(circuit, max_operations=backend.max_operations)
+    _check_circuit_limits(circuit, max_operations=backend._effective_operation_limit(budget))
     width = circuit.num_qubits
     if options.max_qubits is not None and width > options.max_qubits:
         raise ResourceError("Certified source exceeds max_qubits.")
@@ -402,7 +411,7 @@ def certified_readout(
             else dephase(o)
             for o in obs
         )
-    plan = plan_readout(pure, obs, max_operations=backend.max_operations)
+    plan = plan_readout(pure, obs, max_operations=backend._effective_operation_limit(budget))
     return plan.evaluate(
         absolute_error=absolute_error, backend=backend, options=options, strict=strict
     )
