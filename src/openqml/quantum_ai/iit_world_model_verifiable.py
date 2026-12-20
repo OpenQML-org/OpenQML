@@ -7,7 +7,7 @@ verifiability, and quantum privacy:
 - Softmax-Free Quantum Global Workspace Ignition & Exact CPTP Lindblad World-Model Rollout
   (arXiv:2607.11909; arXiv:2608.19779; arXiv:2608.05371; arXiv:2604.18643)
 - Clifford-Twirled Verifiable Blind Quantum AI Inference (CT-VBQAI) with bounded soundness
-  error (arXiv:2610.13211; arXiv:2601.07111; arXiv:2510.08548)
+  (arXiv:2610.13211; arXiv:2601.07111; arXiv:2510.08548)
 - Trace & Bures-Wasserstein Calibrated Minimal-Noise (epsilon, delta)-Quantum Differential
   Privacy via exact Quantum Hockey-Stick Divergence (arXiv:2605.24166; arXiv:2602.10510;
   arXiv:2503.22823)
