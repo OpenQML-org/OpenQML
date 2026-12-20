@@ -1,4 +1,4 @@
-"""HQ-QID v16.0 Sovereign Quantum Continuum (34-Pillar Deep State-Level Physical Coupling).
+"""HQ-QID Sovereign Quantum Continuum (34-component Deep State-Level Physical Coupling).
 
 Moves decisively beyond late Born-probability averaging into a true closed-loop,
 multi-physics state-level / Hamiltonian-level / supermap-level coupling architecture
@@ -10,7 +10,7 @@ CPTP, and Born-rule dynamics:
     Majorana braiding operator B_12 B_23 acting on the 4D parity-protected excited state |psi_0>.
 - Stage 2 (True Physical Quantum Switch Supermap over Engine Unitaries):
     Extracts two genuinely non-commuting 4D physical unitaries directly from Stage 1
-    Majorana braiding (U_A = B_12 B_23) and Pillar 32 GQSP/QSVT semantic Hamiltonian
+    Majorana braiding (U_A = B_12 B_23) and Component 32 GQSP/QSVT semantic Hamiltonian
     evolution (U_B = U_eff^2 = exp(-i 2 t H_sem)) and places them inside an exact coherent
     Quantum Switch:
       |Psi_sw> = (|0>_c x U_B U_A |psi> + |1>_c x U_A U_B |psi>) / sqrt(2).
@@ -26,8 +26,8 @@ MIPT):
     Verifies strict Uhlmann fidelity restoration F(rho_sw, rho_rec) > F(rho_sw, rho_noisy),
     then feeds the recovered state purity into the MIPT critical memory-horizon controller.
 - Stage 4 (Heisenberg Metrology + Kerr-Cat Bosonic Bias + Floquet QEC + Unified Born Collapse):
-    Interrogates the recovered state across all 34 pillars, cross-verifies Pillar 33
-    (Kerr-Cat exponential noise bias > 10^7) and Pillar 34 (6-qubit Floquet Honeycomb
+    Interrogates the recovered state across all 34 components, cross-verifies Component 33
+    (Kerr-Cat exponential noise bias > 10^7) and Component 34 (6-qubit Floquet Honeycomb
     dynamical QEC), runs an explicit uncoupled-vs-coupled ablation proving physical state-level
     coupling gain, and executes exact one-shot Born-rule collapse (sum p_i = 1.0).
 """
@@ -47,9 +47,9 @@ from .floquet_honeycomb_dynamical_qec import (
     FloquetHoneycombDynamicalQECEngine,
     FloquetHoneycombReport,
 )
-from .pure_quantum_omega_v15 import (
+from .pure_quantum_omega import (
     PureQuantumOmegaOrganism,
-    PureQuantumOmegaV15Report,
+    PureQuantumOmegaReport,
 )
 from .quantum_singular_value_holonomy import (
     GQSPHolonomyReport,
@@ -88,11 +88,11 @@ class DeepStateCouplingMetrics:
 
 
 @dataclass(frozen=True)
-class SovereignContinuumV16Report:
-    """Unified 34-pillar report for HQ-QID v16.0 Sovereign Quantum Continuum."""
+class SovereignContinuumReport:
+    """Unified 34-component report for HQ-QID Sovereign Quantum Continuum."""
 
     pillar_count: int
-    omega_v15: PureQuantumOmegaV15Report
+    omega: PureQuantumOmegaReport
     gqsp_holonomy: GQSPHolonomyReport
     kerr_cat_bosonic: KerrCatBosonicReport
     floquet_honeycomb_qec: FloquetHoneycombReport
@@ -170,11 +170,11 @@ def _exact_petz_recovery(
     return rec
 
 
-class SovereignQuantumContinuumV16:
-    """HQ-QID v16.0 34-Pillar Deep State-Level Coupled Pure-Quantum AI."""
+class SovereignQuantumContinuum:
+    """HQ-QID 34-component Deep State-Level Coupled Pure-Quantum AI."""
 
     def __init__(self) -> None:
-        self.omega_v15 = PureQuantumOmegaOrganism()
+        self.omega = PureQuantumOmegaOrganism()
         self.gqsp_engine = QuantumSingularValueHolonomyEngine(dim=8, gqsp_degree=8)
         self.kerr_cat_engine = BosonicKerrCatReservoirEngine(n_fock=30, kerr=1.0)
         self.floquet_qec_engine = FloquetHoneycombDynamicalQECEngine()
@@ -197,7 +197,7 @@ class SovereignQuantumContinuumV16:
     def _run_deep_state_coupling(
         self,
         stimulus: Sequence[float],
-        omega_rep: PureQuantumOmegaV15Report,
+        omega_rep: PureQuantumOmegaReport,
         gqsp_rep: GQSPHolonomyReport,
     ) -> tuple[DeepStateCouplingMetrics, np.ndarray]:
         """Execute the 4-stage closed-loop physical state/supermap coupling graph."""
@@ -296,7 +296,7 @@ class SovereignQuantumContinuumV16:
         )
         return metrics, rho_rec
 
-    def deliberate(self, stimulus: Sequence[float]) -> SovereignContinuumV16Report:
+    def deliberate(self, stimulus: Sequence[float]) -> SovereignContinuumReport:
         """Run all 34 pure-quantum pillars + 4-stage deep state-level coupling + unified Born
         collapse.
         """
@@ -304,7 +304,7 @@ class SovereignQuantumContinuumV16:
         phases = tuple(
             float(x) for x in np.resize(stim_arr if stim_arr.size > 0 else np.ones(4), 4)
         )
-        omega_rep = self.omega_v15.synthesize_one_shot(semantic_phases=phases)
+        omega_rep = self.omega.synthesize_one_shot(semantic_phases=phases)
         gqsp_rep = self.gqsp_engine.evaluate(stimulus)
         kerr_rep = self.kerr_cat_engine.evaluate(stimulus)
         floquet_rep = self.floquet_qec_engine.evaluate(stimulus)
@@ -348,9 +348,9 @@ class SovereignQuantumContinuumV16:
             and abs(float(np.sum(born_probs)) - 1.0) < 1e-12
         )
 
-        return SovereignContinuumV16Report(
+        return SovereignContinuumReport(
             pillar_count=34,
-            omega_v15=omega_rep,
+            omega=omega_rep,
             gqsp_holonomy=gqsp_rep,
             kerr_cat_bosonic=kerr_rep,
             floquet_honeycomb_qec=floquet_rep,

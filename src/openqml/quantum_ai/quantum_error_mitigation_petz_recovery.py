@@ -1,4 +1,4 @@
-"""HQ-QID v15.0 Pillar 31: Universal Petz Recovery Map & Reverse-Time Quantum Bayesian Retrodiction.
+"""Universal Petz Recovery Map & Reverse-Time Quantum Bayesian Retrodiction.
 
 Implements the exact canonical Petz transpose channel R_{sigma, N}:
 1. Exact CPTP Kraus construction R_k = sigma^{1/2} K_k^dag N(sigma)^{-1/2}, verifying
@@ -10,7 +10,7 @@ Implements the exact canonical Petz transpose channel R_{sigma, N}:
 3. Exact functorial reverse-time quantum Bayesian belief retrodiction with Born collapse
    and quantum law of total probability sum_y p(y) rho_retro(y) = sigma.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Ono & Umekawa, arXiv:2612.22818 (Bayesian retrodiction singles out quantum theory)
 - Yang, arXiv:2609.33815 (Quantum data processing equality)
 - Elimelech, Albert & Barg, arXiv:2607.22995 (Theory of approximate quantum error correction)

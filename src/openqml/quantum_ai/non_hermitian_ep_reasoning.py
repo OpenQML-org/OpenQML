@@ -1,4 +1,4 @@
-"""HQ-QID v11.0 Genesis — Non-Hermitian Skin-Effect Directional Inference & EP3 Eureka Detector.
+"""HQ-QID Genesis — Non-Hermitian Skin-Effect Directional Inference & EP3 Eureka Detector.
 
 Implements:
 - Asymmetric Hatano-Nelson non-reciprocal inference chain with exact imaginary-gauge similarity
@@ -312,7 +312,7 @@ class EP3AnomalySensor:
 
 
 class NonHermitianReasoningEngine:
-    """End-to-end HQ-QID v11.0 Genesis pipeline coupling NHSE funnel -> EP3 detector."""
+    """End-to-end HQ-QID Genesis pipeline coupling NHSE funnel -> EP3 detector."""
 
     def __init__(
         self,

@@ -1,4 +1,4 @@
-"""QSP/QSVT Coherent Nonlinear Activations, LCHS & Schrodingerisation (v7.0).
+"""QSP/QSVT Coherent Nonlinear Activations, LCHS & Schrodingerisation.
 
 Implements 2025-2026 coherent polynomial nonlinearities & non-unitary quantum PDE/ODE solvers:
 1. Symmetric Quantum Signal Processing (QSP) phase-factor synthesis & Trigonometric QSP

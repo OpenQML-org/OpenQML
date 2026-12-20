@@ -1,6 +1,6 @@
 """Multi-Time Quantum Process Tensors (Quantum Combs) & Kerr-Cat Biased-Noise Bosonic Qubits.
 
-Implements 2025-2026 breakthroughs in non-Markovian multi-time quantum memory and bosonic hardware:
+Implements methods in non-Markovian multi-time quantum memory and bosonic hardware:
 - Exact Choi-Jamiolkowski Quantum Process Tensor / Quantum Comb construction, recursive causality
   hierarchy verification Tr_{o_k} T^{(k)} = T^{(k-1)} (x) I_{i_k}, operator-Schmidt temporal
   entanglement entropy, PPT negativity, and Choi QMI (arXiv:2509.07661, arXiv:2610.10684,

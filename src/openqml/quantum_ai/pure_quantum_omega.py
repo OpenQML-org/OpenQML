@@ -1,27 +1,27 @@
-"""HQ-QID v15.0 Omega-Horizon Pure-Quantum Organism (31-Pillar Quantum-Native Edition).
+"""HQ-QID Omega-Horizon Pure-Quantum Organism.
 
-Unifies 31 distinct, 100% pure-quantum-physics-native cognitive mechanisms operating
+Unifies 31 distinct, quantum-state cognitive mechanisms operating
 exclusively on Hilbert-space unitary/CPTP dynamics, topological invariants, nonlocal
 correlations, quantum thermodynamics, and direct Born-rule collapse:
 
-- v15.0 Omega-Horizon Frontier (6 radically original quantum-native pillars):
+- Omega components (6 quantum-information components):
   26. Collective Quantum Battery Superabsorption, Norm-Matched Supercharging & Ergotropy Gate
-  27. PXP Rydberg Quantum Many-Body Scars (QMBS) & ETH-Immune Eternal Revival Memory
+  27. PXP Rydberg Quantum Many-Body Scars (QMBS) & ETH-Immune Revival Memory
   28. Kitaev 1D p-Wave Majorana Zero Modes & Non-Abelian Ivanov Ising Braiding
   29. Heisenberg-Limit Quantum Metrology (QFI = N^2) & One-Axis Twisting Spin Squeezing
   30. Quantum Kicked Top Floquet Chaos (Poisson -> Wigner-Dyson COE) & Lanczos Krylov Complexity
   31. Universal Petz Recovery Map & Functorial Reverse-Time Quantum Bayesian Retrodiction
-- v14.0 Transcendent Frontier (6 pillars):
+- Transcendent components (6 components):
   Qutrit Discrete Wigner Negativity & Mana, Z_6 Perspective-Neutral QRF, Mermin-Peres & GHZ
   Pseudo-Telepathy, CV GKP Grid States & Cubic Phase Gate, QSCM & Coherent Quantum Do-Calculus,
   MIPT Dynamical QEC & SOC Memory-Horizon Controller.
-- v13.0 Singularity Frontier (6 pillars):
+- Singularity components (6 components):
   Indefinite Causal Order / OCB, SYK_4 Traversable Wormhole, 3D X-Cube Fracton Order,
   TSVF Weak-Value & Cheshire Cat, Quantum Biology Radical-Pair / FMO ENAQT, Non-Invertible QCA.
-- v12.0 Pure-Quantum Genesis (5 pillars):
+- Pure-Quantum Genesis (5 components):
   MBQC Cluster gflow, Adiabatic AGP & Instanton Tunneling, Quantum Zeno / Anti-Zeno Steering,
   Non-Abelian Wilczek-Zee Holonomic Memory, Entanglement Swapping CHSH Web.
-- v11.0 Genesis Autopoietic Core (8 pillars):
+- Genesis Autopoietic Core (8 components):
   Topological Anyon Braiding, Floquet Time Crystal, Holographic HaPPY Bulk,
   Quantum Darwinism SBS Truth, Quantum Maxwell Demon, Non-Hermitian NHSE/EP3,
   KCBS Contextual Paraconsistent Logic, Autopoietic Quantum Comb.
@@ -38,9 +38,9 @@ from .majorana_zero_mode_braiding import (
     MajoranaBraidingResult,
     MajoranaZeroModeBraidingEngine,
 )
-from .pure_quantum_transcendent_v14 import (
+from .pure_quantum_transcendent import (
     PureQuantumTranscendentOrganism,
-    PureQuantumTranscendentV14Report,
+    PureQuantumTranscendentReport,
 )
 from .quantum_battery_superabsorption import (
     QuantumBatteryResult,
@@ -65,8 +65,8 @@ from .quantum_scar_hilbert_shattering import (
 
 
 @dataclass
-class PureQuantumOmegaV15Report:
-    """End-to-end 31-pillar physics verification report for HQ-QID v15.0 Omega-Horizon."""
+class PureQuantumOmegaReport:
+    """End-to-end 31-component physics verification report for HQ-QID Omega-Horizon."""
 
     quantum_battery: QuantumBatteryResult
     quantum_scars: QuantumScarResult
@@ -74,7 +74,7 @@ class PureQuantumOmegaV15Report:
     quantum_metrology: QuantumMetrologyResult
     chaos_krylov: QuantumChaosKrylovResult
     petz_recovery: PetzRecoveryResult
-    transcendent_v14: PureQuantumTranscendentV14Report
+    transcendent: PureQuantumTranscendentReport
     unified_born_distribution: np.ndarray
     unified_born_sum: float
     invariants_passed: dict[str, bool]
@@ -82,7 +82,7 @@ class PureQuantumOmegaV15Report:
 
 
 class PureQuantumOmegaOrganism:
-    """31-Pillar 100% Pure-Quantum-Physics-Native Cognitive Organism (HQ-QID v15.0)."""
+    """31-component Quantum-state Cognitive Organism (HQ-QID)."""
 
     def __init__(
         self,
@@ -98,11 +98,11 @@ class PureQuantumOmegaOrganism:
         self.metrology_engine = QuantumMetrologyHeisenbergEngine(n_spins=metrology_spins)
         self.chaos_engine = QuantumChaosKrylovEngine(spin_j=kicked_top_j, ising_sites=6)
         self.petz_engine = PetzBayesianRetrodictionEngine()
-        self.v14_organism = PureQuantumTranscendentOrganism(qrf_dim=6, mipt_qubits=8)
+        self.transcendent_model = PureQuantumTranscendentOrganism(qrf_dim=6, mipt_qubits=8)
 
     def synthesize_one_shot(
         self, semantic_phases: Sequence[float] = (0.41, 1.12, 0.73, 1.57)
-    ) -> PureQuantumOmegaV15Report:
+    ) -> PureQuantumOmegaReport:
         """Execute all 31 pure-quantum pillars and fuse via amplitude interference + Born
         collapse.
         """
@@ -120,9 +120,11 @@ class PureQuantumOmegaOrganism:
         met_rep = self.metrology_engine.run_heisenberg_sensing(phi_true=0.07, dephasing_gamma=0.2)
         cha_rep = self.chaos_engine.run_chaos_krylov_audit(seed=2026)
         petz_rep = self.petz_engine.run_petz_retrodiction_audit(gamma=0.35)
-        v14_rep = self.v14_organism.synthesize_one_shot(semantic_phases=semantic_phases)
+        transcendent_report = self.transcendent_model.synthesize_one_shot(
+            semantic_phases=semantic_phases
+        )
 
-        # Pure-quantum 4D amplitude interference across all 31 pillars -> exact Born collapse
+        # Pure-quantum 4D amplitude interference across all 31 components -> exact Born collapse
         p_bat_raw = np.asarray(bat_rep.born_probs, dtype=np.float64)
         p_bat = p_bat_raw.reshape(4, -1).sum(axis=1)
         p_scar = np.asarray(scar_rep.born_probs_top4, dtype=np.float64)
@@ -157,7 +159,7 @@ class PureQuantumOmegaOrganism:
             dtype=np.float64,
         )
         p_petz /= np.sum(p_petz)
-        p_v14 = v14_rep.unified_born_distribution[:4]
+        transcendent_probabilities = transcendent_report.unified_born_distribution[:4]
 
         amp = (
             np.sqrt(np.maximum(p_bat, 0.0)) * np.exp(0.8j * phases)
@@ -166,7 +168,7 @@ class PureQuantumOmegaOrganism:
             + np.sqrt(np.maximum(p_met, 0.0)) * np.exp(-0.75j * phases)
             + np.sqrt(np.maximum(p_cha, 0.0)) * np.exp(0.45j * phases)
             + np.sqrt(np.maximum(p_petz, 0.0)) * np.exp(-0.3j * phases)
-            + np.sqrt(np.maximum(p_v14, 0.0))
+            + np.sqrt(np.maximum(transcendent_probabilities, 0.0))
         )
         psi_unified = amp / max(float(np.linalg.norm(amp)), 1e-15)
         born_dist = np.abs(psi_unified) ** 2
@@ -228,18 +230,18 @@ class PureQuantumOmegaOrganism:
                 and petz_rep.functorial_composition_err < 1e-12
                 and petz_rep.bayesian_total_prob_err < 1e-12
             ),
-            "v14_and_earlier_25_pillars_exact": bool(v14_rep.all_invariants_passed),
+            "transcendent_invariants_passed": bool(transcendent_report.all_invariants_passed),
             "unified_31_pillar_born_exact": bool(abs(born_sum - 1.0) < 1e-12),
         }
 
-        return PureQuantumOmegaV15Report(
+        return PureQuantumOmegaReport(
             quantum_battery=bat_rep,
             quantum_scars=scar_rep,
             majorana_braiding=maj_rep,
             quantum_metrology=met_rep,
             chaos_krylov=cha_rep,
             petz_recovery=petz_rep,
-            transcendent_v14=v14_rep,
+            transcendent=transcendent_report,
             unified_born_distribution=born_dist,
             unified_born_sum=born_sum,
             invariants_passed=invariants,
@@ -247,4 +249,4 @@ class PureQuantumOmegaOrganism:
         )
 
 
-__all__ = ["PureQuantumOmegaV15Report", "PureQuantumOmegaOrganism"]
+__all__ = ["PureQuantumOmegaReport", "PureQuantumOmegaOrganism"]

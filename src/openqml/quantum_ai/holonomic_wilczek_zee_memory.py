@@ -1,4 +1,4 @@
-"""HQ-QID v12.0 Pillar 4: Non-Abelian Wilczek-Zee Holonomic Quantum Memory.
+"""Non-Abelian Wilczek-Zee Holonomic Quantum Memory.
 
 Pure-quantum-physics-native geometric memory encoded in the exact zero-energy
 degenerate dark subspace {|D_1(lambda)>, |D_2(lambda)>} of a 4-level tripod

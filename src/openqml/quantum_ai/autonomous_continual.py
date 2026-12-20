@@ -1,6 +1,6 @@
 """All-Quantum Autonomous & Continual Self-Learning: Proximal QFIM-EWC, OGP & Holevo Exploration.
 
-Implements 2025-2026 breakthroughs in lifelong quantum learning without catastrophic forgetting
+Implements methods in lifelong quantum learning without catastrophic forgetting
 and label-free active epistemic exploration:
 - Quantum Elastic Weight Consolidation (QEWC) via Quantum Fisher Information Matrix (QFIM)
   coupled with Orthogonal Gradient Projection (OGP) & exact proximal contraction

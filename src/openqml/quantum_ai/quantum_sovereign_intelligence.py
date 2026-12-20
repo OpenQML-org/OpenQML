@@ -1,4 +1,4 @@
-"""HQ-QID v18.0 Sovereign Pure-Quantum Intelligence (Single-Hilbert-Space Autonomous Learning).
+"""HQ-QID Sovereign Pure-Quantum Intelligence (Single-Hilbert-Space Autonomous Learning).
 
 Directly resolves every structural gap between pure-quantum theory and real-world language
 intelligence without classical neural shells, classical probability weighting, or state-leaking
@@ -525,8 +525,8 @@ class UnbrokenBlindPetzOpticalChannel:
 
 
 @dataclass(frozen=True)
-class SovereignIntelligenceV18Report:
-    """Comprehensive verification report for HQ-QID v18.0 Sovereign Pure-Quantum Intelligence."""
+class SovereignIntelligenceReport:
+    """Comprehensive verification report for HQ-QID Sovereign Pure-Quantum Intelligence."""
 
     total_stinespring_isometry_err: float
     stiefel_cptp_err: float
@@ -561,11 +561,11 @@ class SovereignIntelligenceV18Report:
     sample_predicted_domain: str
     sample_born_probs_with_null: tuple[float, ...]
     sample_born_sum: float
-    all_v18_invariants_passed: bool
+    all_invariants_passed: bool
 
 
-class PureQuantumIntelligenceV18:
-    """HQ-QID v18.0 Autonomous Pure-Quantum Language Intelligence Organism."""
+class PureQuantumIntelligence:
+    """HQ-QID Autonomous Pure-Quantum Language Intelligence Organism."""
 
     DOMAINS: tuple[str, ...] = ("quantum_physics", "finance_market", "bio_medicine", "causal_logic")
 
@@ -649,7 +649,7 @@ class PureQuantumIntelligenceV18:
         pred_cls = int(np.argmax(probs_with_null[:4]))
         return rho_out, pred_cls, f_noisy, f_rec, probs_with_null
 
-    def run_autonomous_intelligence_suite(self) -> SovereignIntelligenceV18Report:
+    def run_autonomous_intelligence_suite(self) -> SovereignIntelligenceReport:
         """Train Magnus SU(4) token Hamiltonians + H_sem + Stiefel QAM autonomously and evaluate 4
         real tasks.
         """
@@ -780,7 +780,7 @@ class PureQuantumIntelligenceV18:
             and abs(born_sum - 1.0) < 1e-12
         )
 
-        return SovereignIntelligenceV18Report(
+        return SovereignIntelligenceReport(
             total_stinespring_isometry_err=self.optical_channel.total_isometry_err,
             stiefel_cptp_err=stiefel_err,
             blind_petz_tp_err=self.optical_channel.petz_tp_err,
@@ -808,5 +808,5 @@ class PureQuantumIntelligenceV18:
             sample_predicted_domain=self.DOMAINS[sample_pred],
             sample_born_probs_with_null=sample_probs,
             sample_born_sum=born_sum,
-            all_v18_invariants_passed=all_ok,
+            all_invariants_passed=all_ok,
         )

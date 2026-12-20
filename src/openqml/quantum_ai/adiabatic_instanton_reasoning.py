@@ -1,4 +1,4 @@
-"""HQ-QID v12.0 Pillar 2: Adiabatic Instanton Tunneling & Counterdiabatic (AGP) Reasoning.
+"""Adiabatic Instanton Tunneling & Counterdiabatic (AGP) Reasoning.
 
 Pure-quantum-physics-native combinatorial optimization and barrier-crossing reasoning
 via exact Adiabatic Gauge Potential (AGP) counterdiabatic driving and Euclidean

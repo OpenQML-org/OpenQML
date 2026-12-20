@@ -1,4 +1,4 @@
-"""HQ-QID v11.0 Genesis — Topological Braiding Syntax & Non-Abelian Anyon Semantic Weaving.
+"""HQ-QID Genesis — Topological Braiding Syntax & Non-Abelian Anyon Semantic Weaving.
 
 Implements an original Yang-Baxter Semantic Braid-Group Parser & Fusion-Tree Meaning Invariant:
 - Exact Fibonacci anyon left-associated fusion-tree Hilbert space H_N (dim = F_{N+1}).

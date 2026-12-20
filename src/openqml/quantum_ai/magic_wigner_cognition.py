@@ -1,4 +1,4 @@
-"""HQ-QID v14.0 Pillar 20: Qutrit (d=3) Discrete Wigner Negativity & Magic Mana Cognition.
+"""Qutrit (d=3) Discrete Wigner Negativity & Magic Mana Cognition.
 
 Implements exact qutrit (d=3) Heisenberg-Weyl phase-space geometry, discrete Wigner
 quasiprobability functions, non-stabilizerness mana M(rho) = log2(sum_u |W_rho(u)|),
@@ -6,7 +6,7 @@ Strange / Norrell / T-state magic orbits, exact Clifford symplectic invariance,
 depolarizing noise monotonicity, and quasi-stochastic Wigner-negative cognitive
 interference with direct Born-rule collapse.
 
-Grounded in 2025-2026 frontier research:
+References:
 - de Silva & Zurel, arXiv:2612.01428 (Contextuality is not sufficient for magic state distillation)
 - Prakash, arXiv:2612.13818 (Contextuality suffices for quantum computation with noncontextual
 ancillas)

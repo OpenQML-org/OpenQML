@@ -1,6 +1,6 @@
 """All-Quantum Knowledge Graph Reasoning, Birkhoff-von Neumann Logic & Sheaf Interference Retrieval.
 
-Implements 2025-2026 breakthroughs in quantum-native knowledge representation and retrieval:
+Implements methods in quantum-native knowledge representation and retrieval:
 - Relations-Are-Channels Kraus Knowledge Graph Embedding with exact Stiefel-manifold Cayley
   parameterization and multi-hop CPTP composition (arXiv:2605.10317; arXiv:2507.02472)
 - Exact Birkhoff-von Neumann orthomodular projector logic (NOT / AND / OR) for non-commuting

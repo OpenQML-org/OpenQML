@@ -1,6 +1,6 @@
-"""Pillar 34: 6-Qubit Floquet Honeycomb Dynamical QEC & ISG Automorphism Engine.
+"""Component 34: 6-Qubit Floquet Honeycomb Dynamical QEC & ISG Automorphism Engine.
 
-Implements a 100% pure-quantum-native Hastings-Haah dynamical Floquet code on the
+Implements a Hastings-Haah dynamical Floquet code on the
 6-qubit K_{3,3} honeycomb-torus graph (dim = 64):
 1. Period-3 two-body check schedule:
      Round r % 3 == 0 (XX checks): XXIIII, IIXXII, IIIIXX

@@ -1,4 +1,4 @@
-"""ZX-Calculus Graph-State Simplifier & MBQC/FBQC One-Shot Inference (v6.0).
+"""ZX-Calculus Graph-State Simplifier & MBQC/FBQC One-Shot Inference.
 
 Implements 2025-2026 diagrammatic & measurement-based quantum AI primitives:
 1. F_2 Graph-Like ZX-Calculus Simplifier with exact Local Complementation (LC),

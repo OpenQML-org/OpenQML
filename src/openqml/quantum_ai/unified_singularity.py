@@ -1,4 +1,4 @@
-"""HQ-QID v9.0 Singularity — Unified End-to-End Fused All-Quantum Intelligence Engine.
+"""HQ-QID Singularity — Unified End-to-End Fused All-Quantum Intelligence Engine.
 
 Fuses all physical and cognitive layers of ``openqml.quantum_ai`` over a single
 zero-drift ``QuantumStatePacket`` carrying a lazy spectral cache ``(rho, U, lam, dirty, eta)``:
@@ -239,7 +239,7 @@ class FusedBrainInferenceResult:
 
 @dataclass(frozen=True, slots=True)
 class SingularityAblationRow:
-    """Single row of the HQ-QID v9.0 5-way ablation benchmark."""
+    """Single row of the HQ-QID 5-way ablation benchmark."""
 
     variant: str
     cross_domain_acc: float
@@ -488,7 +488,7 @@ def encode_unicode_to_packet(text: str, dim: int = 8, *, eta: float = 1e-10) -> 
 
 @dataclass
 class UnifiedFusedQuantumBrain:
-    """HQ-QID v9.0 Singularity: End-to-End Fused Physical + Cognitive All-Quantum Brain."""
+    """HQ-QID Singularity: End-to-End Fused Physical + Cognitive All-Quantum Brain."""
 
     dim: int = 8
     n_classes: int = 4

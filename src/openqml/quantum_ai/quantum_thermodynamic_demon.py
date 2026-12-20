@@ -1,4 +1,4 @@
-"""HQ-QID v11.0 Genesis — Quantum Thermodynamic Maxwell-Demon Router & Catalytic Cooling.
+"""HQ-QID Genesis — Quantum Thermodynamic Maxwell-Demon Router & Catalytic Cooling.
 
 Implements an Ergotropy-Driven Autonomous Quantum Maxwell-Demon Router:
 - Exact passive-state construction and total/incoherent/coherent ergotropy extraction.

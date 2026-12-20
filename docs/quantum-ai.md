@@ -8,7 +8,7 @@ attention or token-by-token generation.
 
 The current implementation is a collection of research components and
 simulation studies, not a finished general-purpose quantum language model.
-HQ-QID v21 combines channel recovery, continual learning, few-shot
+HQ-QID combines channel recovery, continual learning, few-shot
 transfer and associative memory. The individual `openqml.quantum_ai`
 interfaces also support character-state encoding, quantum-state
 classification, and measurement. Selected numerical operations can run on
@@ -185,7 +185,7 @@ python -m pip install -U openqml
 
 Use `python -m openqml doctor --check-imports --report` to check the
 installation. The
-[HQ-QID example script](../examples/demo_hqqid_v21_omega_closedloop.py) can be
+[HQ-QID example script](../examples/demo_quantum_omega_closedloop.py) can be
 run from the root of a source checkout.
 
 ## Classify your own data
@@ -217,12 +217,12 @@ evaluates the Pauli terms needed to reconstruct that subsystem. For `k`
 selected wires there are `4**k` terms. Cost also depends on the gates that
 influence those wires. The memory budget applies to the modeled work arrays.
 
-## HQ-QID v21
+## HQ-QID closed-loop studies
 
-`QuantumOmegaClosedLoopV21` runs four studies on inputs it constructs with the
-specified seed. The combined run returns an `OmegaClosedLoopV21Report`. Call
+`QuantumOmegaClosedLoop` runs four studies on inputs it constructs with the
+specified seed. The combined run returns an `OmegaClosedLoopReport`. Call
 `.run(seed=…)` on an individual study to get just that study's metrics.
-[Source](../src/openqml/quantum_ai/quantum_omega_closedloop_v21.py)
+[Source](../src/openqml/quantum_ai/quantum_omega_closedloop.py)
 
 | Study | Model and task | Report fields to inspect |
 | --- | --- | --- |
@@ -232,9 +232,9 @@ specified seed. The combined run returns an `OmegaClosedLoopV21Report`. Call
 | Associative memory and subword readout (`qam_oov`) | Apply a fixed Kraus channel before reading out noisy states. The subword encoder multiplies SU(4) transformations in character-group order, and compares held-out word variants with class prototypes by Bures–Wasserstein distance. | `qam_denoised_fid` and `qam_denoised_acc` for the readout study. `subword_oov_acc` measures held-out words, and `subword_order_dist` measures the Frobenius distance between two orderings. |
 
 ```python
-from openqml.quantum_ai import QuantumOmegaClosedLoopV21
+from openqml.quantum_ai import QuantumOmegaClosedLoop
 
-engine = QuantumOmegaClosedLoopV21()
+engine = QuantumOmegaClosedLoop()
 report = engine.run_full_closedloop_benchmark(seed=21)
 print(engine.backend)
 print(report.bosonic_kl_after, report.bosonic_cptp_err)
@@ -262,7 +262,7 @@ states, tasks, and noise for the chosen seed.
 | `cuda` | Uses the current NVIDIA device. Requires a CUDA-enabled PyTorch build, Triton 3.4 or later, and compute capability 8.0 or newer. |
 
 Install `openqml[gpu]` for the packaged CUDA dependencies on Linux
-x86-64, then construct `QuantumOmegaClosedLoopV21(backend="cuda")`. The
+x86-64, then construct `QuantumOmegaClosedLoop(backend="cuda")`. The
 individual study constructors accept the same option. Read `engine.backend`
 to confirm the selected path.
 
@@ -318,7 +318,7 @@ vocab = oq.CharacterQuantumVocabulary().fit_texts(["quantum"])
 encoder = oq.CharacterQuantumEncoder(vocab, oq.QuantumEncodingConfig(num_qubits=2))
 token = vocab.encode_chars("q")[0]
 prepared = encoder.to_circuit(token, position=0)
-engine = oq.QuantumOmegaClosedLoopV21()
+engine = oq.QuantumOmegaClosedLoop()
 channel = engine.petz_kl.to_circuit(sigma=np.eye(4) / 4)
 rho = oq.density_matrix(prepared.compose(channel))
 print(rho.trace().real)
@@ -346,7 +346,7 @@ Pass the flattened angles to `oq.LayerCheckpoint(spec, angles.ravel())`. With
 returns one Z expectation per wire. The same specification works with the
 [PyTorch, JAX and Flax interfaces](hybrid-training.md).
 
-HQ-QID v21 covers two- and three-qubit states along with the 11-level photon-loss
+HQ-QID covers two- and three-qubit states along with the 11-level photon-loss
 model and the 12-dimensional transfer task. A dense statevector stores $2^n$
 amplitudes, and a dense density matrix stores $4^n$ entries for $n$ qubits.
 For trainable PyTorch, JAX, and Flax layers and their gradient options, see

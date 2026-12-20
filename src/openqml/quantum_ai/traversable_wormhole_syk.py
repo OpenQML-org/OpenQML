@@ -1,4 +1,4 @@
-"""HQ-QID v13.0 Pillar 2: SYK_4 Quantum Scrambling & Traversable Wormhole Teleportation.
+"""SYK_4 Quantum Scrambling & Traversable Wormhole Teleportation.
 
 Pure-quantum-physics-native holographic associative memory powered by exact
 Jordan-Wigner Majorana fermions, Sachdev-Ye-Kitaev (SYK_4) maximal scrambling,

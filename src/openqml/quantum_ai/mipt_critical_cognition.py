@@ -1,4 +1,4 @@
-"""HQ-QID v14.0 Pillar 25: Measurement-Induced Phase Transition (MIPT) & SOC Horizon Cognition.
+"""Measurement-Induced Phase Transition (MIPT) & SOC Horizon Cognition.
 
 Implements exact monitored 1D Haar-random brick-wall quantum circuits on L system
 qubits + 1 maximally entangled reference ancilla R (N = L + 1 qubits):
@@ -9,7 +9,7 @@ qubits + 1 maximally entangled reference ancilla R (N = L + 1 qubits):
 3. Closed-loop Self-Organized Critical (SOC) memory-horizon controller tuning the
    Born-collapse measurement rate p_t toward the entanglement critical point p_c.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Zhang & Zhang, arXiv:2608.03102 (Typical Output States of Monitored Random Clifford Circuits)
 - arXiv:2609.25201 (MIPT and Logical-Space Localization in Floquet Monitored Clifford Circuits)
 - arXiv:2607.12386 (Measurement-induced phase transition in space)

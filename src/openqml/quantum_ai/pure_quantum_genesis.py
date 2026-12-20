@@ -1,16 +1,14 @@
-"""HQ-QID v12.0 Pure-Quantum Genesis Brain (Zero-Classical-Shell Edition).
+"""HQ-QID Pure-Quantum Genesis Brain.
 
-Unifies the 5 v12.0 pure-quantum-physics cognitive engines with the v11.0
-8-pillar GenesisAutopoieticCore into a single 100% physics-native quantum
-intelligence organism:
-- ZERO Transformers, ZERO Attention, ZERO Autoregression, ZERO Softmax
-- ZERO classical neural network shells or classical-architecture wrappers
-- 13 distinct pure-quantum physics engines + direct Born-rule / POVM one-shot collapse:
-  v11.0 (8): Topological Anyon Braiding, Floquet Time-Crystal Memory, Holographic
+Combines five quantum-information modules with the GenesisAutopoieticCore:
+- No Transformer, attention, autoregression, or learned softmax head
+- No classical neural network shell or architecture wrapper
+- The model combines thirteen simulation components:
+  (8): Topological Anyon Braiding, Floquet Time-Crystal Memory, Holographic
              HaPPY/Modular Bulk, Quantum Darwinism SBS Truth, Quantum Maxwell Demon,
              Non-Hermitian NHSE/EP3 Reasoning, KCBS Contextual Paraconsistent Logic,
              Autopoietic Quantum Comb Core.
-  v12.0 (5): MBQC Cluster gflow Cognition, Adiabatic Instanton & AGP Counterdiabatic
+  (5): MBQC Cluster gflow Cognition, Adiabatic Instanton & AGP Counterdiabatic
              Reasoning, Quantum Zeno & Anti-Zeno Measurement Steering, Non-Abelian
              Wilczek-Zee Holonomic Memory, Entanglement Swapping & CHSH Non-Local Web.
 """
@@ -39,7 +37,7 @@ from .quantum_zeno_steering import QuantumZenoSteeringEngine, ZenoSteeringReport
 
 @dataclass
 class PureQuantumGenesisReport:
-    """End-to-end physics verification report for HQ-QID v12.0 Pure-Quantum Genesis."""
+    """End-to-end physics verification report for HQ-QID Pure-Quantum Genesis."""
 
     mbqc: MBQCInferenceReport
     counterdiabatic: CounterdiabaticReport
@@ -47,9 +45,9 @@ class PureQuantumGenesisReport:
     zeno: ZenoSteeringReport
     holonomic: HolonomicMemoryReport
     swapping_web: SwappingWebReport
-    genesis_v11_born_sum: float
-    genesis_v11_kcbs_witness: float
-    genesis_v11_ergotropy: float
+    genesis_born_sum: float
+    genesis_kcbs_witness: float
+    genesis_ergotropy: float
     unified_born_distribution: np.ndarray
     unified_born_sum: float
     pure_quantum_invariants_passed: dict[str, bool]
@@ -57,7 +55,7 @@ class PureQuantumGenesisReport:
 
 
 class PureQuantumGenesisBrain:
-    """100% Pure-Quantum-Physics-Native Intelligence Organism (HQ-QID v12.0).
+    """Quantum-state Intelligence Organism (HQ-QID).
 
     Every cognitive operation is executed by an exact quantum-physical mechanism
     and fused via quantum probability amplitude interference followed by direct
@@ -70,26 +68,26 @@ class PureQuantumGenesisBrain:
         self.zeno_engine = QuantumZenoSteeringEngine()
         self.holonomic_memory = HolonomicWilczekZeeMemory()
         self.swapping_web = EntanglementSwappingWeb()
-        self.genesis_v11_core = GenesisAutopoieticCore()
+        self.genesis_core = GenesisAutopoieticCore()
 
     def think_one_shot(
         self,
         semantic_phases: Sequence[float] = (0.41, 1.12, 0.73, 1.57),
         n_repeater_hops: int = 3,
     ) -> PureQuantumGenesisReport:
-        """Execute one complete 13-pillar pure-quantum cognitive cycle with direct Born collapse."""
+        """Run the integrated study and collect the component results."""
         mbqc_rep = self.mbqc_engine.infer_from_semantic_phases(semantic_phases)
         cd_rep = self.adiabatic_engine.solve_counterdiabatic_shortcut()
         inst_rep = self.adiabatic_engine.simulate_instanton_tunneling()
         zeno_rep = self.zeno_engine.run_full_zeno_steering()
         hol_rep = self.holonomic_memory.run_holonomic_memory_verification()
         swap_rep = self.swapping_web.run_swapping_web(n_hops=n_repeater_hops)
-        v11_out = self.genesis_v11_core.infer_one_shot(
+        genesis_output = self.genesis_core.infer_one_shot(
             np.asarray(semantic_phases[:2], dtype=np.float64)
         )
-        v11_born_sum = float(np.sum(np.asarray(v11_out["born_probs"], dtype=np.float64)))
-        v11_kcbs = float(v11_out["kcbs_witness"])
-        v11_erg = float(v11_out["ergotropy"])
+        genesis_born_sum = float(np.sum(np.asarray(genesis_output["born_probs"], dtype=np.float64)))
+        genesis_kcbs = float(genesis_output["kcbs_witness"])
+        genesis_ergotropy = float(genesis_output["ergotropy"])
 
         # Pure-quantum amplitude fusion across all engines into a normalized 4D cognitive state
         # (no Softmax: strictly normalized complex amplitudes -> Born rule |psi_i|^2)
@@ -147,7 +145,7 @@ class PureQuantumGenesisBrain:
                 and swap_rep.swapped_chsh_s > 2.82
                 and swap_rep.analytic_closure_error < 1e-12
             ),
-            "genesis_v11_autopoietic_born_exact": bool(abs(v11_born_sum - 1.0) < 1e-12),
+            "genesis_autopoietic_born_exact": bool(abs(genesis_born_sum - 1.0) < 1e-12),
             "unified_born_rule_exact": bool(abs(born_sum - 1.0) < 1e-12),
         }
 
@@ -158,9 +156,9 @@ class PureQuantumGenesisBrain:
             zeno=zeno_rep,
             holonomic=hol_rep,
             swapping_web=swap_rep,
-            genesis_v11_born_sum=v11_born_sum,
-            genesis_v11_kcbs_witness=v11_kcbs,
-            genesis_v11_ergotropy=v11_erg,
+            genesis_born_sum=genesis_born_sum,
+            genesis_kcbs_witness=genesis_kcbs,
+            genesis_ergotropy=genesis_ergotropy,
             unified_born_distribution=born_dist,
             unified_born_sum=born_sum,
             pure_quantum_invariants_passed=invariants,

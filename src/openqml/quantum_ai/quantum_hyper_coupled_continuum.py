@@ -1,4 +1,4 @@
-"""HQ-QID v17.0 Hyper-Coupled Quantum Continuum (8-Stage Live State-to-State Physical Fusion).
+"""HQ-QID Hyper-Coupled Quantum Continuum (8-Stage Live State-to-State Physical Fusion).
 
 Replaces parallel multi-module execution and late probability combining with a single,
 unbroken 8-stage physical quantum continuum where the LIVE quantum state (|psi> / rho)
@@ -46,7 +46,7 @@ import numpy as np
 from .bosonic_kerr_cat_reservoir import BosonicKerrCatReservoirEngine
 from .floquet_honeycomb_dynamical_qec import FloquetHoneycombDynamicalQECEngine
 from .quantum_battery_superabsorption import QuantumBatterySuperabsorptionEngine
-from .quantum_continuum_fusion_v16 import (
+from .quantum_continuum_fusion import (
     _apply_kraus,
     _exact_petz_recovery,
     _two_qubit_amplitude_damping_kraus,
@@ -88,8 +88,8 @@ class HyperCoupledAblationMatrix:
 
 
 @dataclass(frozen=True)
-class HyperCoupledContinuumV17Report:
-    """Full state-to-state verification report for HQ-QID v17.0 Hyper-Coupled Continuum."""
+class HyperCoupledContinuumReport:
+    """Full state-to-state verification report for HQ-QID Hyper-Coupled Continuum."""
 
     stage_count: int
     pillar_count: int
@@ -146,8 +146,8 @@ class HyperCoupledContinuumV17Report:
     all_couplings_verified: bool
 
 
-class HyperCoupledQuantumContinuumV17:
-    """HQ-QID v17.0 8-Stage True State-to-State Hyper-Coupled Quantum Continuum."""
+class HyperCoupledQuantumContinuum:
+    """HQ-QID 8-Stage True State-to-State Hyper-Coupled Quantum Continuum."""
 
     def __init__(self) -> None:
         self.battery_engine = QuantumBatterySuperabsorptionEngine(n_qubits=4)
@@ -248,7 +248,7 @@ class HyperCoupledQuantumContinuumV17:
         tr = float(np.real(np.trace(out)))
         return out / max(tr, 1e-15)
 
-    def run_continuum(self, stimulus: Sequence[float]) -> HyperCoupledContinuumV17Report:
+    def run_continuum(self, stimulus: Sequence[float]) -> HyperCoupledContinuumReport:
         """Execute the full 8-stage live state-to-state hyper-coupled quantum continuum."""
         vec = np.asarray(stimulus, dtype=np.float64).ravel()
         if vec.size == 0:
@@ -511,7 +511,7 @@ class HyperCoupledQuantumContinuumV17:
             and abs(float(np.sum(born_probs)) - 1.0) < 1e-12
         )
 
-        return HyperCoupledContinuumV17Report(
+        return HyperCoupledContinuumReport(
             stage_count=8,
             pillar_count=34,
             isometry_8to4_err=iso_8to4_err,

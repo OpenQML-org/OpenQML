@@ -1,4 +1,4 @@
-"""HQ-QID v13.0 Pillar 3: 3D X-Cube Fracton Topological Order & Subsystem Cognitive Memory.
+"""3D X-Cube Fracton Topological Order & Subsystem Cognitive Memory.
 
 Pure-quantum-physics-native topological memory where core semantic axioms are
 pinned as strictly immobile fracton excitations protected by exact planar parity

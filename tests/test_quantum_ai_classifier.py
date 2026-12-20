@@ -8,7 +8,7 @@ import openqml as oq
 
 def test_encoder_and_state_classification_use_the_public_namespace():
     assert oq.QuantumStateClassifier is oq.quantum_ai.QuantumStateClassifier
-    assert oq.QuantumOmegaClosedLoopV21 is oq.quantum_ai.QuantumOmegaClosedLoopV21
+    assert oq.QuantumOmegaClosedLoop is oq.quantum_ai.QuantumOmegaClosedLoop
     vocab = oq.CharacterQuantumVocabulary().fit_texts(["量子"])
     for mode in ("qrac", "unitary"):
         config = oq.QuantumEncodingConfig(2, mode, "none")
@@ -45,7 +45,7 @@ def test_subsystem_readout_matches_ordered_partial_trace(noisy):
     labels = [0, 0, 1, 1]
     rho = oq.density_matrix(c, {"x": features[:, 0]}, backend="numpy")
     targets = np.einsum("nabcdbf->ncafd", rho.reshape((4,) + (2,) * 6)).reshape(4, 4, 4)
-    model = oq.QuantumOmegaClosedLoopV21().ssl_active.classifier(c, wires=(2, 0))
+    model = oq.QuantumOmegaClosedLoop().ssl_active.classifier(c, wires=(2, 0))
     np.testing.assert_allclose(model._encode(features), targets, atol=1e-13)
     reference = oq.QuantumStateClassifier().fit(targets, labels)
     np.testing.assert_allclose(

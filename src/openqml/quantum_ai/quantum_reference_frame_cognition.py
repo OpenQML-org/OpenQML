@@ -1,4 +1,4 @@
-"""HQ-QID v14.0 Pillar 21: Perspective-Neutral Quantum Reference Frame (QRF) Cognition.
+"""Perspective-Neutral Quantum Reference Frame (QRF) Cognition.
 
 Implements exact Z_d 3-system (A, B, C) perspective-neutral Dirac constraint
 quantization, Giacomini-Castro-Ruiz-Brukner QRF transformation unitary S_{A->C},
@@ -6,7 +6,7 @@ frame-relativity of quantum entanglement (product state S_A(B:C) = 0 transformin
 into maximally entangled state S_C(A:B) = log2(d)), exact covariance of relational
 Dirac observables D = (x_B - x_C) mod d, and gauge-invariant Born collapse.
 
-Grounded in 2025-2026 frontier research:
+References:
 - De Vuyst, Hoehn & Tsobanjan, arXiv:2507.14131 (Perspective-neutral, algebraic, and effective QRFs)
 - arXiv:2512.19790 (Subsystem entanglement and separability in quantum reference frames)
 - arXiv:2603.23601 (Entanglement transference and non-inertial quantum reference frames)

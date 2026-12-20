@@ -1,6 +1,6 @@
 """All-Quantum Language & Discourse Understanding: DisCoCirc & Context-POVM Lexical Disambiguation.
 
-Implements 2025-2026 breakthroughs in non-autoregressive all-quantum NLP:
+Implements methods in non-autoregressive all-quantum NLP:
 - DisCoCirc multi-sentence compositional discourse circuits: entity noun wires, local unitary/CPTP
   modifier & transitive-verb entangling gates, and mixed-process coreference binding
   (lambeq Gen II, arXiv:2505.13208; Quantum Ambiguity, arXiv:2504.00040; arXiv:2507.02940;

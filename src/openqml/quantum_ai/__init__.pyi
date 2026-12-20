@@ -325,21 +325,21 @@ from .pseudotelepathy_mermin_peres import (
     PseudoTelepathyConsensusEngine as PseudoTelepathyConsensusEngine,
 )
 from .pseudotelepathy_mermin_peres import PseudoTelepathyResult as PseudoTelepathyResult
-from .pure_quantum_genesis_v12 import PureQuantumGenesisBrain as PureQuantumGenesisBrain
-from .pure_quantum_genesis_v12 import PureQuantumGenesisReport as PureQuantumGenesisReport
-from .pure_quantum_omega_v15 import PureQuantumOmegaOrganism as PureQuantumOmegaOrganism
-from .pure_quantum_omega_v15 import PureQuantumOmegaV15Report as PureQuantumOmegaV15Report
-from .pure_quantum_singularity_v13 import (
+from .pure_quantum_genesis import PureQuantumGenesisBrain as PureQuantumGenesisBrain
+from .pure_quantum_genesis import PureQuantumGenesisReport as PureQuantumGenesisReport
+from .pure_quantum_omega import PureQuantumOmegaOrganism as PureQuantumOmegaOrganism
+from .pure_quantum_omega import PureQuantumOmegaReport as PureQuantumOmegaReport
+from .pure_quantum_singularity import (
     PureQuantumSingularityOrganism as PureQuantumSingularityOrganism,
 )
-from .pure_quantum_singularity_v13 import (
-    PureQuantumSingularityV13Report as PureQuantumSingularityV13Report,
+from .pure_quantum_singularity import (
+    PureQuantumSingularityReport as PureQuantumSingularityReport,
 )
-from .pure_quantum_transcendent_v14 import (
+from .pure_quantum_transcendent import (
     PureQuantumTranscendentOrganism as PureQuantumTranscendentOrganism,
 )
-from .pure_quantum_transcendent_v14 import (
-    PureQuantumTranscendentV14Report as PureQuantumTranscendentV14Report,
+from .pure_quantum_transcendent import (
+    PureQuantumTranscendentReport as PureQuantumTranscendentReport,
 )
 from .qldpc_holographic import BBCodeSpec as BBCodeSpec
 from .qldpc_holographic import HolographicFLMResult as HolographicFLMResult
@@ -370,21 +370,21 @@ from .qsvt_lchs import lchs_nonunitary_evolve as lchs_nonunitary_evolve
 from .qsvt_lchs import qsp_unitary as qsp_unitary
 from .qsvt_lchs import schrodingerise_nonunitary_evolve as schrodingerise_nonunitary_evolve
 from .qsvt_lchs import trig_qsp_activation as trig_qsp_activation
-from .quantum_apex_autonomous_v19 import (
-    ApexAutonomousQuantumIntelligenceV19 as ApexAutonomousQuantumIntelligenceV19,
+from .quantum_apex_autonomous import (
+    ApexAutonomousQuantumIntelligence as ApexAutonomousQuantumIntelligence,
 )
-from .quantum_apex_autonomous_v19 import ApexAutonomousV19Report as ApexAutonomousV19Report
-from .quantum_apex_autonomous_v19 import (
+from .quantum_apex_autonomous import ApexAutonomousReport as ApexAutonomousReport
+from .quantum_apex_autonomous import (
     LindbladDissipativeCoolingQAM as LindbladDissipativeCoolingQAM,
 )
-from .quantum_apex_autonomous_v19 import MagnusLieTextEncoderV19 as MagnusLieTextEncoderV19
-from .quantum_apex_autonomous_v19 import (
+from .quantum_apex_autonomous import MagnusLieTextEncoder as MagnusLieTextEncoder
+from .quantum_apex_autonomous import (
     OrthomodularSasakiLogicEngine as OrthomodularSasakiLogicEngine,
 )
-from .quantum_apex_autonomous_v19 import (
+from .quantum_apex_autonomous import (
     QuotientQNGRiemannianLearner as QuotientQNGRiemannianLearner,
 )
-from .quantum_apex_autonomous_v19 import (
+from .quantum_apex_autonomous import (
     SuperPetzCoTrainableOpticalPipeline as SuperPetzCoTrainableOpticalPipeline,
 )
 from .quantum_battery_superabsorption import QuantumBatteryResult as QuantumBatteryResult
@@ -406,10 +406,10 @@ from .quantum_causal_do_calculus import (
     QuantumCausalDoCalculusEngine as QuantumCausalDoCalculusEngine,
 )
 from .quantum_causal_do_calculus import QuantumCausalDoResult as QuantumCausalDoResult
-from .quantum_continuum_fusion_v16 import DeepStateCouplingMetrics as DeepStateCouplingMetrics
-from .quantum_continuum_fusion_v16 import SovereignContinuumV16Report as SovereignContinuumV16Report
-from .quantum_continuum_fusion_v16 import (
-    SovereignQuantumContinuumV16 as SovereignQuantumContinuumV16,
+from .quantum_continuum_fusion import DeepStateCouplingMetrics as DeepStateCouplingMetrics
+from .quantum_continuum_fusion import SovereignContinuumReport as SovereignContinuumReport
+from .quantum_continuum_fusion import (
+    SovereignQuantumContinuum as SovereignQuantumContinuum,
 )
 from .quantum_darwinism_truth import ConsensusFilterResult as ConsensusFilterResult
 from .quantum_darwinism_truth import DarwinismConfig as DarwinismConfig
@@ -425,14 +425,14 @@ from .quantum_error_mitigation_petz_recovery import (
     PetzBayesianRetrodictionEngine as PetzBayesianRetrodictionEngine,
 )
 from .quantum_error_mitigation_petz_recovery import PetzRecoveryResult as PetzRecoveryResult
-from .quantum_hyper_coupled_continuum_v17 import (
+from .quantum_hyper_coupled_continuum import (
     HyperCoupledAblationMatrix as HyperCoupledAblationMatrix,
 )
-from .quantum_hyper_coupled_continuum_v17 import (
-    HyperCoupledContinuumV17Report as HyperCoupledContinuumV17Report,
+from .quantum_hyper_coupled_continuum import (
+    HyperCoupledContinuumReport as HyperCoupledContinuumReport,
 )
-from .quantum_hyper_coupled_continuum_v17 import (
-    HyperCoupledQuantumContinuumV17 as HyperCoupledQuantumContinuumV17,
+from .quantum_hyper_coupled_continuum import (
+    HyperCoupledQuantumContinuum as HyperCoupledQuantumContinuum,
 )
 from .quantum_kicked_top_chaos_krylov import QuantumChaosKrylovEngine as QuantumChaosKrylovEngine
 from .quantum_kicked_top_chaos_krylov import QuantumChaosKrylovResult as QuantumChaosKrylovResult
@@ -450,18 +450,18 @@ from .quantum_metrology_heisenberg_limit import (
     QuantumMetrologyHeisenbergEngine as QuantumMetrologyHeisenbergEngine,
 )
 from .quantum_metrology_heisenberg_limit import QuantumMetrologyResult as QuantumMetrologyResult
-from .quantum_omega_closedloop_v21 import (
+from .quantum_omega_closedloop import (
     AdaptiveMirroredPetzAndKLSeesaw as AdaptiveMirroredPetzAndKLSeesaw,
 )
-from .quantum_omega_closedloop_v21 import (
+from .quantum_omega_closedloop import (
     ClosedLoopQAMDenoisedPipeline as ClosedLoopQAMDenoisedPipeline,
 )
-from .quantum_omega_closedloop_v21 import (
+from .quantum_omega_closedloop import (
     ClosedLoopQuantumSSLAndActiveEngine as ClosedLoopQuantumSSLAndActiveEngine,
 )
-from .quantum_omega_closedloop_v21 import OmegaClosedLoopV21Report as OmegaClosedLoopV21Report
-from .quantum_omega_closedloop_v21 import QuantumOmegaClosedLoopV21 as QuantumOmegaClosedLoopV21
-from .quantum_omega_closedloop_v21 import (
+from .quantum_omega_closedloop import OmegaClosedLoopReport as OmegaClosedLoopReport
+from .quantum_omega_closedloop import QuantumOmegaClosedLoop as QuantumOmegaClosedLoop
+from .quantum_omega_closedloop import (
     ZeroForgettingSU8ContinualEngine as ZeroForgettingSU8ContinualEngine,
 )
 from .quantum_reference_frame_cognition import QRFRelativityResult as QRFRelativityResult
@@ -474,41 +474,43 @@ from .quantum_singular_value_holonomy import GQSPHolonomyReport as GQSPHolonomyR
 from .quantum_singular_value_holonomy import (
     QuantumSingularValueHolonomyEngine as QuantumSingularValueHolonomyEngine,
 )
-from .quantum_singularity_autonomous_v20 import BiconvexStiefelBlindQEC as BiconvexStiefelBlindQEC
-from .quantum_singularity_autonomous_v20 import (
+from .quantum_singularity_autonomous import BiconvexStiefelBlindQEC as BiconvexStiefelBlindQEC
+from .quantum_singularity_autonomous import (
     EntangledSURelationalReasoner as EntangledSURelationalReasoner,
 )
-from .quantum_singularity_autonomous_v20 import ExactAnalyticGQSPBlock as ExactAnalyticGQSPBlock
-from .quantum_singularity_autonomous_v20 import (
-    FullSLDQFIMContinualLearnerV20 as FullSLDQFIMContinualLearnerV20,
+from .quantum_singularity_autonomous import ExactAnalyticGQSPBlock as ExactAnalyticGQSPBlock
+from .quantum_singularity_autonomous import (
+    FullSLDQFIMContinualLearner as FullSLDQFIMContinualLearner,
 )
-from .quantum_singularity_autonomous_v20 import (
+from .quantum_singularity_autonomous import (
     MultiscaleMagnusSU4Encoder as MultiscaleMagnusSU4Encoder,
 )
-from .quantum_singularity_autonomous_v20 import (
+from .quantum_singularity_autonomous import (
     QuantumSelfSupervisedCuriosityEngine as QuantumSelfSupervisedCuriosityEngine,
 )
-from .quantum_singularity_autonomous_v20 import (
-    QuantumSingularityAutonomousV20 as QuantumSingularityAutonomousV20,
+from .quantum_singularity_autonomous import (
+    QuantumSingularityAutonomous as QuantumSingularityAutonomous,
 )
-from .quantum_singularity_autonomous_v20 import SingularityV20Report as SingularityV20Report
-from .quantum_singularity_autonomous_v20 import (
+from .quantum_singularity_autonomous import (
+    SingularityAutonomousReport as SingularityAutonomousReport,
+)
+from .quantum_singularity_autonomous import (
     UnconditionalMultiBasinQAM as UnconditionalMultiBasinQAM,
 )
-from .quantum_sovereign_intelligence_v18 import (
+from .quantum_sovereign_intelligence import (
     NonCommutativeQuantumTextEncoder as NonCommutativeQuantumTextEncoder,
 )
-from .quantum_sovereign_intelligence_v18 import (
-    PureQuantumIntelligenceV18 as PureQuantumIntelligenceV18,
+from .quantum_sovereign_intelligence import (
+    PureQuantumIntelligence as PureQuantumIntelligence,
 )
-from .quantum_sovereign_intelligence_v18 import (
+from .quantum_sovereign_intelligence import (
     RiemannianSemanticHamiltonianLearner as RiemannianSemanticHamiltonianLearner,
 )
-from .quantum_sovereign_intelligence_v18 import (
-    SovereignIntelligenceV18Report as SovereignIntelligenceV18Report,
+from .quantum_sovereign_intelligence import (
+    SovereignIntelligenceReport as SovereignIntelligenceReport,
 )
-from .quantum_sovereign_intelligence_v18 import StiefelCPTPMemoryChannel as StiefelCPTPMemoryChannel
-from .quantum_sovereign_intelligence_v18 import (
+from .quantum_sovereign_intelligence import StiefelCPTPMemoryChannel as StiefelCPTPMemoryChannel
+from .quantum_sovereign_intelligence import (
     UnbrokenBlindPetzOpticalChannel as UnbrokenBlindPetzOpticalChannel,
 )
 from .quantum_thermodynamic_demon import CatalyticAncillaCooler as CatalyticAncillaCooler

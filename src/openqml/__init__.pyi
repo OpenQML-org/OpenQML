@@ -479,9 +479,9 @@ from .qml.unified_hybrid import UnifiedHybridLayer as UnifiedHybridLayer
 from .qml.unified_hybrid import jax_quantum_apply as jax_quantum_apply
 from .quantum_ai import CharacterQuantumEncoder as CharacterQuantumEncoder
 from .quantum_ai import CharacterQuantumVocabulary as CharacterQuantumVocabulary
-from .quantum_ai import OmegaClosedLoopV21Report as OmegaClosedLoopV21Report
+from .quantum_ai import OmegaClosedLoopReport as OmegaClosedLoopReport
 from .quantum_ai import QuantumEncodingConfig as QuantumEncodingConfig
-from .quantum_ai import QuantumOmegaClosedLoopV21 as QuantumOmegaClosedLoopV21
+from .quantum_ai import QuantumOmegaClosedLoop as QuantumOmegaClosedLoop
 from .quantum_ai import QuantumStateClassifier as QuantumStateClassifier
 from .quantum_ai import hardware_efficient_layer_spec as hardware_efficient_layer_spec
 from .quickstart import AutoConfig as AutoConfig

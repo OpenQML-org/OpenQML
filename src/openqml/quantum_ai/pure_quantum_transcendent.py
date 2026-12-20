@@ -1,23 +1,23 @@
-"""HQ-QID v14.0 Transcendent Quantum-Native Organism (25-Pillar Pure-Quantum Edition).
+"""HQ-QID Transcendent Quantum-Native Organism.
 
-Unifies 25 distinct, 100% pure-quantum-physics-native cognitive mechanisms operating
+Unifies 25 distinct, quantum-state cognitive mechanisms operating
 exclusively on Hilbert-space unitary/CPTP dynamics, phase-space quasiprobabilities,
 entanglement topology, and exact Born-rule collapse:
 
-- v14.0 Transcendent Frontier (6 radically original quantum-native pillars):
+- Transcendent components (6 quantum-information components):
   20. Qutrit (d=3) Discrete Wigner Negativity & Magic Mana Quasiprobability Interference
   21. Z_d Perspective-Neutral Quantum Reference Frames & Entanglement Relativity
   22. Mermin-Peres Magic Square & 3-Party GHZ-Mermin Zero-Communication Pseudo-Telepathy
   23. Continuous-Variable GKP Modular Grid States & Non-Gaussian Cubic Phase Wigner Negativity
   24. Quantum Structural Causal Models (QSCM), Negative Conditional Entropy & Coherent Do-Calculus
   25. Measurement-Induced Phase Transition (MIPT) Dynamical QEC & SOC Memory-Horizon Controller
-- v13.0 Singularity Frontier (6 pillars):
+- Singularity components (6 components):
   Indefinite Causal Order / OCB, SYK_4 Traversable Wormhole, 3D X-Cube Fracton Order,
   TSVF Weak-Value & Cheshire Cat, Quantum Biology Radical-Pair / FMO ENAQT, Non-Invertible QCA.
-- v12.0 Pure-Quantum Genesis (5 pillars):
+- Pure-Quantum Genesis (5 components):
   MBQC Cluster gflow, Adiabatic AGP & Instanton Tunneling, Quantum Zeno / Anti-Zeno Steering,
   Non-Abelian Wilczek-Zee Holonomic Memory, Entanglement Swapping CHSH Web.
-- v11.0 Genesis Autopoietic Core (8 pillars):
+- Genesis Autopoietic Core (8 components):
   Topological Anyon Braiding, Floquet Time Crystal, Holographic HaPPY Bulk,
   Quantum Darwinism SBS Truth, Quantum Maxwell Demon, Non-Hermitian NHSE/EP3,
   KCBS Contextual Paraconsistent Logic, Autopoietic Quantum Comb.
@@ -37,9 +37,9 @@ from .pseudotelepathy_mermin_peres import (
     PseudoTelepathyConsensusEngine,
     PseudoTelepathyResult,
 )
-from .pure_quantum_singularity_v13 import (
+from .pure_quantum_singularity import (
     PureQuantumSingularityOrganism,
-    PureQuantumSingularityV13Report,
+    PureQuantumSingularityReport,
 )
 from .quantum_causal_do_calculus import (
     QuantumCausalDoCalculusEngine,
@@ -52,8 +52,8 @@ from .quantum_reference_frame_cognition import (
 
 
 @dataclass
-class PureQuantumTranscendentV14Report:
-    """End-to-end 25-pillar physics verification report for HQ-QID v14.0."""
+class PureQuantumTranscendentReport:
+    """End-to-end 25-component physics verification report for HQ-QID."""
 
     magic_wigner: MagicWignerResult
     qrf: QRFRelativityResult
@@ -61,7 +61,7 @@ class PureQuantumTranscendentV14Report:
     gkp_cv: GKPNonGaussianResult
     causal_do: QuantumCausalDoResult
     mipt: MIPTCriticalResult
-    singularity_v13: PureQuantumSingularityV13Report
+    singularity: PureQuantumSingularityReport
     unified_born_distribution: np.ndarray
     unified_born_sum: float
     invariants_passed: dict[str, bool]
@@ -69,7 +69,7 @@ class PureQuantumTranscendentV14Report:
 
 
 class PureQuantumTranscendentOrganism:
-    """25-Pillar 100% Pure-Quantum-Physics-Native Cognitive Organism (HQ-QID v14.0)."""
+    """25-component Quantum-state Cognitive Organism (HQ-QID)."""
 
     def __init__(self, qrf_dim: int = 6, mipt_qubits: int = 8) -> None:
         self.magic_engine = MagicWignerCognitionEngine()
@@ -78,11 +78,11 @@ class PureQuantumTranscendentOrganism:
         self.gkp_engine = GKPNonGaussianCognitionEngine()
         self.causal_engine = QuantumCausalDoCalculusEngine()
         self.mipt_engine = MIPTCriticalCognitionEngine(n_system_qubits=mipt_qubits)
-        self.v13_organism = PureQuantumSingularityOrganism()
+        self.singularity_model = PureQuantumSingularityOrganism()
 
     def synthesize_one_shot(
         self, semantic_phases: Sequence[float] = (0.41, 1.12, 0.73, 1.57)
-    ) -> PureQuantumTranscendentV14Report:
+    ) -> PureQuantumTranscendentReport:
         """Execute all 25 pure-quantum pillars and fuse via amplitude interference + Born
         collapse.
         """
@@ -102,9 +102,11 @@ class PureQuantumTranscendentOrganism:
         )
         causal_rep = self.causal_engine.run_causal_do_calculus(theta=np.pi / 2.0)
         mipt_rep = self.mipt_engine.run_mipt_audit(depth=14, batch=16, seed=42)
-        v13_rep = self.v13_organism.synthesize_one_shot(semantic_phases=semantic_phases)
+        singularity_report = self.singularity_model.synthesize_one_shot(
+            semantic_phases=semantic_phases
+        )
 
-        # Pure-quantum 4D amplitude interference across all 25 pillars -> exact Born collapse
+        # Pure-quantum 4D amplitude interference across all 25 components -> exact Born collapse
         p_magic = np.array([*magic_rep.born_probs, 0.0], dtype=np.float64)
         p_qrf_raw = np.asarray(qrf_rep.born_probs, dtype=np.float64)
         p_qrf = np.array(
@@ -151,7 +153,7 @@ class PureQuantumTranscendentOrganism:
         )
         p_mipt = np.maximum(p_mipt, 0.0)
         p_mipt /= max(float(np.sum(p_mipt)), 1e-15)
-        p_v13 = v13_rep.unified_born_distribution[:4]
+        singularity_probabilities = singularity_report.unified_born_distribution[:4]
 
         amp = (
             np.sqrt(np.maximum(p_magic, 0.0)) * np.exp(0.9j * phases)
@@ -160,7 +162,7 @@ class PureQuantumTranscendentOrganism:
             + np.sqrt(np.maximum(p_gkp, 0.0)) * np.exp(-0.7j * phases)
             + np.sqrt(np.maximum(p_causal, 0.0)) * np.exp(0.3j * phases)
             + np.sqrt(np.maximum(p_mipt, 0.0)) * np.exp(-0.2j * phases)
-            + np.sqrt(np.maximum(p_v13, 0.0))
+            + np.sqrt(np.maximum(singularity_probabilities, 0.0))
         )
         psi_unified = amp / max(float(np.linalg.norm(amp)), 1e-15)
         born_dist = np.abs(psi_unified) ** 2
@@ -233,18 +235,18 @@ class PureQuantumTranscendentOrganism:
                 and mipt_rep.volume_law_s_half > mipt_rep.area_law_s_half + 1.5
                 and mipt_rep.soc_p_final < mipt_rep.soc_p_initial
             ),
-            "v13_and_earlier_19_pillars_exact": bool(v13_rep.all_invariants_passed),
+            "singularity_invariants_passed": bool(singularity_report.all_invariants_passed),
             "unified_25_pillar_born_exact": bool(abs(born_sum - 1.0) < 1e-12),
         }
 
-        return PureQuantumTranscendentV14Report(
+        return PureQuantumTranscendentReport(
             magic_wigner=magic_rep,
             qrf=qrf_rep,
             pseudo_telepathy=tele_rep,
             gkp_cv=gkp_rep,
             causal_do=causal_rep,
             mipt=mipt_rep,
-            singularity_v13=v13_rep,
+            singularity=singularity_report,
             unified_born_distribution=born_dist,
             unified_born_sum=born_sum,
             invariants_passed=invariants,
@@ -252,4 +254,4 @@ class PureQuantumTranscendentOrganism:
         )
 
 
-__all__ = ["PureQuantumTranscendentV14Report", "PureQuantumTranscendentOrganism"]
+__all__ = ["PureQuantumTranscendentReport", "PureQuantumTranscendentOrganism"]

@@ -1,6 +1,6 @@
 """Non-Abelian Fibonacci Anyon Topological Braiding & Hastings-Haah Honeycomb Floquet QEC Code.
 
-Implements 2025-2026 breakthroughs in topological and dynamical fault-tolerant quantum computing:
+Implements methods in topological and dynamical fault-tolerant quantum computing:
 - Exact golden-ratio Fibonacci anyon F-matrix, R-matrix, elementary braid generators
 sigma_1/sigma_2,
   exhaustive 512-tuple Pentagon & 64-tuple (+/-) Hexagon closure, and Artin Yang-Baxter relation

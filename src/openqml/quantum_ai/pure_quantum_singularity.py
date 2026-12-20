@@ -1,20 +1,20 @@
-"""HQ-QID v13.0 Singularity-Frontier Pure-Quantum Organism (19-Pillar Zero-Classical-Shell Edition).
+"""HQ-QID Singularity quantum-state model.
 
-Unifies 19 completely distinct, 100% pure-quantum-physics-native cognitive mechanisms
-with ZERO Transformers, ZERO Attention, ZERO Autoregression, ZERO Softmax, and
+Unifies 19 completely distinct, quantum-state cognitive mechanisms
+with No Transformer, attention, autoregression, or learned softmax head, and
 ZERO classical neural shells:
 
-- v13.0 Singularity Frontier (6 radically original engines):
+- Singularity components (6 modules):
   1. Indefinite Causal Order, Process Matrices & OCB Inequality Violation
   2. SYK_4 Maximal Scrambling & Gao-Jafferis-Wall Traversable Wormhole Teleportation
   3. 3D X-Cube Fracton Topological Order & Immobile-Axiom / Mobile-Planon Memory
   4. Two-State Vector Formalism (TSVF), AAV Weak-Value Amplification & Quantum Cheshire Cat
   5. Quantum Biology Radical-Pair Spin-Chemistry & FMO ENAQT Noise-Harvesting Router
   6. Non-Invertible Kramers-Wannier Categorical Symmetry & Chiral GNVW-Index QCA
-- v12.0 Pure-Quantum Genesis (5 engines):
+- Pure-Quantum Genesis (5 engines):
   MBQC Cluster gflow, Adiabatic AGP & Instanton Tunneling, Quantum Zeno / Anti-Zeno
   Steering, Non-Abelian Wilczek-Zee Holonomic Memory, Entanglement Swapping CHSH Web.
-- v11.0 Genesis Autopoietic Core (8 engines):
+- Genesis Autopoietic Core (8 engines):
   Topological Anyon Braiding, Floquet Time Crystal, Holographic HaPPY Bulk,
   Quantum Darwinism SBS Truth, Quantum Maxwell Demon, Non-Hermitian NHSE/EP3,
   KCBS Contextual Paraconsistent Logic, Autopoietic Quantum Comb.
@@ -36,7 +36,7 @@ from .non_invertible_qca_cognition import (
     NonInvertibleQCACognitionEngine,
     NonInvertibleQCAReport,
 )
-from .pure_quantum_genesis_v12 import PureQuantumGenesisBrain, PureQuantumGenesisReport
+from .pure_quantum_genesis import PureQuantumGenesisBrain, PureQuantumGenesisReport
 from .quantum_bio_radical_pair import QuantumBioENAQTReport, QuantumBioRadicalPairEngine
 from .traversable_wormhole_syk import (
     TraversableWormholeReport,
@@ -46,8 +46,8 @@ from .two_state_weak_value import TwoStateWeakValueEngine, TwoStateWeakValueRepo
 
 
 @dataclass
-class PureQuantumSingularityV13Report:
-    """End-to-end 19-pillar physics verification report for HQ-QID v13.0."""
+class PureQuantumSingularityReport:
+    """End-to-end 19-component physics verification report for HQ-QID."""
 
     ico: IndefiniteCausalReport
     wormhole: TraversableWormholeReport
@@ -55,7 +55,7 @@ class PureQuantumSingularityV13Report:
     tsvf: TwoStateWeakValueReport
     quantum_bio: QuantumBioENAQTReport
     categorical_qca: NonInvertibleQCAReport
-    genesis_v12: PureQuantumGenesisReport
+    genesis: PureQuantumGenesisReport
     unified_born_distribution: np.ndarray
     unified_born_sum: float
     invariants_passed: dict[str, bool]
@@ -63,7 +63,7 @@ class PureQuantumSingularityV13Report:
 
 
 class PureQuantumSingularityOrganism:
-    """19-Pillar 100% Pure-Quantum-Physics-Native Cognitive Organism (HQ-QID v13.0)."""
+    """19-component Quantum-state Cognitive Organism (HQ-QID)."""
 
     def __init__(self) -> None:
         self.ico_engine = IndefiniteCausalGravityEngine()
@@ -72,11 +72,11 @@ class PureQuantumSingularityOrganism:
         self.tsvf_engine = TwoStateWeakValueEngine()
         self.bio_engine = QuantumBioRadicalPairEngine()
         self.qca_engine = NonInvertibleQCACognitionEngine(lattice_size=6, seed=7)
-        self.v12_brain = PureQuantumGenesisBrain(mbqc_qubits=5)
+        self.genesis_brain = PureQuantumGenesisBrain(mbqc_qubits=5)
 
     def synthesize_one_shot(
         self, semantic_phases: Sequence[float] = (0.41, 1.12, 0.73, 1.57)
-    ) -> PureQuantumSingularityV13Report:
+    ) -> PureQuantumSingularityReport:
         """Execute all 19 pure-quantum physics pillars and fuse via amplitude interference + Born
         collapse.
         """
@@ -86,16 +86,16 @@ class PureQuantumSingularityOrganism:
         tsvf_rep = self.tsvf_engine.run_tsvf_cognition()
         bio_rep = self.bio_engine.run_quantum_bio_enaqt()
         qca_rep = self.qca_engine.run_categorical_qca_cognition()
-        v12_rep = self.v12_brain.think_one_shot(semantic_phases=semantic_phases)
+        genesis_report = self.genesis_brain.think_one_shot(semantic_phases=semantic_phases)
 
-        # Pure-quantum 4D amplitude fusion across all 19 pillars (no Softmax: exact Born rule)
+        # Pure-quantum 4D amplitude fusion across all 19 components (no Softmax: exact Born rule)
         p_ico = ico_rep.born_probs[:4]
         p_wh = wh_rep.decoded_born_probs[:4]
         p_frac = frac_rep.born_probs.reshape(4, 4).sum(axis=1)
         p_tsvf = tsvf_rep.retrocausal_abl_probs.reshape(4, 2).sum(axis=1)
         p_bio = np.pad(bio_rep.router_born_probs_0deg, (0, 1))[:4]
         p_qca = qca_rep.decision_born_probs[:4]
-        p_v12 = v12_rep.unified_born_distribution[:4]
+        genesis_probabilities = genesis_report.unified_born_distribution[:4]
 
         phases = np.array(
             [
@@ -111,7 +111,7 @@ class PureQuantumSingularityOrganism:
             + np.sqrt(np.maximum(p_tsvf, 0.0)) * np.exp(-0.85j * phases)
             + np.sqrt(np.maximum(p_bio, 0.0)) * np.exp(0.6j * phases)
             + np.sqrt(np.maximum(p_qca, 0.0)) * np.exp(-0.25j * phases)
-            + np.sqrt(np.maximum(p_v12, 0.0))
+            + np.sqrt(np.maximum(genesis_probabilities, 0.0))
         )
         psi_unified = amp / max(float(np.linalg.norm(amp)), 1e-15)
         born_dist = np.abs(psi_unified) ** 2
@@ -154,18 +154,18 @@ class PureQuantumSingularityOrganism:
                 and abs(qca_rep.gnvw_chiral_interacting_index_vn - 1.0) < 1e-10
                 and abs(qca_rep.gnvw_local_index_vn) < 1e-10
             ),
-            "v12_and_v11_13_pillars_exact": bool(v12_rep.all_invariants_passed),
+            "genesis_invariants_passed": bool(genesis_report.all_invariants_passed),
             "unified_19_pillar_born_exact": bool(abs(born_sum - 1.0) < 1e-12),
         }
 
-        return PureQuantumSingularityV13Report(
+        return PureQuantumSingularityReport(
             ico=ico_rep,
             wormhole=wh_rep,
             fracton=frac_rep,
             tsvf=tsvf_rep,
             quantum_bio=bio_rep,
             categorical_qca=qca_rep,
-            genesis_v12=v12_rep,
+            genesis=genesis_report,
             unified_born_distribution=born_dist,
             unified_born_sum=born_sum,
             invariants_passed=invariants,

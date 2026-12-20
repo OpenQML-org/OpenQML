@@ -1,11 +1,11 @@
-"""HQ-QID v10.0 Apex — Adaptive Low-Rank Nystrom Compression & Unified ApexQuantumCognitiveCore.
+"""HQ-QID Apex — Adaptive Low-Rank Nystrom Compression & Unified ApexQuantumCognitiveCore.
 
-Fuses v9.0 UnifiedFusedQuantumBrain with all 6 v10.0 Apex cognitive & cryptographic pillars
+Fuses UnifiedFusedQuantumBrain with all 6 Apex cognitive & cryptographic pillars
 over QuantumStatePacket in a single zero-softmax, zero-autoregression CPTP loop:
 - Adaptive Low-Rank Nystrom Density-Matrix Compression with exact Tr=1, PSD, and certified
   Uhlmann-Jozsa fidelity lower bound F(rho, rho_hat) >= 1 - Delta_tr (arXiv:2506.06882;
   arXiv:2608.20633; arXiv:2609.25368)
-- Unified ApexQuantumCognitiveCore integrating Nystrom compression, v9.0 Singularity brain,
+- Unified ApexQuantumCognitiveCore integrating Nystrom compression, Singularity brain,
   quantum IIT coherence monitoring, verifiable blind trap auditing, and calibrated QDP readout
 """
 
@@ -151,7 +151,7 @@ def compress_density_nystrom(
 
 @dataclass(frozen=True, slots=True)
 class ApexInferenceResult:
-    """Unified output of HQ-QID v10.0 ApexQuantumCognitiveCore."""
+    """Unified output of HQ-QID ApexQuantumCognitiveCore."""
 
     base_inference: FusedBrainInferenceResult
     compressed_rank: int | None
@@ -163,7 +163,7 @@ class ApexInferenceResult:
 
 
 class ApexQuantumCognitiveCore:
-    """HQ-QID v10.0 Apex Cognitive Core composing v9.0 brain with compression, VBQAI, and QDP."""
+    """HQ-QID Apex Cognitive Core composing brain with compression, VBQAI, and QDP."""
 
     def __init__(
         self,

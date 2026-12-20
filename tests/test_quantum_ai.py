@@ -199,7 +199,7 @@ def test_robust_shadows_zne_and_povm_rem() -> None:
 
 
 # ============================================================================
-# v3.0 SOTA Module Physics & Engineering Verification Tests
+# SOTA Module Physics & Engineering Verification Tests
 # ============================================================================
 
 
@@ -323,7 +323,7 @@ def test_early_ftqc_pauli_frame_and_2026_profiles() -> None:
 
 
 # ============================================================================
-# v4.0 Ultimate Frontier Physics & Original Innovation Tests
+# Ultimate Frontier Physics & Original Innovation Tests
 # ============================================================================
 def test_cmf_constant_depth_fanout_exact_equivalence() -> None:
     """Verify O(1)-depth MCM+FF fan-out matches exact unitary reference to 1e-12
@@ -447,11 +447,11 @@ def test_feedback_qrc_and_td_qelm_closed_form() -> None:
 
 
 # =====================================================================
-# v5.0 Tests: DV-CV Bosonic, Rydberg Blockade, MERA, PT-EP, QEP & MIPT
+# Tests: DV-CV Bosonic, Rydberg Blockade, MERA, PT-EP, QEP & MIPT
 # =====================================================================
 
 
-def test_v5_hybrid_dvcv_bosonic_encoder_and_gkp():
+def test_hybrid_dvcv_bosonic_encoder_and_gkp():
     enc = qai.HybridDVCVSemanticEncoder(n_fock=20)
     res_std = enc.encode_text_phase_space(
         "量子全息", kerr_strength=0.4, jc_coupling=0.2, use_gkp_base=False
@@ -467,7 +467,7 @@ def test_v5_hybrid_dvcv_bosonic_encoder_and_gkp():
     assert -1.0 <= res_std.qubit_z_expectation <= 1.0
 
 
-def test_v5_rydberg_blockade_mis_and_qrc():
+def test_rydberg_blockade_mis_and_qrc():
     # 5-atom chain with spacing 6.0 um (< R_b ~ 9.76 um at Omega = 2*pi*1.0 MHz)
     # Exact MIS of a 5-vertex path graph is 10101 (size 3, zero blockade violations)
     coords = np.array([[i * 6.0, 0.0] for i in range(5)], dtype=np.float64)
@@ -484,7 +484,7 @@ def test_v5_rydberg_blockade_mis_and_qrc():
     assert np.all(feats >= -1e-9) and np.all(feats <= 1.0 + 1e-9)
 
 
-def test_v5_isometric_quantum_mera_tree():
+def test_isometric_quantum_mera_tree():
     mera = qai.IsometricQuantumMERATree(num_sites=16, bond_dim=2, seed=42)
     rng = np.random.default_rng(123)
     sites = rng.normal(size=(16, 2)) + 1j * rng.normal(size=(16, 2))
@@ -496,7 +496,7 @@ def test_v5_isometric_quantum_mera_tree():
     assert np.isclose(np.linalg.norm(res.root_state), 1.0, atol=1e-10)
 
 
-def test_v5_pt_symmetric_ep_amplifier_and_biorthogonal():
+def test_pt_symmetric_ep_amplifier_and_biorthogonal():
     # Fast orthogonalization of two initially non-orthogonal states (overlap = sin(pi/3) = 0.866)
     res = qai.PTSymmetricEPAmplifier.fast_orthogonalize(
         theta=np.pi / 3.0, J=1.0, Gamma=0.85, t_max=4.0
@@ -519,7 +519,7 @@ def test_v5_pt_symmetric_ep_amplifier_and_biorthogonal():
     assert np.isclose(abs(bio.eigenvalue), 0.8, atol=1e-3)
 
 
-def test_v5_quantum_equilibrium_propagation_matches_exact_fd():
+def test_quantum_equilibrium_propagation_matches_exact_fd():
     for temp in (0.0, 0.5):
         trainer = qai.QuantumEquilibriumPropTrainer(
             n_qubits=5, input_sites=(0,), output_sites=(3, 4), temperature=temp, seed=7
@@ -544,7 +544,7 @@ def test_v5_quantum_equilibrium_propagation_matches_exact_fd():
         assert np.max(np.abs(res.qep_grad - g_fd)) < 1e-7
 
 
-def test_v5_mipt_memory_anyonic_kernel_and_qtde_hodge():
+def test_mipt_memory_anyonic_kernel_and_qtde_hodge():
     # MIPT: low monitoring rate retains higher bipartite entanglement than high monitoring rate
     low_p = qai.MonitoredMIPTMemory(n_qubits=6, depth=4, p_meas=0.0, seed=11)
     high_p = qai.MonitoredMIPTMemory(n_qubits=6, depth=4, p_meas=0.95, seed=11)
@@ -576,11 +576,11 @@ def test_v5_mipt_memory_anyonic_kernel_and_qtde_hodge():
 
 
 # =====================================================================
-# v6.0 Tests: ZX-MBQC, PXP Scars, Floquet DTC, Gauge DLA, QOT & QIB
+# Tests: ZX-MBQC, PXP Scars, Floquet DTC, Gauge DLA, QOT & QIB
 # =====================================================================
 
 
-def test_v6_zx_simplifier_gflow_and_fbqc_fusion():
+def test_zx_simplifier_gflow_and_fbqc_fusion():
     # 5-node linear graph with boundary {0, 4}, interior Clifford spiders at 1, 2, 3
     adj = np.zeros((5, 5), dtype=np.uint8)
     for i in range(4):
@@ -619,7 +619,7 @@ def test_v6_zx_simplifier_gflow_and_fbqc_fusion():
     assert np.isclose(np.abs(np.vdot(bell, post)), 1.0, atol=1e-10)
 
 
-def test_v6_pxp_quantum_scars_and_floquet_dtc():
+def test_pxp_quantum_scars_and_floquet_dtc():
     scar = qai.PXPQuantumScarMemory(n_qubits=8, pbc=True)
     res = scar.simulate_neel_revivals(t_max=7.0, n_steps=71)
     assert res.first_revival_fidelity > 0.65
@@ -631,7 +631,7 @@ def test_v6_pxp_quantum_scars_and_floquet_dtc():
     assert sub.features.shape[0] > 0
 
 
-def test_v6_group_and_z2_gauge_equivariant_dla():
+def test_group_and_z2_gauge_equivariant_dla():
     # SU(2)-equivariant 4-qubit Heisenberg chain vs. full su(16) (dim=255)
     heis = [qai.su2_swap_generator(4, i, i + 1) for i in range(3)]
     dla_heis = qai.compute_exact_dla_dim(heis, max_dim=128)
@@ -643,7 +643,7 @@ def test_v6_group_and_z2_gauge_equivariant_dla():
     assert audit.equivariant_dla_dim < audit.unstructured_hea_dim_upper
 
 
-def test_v6_entropic_qot_and_lindblad_bkm():
+def test_entropic_qot_and_lindblad_bkm():
     rho = np.array([[0.75, 0.15 + 0.05j], [0.15 - 0.05j, 0.25]], dtype=np.complex128)
     sigma = np.array([[0.30, -0.10j], [0.10j, 0.70]], dtype=np.complex128)
     # Swap-like quantum cost matrix C = I - SWAP/2
@@ -666,7 +666,7 @@ def test_v6_entropic_qot_and_lindblad_bkm():
     assert bkm.bkm_dissipation >= -1e-10
 
 
-def test_v6_qib_landauer_and_iterative_petz_recovery():
+def test_qib_landauer_and_iterative_petz_recovery():
     # 4 classical inputs -> 2 quantum target states (2 clusters)
     s0 = np.array([[0.92, 0.0], [0.0, 0.08]], dtype=np.complex128)
     s1 = np.array([[0.08, 0.0], [0.0, 0.92]], dtype=np.complex128)
@@ -705,7 +705,7 @@ def test_v6_qib_landauer_and_iterative_petz_recovery():
     assert f_ipr > f_noisy + 0.08
 
 
-def test_v7_symmetric_qsp_and_trig_activation() -> None:
+def test_symmetric_qsp_and_trig_activation() -> None:
     """Symmetric QSP fits odd nonlinear activations; photonic trig QSP outputs bounded
     probabilities.
     """
@@ -734,7 +734,7 @@ def test_v7_symmetric_qsp_and_trig_activation() -> None:
     assert np.all((y_trig >= -1e-12) & (y_trig <= 1.0 + 1e-12))
 
 
-def test_v7_lchs_acl_ft_and_schrodingerisation_nonunitary_dynamics() -> None:
+def test_lchs_acl_ft_and_schrodingerisation_nonunitary_dynamics() -> None:
     """LCHS (ACL & FT kernels) and Schrodingerisation match exact exp(-t*A) u0."""
     A = np.array(
         [
@@ -761,7 +761,7 @@ def test_v7_lchs_acl_ft_and_schrodingerisation_nonunitary_dynamics() -> None:
     assert res_sch.num_unitary_modes == 256
 
 
-def test_v7_ibm_gross_bb_code_and_relay_bp_osd0_decoding() -> None:
+def test_ibm_gross_bb_code_and_relay_bp_osd0_decoding() -> None:
     """IBM [[144,12,12]] Gross BB code satisfies CSS commutativity and decodes multi-qubit
     errors.
     """
@@ -781,7 +781,7 @@ def test_v7_ibm_gross_bb_code_and_relay_bp_osd0_decoding() -> None:
     assert dec.error_weight <= 6
 
 
-def test_v7_holographic_happy_perfect_tensor_rt_flm_and_erasure() -> None:
+def test_holographic_happy_perfect_tensor_rt_flm_and_erasure() -> None:
     """HaPPY [[5,1,3]] tensor is a 6-leg perfect tensor satisfying RT=1 bit, FLM=2 bits, and
     erasure recovery.
     """
@@ -813,7 +813,7 @@ def test_v7_holographic_happy_perfect_tensor_rt_flm_and_erasure() -> None:
     assert rec_2[0] == 0 and rec_2[2] == 0 and rec_2[5] == 0 and rec_2[7] == 0
 
 
-def test_v7_peres_mermin_contextuality_witness() -> None:
+def test_peres_mermin_contextuality_witness() -> None:
     """State-independent Peres-Mermin witness achieves ideal Q=6 > classical 4 on maximally mixed
     state.
     """
@@ -825,7 +825,7 @@ def test_v7_peres_mermin_contextuality_witness() -> None:
     assert res.quantum_advantage_margin > 1.0
 
 
-def test_v7_quantum_memristor_hysteresis_and_sqs_spiking_neuron() -> None:
+def test_quantum_memristor_hysteresis_and_sqs_spiking_neuron() -> None:
     """Photonic quantum memristor exhibits pinched hysteresis; SQS neuron outputs spikes and valid
     density matrix.
     """
@@ -846,7 +846,7 @@ def test_v7_quantum_memristor_hysteresis_and_sqs_spiking_neuron() -> None:
     assert 0.5 - 1e-9 <= step.memory_purity <= 1.0 + 1e-9
 
 
-def test_v8_bures_flow_quantum_diffusion_and_qntk() -> None:
+def test_bures_flow_quantum_diffusion_and_qntk() -> None:
     """Bures-Wasserstein geodesic, weak-measurement diffusion, and QSP-QNTK/dQNTK satisfy exact
     invariants.
     """
@@ -882,7 +882,7 @@ def test_v8_bures_flow_quantum_diffusion_and_qntk() -> None:
     assert spec.dqntk_correction_norm > 0.0
 
 
-def test_v8_fibonacci_anyon_algebra_and_honeycomb_floquet_code() -> None:
+def test_fibonacci_anyon_algebra_and_honeycomb_floquet_code() -> None:
     """Fibonacci anyon Pentagon/Hexagon/Yang-Baxter hold to 1e-14; Honeycomb Floquet code closes at
     period 6.
     """
@@ -907,7 +907,7 @@ def test_v8_fibonacci_anyon_algebra_and_honeycomb_floquet_code() -> None:
     assert cyc.single_error_plaquette_weight == 2
 
 
-def test_v8_process_tensor_comb_and_kerr_cat_noise_bias() -> None:
+def test_process_tensor_comb_and_kerr_cat_noise_bias() -> None:
     """2-step Process Tensor satisfies causality hierarchy & PPT negativity; Kerr-Cat shows
     exponential bias.
     """
@@ -946,7 +946,7 @@ def test_v8_process_tensor_comb_and_kerr_cat_noise_bias() -> None:
     assert b2.gamma_x < b1.gamma_x
 
 
-def test_v8_discocirc_language_and_multilingual_disambiguation() -> None:
+def test_discocirc_language_and_multilingual_disambiguation() -> None:
     """DisCoCirc induces entity entanglement & coreference; CN/EN polysemes collapse to aligned
     sense.
     """
@@ -977,7 +977,7 @@ def test_v8_discocirc_language_and_multilingual_disambiguation() -> None:
     assert qai.uhlmann_fidelity_states(res_en.rho_collapsed, res_zh.rho_collapsed) > 0.99
 
 
-def test_v8_knowledge_graph_bvn_logic_and_sheaf_interference_rag() -> None:
+def test_knowledge_graph_bvn_logic_and_sheaf_interference_rag() -> None:
     """Kraus KGE multi-hop inference, BvN logic, sheaf consistency, and Grover interference
     retrieval.
     """
@@ -1012,7 +1012,7 @@ def test_v8_knowledge_graph_bvn_logic_and_sheaf_interference_rag() -> None:
     assert rag.interference_gain > 30.0
 
 
-def test_v8_cross_domain_alignment_and_few_shot_pgm_transfer() -> None:
+def test_cross_domain_alignment_and_few_shot_pgm_transfer() -> None:
     """Unitary & Kraus adapters reduce Bures/QMMD >90% and lift 3-shot transfer accuracy
     dramatically.
     """
@@ -1064,7 +1064,7 @@ def test_v8_cross_domain_alignment_and_few_shot_pgm_transfer() -> None:
     assert p_hel**2 - 1e-9 <= p_pgm <= p_hel + 1e-9
 
 
-def test_v8_quantum_logic_modus_ponens_and_ksat_interference() -> None:
+def test_quantum_logic_modus_ponens_and_ksat_interference() -> None:
     """Non-commuting Quantum Modus Ponens is exact; Grover & ITE solve 6-var 3-SAT with >99%
     prob.
     """
@@ -1125,7 +1125,7 @@ def test_v8_quantum_logic_modus_ponens_and_ksat_interference() -> None:
     assert unsat.is_satisfiable is False and unsat.min_energy >= 1.0
 
 
-def test_v8_autonomous_qfim_ewc_ogp_and_holevo_explorer() -> None:
+def test_autonomous_qfim_ewc_ogp_and_holevo_explorer() -> None:
     """Proximal QFIM-EWC+OGP retains Task A >95% while learning Task B; Holevo picks informative
     probes.
     """
@@ -1206,7 +1206,7 @@ def test_v8_autonomous_qfim_ewc_ogp_and_holevo_explorer() -> None:
     assert 0.0 < q_res.holevo_info_gain_bits <= 1.0
 
 
-def test_v9_quantum_state_packet_lazy_cache_and_spherical_bures() -> None:
+def test_quantum_state_packet_lazy_cache_and_spherical_bures() -> None:
     """Lazy spectral cache avoids eigh on unitary/QSP fast paths; Spherical Bures keeps exact
     Tr=1.
     """
@@ -1240,7 +1240,7 @@ def test_v9_quantum_state_packet_lazy_cache_and_spherical_bures() -> None:
     assert bures.theta >= 0.0
 
 
-def test_v9_fused_stiefel_kraus_compression_and_petz_self_heal() -> None:
+def test_fused_stiefel_kraus_compression_and_petz_self_heal() -> None:
     """Multi-hop Kraus fusion compresses rank <= d with <1e-13 completeness error; Petz lifts
     fidelity.
     """
@@ -1267,7 +1267,7 @@ def test_v9_fused_stiefel_kraus_compression_and_petz_self_heal() -> None:
     assert heal.fidelity_after > 0.90
 
 
-def test_v9_unified_fused_quantum_brain_end_to_end_and_ablation() -> None:
+def test_unified_fused_quantum_brain_end_to_end_and_ablation() -> None:
     """UnifiedFusedQuantumBrain fuses all 5 stages and strictly outperforms ablated baselines."""
     from scipy.linalg import polar
 
@@ -1281,7 +1281,7 @@ def test_v9_unified_fused_quantum_brain_end_to_end_and_ablation() -> None:
     tgt_ens = np.array([tgt_protos[i % c_num] for i in range(32)])
     y_test = np.array([i % c_num for i in range(32)])
 
-    # Full v9.0 vs Abl-1 (no domain adapter)
+    # Full vs Abl-1 (no domain adapter)
     brain_full = qai.UnifiedFusedQuantumBrain(dim=d, n_classes=c_num)
     brain_full.class_prototypes = [qai.QuantumStatePacket(rho=rs, dirty=True) for rs in src_protos]
     brain_full._rebuild_pgm()
@@ -1335,7 +1335,7 @@ def test_v9_unified_fused_quantum_brain_end_to_end_and_ablation() -> None:
     assert best_idx == 1 and best_gain > 0.9
 
 
-def test_v10_pragmatic_blending_and_noncommuting_scope() -> None:
+def test_pragmatic_blending_and_noncommuting_scope() -> None:
     """Conceptual blending produces emergent metaphor mass; pragmatic comb detects irony; scope
     parser is non-commuting.
     """
@@ -1381,7 +1381,7 @@ def test_v10_pragmatic_blending_and_noncommuting_scope() -> None:
     assert abs(s_res.prob_order_ab + s_res.prob_order_ba - 1.0) < 1e-12
 
 
-def test_v10_loopy_qbp_hyperbolic_mera_and_quantum_do_calculus() -> None:
+def test_loopy_qbp_hyperbolic_mera_and_quantum_do_calculus() -> None:
     """QBP matches exact marginals; Hyperbolic MERA has unit bulk recovery & monotonic QMI; ICO
     beats separable.
     """
@@ -1409,7 +1409,7 @@ def test_v10_loopy_qbp_hyperbolic_mera_and_quantum_do_calculus() -> None:
     assert abs(causal.ico_witness_separable - 0.5) < 1e-12
 
 
-def test_v10_zero_shot_barycenter_qirm_and_su2_commutant() -> None:
+def test_zero_shot_barycenter_qirm_and_su2_commutant() -> None:
     """BW barycenter converges <1e-10; SU(2)^3 commutant has dim 5 and zero-shot shift drift
     <1e-14.
     """
@@ -1439,7 +1439,7 @@ def test_v10_zero_shot_barycenter_qirm_and_su2_commutant() -> None:
     assert drift < 1e-14
 
 
-def test_v10_quantum_agm_first_order_logic_and_abduction() -> None:
+def test_quantum_agm_first_order_logic_and_abduction() -> None:
     """AGM resolves contradictions preserving high-entrenchment qubits; ∀/∃ obey De Morgan;
     Abduction picks simple state.
     """
@@ -1474,7 +1474,7 @@ def test_v10_quantum_agm_first_order_logic_and_abduction() -> None:
     assert abd.avg_pauli_weight < 1.6
 
 
-def test_v10_empowerment_bures_dreaming_and_ewl_self_play() -> None:
+def test_empowerment_bures_dreaming_and_ewl_self_play() -> None:
     """Empowerment prefers coherent hubs over noise traps; Bures dreaming keeps Tr=1; EWL beats
     classical Nash.
     """
@@ -1508,7 +1508,7 @@ def test_v10_empowerment_bures_dreaming_and_ewl_self_play() -> None:
     assert ewl.pruned_gate_count == 1
 
 
-def test_v10_quantum_iit_global_workspace_vbqai_and_qdp() -> None:
+def test_quantum_iit_global_workspace_vbqai_and_qdp() -> None:
     """GHZ3 has Phi_Q=2b; QGW raises Phi_Q from 0; VBQAI detects drift >0.9999; QDP saturates
     hockey-stick.
     """
@@ -1539,7 +1539,7 @@ def test_v10_quantum_iit_global_workspace_vbqai_and_qdp() -> None:
     assert abs(qdp.worst_case_hockey_stick - 0.01) < 1e-10
 
 
-def test_v10_nystrom_compression_and_apex_cognitive_core() -> None:
+def test_nystrom_compression_and_apex_cognitive_core() -> None:
     """Nystrom compression certifies Tr=1, PSD, F >= 1 - Delta_tr; ApexQuantumCognitiveCore runs
     end-to-end.
     """
@@ -1563,7 +1563,7 @@ def test_v10_nystrom_compression_and_apex_cognitive_core() -> None:
     assert out.base_inference.trace_error < 1e-11
 
 
-def test_v11_topological_semantic_braiding_ybe_and_jones() -> None:
+def test_topological_semantic_braiding_ybe_and_jones() -> None:
     """Fibonacci braiding satisfies Artin R-III, unitary spectral YBE, exact Jones invariants, and
     charge protection.
     """
@@ -1593,7 +1593,7 @@ def test_v11_topological_semantic_braiding_ybe_and_jones() -> None:
     assert abs(fig8 - (1.0 - np.sqrt(5.0))) < 1e-12
 
 
-def test_v11_floquet_time_crystal_memory_and_krylov_recall() -> None:
+def test_floquet_time_crystal_memory_and_krylov_recall() -> None:
     """Floquet DTC locks subharmonic omega=pi/T with zero Krylov cross-talk and zero-Softmax Born
     recall.
     """
@@ -1628,7 +1628,7 @@ def test_floquet_isolation_distinguishes_tiny_leakage_from_roundoff():
     assert dtc.resonant_recall(1, np.array([1.0]), num_cycles=2).cross_talk_leakage == tiny
 
 
-def test_v11_holographic_bulk_cognition_wedge_and_modular_flow() -> None:
+def test_holographic_bulk_cognition_wedge_and_modular_flow() -> None:
     """HaPPY [[5,1,3]] recovers bulk exactly from any 3-site wedge and obeys exact KMS modular
     flow.
     """
@@ -1648,7 +1648,7 @@ def test_v11_holographic_bulk_cognition_wedge_and_modular_flow() -> None:
     assert mod.verify_kms_identity(op_x, op_y) < 1e-11
 
 
-def test_v11_quantum_darwinism_sbs_consensus_and_hallucination_filter() -> None:
+def test_quantum_darwinism_sbs_consensus_and_hallucination_filter() -> None:
     """Ideal CNOT SBS achieves R_delta=N and consensus=1.0; uncoupled hallucinations are strictly
     rejected.
     """
@@ -1664,7 +1664,7 @@ def test_v11_quantum_darwinism_sbs_consensus_and_hallucination_filter() -> None:
     assert np.all(trap.rejection_scores > 0.99)
 
 
-def test_v11_quantum_thermodynamic_demon_ergotropy_landauer_jarzynski() -> None:
+def test_quantum_thermodynamic_demon_ergotropy_landauer_jarzynski() -> None:
     """Maxwell demon extracts exact ergotropy and obeys exact catalytic Landauer & Jarzynski
     equalities.
     """
@@ -1679,7 +1679,7 @@ def test_v11_quantum_thermodynamic_demon_ergotropy_landauer_jarzynski() -> None:
     assert res.fluctuation_report.crooks_max_log_residual < 1e-11
 
 
-def test_v11_non_hermitian_nhse_directional_gain_and_ep3_cube_root() -> None:
+def test_non_hermitian_nhse_directional_gain_and_ep3_cube_root() -> None:
     """Hatano-Nelson chain achieves disorder-invariant gain (J_R/J_L)^(N-1) and EP3 exhibits 1/3
     slope.
     """
@@ -1700,7 +1700,7 @@ def test_v11_non_hermitian_nhse_directional_gain_and_ep3_cube_root() -> None:
     assert abs(sc.petermann_loglog_slope - (-4.0 / 3.0)) < 5e-3
 
 
-def test_v11_kcbs_contextual_paraconsistent_hyperlogic() -> None:
+def test_kcbs_contextual_paraconsistent_hyperlogic() -> None:
     """KCBS achieves sqrt(5) > 2.0 quantum contextuality and exact paraconsistent non-explosion
     (1.0).
     """
@@ -1718,7 +1718,7 @@ def test_v11_kcbs_contextual_paraconsistent_hyperlogic() -> None:
     assert inf.non_explosion_score > 1.0 - 1e-14
 
 
-def test_v11_genesis_autopoietic_supermap_core() -> None:
+def test_genesis_autopoietic_supermap_core() -> None:
     """GenesisAutopoieticCore preserves CPTP 1-comb, ascends fitness monotonically, and collapses
     via Born rule.
     """
@@ -1735,11 +1735,11 @@ def test_v11_genesis_autopoietic_supermap_core() -> None:
 
 
 # ============================================================================
-# HQ-QID v12.0 Pure-Quantum Genesis (Zero-Classical-Shell Edition) Tests
+# HQ-QID Pure-Quantum Genesis Tests
 # ============================================================================
 
 
-def test_v12_mbqc_cluster_gflow_and_gme_witnesses() -> None:
+def test_mbqc_cluster_gflow_and_gme_witnesses() -> None:
     """Verify exact graph-state stabilizers, GME witnesses, and F=1.0 across all 2^4 branches."""
     from openqml.quantum_ai import MBQCClusterCognitionEngine
 
@@ -1755,7 +1755,7 @@ def test_v12_mbqc_cluster_gflow_and_gme_witnesses() -> None:
     assert np.isclose(float(np.sum(rep.output_born_probs)), 1.0, atol=1e-12)
 
 
-def test_v12_adiabatic_agp_counterdiabatic_and_instanton_tunneling() -> None:
+def test_adiabatic_agp_counterdiabatic_and_instanton_tunneling() -> None:
     """Verify exact AGP counterdiabatic shortcut (F -> 1.0) and double-well instanton tunneling."""
     from openqml.quantum_ai import AdiabaticInstantonReasoningEngine
 
@@ -1773,7 +1773,7 @@ def test_v12_adiabatic_agp_counterdiabatic_and_instanton_tunneling() -> None:
     assert inst.euclidean_instanton_action_se > 4.0
 
 
-def test_v12_quantum_zeno_gate_free_steering_and_aze_escape() -> None:
+def test_quantum_zeno_gate_free_steering_and_aze_escape() -> None:
     """Verify QZE freezing, QZS subspace dynamics, gate-free geodesic steering, and AZE speedup."""
     from openqml.quantum_ai import QuantumZenoSteeringEngine
 
@@ -1789,7 +1789,7 @@ def test_v12_quantum_zeno_gate_free_steering_and_aze_escape() -> None:
     assert np.isclose(float(np.sum(rep.final_born_probs)), 1.0, atol=1e-12)
 
 
-def test_v12_wilczek_zee_holonomic_memory_and_jitter_invariance() -> None:
+def test_wilczek_zee_holonomic_memory_and_jitter_invariance() -> None:
     """Verify E_D === 0 dark subspace, Wilczek-Zee Wilson loop, timing-jitter invariance, and U(2)
     non-commutativity.
     """
@@ -1806,7 +1806,7 @@ def test_v12_wilczek_zee_holonomic_memory_and_jitter_invariance() -> None:
     assert np.isclose(float(np.sum(rep.memory_born_probs)), 1.0, atol=1e-12)
 
 
-def test_v12_entanglement_swapping_chsh_tsirelson_and_werner_closure() -> None:
+def test_entanglement_swapping_chsh_tsirelson_and_werner_closure() -> None:
     """Verify 4-qubit BSM swapping (C=1, S=2*sqrt(2)), N-hop Werner closure p^N, and BBPSSW
     distillation.
     """
@@ -1824,8 +1824,8 @@ def test_v12_entanglement_swapping_chsh_tsirelson_and_werner_closure() -> None:
     assert np.isclose(float(np.sum(rep.nonlocal_born_probs)), 1.0, atol=1e-12)
 
 
-def test_v12_pure_quantum_genesis_brain_unified_invariants() -> None:
-    """Verify unified 13-pillar HQ-QID v12.0 PureQuantumGenesisBrain passes all physics
+def test_pure_quantum_genesis_brain_unified_invariants() -> None:
+    """Verify unified 13-component HQ-QID PureQuantumGenesisBrain passes all physics
     invariants.
     """
     from openqml.quantum_ai import PureQuantumGenesisBrain
@@ -1838,11 +1838,11 @@ def test_v12_pure_quantum_genesis_brain_unified_invariants() -> None:
 
 
 # ============================================================================
-# HQ-QID v13.0 Singularity-Frontier Pure-Quantum Organism (19-Pillar) Tests
+# HQ-QID Singularity-Frontier Pure-Quantum Organism (19-component) Tests
 # ============================================================================
 
 
-def test_v13_indefinite_causal_order_ocb_and_switch_witness() -> None:
+def test_indefinite_causal_order_ocb_and_switch_witness() -> None:
     """Verify exact OCB violation p_succ=(2+sqrt(2))/4 > 0.75 and certified Switch witness < 0."""
     from openqml.quantum_ai import IndefiniteCausalGravityEngine
 
@@ -1859,7 +1859,7 @@ def test_v13_indefinite_causal_order_ocb_and_switch_witness() -> None:
     assert np.isclose(float(np.sum(rep.born_probs)), 1.0, atol=1e-12)
 
 
-def test_v13_syk4_scrambling_and_traversable_wormhole_teleportation() -> None:
+def test_syk4_scrambling_and_traversable_wormhole_teleportation() -> None:
     """Verify exact Majorana Clifford algebra, TFD boost invariance, OTOC decay, and wormhole F >
     2/3.
     """
@@ -1876,7 +1876,7 @@ def test_v13_syk4_scrambling_and_traversable_wormhole_teleportation() -> None:
     assert np.isclose(float(np.sum(rep.decoded_born_probs)), 1.0, atol=1e-12)
 
 
-def test_v13_xcube_fracton_gsd_immobility_and_planon_readout() -> None:
+def test_xcube_fracton_gsd_immobility_and_planon_readout() -> None:
     """Verify X-Cube k=6L-3 GSD, exact [A_c,B_v]=0, fracton immobility barrier, and Born axiom
     readout.
     """
@@ -1894,7 +1894,7 @@ def test_v13_xcube_fracton_gsd_immobility_and_planon_readout() -> None:
     assert np.isclose(rep.readout_born_probability, 1.0, atol=1e-12)
 
 
-def test_v13_tsvf_aav_weak_values_cheshire_cat_and_pigeonhole() -> None:
+def test_tsvf_aav_weak_values_cheshire_cat_and_pigeonhole() -> None:
     """Verify AAV weak value > 10 matching FFT pointer, exact Cheshire Cat, and Quantum
     Pigeonhole.
     """
@@ -1911,7 +1911,7 @@ def test_v13_tsvf_aav_weak_values_cheshire_cat_and_pigeonhole() -> None:
     assert np.isclose(float(np.sum(rep.retrocausal_abl_probs)), 1.0, atol=1e-12)
 
 
-def test_v13_quantum_bio_radical_pair_and_fmo_enaqt_router() -> None:
+def test_quantum_bio_radical_pair_and_fmo_enaqt_router() -> None:
     """Verify Haberkorn magnetic compass anisotropy > 0.05, non-monotonic FMO ENAQT, and
     Y-router.
     """
@@ -1926,7 +1926,7 @@ def test_v13_quantum_bio_radical_pair_and_fmo_enaqt_router() -> None:
     assert np.isclose(float(np.sum(rep.router_born_probs_90deg)), 1.0, atol=1e-12)
 
 
-def test_v13_non_invertible_kw_symmetry_and_chiral_gnvw_qca() -> None:
+def test_non_invertible_kw_symmetry_and_chiral_gnvw_qca() -> None:
     """Verify exact D^dag D = I + eta, [D, H_Ising(1)] = 0, and local-circuit-invariant GNVW =
     +1.0.
     """
@@ -1945,8 +1945,8 @@ def test_v13_non_invertible_kw_symmetry_and_chiral_gnvw_qca() -> None:
     assert np.isclose(float(np.sum(rep.decision_born_probs)), 1.0, atol=1e-12)
 
 
-def test_v13_pure_quantum_singularity_19_pillar_organism() -> None:
-    """Verify unified 19-pillar HQ-QID v13.0 PureQuantumSingularityOrganism passes all
+def test_pure_quantum_singularity_19_pillar_organism() -> None:
+    """Verify unified 19-component HQ-QID PureQuantumSingularityOrganism passes all
     invariants.
     """
     from openqml.quantum_ai import PureQuantumSingularityOrganism
@@ -1957,7 +1957,7 @@ def test_v13_pure_quantum_singularity_19_pillar_organism() -> None:
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
 
 
-def test_v14_qutrit_wigner_negativity_and_mana() -> None:
+def test_qutrit_wigner_negativity_and_mana() -> None:
     """Verify qutrit (d=3) Wigner frame axioms, Strange/Norrell mana = log2(5/3), Clifford
     invariance, & depol monotonicity.
     """
@@ -1980,7 +1980,7 @@ def test_v14_qutrit_wigner_negativity_and_mana() -> None:
     assert np.isclose(sum(rep.born_probs), 1.0, atol=1e-12)
 
 
-def test_v14_quantum_reference_frame_entanglement_relativity() -> None:
+def test_quantum_reference_frame_entanglement_relativity() -> None:
     """Verify Z_6 perspective-neutral constraint, S_A(B:C)=0 -> S_C(A:B)=log2(6), & Dirac
     observable covariance.
     """
@@ -2000,7 +2000,7 @@ def test_v14_quantum_reference_frame_entanglement_relativity() -> None:
     assert rep.post_collapse_constraint_err < 1e-12
 
 
-def test_v14_pseudotelepathy_mermin_peres_and_ghz() -> None:
+def test_pseudotelepathy_mermin_peres_and_ghz() -> None:
     """Verify Mermin-Peres P_win = 1.0 (> 8/9), GHZ-Mermin P_win = 1.0 (> 0.75), no-signaling, &
     9/9 Born consensus.
     """
@@ -2018,7 +2018,7 @@ def test_v14_pseudotelepathy_mermin_peres_and_ghz() -> None:
     assert rep.no_signaling_err < 1e-12
 
 
-def test_v14_cv_gkp_qec_and_non_gaussian_cubic_phase() -> None:
+def test_cv_gkp_qec_and_non_gaussian_cubic_phase() -> None:
     """Verify CV GKP orthogonality, modular shift QEC fidelity > 0.99, & cubic-phase Wigner
     negativity.
     """
@@ -2039,7 +2039,7 @@ def test_v14_cv_gkp_qec_and_non_gaussian_cubic_phase() -> None:
     assert np.isclose(sum(rep.born_logical_probs), 1.0, atol=1e-12)
 
 
-def test_v14_quantum_causal_do_calculus_and_coherent_intervention() -> None:
+def test_quantum_causal_do_calculus_and_coherent_intervention() -> None:
     """Verify QSCM separation of classical CC, entangled CC (S(A|B)=-1), direct cause, & coherent
     vs incoherent do.
     """
@@ -2060,7 +2060,7 @@ def test_v14_quantum_causal_do_calculus_and_coherent_intervention() -> None:
     assert np.isclose(rep.coh_state_steer_dist, 2.0, atol=1e-12)
 
 
-def test_v14_mipt_dynamical_qec_and_soc_horizon() -> None:
+def test_mipt_dynamical_qec_and_soc_horizon() -> None:
     """Verify MIPT volume-law QEC (p=0.02) vs area-law purification (p=0.45) and SOC critical
     relaxation.
     """
@@ -2073,8 +2073,8 @@ def test_v14_mipt_dynamical_qec_and_soc_horizon() -> None:
     assert rep.soc_p_final < rep.soc_p_initial
 
 
-def test_v14_pure_quantum_transcendent_25_pillar_organism() -> None:
-    """Verify unified 25-pillar HQ-QID v14.0 PureQuantumTranscendentOrganism passes all
+def test_pure_quantum_transcendent_25_pillar_organism() -> None:
+    """Verify unified 25-component HQ-QID PureQuantumTranscendentOrganism passes all
     invariants.
     """
     from openqml.quantum_ai import PureQuantumTranscendentOrganism
@@ -2085,7 +2085,7 @@ def test_v14_pure_quantum_transcendent_25_pillar_organism() -> None:
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
 
 
-def test_v15_quantum_battery_superabsorption_and_ergotropy() -> None:
+def test_quantum_battery_superabsorption_and_ergotropy() -> None:
     """Verify norm-matched collective LMG/GHZ supercharging power advantage & spectral-sorting
     ergotropy.
     """
@@ -2106,7 +2106,7 @@ def test_v15_quantum_battery_superabsorption_and_ergotropy() -> None:
     assert np.isclose(sum(rep.born_probs), 1.0, atol=1e-12)
 
 
-def test_v15_pxp_quantum_many_body_scars_eth_violation() -> None:
+def test_pxp_quantum_many_body_scars_eth_violation() -> None:
     """Verify PXP Fibonacci subspace (L=10 -> dim=123), |Z_2> revival F > 0.65 vs thermal decay."""
     from openqml.quantum_ai import QuantumScarMemoryEngine
 
@@ -2119,7 +2119,7 @@ def test_v15_pxp_quantum_many_body_scars_eth_violation() -> None:
     assert np.isclose(sum(rep.born_probs_top4), 1.0, atol=1e-12)
 
 
-def test_v15_kitaev_majorana_zero_modes_and_ising_braiding() -> None:
+def test_kitaev_majorana_zero_modes_and_ising_braiding() -> None:
     """Verify Kitaev topological edge modes (E0 < 1e-4) vs trivial gap (E0 > 0.9) & Ivanov
     braiding.
     """
@@ -2137,7 +2137,7 @@ def test_v15_kitaev_majorana_zero_modes_and_ising_braiding() -> None:
     assert np.isclose(sum(rep.born_parity_probs), 1.0, atol=1e-12)
 
 
-def test_v15_quantum_metrology_heisenberg_limit_and_oat() -> None:
+def test_quantum_metrology_heisenberg_limit_and_oat() -> None:
     """Verify SQL F_Q=N, Heisenberg Limit F_Q=N^2, OAT Wineland xi_R^2 < 0.35, & parity F_C=N^2."""
     from openqml.quantum_ai import QuantumMetrologyHeisenbergEngine
 
@@ -2153,7 +2153,7 @@ def test_v15_quantum_metrology_heisenberg_limit_and_oat() -> None:
     assert np.isclose(sum(rep.born_parity_probs), 1.0, atol=1e-12)
 
 
-def test_v15_quantum_kicked_top_chaos_and_krylov_complexity() -> None:
+def test_quantum_kicked_top_chaos_and_krylov_complexity() -> None:
     """Verify QKT regular-to-chaotic <r> transition & Lanczos Krylov chaotic spreading."""
     from openqml.quantum_ai import QuantumChaosKrylovEngine
 
@@ -2167,7 +2167,7 @@ def test_v15_quantum_kicked_top_chaos_and_krylov_complexity() -> None:
     assert np.isclose(sum(rep.born_probs_top4), 1.0, atol=1e-12)
 
 
-def test_v15_universal_petz_recovery_and_bayesian_retrodiction() -> None:
+def test_universal_petz_recovery_and_bayesian_retrodiction() -> None:
     """Verify Petz CPTP, fixed-point recovery, DPI, JRSWW bound, & functorial Bayesian
     retrodiction.
     """
@@ -2185,8 +2185,8 @@ def test_v15_universal_petz_recovery_and_bayesian_retrodiction() -> None:
     assert np.isclose(sum(rep.born_probs), 1.0, atol=1e-12)
 
 
-def test_v15_pure_quantum_omega_31_pillar_organism() -> None:
-    """Verify unified 31-pillar HQ-QID v15.0 PureQuantumOmegaOrganism passes all invariants."""
+def test_pure_quantum_omega_31_pillar_organism() -> None:
+    """Verify unified 31-component HQ-QID PureQuantumOmegaOrganism passes all invariants."""
     from openqml.quantum_ai import PureQuantumOmegaOrganism
 
     rep = PureQuantumOmegaOrganism().synthesize_one_shot()
@@ -2195,8 +2195,8 @@ def test_v15_pure_quantum_omega_31_pillar_organism() -> None:
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
 
 
-def test_v16_gqsp_qsvt_block_encoding_spectral_holonomy() -> None:
-    """Verify Pillar 32: Block-Encoding, QSVT Chebyshev T_1..T_4, and GQSP spectral filtering."""
+def test_gqsp_qsvt_block_encoding_spectral_holonomy() -> None:
+    """Verify Component 32: Block-Encoding, QSVT Chebyshev T_1..T_4, and GQSP spectral filtering."""
     from openqml.quantum_ai import QuantumSingularValueHolonomyEngine
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
@@ -2212,8 +2212,8 @@ def test_v16_gqsp_qsvt_block_encoding_spectral_holonomy() -> None:
     assert np.isclose(sum(rep.born_probabilities), 1.0, atol=1e-12)
 
 
-def test_v16_kerr_cat_bosonic_exponential_noise_bias() -> None:
-    """Verify Pillar 33: Two-Photon Kerr-Cat exponential noise bias (>10^7) & bias-preserving
+def test_kerr_cat_bosonic_exponential_noise_bias() -> None:
+    """Verify Component 33: Two-Photon Kerr-Cat exponential noise bias (>10^7) & bias-preserving
     Z(pi/2).
     """
     from openqml.quantum_ai import BosonicKerrCatReservoirEngine
@@ -2230,8 +2230,8 @@ def test_v16_kerr_cat_bosonic_exponential_noise_bias() -> None:
     assert np.isclose(sum(rep.born_probabilities), 1.0, atol=1e-12)
 
 
-def test_v16_floquet_honeycomb_dynamical_qec_isg() -> None:
-    """Verify Pillar 34: 6-Qubit K_{3,3} Floquet Honeycomb ISG rank-4 & deterministic syndromes."""
+def test_floquet_honeycomb_dynamical_qec_isg() -> None:
+    """Check the six-qubit Floquet code stabilizer rank and deterministic syndromes."""
     from openqml.quantum_ai import FloquetHoneycombDynamicalQECEngine
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54]
@@ -2250,14 +2250,14 @@ def test_v16_floquet_honeycomb_dynamical_qec_isg() -> None:
     assert np.isclose(sum(rep.born_probabilities), 1.0, atol=1e-12)
 
 
-def test_v16_sovereign_quantum_continuum_34_pillar_deep_coupling() -> None:
-    """Verify HQ-QID v16.0 34-pillar 4-stage deep state-level coupling + ablation + Born
+def test_sovereign_quantum_continuum_34_pillar_deep_coupling() -> None:
+    """Verify HQ-QID 34-component 4-stage deep state-level coupling + ablation + Born
     collapse.
     """
-    from openqml.quantum_ai import SovereignQuantumContinuumV16
+    from openqml.quantum_ai import SovereignQuantumContinuum
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
-    rep = SovereignQuantumContinuumV16().deliberate(stim)
+    rep = SovereignQuantumContinuum().deliberate(stim)
     assert rep.pillar_count == 34
     assert rep.physical_invariants_passed is True
     dc = rep.deep_coupling
@@ -2271,14 +2271,14 @@ def test_v16_sovereign_quantum_continuum_34_pillar_deep_coupling() -> None:
     assert np.isclose(sum(rep.unified_born_probabilities), 1.0, atol=1e-12)
 
 
-def test_v17_hyper_coupled_8_stage_state_to_state_continuum() -> None:
-    """Verify HQ-QID v17.0 8-stage live state-to-state isometric continuum & 5-way causal
+def test_hyper_coupled_8_stage_state_to_state_continuum() -> None:
+    """Verify HQ-QID 8-stage live state-to-state isometric continuum & 5-way causal
     ablations.
     """
-    from openqml.quantum_ai import HyperCoupledQuantumContinuumV17
+    from openqml.quantum_ai import HyperCoupledQuantumContinuum
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
-    rep = HyperCoupledQuantumContinuumV17().run_continuum(stim)
+    rep = HyperCoupledQuantumContinuum().run_continuum(stim)
     assert rep.stage_count == 8
     assert rep.pillar_count == 34
     assert rep.all_couplings_verified is True
@@ -2298,14 +2298,14 @@ def test_v17_hyper_coupled_8_stage_state_to_state_continuum() -> None:
     assert np.isclose(sum(rep.born_probabilities), 1.0, atol=1e-12)
 
 
-def test_v18_sovereign_pure_quantum_intelligence() -> None:
-    """Verify HQ-QID v18.0 autonomous Lie/Stiefel learning, unbroken blind Petz, pure POVM & 4 real
+def test_sovereign_pure_quantum_intelligence() -> None:
+    """Verify HQ-QID autonomous Lie/Stiefel learning, unbroken blind Petz, pure POVM & 4 real
     tasks.
     """
-    from openqml.quantum_ai import PureQuantumIntelligenceV18
+    from openqml.quantum_ai import PureQuantumIntelligence
 
-    rep = PureQuantumIntelligenceV18().run_autonomous_intelligence_suite()
-    assert rep.all_v18_invariants_passed is True
+    rep = PureQuantumIntelligence().run_autonomous_intelligence_suite()
+    assert rep.all_invariants_passed is True
     # 1. Exact Hilbert-space invariants
     assert rep.total_stinespring_isometry_err < 1e-12
     assert rep.stiefel_cptp_err < 1e-12
@@ -2329,14 +2329,14 @@ def test_v18_sovereign_pure_quantum_intelligence() -> None:
     assert np.isclose(rep.sample_born_sum, 1.0, atol=1e-12)
 
 
-def test_v19_apex_autonomous_coevolving_intelligence() -> None:
-    """Verify HQ-QID v19.0 Quotient-QNG, Co-Trained GQSP+POVM, Super-Petz, Lindblad QAM, QEWC &
+def test_apex_autonomous_coevolving_intelligence() -> None:
+    """Verify HQ-QID Quotient-QNG, Co-Trained GQSP+POVM, Super-Petz, Lindblad QAM, QEWC &
     Sasaki logic.
     """
-    from openqml.quantum_ai import ApexAutonomousQuantumIntelligenceV19
+    from openqml.quantum_ai import ApexAutonomousQuantumIntelligence
 
-    rep = ApexAutonomousQuantumIntelligenceV19().run_apex_suite()
-    assert rep.all_v19_invariants_passed is True
+    rep = ApexAutonomousQuantumIntelligence().run_apex_suite()
+    assert rep.all_invariants_passed is True
     assert rep.total_stinespring_isometry_err < 1e-12
     assert rep.super_petz_tp_err < 1e-12
     assert rep.stiefel_povm_completeness_err < 1e-12
@@ -2358,14 +2358,14 @@ def test_v19_apex_autonomous_coevolving_intelligence() -> None:
     assert np.isclose(rep.sample_born_sum, 1.0, atol=1e-12)
 
 
-def test_v20_singularity_autonomous_intelligence() -> None:
-    """Verify HQ-QID v20.0 Biconvex Stiefel Blind QEC, Rotated Petz, Multi-Scale Magnus OOD,
+def test_singularity_autonomous_intelligence() -> None:
+    """Verify HQ-QID Biconvex Stiefel Blind QEC, Rotated Petz, Multi-Scale Magnus OOD,
     3-Task Full-SLD-QFIM QCL, Unconditional CPTP QAM, SSL+Holevo Curiosity, and Learned SU(8)
     Reasoning.
     """
-    from openqml.quantum_ai import QuantumSingularityAutonomousV20
+    from openqml.quantum_ai import QuantumSingularityAutonomous
 
-    rep = QuantumSingularityAutonomousV20().run_full_singularity_benchmark()
+    rep = QuantumSingularityAutonomous().run_full_singularity_benchmark()
     # Manifold & exact analytical gradient invariants
     assert rep.biconvex_code_isometry_err < 1e-12
     assert rep.biconvex_recovery_tp_err < 1e-12
@@ -2377,7 +2377,7 @@ def test_v20_singularity_autonomous_intelligence() -> None:
     assert rep.unconditional_qam_fixed_point_err < 1e-12
     assert rep.su8_unitarity_err < 1e-12
 
-    # Pillar 1: 5-way strictly blind QEC + Knill-Laflamme residual collapse
+    # Component 1: 5-way strictly blind QEC + Knill-Laflamme residual collapse
     assert rep.blind_standard_petz_fidelity > rep.blind_noisy_fidelity + 0.25
     assert rep.blind_rotated_petz_fidelity > rep.blind_noisy_fidelity + 0.25
     assert rep.blind_super_petz_fidelity > rep.blind_standard_petz_fidelity + 0.02
@@ -2385,7 +2385,7 @@ def test_v20_singularity_autonomous_intelligence() -> None:
     assert rep.biconvex_gain_over_super_petz > 0.12
     assert rep.kl_residual_biconvex_code < 0.25 * rep.kl_residual_fixed_code
 
-    # Pillar 2: Multi-scale non-commutative Magnus + morphological OOV OOD + BCH + Polysemy
+    # Component 2: Multi-scale non-commutative Magnus + morphological OOV OOD + BCH + Polysemy
     assert rep.train_accuracy == 1.0
     assert rep.unseen_ood_accuracy >= 0.85
     assert rep.word_order_accuracy == 1.0
@@ -2395,13 +2395,13 @@ def test_v20_singularity_autonomous_intelligence() -> None:
     assert rep.polysemy_luders_order_witness > 0.15
     assert rep.polysemy_entropy_drop_bits > 0.8
 
-    # Pillar 3: 3-Task Full-SLD-QFIM QCL outperforms naive sequential forgetting
+    # Component 3: 3-Task Full-SLD-QFIM QCL outperforms naive sequential forgetting
     assert rep.qcl_full_qewc_acc > rep.qcl_naive_acc + 0.15
     assert rep.qcl_full_qewc_bwt > rep.qcl_naive_bwt + 0.40
     assert rep.qcl_hybrid_nullspace_acc > rep.qcl_naive_acc + 0.15
     assert rep.qcl_hybrid_nullspace_bwt > rep.qcl_naive_bwt + 0.40
 
-    # Pillar 4: True unconditional CPTP QAM (ZERO argmax) + SSL + Holevo curiosity
+    # Component 4: True unconditional CPTP QAM (ZERO argmax) + SSL + Holevo curiosity
     assert rep.unconditional_qam_fid_gain > 0.40
     assert rep.bosonic_3lobe_fid_after > rep.bosonic_3lobe_fid_before + 0.10
     assert rep.ssl_pos_overlap_after > 0.90
@@ -2409,7 +2409,7 @@ def test_v20_singularity_autonomous_intelligence() -> None:
     assert rep.curiosity_selected_novel is True
     assert rep.curiosity_novel_holevo > rep.curiosity_redundant_holevo + 0.30
 
-    # Pillar 5: Learned SU(8) relational reasoning + certified tripartite entanglement witness
+    # Component 5: Learned SU(8) relational reasoning + certified tripartite entanglement witness
     assert rep.su8_1hop_train_fid_final > 0.99
     assert rep.su8_zero_shot_2hop_acc == 1.0
     assert rep.su8_zero_shot_analogy_acc == 1.0
@@ -2419,14 +2419,14 @@ def test_v20_singularity_autonomous_intelligence() -> None:
     assert np.isclose(sum(rep.sample_born_probs), 1.0, atol=1e-12)
 
 
-def test_v21_omega_closedloop_intelligence():
-    from openqml.quantum_ai import QuantumOmegaClosedLoopV21
+def test_omega_closedloop_intelligence():
+    from openqml.quantum_ai import QuantumOmegaClosedLoop
 
-    rep = QuantumOmegaClosedLoopV21().run_full_closedloop_benchmark(seed=21)
+    rep = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(seed=21)
     metrics = json.loads(json.dumps(rep.to_dict(), allow_nan=False))
     assert metrics["ssl_ood_pretrained_acc"] == rep.ssl_ood_pretrained_acc
 
-    # Pillar 1: Adaptive Mirrored Polar-MM Petz & KL-Collapse Biconvex Seesaw
+    # Component 1: Adaptive Mirrored Polar-MM Petz & KL-Collapse Biconvex Seesaw
     assert rep.f_sigma_polar > rep.f_sigma_std + 0.08
     assert rep.blind_polar_petz_fid > rep.blind_std_petz_fid + 0.08
     assert rep.blind_polar_petz_fid > rep.blind_raw_fid + 0.15
@@ -2437,7 +2437,7 @@ def test_v21_omega_closedloop_intelligence():
     assert rep.bosonic_stiefel_err < 1e-12
     assert rep.bosonic_cptp_err < 1e-12
 
-    # Pillar 2: Zero-Forgetting 4-Task Overparameterized SU(8) QCL (P=99 > 63)
+    # Component 2: Zero-Forgetting 4-Task Overparameterized SU(8) QCL (P=99 > 63)
     assert rep.su8_n_params == 99.0
     assert rep.su8_hybrid_qfish_acc >= 0.95
     assert rep.su8_hybrid_qfish_bwt >= -0.02
@@ -2445,13 +2445,13 @@ def test_v21_omega_closedloop_intelligence():
     assert rep.su8_hybrid_qfish_acc > rep.su8_naive_acc + 0.30
     assert rep.su8_full_qewc_acc > rep.su8_diag_qewc_acc + 0.08
 
-    # Pillar 3: Closed-Loop Quantum SSL OOD Transfer & Active Learning
+    # Component 3: Closed-Loop Quantum SSL OOD Transfer & Active Learning
     assert rep.ssl_ood_pretrained_acc >= 0.95
     assert rep.ssl_ood_transfer_gain >= 0.20
     assert rep.active_final_acc > rep.random_final_acc + 0.04
     assert rep.active_queries_to_85 < rep.random_queries_to_85
 
-    # Pillar 4: Closed-Loop Unconditional CPTP QAM Readout & Subword SU(4) OOV
+    # Component 4: Closed-Loop Unconditional CPTP QAM Readout & Subword SU(4) OOV
     assert rep.qam_cptp_err < 1e-12
     assert rep.qam_denoised_acc >= 0.95
     assert rep.qam_acc_gain >= 0.15
@@ -2460,23 +2460,23 @@ def test_v21_omega_closedloop_intelligence():
     assert rep.subword_order_dist > 0.30
 
 
-def test_v21_native_cpu_matches_numpy():
+def test_native_cpu_matches_numpy():
     from dataclasses import astuple
 
     pytest.importorskip("openqml.sim._cpu_kernels")
-    native = qai.QuantumOmegaClosedLoopV21(backend="cpu")
+    native = qai.QuantumOmegaClosedLoop(backend="cpu")
     assert native.backend == "cpu"
     assert all(
         study.backend == "cpu"
         for study in (native.petz_kl, native.qcl_su8, native.ssl_active, native.qam_oov)
     )
-    expected = qai.QuantumOmegaClosedLoopV21(backend="numpy").run_full_closedloop_benchmark()
+    expected = qai.QuantumOmegaClosedLoop(backend="numpy").run_full_closedloop_benchmark()
     actual = native.run_full_closedloop_benchmark()
     np.testing.assert_allclose(astuple(actual), astuple(expected), atol=2e-8, rtol=0.0)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "cpu"])
-def test_v21_rank_deficient_rectangular_petz_is_trace_preserving(backend):
+def test_rank_deficient_rectangular_petz_is_trace_preserving(backend):
     if backend == "cpu":
         pytest.importorskip("openqml.sim._cpu_kernels")
     # Isometry from C² into C⁵, so the recovery requires multiple Kraus
@@ -2495,13 +2495,13 @@ def test_v21_rank_deficient_rectangular_petz_is_trace_preserving(backend):
     )
 
 
-def test_v21_automatic_backend_uses_numpy_on_portable_install(monkeypatch):
+def test_automatic_backend_uses_numpy_on_portable_install(monkeypatch):
     from openqml import sim
     from openqml.errors import BackendError, ValidationError
 
     monkeypatch.setattr(sim, "_cpu_kernels", None, raising=False)
-    assert qai.QuantumOmegaClosedLoopV21().backend == "numpy"
+    assert qai.QuantumOmegaClosedLoop().backend == "numpy"
     with pytest.raises(BackendError, match="C99"):
-        qai.QuantumOmegaClosedLoopV21(backend="cpu")
+        qai.QuantumOmegaClosedLoop(backend="cpu")
     with pytest.raises(ValidationError, match="backend"):
-        qai.QuantumOmegaClosedLoopV21(backend="unsupported")
+        qai.QuantumOmegaClosedLoop(backend="unsupported")

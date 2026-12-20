@@ -1,7 +1,7 @@
 """Bures-Wasserstein Quantum Flow Matching, Measurement-Based Quantum Diffusion & QNTK Spectral
 Dynamics.
 
-Implements 2025-2026 breakthroughs for non-autoregressive continuous-time quantum generation
+Implements methods for non-autoregressive continuous-time quantum generation
 and feature-learning diagnostics:
 - Bures-Wasserstein positive-cone geodesic flow matching & Lyapunov Bures metric norm
   (BuresTomFlow, NeurIPS 2026, arXiv:2612.17362; Quantum Flow Matching, arXiv:2508.12413)

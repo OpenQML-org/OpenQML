@@ -1,4 +1,4 @@
-"""Quantum Contextuality (Peres-Mermin) & Neuromorphic Quantum Memristors / SQS Neurons (v7.0).
+"""Quantum Contextuality (Peres-Mermin) & Neuromorphic Quantum Memristors / SQS Neurons.
 
 Implements 2025-2026 contextuality-driven & neuromorphic quantum AI primitives:
 1. State-Independent Peres-Mermin Magic Square Contextuality Witness (<chi> <= 4 classical

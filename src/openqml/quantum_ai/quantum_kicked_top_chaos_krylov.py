@@ -1,4 +1,4 @@
-"""HQ-QID v15.0 Pillar 30: Quantum Kicked Top Chaos & Exact Lanczos Krylov Complexity.
+"""Quantum Kicked Top Chaos & Exact Lanczos Krylov Complexity.
 
 Implements two gold-standard quantum chaos & operator-growth engines:
 1. Exact spin-J Quantum Kicked Top Floquet unitary U(k) = exp(-i (k/2J) J_z^2) exp(-i (pi/2) J_y)
@@ -10,7 +10,7 @@ Implements two gold-standard quantum chaos & operator-growth engines:
    sum_n |phi_n(t)|^2 = 1.0, faster/deeper Krylov complexity K(t) growth in the chaotic
    regime vs integrable limit, and projective Krylov-basis Born collapse.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Rabinovici, Sanchez-Garrido, Shir & Sonner, arXiv:2507.06286 (Krylov Complexity)
 - Purohit & Bhosale, arXiv:2604.12345 (Quantum Kicked Top: A Paradigmatic Model)
 - arXiv:2609.02228 (Unfolded Krylov complexity: universal chaotic dynamics without false positives)

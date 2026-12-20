@@ -1,4 +1,4 @@
-"""Hybrid DV-CV Qubit-Bosonic Oscillator Encoding & Analog Rydberg Blockade Solver (v5.0).
+"""Hybrid DV-CV Qubit-Bosonic Oscillator Encoding & Analog Rydberg Blockade Solver.
 
 Implements two 2025-2026 hardware-native physical quantum AI paradigms:
 1. Hybrid Discrete-Continuous Variable (DV-CV) Qubit-Bosonic Oscillator encoding

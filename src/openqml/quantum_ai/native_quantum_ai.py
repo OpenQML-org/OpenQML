@@ -1,15 +1,15 @@
-"""Native Trainable Quantum-State-Weight AI (Zero Transformer, Zero Autoregression).
+"""Trainable quantum-state prototype model.
 
-A genuinely quantum-native AI architecture where:
+The model uses the following representation and update rule:
   1. Every user input (natural language text or continuous vector) is immediately
      encoded into a normalized n-qubit Matrix Product State (MPS) quantum state
      ``|psi_in>`` via non-commuting brickwall Ry/Rz/Rzz entangling circuits.
   2. All trainable model weights are stored directly as normalized n-qubit MPS
      quantum states ``{|omega_c>}`` (``<omega_c|omega_c> = 1``), never as classical
      dense weight matrices.
-  3. Inference runs via one-shot parallel Hilbert-space quantum interference
+  3. Inference scores Hilbert-space overlaps
      ``alpha_c = <omega_c|psi_in>`` and normalized fidelity measurement scores
-     ``P(c) = |alpha_c|^(2p) / sum_k |alpha_k|^(2p)`` — zero Transformer self-attention,
+     ``P(c) = |alpha_c|^(2p) / sum_k |alpha_k|^(2p)`` — no Transformer attention,
      no learned classical softmax head or autoregressive generation.
   4. Training optimizes the quantum weight states directly on the normalized MPS /
      Fubini-Study manifold via exact MPS linear combinations (``_mps_add``) and
@@ -224,7 +224,7 @@ class NativeQuantumTrainReport:
 class NativeQuantumStateAI:
     """Trainable Native Quantum AI whose weights are normalized MPS quantum states.
 
-    Unlike classical Transformers or autoregressive LLMs:
+    Model representation and training:
       - User input (text or vector) is encoded directly into an n-qubit entangled
         quantum state ``|psi_in>`` from step 0.
       - Model weights are stored as normalized n-qubit MPS quantum states
@@ -232,8 +232,8 @@ class NativeQuantumStateAI:
       - Training updates ``|omega_c>`` directly on the Fubini-Study / MPS manifold
         via coherent attractive + orthogonal repulsive MPS superposition and SVD
         compression.
-      - Inference executes one-shot parallel quantum fidelity interference and
-        normalized fidelity measurement scores (zero attention, zero softmax, zero autoregression).
+      - Inference contracts quantum-state overlaps and
+        normalizes their fidelity scores without an autoregressive decoder.
     """
 
     def __init__(self, config: NativeQuantumAIConfig | None = None) -> None:

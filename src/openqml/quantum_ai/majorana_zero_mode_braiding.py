@@ -1,4 +1,4 @@
-"""HQ-QID v15.0 Pillar 28: Kitaev 1D p-Wave Majorana Zero Modes & Non-Abelian Ising Braiding.
+"""Kitaev 1D p-Wave Majorana Zero Modes & Non-Abelian Ising Braiding.
 
 Implements exact topological superconductor BdG physics and Majorana fermion-parity qubits:
 1. Exact 2N x 2N Bogoliubov-de Gennes (BdG) Hamiltonian of a finite 1D Kitaev chain
@@ -10,7 +10,7 @@ Implements exact topological superconductor BdG physics and Majorana fermion-par
    verifying Yang-Baxter braiding, non-Abelian commutation, quarter-turn Ising statistics
    B_{12}^2 = gamma_1 gamma_2, and exact fermion-parity-preserving Born collapse.
 
-Grounded in 2025-2026 frontier research:
+References:
 - van Loo et al., arXiv:2507.01606 (Single-shot parity readout of a minimal Kitaev chain, Nature
 2026)
 - Aasen et al., arXiv:2502.12252 (Roadmap to fault tolerant quantum computation using topological

@@ -1,4 +1,4 @@
-"""HQ-QID v14.0 Pillar 23: Continuous-Variable GKP Grid States & Non-Gaussian Cubic Phase Cognition.
+"""Continuous-Variable GKP Grid States & Non-Gaussian Cubic Phase Cognition.
 
 Implements exact continuous-variable (CV) bosonic phase-space cognition on a
 quadrature grid (hbar = 1, [q, p] = i):
@@ -10,7 +10,7 @@ quadrature grid (hbar = 1, [q, p] = i):
    Wigner function W(q, p) proving strictly negative Wigner volume impossible for Gaussian states.
 4. Projective logical-codespace Born collapse readout.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Chen, Jiang, Wang & Chen, arXiv:2604.08247 (Optimized GKP Error Correction via Tunable
 Preprocessing)
 - Bhati, Bazylewicz & Korbicz, arXiv:2609.31462 (GKP error-correction with decohered resources)

@@ -1,6 +1,6 @@
-"""HQ-QID v10.0 Apex — Autonomous Open-Ended Quantum Self-Learning.
+"""HQ-QID Apex — Autonomous Open-Ended Quantum Self-Learning.
 
-Implements 2025-2026 breakthroughs & original open-ended quantum autonomy mechanisms:
+Implements open-ended quantum autonomy mechanisms:
 - Riemannian Composite Quantum Empowerment (Holevo chi + Coherent Information I_c)
   driving intrinsic curiosity without external rewards (arXiv:2501.11576; arXiv:2509.15106)
 - Zero-Exemplar Spherical Bures-Flow Quantum Dreaming Replay synthesizing pseudo-rehearsal

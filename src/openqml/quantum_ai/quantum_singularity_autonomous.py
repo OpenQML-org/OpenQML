@@ -1,9 +1,7 @@
-"""HQ-QID v20.0 Quantum Singularity Autonomous Intelligence Engine.
+"""HQ-QID Quantum Singularity Autonomous Intelligence Engine.
 
-100% pure-quantum-physics-native autonomous intelligence architecture with
-deeply grounded 2024-2026 frontier implementations across all five pillars
-(pure Hilbert-space unitary/CPTP evolution, zero classical neural shells, zero
-measure-and-prepare shortcuts):
+This module combines simulated quantum-state recovery, encoding, learning,
+memory, and measurement:
 
 1. Deep Super-Petz & Universal Blind AQEC (5-Way Strictly Blind Hierarchy):
    - Standard Blind Petz + exact QEC-matrix fidelity (Barnum-Knill 2002;
@@ -13,16 +11,17 @@ measure-and-prepare shortcuts):
    - Fixed-Code In-Phase & Dual Uhlmann Super-Petz on U(d_E d_L)/U(d_E)
      (Wu-Grossi-Kurkcuoglu-Zorzetti 2026, arXiv:2607.24968)
    - Biconvex Stiefel-Manifold Code-Recovery Co-Optimization discovering
-     Knill-Laflamme protected subspaces (eps_KL -> 0, F_e > 0.998+) with ZERO
-     test-state leakage (arXiv:2512.18061, arXiv:2604.27042, arXiv:2607.06404)
+     Knill-Laflamme protected subspaces (eps_KL -> 0, F_e > 0.998) using only
+     the code and noise model (arXiv:2512.18061, arXiv:2604.27042,
+     arXiv:2607.06404)
 
 2. Deep Non-Commutative Quantum Semantic Encoding & Exact Analytical Gradients:
    - Multi-scale lexical + ordered character n-gram morphological Magnus SU(4)
      encoder enforcing the Blanes-Casas convergence radius sum ||A_k||_2 < pi
      (arXiv:2608.29314, arXiv:2610.00329, arXiv:0810.5488)
    - Exact singularity-free Daleckii-Krein / Loewner sinc Frechet analytical
-     gradient + exact reverse-mode GQSP matrix-product gradient (ZERO finite
-     differences!) + Product-Manifold Riemannian Adam on su(4)^V x R^m x St(4d,d)
+     gradient + exact reverse-mode GQSP matrix-product gradient (without finite
+     differences) + Product-Manifold Riemannian Adam on su(4)^V x R^m x St(4d,d)
      (arXiv:2606.20522, arXiv:2501.08872, arXiv:2511.15682)
    - BCH word-order sensitivity bound + Quantum Polysemy Luders sequential
      instrument order-effect witness & disambiguation entropy drop
@@ -799,7 +798,7 @@ class ExactAnalyticGQSPBlock:
 # ---------------------------------------------------------------------------
 
 
-class FullSLDQFIMContinualLearnerV20:
+class FullSLDQFIMContinualLearner:
     """Pure-Quantum 3-Task Continual Learning Benchmark (T1 -> T2 -> T3) on SU(4).
 
     Implements exact full P x P Symmetric Logarithmic Derivative Quantum Fisher
@@ -1336,12 +1335,12 @@ class EntangledSURelationalReasoner:
 
 
 # ---------------------------------------------------------------------------
-# Unified HQ-QID v20.0 Singularity Autonomous Engine & Report
+# Unified HQ-QID Singularity Autonomous Engine & Report
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class SingularityV20Report:
+class SingularityAutonomousReport:
     # Manifold & physical invariants
     biconvex_code_isometry_err: float
     biconvex_recovery_tp_err: float
@@ -1353,7 +1352,7 @@ class SingularityV20Report:
     unconditional_qam_fixed_point_err: float
     su8_unitarity_err: float
 
-    # Pillar 1: 5-way strictly blind QEC + Dual Uhlmann + Knill-Laflamme residual
+    # Component 1: 5-way strictly blind QEC + Dual Uhlmann + Knill-Laflamme residual
     blind_noisy_fidelity: float
     blind_standard_petz_fidelity: float
     blind_rotated_petz_fidelity: float
@@ -1364,7 +1363,7 @@ class SingularityV20Report:
     kl_residual_fixed_code: float
     kl_residual_biconvex_code: float
 
-    # Pillar 2: Multi-scale non-commutative Magnus + BCH + Polysemy + OOD
+    # Component 2: Multi-scale non-commutative Magnus + BCH + Polysemy + OOD
     train_accuracy: float
     unseen_ood_accuracy: float
     word_order_accuracy: float
@@ -1375,7 +1374,7 @@ class SingularityV20Report:
     polysemy_luders_order_witness: float
     polysemy_entropy_drop_bits: float
 
-    # Pillar 3: 3-Task Full-SLD-QFIM Quantum Continual Learning (ACC / BWT / FWT)
+    # Component 3: 3-Task Full-SLD-QFIM Quantum Continual Learning (ACC / BWT / FWT)
     qcl_naive_acc: float
     qcl_naive_bwt: float
     qcl_diag_qewc_acc: float
@@ -1386,7 +1385,7 @@ class SingularityV20Report:
     qcl_hybrid_nullspace_bwt: float
     qcl_hybrid_nullspace_forgetting: float
 
-    # Pillar 4: True Unconditional QAM + SSL Contrastive + Holevo Curiosity
+    # Component 4: True Unconditional QAM + SSL Contrastive + Holevo Curiosity
     unconditional_qam_fid_before: float
     unconditional_qam_fid_after: float
     unconditional_qam_fid_gain: float
@@ -1399,7 +1398,7 @@ class SingularityV20Report:
     curiosity_redundant_holevo: float
     curiosity_selected_novel: bool
 
-    # Pillar 5: Learned SU(8) Entangling Relational Reasoning + GME Witness
+    # Component 5: Learned SU(8) Entangling Relational Reasoning + GME Witness
     su8_1hop_train_fid_init: float
     su8_1hop_train_fid_final: float
     su8_zero_shot_2hop_acc: float
@@ -1411,8 +1410,8 @@ class SingularityV20Report:
     sample_born_probs: tuple[float, ...]
 
 
-class QuantumSingularityAutonomousV20:
-    """End-to-end HQ-QID v20.0 Pure-Quantum Singularity Autonomous Intelligence."""
+class QuantumSingularityAutonomous:
+    """End-to-end HQ-QID Pure-Quantum Singularity Autonomous Intelligence."""
 
     def __init__(self, n_classes: int = 4, fock_dim: int = 6, seed: int = 2026) -> None:
         self.d_logical = 4
@@ -1449,7 +1448,7 @@ class QuantumSingularityAutonomousV20:
 
         self.qam = UnconditionalMultiBasinQAM(n_patterns=n_classes, basin_dim=3, gamma=0.88)
         self.ssl_engine = QuantumSelfSupervisedCuriosityEngine(d=self.d_logical, seed=seed + 23)
-        self.qcl_engine = FullSLDQFIMContinualLearnerV20(d=self.d_logical, seed=seed + 29)
+        self.qcl_engine = FullSLDQFIMContinualLearner(d=self.d_logical, seed=seed + 29)
         self.relational_reasoner = EntangledSURelationalReasoner(
             n_entities=8, n_relations=3, d=8, seed=seed + 31
         )
@@ -1668,11 +1667,11 @@ class QuantumSingularityAutonomousV20:
 
         return sum(int(np.argmax(self.forward_single_state(t)[1]) == y) for t, y in dataset) / N
 
-    def run_full_singularity_benchmark(self) -> SingularityV20Report:
+    def run_full_singularity_benchmark(self) -> SingularityAutonomousReport:
         iso_err, tp_err = BiconvexStiefelBlindQEC.verify_constraints(self.V0_opt, self.R_biconvex)
         _, rot_tp_err = BiconvexStiefelBlindQEC.verify_constraints(self.V0_fixed, self.R_rot_petz)
 
-        # Pillar 1: 5-way strictly blind QEC + Dual Uhlmann + Knill-Laflamme residual
+        # Component 1: 5-way strictly blind QEC + Dual Uhlmann + Knill-Laflamme residual
         kl_fixed = BiconvexStiefelBlindQEC.knill_laflamme_residual(self.V0_fixed, self.E_noise_list)
         kl_opt = BiconvexStiefelBlindQEC.knill_laflamme_residual(self.V0_opt, self.E_noise_list)
         dual_bounds = BiconvexStiefelBlindQEC.dual_uhlmann_super_petz_bounds(
@@ -1724,7 +1723,7 @@ class QuantumSingularityAutonomousV20:
         blind_super = float(np.mean(f_super))
         blind_biconvex = float(np.mean(f_biconvex))
 
-        # Pillar 2: Analytical gradients + Multi-scale Magnus + OOD + BCH + Polysemy
+        # Component 2: Analytical gradients + Multi-scale Magnus + OOD + BCH + Polysemy
         gqsp_grad_err, magnus_grad_err = self.verify_analytic_gradients()
 
         train_data = [
@@ -1776,10 +1775,10 @@ class QuantumSingularityAutonomousV20:
         min_order_dist = float(min(order_dists))
         poly_bch = self.encoder.polysemy_and_bch_witness()
 
-        # Pillar 3: 3-Task Full-SLD-QFIM Continual Learning Benchmark (T1 -> T2 -> T3)
+        # Component 3: 3-Task Full-SLD-QFIM Continual Learning Benchmark (T1 -> T2 -> T3)
         qcl_res = self.qcl_engine.run_3task_continual_benchmark()
 
-        # Pillar 4: True Unconditional QAM (ZERO argmax!) + SSL + Holevo Curiosity
+        # Component 4: True Unconditional QAM (ZERO argmax!) + SSL + Holevo Curiosity
         qam_cptp_err, qam_fp_err = self.qam.verify_cptp_and_fixed_points()
         q_b, q_a = [], []
         for mu in range(self.n_classes):
@@ -1810,7 +1809,7 @@ class QuantumSingularityAutonomousV20:
             [cand_redundant, cand_novel], mem_protos
         )
 
-        # Pillar 5: Learned 3-Qubit Entangling SU(8) Relational Reasoner (ZERO np.roll!)
+        # Component 5: Learned 3-Qubit Entangling SU(8) Relational Reasoner (ZERO np.roll!)
         triples_pos = [
             (0, 0, 1),
             (1, 1, 2),
@@ -1866,7 +1865,7 @@ class QuantumSingularityAutonomousV20:
 
         _, sample_probs = self.forward_single_state(ood_data[0][0])
 
-        return SingularityV20Report(
+        return SingularityAutonomousReport(
             biconvex_code_isometry_err=iso_err,
             biconvex_recovery_tp_err=tp_err,
             rotated_petz_tp_err=rot_tp_err,

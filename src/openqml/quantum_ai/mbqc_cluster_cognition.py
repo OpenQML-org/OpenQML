@@ -1,4 +1,4 @@
-"""HQ-QID v12.0 Pillar 1: Measurement-Based Quantum Computation (MBQC) Cluster Cognition.
+"""Measurement-Based Quantum Computation (MBQC) Cluster Cognition.
 
 Pure-quantum-physics-native inference driven exclusively by multipartite graph-state
 entanglement, generalized flow (gflow) adaptive local measurements, and Pauli

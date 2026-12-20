@@ -11,7 +11,7 @@ Bind parameters in the order declared by the plan. Use scalar bindings or
 a shared sample axis, optionally with sample weights. Each solve prepares
 the inputs once and batches state evolution over its samples. For the
 explicit SLD-QFIM in HQ-QID's continual-learning study, see
-[Quantum AI](quantum-ai.md#hq-qid-v21).
+[Quantum AI](quantum-ai.md#hq-qid-closed-loop-studies).
 
 | Method | Result |
 | --- | --- |

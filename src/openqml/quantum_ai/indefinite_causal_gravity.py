@@ -1,4 +1,4 @@
-"""HQ-QID v13.0 Pillar 1: Indefinite Causal Order (ICO), Process Matrices & OCB Inequality
+"""Indefinite Causal Order (ICO), Process Matrices & OCB Inequality
 Violation.
 
 Pure-quantum-physics-native acausal reasoning where two cognitive evidence

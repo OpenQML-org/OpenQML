@@ -34,12 +34,12 @@ To classify your own data, pass labeled statevectors or density matrices to
 `oq.QuantumStateClassifier().fit(X, y)`. With a parameterized circuit, each
 row of `X` supplies one set of angles. See [the worked example](quantum-ai.md#classify-your-own-data).
 
-`QuantumOmegaClosedLoopV21()` selects C99 on a native CPU build and NumPy on a
+`QuantumOmegaClosedLoop()` selects C99 on a native CPU build and NumPy on a
 portable build. Its `backend` property tells you which it selected. Call
 `run_full_closedloop_benchmark(seed=21)` for one report, or run an individual
 study such as `engine.petz_kl.run(seed=21)` for channel recovery. From a source
-checkout, `python examples/demo_hqqid_v21_omega_closedloop.py` prints the report
-for all four studies. [HQ-QID v21 and its report](quantum-ai.md#hq-qid-v21)
+checkout, `python examples/demo_quantum_omega_closedloop.py` prints the report
+for all four studies. [HQ-QID and its report](quantum-ai.md#hq-qid-closed-loop-studies)
 
 ## Use layers in PyTorch, JAX, Flax, or NumPy
 

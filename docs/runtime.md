@@ -19,7 +19,7 @@ networks and sparse observables can avoid building the full dense state.
 | Mean values of selected observables | `expectation` or `expectations` |
 
 Run `python -m openqml doctor` to inspect the local environment. Set the
-backend for HQ-QID studies on `QuantumOmegaClosedLoopV21`.
+backend for HQ-QID studies on `QuantumOmegaClosedLoop`.
 [Quantum AI backend options](quantum-ai.md#choose-a-backend)
 
 ## OpenQML CUDA simulator

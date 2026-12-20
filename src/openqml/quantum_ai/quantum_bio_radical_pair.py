@@ -1,4 +1,4 @@
-"""HQ-QID v13.0 Pillar 5: Quantum Biology Radical-Pair Spin-Chemistry & ENAQT Noise-Harvesting
+"""Quantum Biology Radical-Pair Spin-Chemistry & ENAQT Noise-Harvesting
 Router.
 
 Pure-quantum-physics-native bio-inspired sensory & routing architecture combining:

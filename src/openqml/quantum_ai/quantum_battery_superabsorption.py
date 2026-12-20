@@ -1,4 +1,4 @@
-"""HQ-QID v15.0 Pillar 26: Collective Quantum Battery Superabsorption & Ergotropy-Gated Cognition.
+"""Collective Quantum Battery Superabsorption & Ergotropy-Gated Cognition.
 
 Implements exact N-qubit collective quantum battery charging and ergotropy extraction:
 1. Norm-matched comparison (||H_coll||_op = ||H_par||_op = N*g) of parallel separable
@@ -8,7 +8,7 @@ Implements exact N-qubit collective quantum battery charging and ergotropy extra
    verifying W_erg > 0 for charged/entangled states and W_erg = 0 for thermal/passive states.
 3. Ergotropy-gated quantum cognitive activation unitary + Born-rule collapse.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Alvarez-Cuartas & Reina, arXiv:2510.26373 (Entanglement and Dynamical Scaling Laws in Quantum
 Superabsorption)
 - Sisorio, Cappellaro & Dell'Anna, arXiv:2505.17679 (Sparse SYK quantum batteries)

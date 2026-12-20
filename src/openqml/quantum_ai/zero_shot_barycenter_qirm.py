@@ -1,7 +1,7 @@
-"""HQ-QID v10.0 Apex — Zero-Shot Multi-Source Quantum Generalization (BW Barycenter, Q-IRM & Lie
+"""HQ-QID Apex — Zero-Shot Multi-Source Quantum Generalization (BW Barycenter, Q-IRM & Lie
 Commutant).
 
-Implements 2025-2026 breakthroughs for zero-shot OOD quantum domain generalization with zero target
+Implements methods for zero-shot OOD quantum domain generalization with zero target
 labels:
 - Multi-Source Bures-Wasserstein Quantum Barycenter via Projected Unit-Step Riemannian Gradient
   Descent with dimension-independent linear convergence (arXiv:2609.03762; arXiv:2610.01855)

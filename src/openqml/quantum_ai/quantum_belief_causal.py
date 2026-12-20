@@ -1,6 +1,6 @@
-"""HQ-QID v10.0 Apex — Quantum Belief Propagation, Hyperbolic MERA Knowledge & Quantum do-Calculus.
+"""HQ-QID Apex — Quantum Belief Propagation, Hyperbolic MERA Knowledge & Quantum do-Calculus.
 
-Implements 2025-2026 SOTA breakthroughs in coherent multi-entity quantum world modeling:
+Implements methods in coherent multi-entity quantum world modeling:
 - Loopy Quantum Belief Propagation (QBP) & Quantum Bethe Free Energy minimization
   (arXiv:2612.13693; arXiv:2604.21919; arXiv:2604.03228; arXiv:2504.02235)
 - Holographic Hyperbolic MERA Quantum Knowledge Hierarchy with unit-fidelity bulk recovery

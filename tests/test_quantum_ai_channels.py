@@ -4,14 +4,14 @@ import numpy as np
 import pytest
 
 import openqml as oq
-from openqml.quantum_ai import QuantumOmegaClosedLoopV21
+from openqml.quantum_ai import QuantumOmegaClosedLoop
 
 
 @pytest.mark.parametrize("backend", ["numpy", "cpu"])
 def test_petz_circuit_matches_the_channel_and_rotated_recovery(backend):
     if backend == "cpu":
         pytest.importorskip("openqml.sim._cpu_kernels")
-    study = QuantumOmegaClosedLoopV21(backend=backend).petz_kl
+    study = QuantumOmegaClosedLoop(backend=backend).petz_kl
     prefix = oq.Circuit(2).h(1).cx(1, 0).rz(0.47, 0)
     sigma = 0.8 * oq.density_matrix(prefix) + 0.05 * np.eye(4)
     options = dict(gamma_ad=0.43, p_z=0.12)
@@ -35,7 +35,7 @@ def test_petz_circuit_matches_the_channel_and_rotated_recovery(backend):
 
 
 def test_petz_circuit_preserves_a_prior_with_ill_conditioned_channel_output():
-    study = QuantumOmegaClosedLoopV21().petz_kl
+    study = QuantumOmegaClosedLoop().petz_kl
     prefix = oq.Circuit(2).ry(0.01, 0).cx(0, 1)
     prior = oq.density_matrix(prefix)
     restored = prefix.compose(study.to_circuit(sigma=prior, p_z=0))
@@ -43,7 +43,7 @@ def test_petz_circuit_preserves_a_prior_with_ill_conditioned_channel_output():
 
 
 def test_qam_circuit_keeps_only_the_coherence_of_undisturbed_basins():
-    block = QuantumOmegaClosedLoopV21().qam_oov.to_circuit()
+    block = QuantumOmegaClosedLoop().qam_oov.to_circuit()
     prefix = oq.Circuit(4).h(3).x(1).ry(oq.Parameter("theta"), 2)
     circuit = prefix.compose(block, qubits=(3, 0, 2))
     densities = oq.density_matrix(circuit, {"theta": np.array([0.0, np.pi])})
@@ -65,4 +65,4 @@ def test_qam_circuit_keeps_only_the_coherence_of_undisturbed_basins():
 )
 def test_petz_circuit_rejects_invalid_channel_settings(options):
     with pytest.raises(oq.ValidationError):
-        QuantumOmegaClosedLoopV21().petz_kl.to_circuit(**options)
+        QuantumOmegaClosedLoop().petz_kl.to_circuit(**options)

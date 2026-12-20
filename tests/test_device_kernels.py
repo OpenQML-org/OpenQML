@@ -412,12 +412,12 @@ def test_quantum_ai_closed_loop_on_physical_cuda():
 
     import numpy as np
 
-    from openqml.quantum_ai import QuantumOmegaClosedLoopV21
+    from openqml.quantum_ai import QuantumOmegaClosedLoop
 
-    engine = QuantumOmegaClosedLoopV21(backend="cuda")
+    engine = QuantumOmegaClosedLoop(backend="cuda")
     assert engine.backend == "cuda"
     assert engine.petz_kl._kernels.eye(2).device.index == torch.cuda.current_device()
-    expected = QuantumOmegaClosedLoopV21(backend="numpy").run_full_closedloop_benchmark()
+    expected = QuantumOmegaClosedLoop(backend="numpy").run_full_closedloop_benchmark()
     actual = engine.run_full_closedloop_benchmark()
     np.testing.assert_allclose(astuple(actual), astuple(expected), atol=2e-6, rtol=0.0)
     assert actual.bosonic_cptp_err < 1e-12

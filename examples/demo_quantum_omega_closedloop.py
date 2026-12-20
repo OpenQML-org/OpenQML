@@ -1,10 +1,10 @@
-"""Print the four HQ-QID v21 simulation reports."""
+"""Print the four HQ-QID simulation reports."""
 
-from openqml.quantum_ai import QuantumOmegaClosedLoopV21
+from openqml.quantum_ai import QuantumOmegaClosedLoop
 
 
 def main() -> None:
-    report = QuantumOmegaClosedLoopV21().run_full_closedloop_benchmark(seed=21)
+    report = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(seed=21)
 
     print("Channel recovery")
     print(

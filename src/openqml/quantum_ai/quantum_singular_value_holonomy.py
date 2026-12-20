@@ -1,6 +1,6 @@
-"""Pillar 32: GQSP / QSVT Block-Encoding & Mixed-Parity Spectral Threshold Holonomy.
+"""Component 32: GQSP / QSVT Block-Encoding & Mixed-Parity Spectral Threshold Holonomy.
 
-Implements a 100% pure-quantum-native operator-spectrum engine without classical neural
+Implements a operator-spectrum engine without classical neural
 layers or normalization heuristics:
 1. Exact Hermitian block-encoding U_H of an 8x8 Hermitian semantic operator H (||H||_op <= 1):
       U_H = [[H, sqrt(I - H^2)], [sqrt(I - H^2), -H]] in U(16).

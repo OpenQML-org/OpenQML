@@ -1,4 +1,4 @@
-"""HQ-QID v11.0 Genesis — Quantum Time-Crystal Working Memory & Floquet Resonant Recall.
+"""HQ-QID Genesis — Quantum Time-Crystal Working Memory & Floquet Resonant Recall.
 
 Implements a Subharmonic Floquet Time-Crystal Cognitive Buffer & Krylov-Fragmented Resonant Recall:
 - Exact Krylov-fragmented Stark-Ising-NNN Hamiltonian H_frag = bigoplus_k H_frag^(k) with zero

@@ -1,4 +1,4 @@
-"""qLDPC Bivariate Bicycle Codes & Holographic AdS/CFT HaPPY Bulk-Boundary Memory (v7.0).
+"""qLDPC Bivariate Bicycle Codes & Holographic AdS/CFT HaPPY Bulk-Boundary Memory.
 
 Implements 2025-2026 high-rate fault-tolerant & holographic quantum memory architectures:
 1. Bivariate Bicycle (BB) qLDPC CSS Codes (IBM [[144,12,12]] gross code & general (l,m,A,B))

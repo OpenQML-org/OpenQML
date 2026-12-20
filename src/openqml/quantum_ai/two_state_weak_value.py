@@ -1,4 +1,4 @@
-"""HQ-QID v13.0 Pillar 4: Two-State Vector Formalism (TSVF), Weak-Value Amplification & Cheshire
+"""Two-State Vector Formalism (TSVF), Weak-Value Amplification & Cheshire
 Cat.
 
 Pure-quantum-physics-native retro-causal goal-conditioned reasoning built on:

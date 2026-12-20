@@ -1,4 +1,4 @@
-"""HQ-QID v11.0 Genesis — KCBS-Contextual Paraconsistent Hypergraph Reasoner.
+"""HQ-QID Genesis — KCBS-Contextual Paraconsistent Hypergraph Reasoner.
 
 Implements:
 - Exact C^3 KCBS pentagram 5-projector construction reaching the Lovasz theta quantum optimum

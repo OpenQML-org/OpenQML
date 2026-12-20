@@ -397,7 +397,7 @@ class FullQuantumAI:
         indices: np.ndarray,
         pauli_corrs: np.ndarray,
     ) -> np.ndarray:
-        """Compute 100% pure-quantum complex amplitudes on active quantum subspace."""
+        """Compute complex amplitudes on active quantum subspace."""
         m = indices.size
         amps = np.empty(m, dtype=np.complex128)
         for pos, idx in enumerate(indices):

@@ -1,4 +1,4 @@
-"""HQ-QID v12.0 Pillar 3: Quantum Zeno & Anti-Zeno Measurement-Backaction Steering.
+"""Quantum Zeno & Anti-Zeno Measurement-Backaction Steering.
 
 Pure-quantum-physics-native cognitive steering powered by repeated projective
 measurements:

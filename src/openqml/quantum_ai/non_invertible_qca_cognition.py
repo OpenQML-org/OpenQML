@@ -1,4 +1,4 @@
-"""HQ-QID v13.0 Pillar 6: Non-Invertible Categorical Symmetry & Chiral GNVW-Index QCA Cognition.
+"""Non-Invertible Categorical Symmetry & Chiral GNVW-Index QCA Cognition.
 
 Pure-quantum-physics-native chiral causal-cone processing governed by:
 1. Exact Non-Invertible Kramers-Wannier Duality Operator D on an L-site critical

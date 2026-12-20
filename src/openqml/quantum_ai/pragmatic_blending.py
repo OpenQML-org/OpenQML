@@ -1,6 +1,6 @@
-"""HQ-QID v10.0 Apex — All-Quantum Pragmatics, Conceptual Blending & Superposition Scope Parsing.
+"""HQ-QID Apex — All-Quantum Pragmatics, Conceptual Blending & Superposition Scope Parsing.
 
-Implements 2025-2026 SOTA breakthroughs & original quantum linguistic mechanisms:
+Implements quantum linguistic mechanisms:
 - Bipartite Entangled Conceptual Blending & Metaphor Emergence with Semantic CHSH Witness
   (arXiv:2505.02038; arXiv:2510.24509)
 - Non-Markovian Pragmatic Implicature & Irony Resolution via Multi-Time Quantum Process Combs

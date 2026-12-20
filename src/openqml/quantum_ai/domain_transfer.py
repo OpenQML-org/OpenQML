@@ -1,6 +1,6 @@
 """All-Quantum Cross-Domain Generalization: Unitary/Kraus Domain Alignment & Few-Shot PGM Transfer.
 
-Implements 2025-2026 breakthroughs in quantum domain adaptation and transferability:
+Implements methods in quantum domain adaptation and transferability:
 - Vectorized Unitary Procrustes + Cayley-Stiefel Riemannian domain adapter & CPTP Kraus Stiefel
   adapter minimizing Bures-Wasserstein and Quantum MMD discrepancy (arXiv:2603.28294;
   arXiv:2506.09794; arXiv:2604.24397)

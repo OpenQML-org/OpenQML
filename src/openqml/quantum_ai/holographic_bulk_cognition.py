@@ -1,4 +1,4 @@
-"""HQ-QID v11.0 Genesis — Holographic AdS/CFT Bulk-Boundary Cognition & Modular-Flow Abstraction.
+"""HQ-QID Genesis — Holographic AdS/CFT Bulk-Boundary Cognition & Modular-Flow Abstraction.
 
 Implements Entanglement-Wedge Semantic Reconstruction & Modular-Flow Concept Abstraction:
 - Exact HaPPY [[5, 1, 3]] perfect-tensor holographic code and Haar-isometric RTN trees.

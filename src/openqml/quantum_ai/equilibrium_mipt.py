@@ -1,4 +1,4 @@
-"""Backprop-Free Quantum Equilibrium Propagation (QEP) & MIPT/Anyonic/Hodge Memory (v5.0).
+"""Backprop-Free Quantum Equilibrium Propagation (QEP) & MIPT/Anyonic/Hodge Memory.
 
 Implements:
 1. Backprop-Free Quantum Equilibrium Propagation (QEP) via Hellmann-Feynman static

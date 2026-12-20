@@ -1,4 +1,4 @@
-"""HQ-QID v15.0 Pillar 29: Heisenberg-Limit Quantum Metrology & OAT Spin Squeezing.
+"""Heisenberg-Limit Quantum Metrology & OAT Spin Squeezing.
 
 Implements exact SU(2) symmetric Dicke-subspace quantum metrology (dim = N + 1):
 1. Collective spin algebra [J_x, J_y] = i J_z and exact pure / mixed-state SLD
@@ -9,7 +9,7 @@ Implements exact SU(2) symmetric Dicke-subspace quantum metrology (dim = N + 1):
 3. Collective x-parity Heisenberg-limit phase estimation (saturating F_C = N^2)
    with exact projective Born-rule collapse.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Chu, Koppenhoefer & Clerk, arXiv:2612.16230 (A simple route to Heisenberg-limited sensing)
 - Xu et al., arXiv:2608.10490 (Simultaneous Heisenberg-Limited Multiparameter Metrology)
 - Hradil & Rehacek, arXiv:2603.08306 (Fundamental and operational limitations of Fisher-information

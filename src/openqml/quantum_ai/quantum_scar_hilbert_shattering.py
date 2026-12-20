@@ -1,4 +1,4 @@
-"""HQ-QID v15.0 Pillar 27: PXP Rydberg Quantum Many-Body Scars & ETH-Immune Memory.
+"""PXP Rydberg Quantum Many-Body Scars & ETH-Immune Memory.
 
 Implements the exact periodic 1D Rydberg PXP chain restricted to the Fibonacci
 Rydberg-blockaded Hilbert space (no adjacent |11>, dim = F_{L-1} + F_{L+1}):
@@ -9,7 +9,7 @@ Rydberg-blockaded Hilbert space (no adjacent |11>, dim = F_{L-1} + F_{L+1}):
 3. Exact isolation of the anomalous low-entanglement scar eigenstate tower (including
    the projected E=0 chiral-kernel scar) + Born-rule collapse readout at T_rev.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Sun & Cheng, arXiv:2605.26389 (Scar Full Eigenstate Thermalization Hypothesis)
 - Desaules, Kerschbaumer, Ljubotina & Serbyn, arXiv:2605.05297 (QMBS in frustrated Rydberg arrays)
 - Huang, Ke, Zhang, Ling & Lee, arXiv:2607.04279 (Weak ergodicity breaking without nonthermal

@@ -1,4 +1,4 @@
-"""O(log L) Isometric Quantum MERA Tree & PT-Symmetric Non-Hermitian EP Amplifier (v5.0).
+"""O(log L) Isometric Quantum MERA Tree & PT-Symmetric Non-Hermitian EP Amplifier.
 
 Implements:
 1. Exact Stiefel-manifold Isometric Binary Quantum MERA (Multiscale Entanglement

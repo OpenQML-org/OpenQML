@@ -51,7 +51,7 @@ resource contracts.
 
 ## Dense quantum AI kernels
 
-HQ-QID v21 sends batches of small complex matrices to OpenQML's C99 CPU
+HQ-QID sends batches of small complex matrices to OpenQML's C99 CPU
 extension or its Triton CUDA kernel. The matrix products are used for
 Kraus-channel evolution, the polar factors in Stiefel updates, SU(4) encoding,
 and the matrix square roots and distances in Bures–Wasserstein calculations.

@@ -1,4 +1,4 @@
-"""HQ-QID v14.0 Pillar 24: Quantum Structural Causal Models & Quantum Do-Calculus.
+"""Quantum Structural Causal Models & Quantum Do-Calculus.
 
 Implements exact quantum causal discovery and coherent counterfactual interventions:
 1. Separates three fundamentally distinct causal structures:
@@ -10,7 +10,7 @@ Implements exact quantum causal discovery and coherent counterfactual interventi
    |Delta P| = 0) against coherent unitary quantum do-intervention (preserving
    cross-branch interference, C_l1 = 0.7071, Purity = 1.0, D_B = 2.0) + Born collapse.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Tolotti, Blank-Matthews & Parzygnat, arXiv:2610.10004 (Causal confusion in quantum systems)
 - Ferradini, Gitton & Vilasini, arXiv:2502.04168 (Cyclic quantum causal modelling)
 - Vallverdu, arXiv:2508.04737 (Causal Interventions Beyond Time: A CP-do(C)-Calculus)

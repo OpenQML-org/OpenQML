@@ -1,4 +1,4 @@
-"""HQ-QID v14.0 Pillar 22: Mermin-Peres Magic Square & GHZ Pseudo-Telepathy Consensus.
+"""Mermin-Peres Magic Square & GHZ Pseudo-Telepathy Consensus.
 
 Implements exact zero-communication multi-agent quantum coordination via:
 1. Mermin-Peres 3x3 Magic Square Game on shared 4-qubit resource |Phi+>^{otimes 2},
@@ -7,7 +7,7 @@ Implements exact zero-communication multi-agent quantum coordination via:
    achieving exact P_win = 1.0000000000 across all 4 promise inputs vs classical LHV 3/4.
 3. Single-shot projective Born-collapse zero-communication consensus across agents.
 
-Grounded in 2025-2026 frontier research:
+References:
 - Lorian & Avron, arXiv:2610.06534 (The Mermin-Peres Magic Square Game With Three or More Players)
 - Essayag & Zabokritskiy, arXiv:2612.01489 (Self-Testing n-1 Bell Pairs with a 2xn Magic Rectangle)
 - Lalonde, arXiv:2608.05378 (Maximally entangled states are not complete for pseudo-telepathy)

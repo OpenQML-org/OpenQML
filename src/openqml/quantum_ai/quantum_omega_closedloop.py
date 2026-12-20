@@ -1,4 +1,4 @@
-"""HQ-QID v21 simulations for recovery, learning, and readout.
+"""HQ-QID simulations for recovery, learning, and readout.
 
 The studies cover Petz recovery with a fixed prior, continual learning on four
 SU(8) tasks, few-shot transfer and active sampling on synthetic state ensembles,
@@ -87,7 +87,7 @@ def _kron3(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Pillar 1: Adaptive Mirrored Polar-MM Petz & KL-Collapse Biconvex Seesaw
+# Component 1: Adaptive Mirrored Polar-MM Petz & KL-Collapse Biconvex Seesaw
 # ---------------------------------------------------------------------------
 
 
@@ -419,7 +419,7 @@ class AdaptiveMirroredPetzAndKLSeesaw(_ClosedLoopStudy):
 
 
 # ---------------------------------------------------------------------------
-# Pillar 2: Zero-Forgetting 4-Task Overparameterized SU(8) Continual Engine
+# Component 2: Zero-Forgetting 4-Task Overparameterized SU(8) Continual Engine
 # ---------------------------------------------------------------------------
 
 
@@ -697,7 +697,7 @@ class ZeroForgettingSU8ContinualEngine(_ClosedLoopStudy):
 
 
 # ---------------------------------------------------------------------------
-# Pillar 3: Closed-Loop Pure-Quantum SSL Transfer & Active Learning
+# Component 3: Closed-Loop Pure-Quantum SSL Transfer & Active Learning
 # ---------------------------------------------------------------------------
 
 
@@ -958,7 +958,7 @@ class ClosedLoopQuantumSSLAndActiveEngine(_ClosedLoopStudy):
 
 
 # ---------------------------------------------------------------------------
-# Pillar 4: Closed-Loop QAM-Denoised Readout & Subword SU(4) OOV Encoding
+# Component 4: Closed-Loop QAM-Denoised Readout & Subword SU(4) OOV Encoding
 # ---------------------------------------------------------------------------
 
 
@@ -1124,13 +1124,13 @@ class ClosedLoopQAMDenoisedPipeline(_ClosedLoopStudy):
 
 
 # ---------------------------------------------------------------------------
-# Unified HQ-QID v21.0 Report & Orchestrator
+# Unified HQ-QID Report & Orchestrator
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class OmegaClosedLoopV21Report:
-    # Pillar 1: Adaptive Mirrored Polar-MM Petz & KL-Collapse Seesaw
+class OmegaClosedLoopReport:
+    # Component 1: Adaptive Mirrored Polar-MM Petz & KL-Collapse Seesaw
     f_sigma_std: float
     f_sigma_rot_best: float
     rot_best_t: float
@@ -1147,7 +1147,7 @@ class OmegaClosedLoopV21Report:
     bosonic_stiefel_err: float
     bosonic_cptp_err: float
 
-    # Pillar 2: Zero-Forgetting 4-Task Overparameterized SU(8) QCL
+    # Component 2: Zero-Forgetting 4-Task Overparameterized SU(8) QCL
     su8_n_params: float
     su8_lie_dim: float
     su8_naive_acc: float
@@ -1159,7 +1159,7 @@ class OmegaClosedLoopV21Report:
     su8_hybrid_qfish_acc: float
     su8_hybrid_qfish_bwt: float
 
-    # Pillar 3: Closed-Loop Quantum SSL Transfer & Active Learning
+    # Component 3: Closed-Loop Quantum SSL Transfer & Active Learning
     ssl_ood_scratch_acc: float
     ssl_ood_pretrained_acc: float
     ssl_ood_transfer_gain: float
@@ -1169,7 +1169,7 @@ class OmegaClosedLoopV21Report:
     active_queries_to_85: float
     random_queries_to_85: float
 
-    # Pillar 4: Closed-Loop QAM-Denoised Readout & Subword SU(4) OOV
+    # Component 4: Closed-Loop QAM-Denoised Readout & Subword SU(4) OOV
     qam_cptp_err: float
     qam_raw_noisy_acc: float
     qam_denoised_acc: float
@@ -1184,8 +1184,8 @@ class OmegaClosedLoopV21Report:
         return asdict(self)
 
 
-class QuantumOmegaClosedLoopV21:
-    """Run the four local HQ-QID v21 simulation studies and collect their metrics."""
+class QuantumOmegaClosedLoop:
+    """Run the four local HQ-QID simulation studies and collect their metrics."""
 
     def __init__(self, *, backend: str = "auto") -> None:
         self.petz_kl = AdaptiveMirroredPetzAndKLSeesaw(backend=backend)
@@ -1198,9 +1198,9 @@ class QuantumOmegaClosedLoopV21:
         """The selected execution backend."""
         return self.petz_kl.backend
 
-    def run_full_closedloop_benchmark(self, seed: int = 21) -> OmegaClosedLoopV21Report:
+    def run_full_closedloop_benchmark(self, seed: int = 21) -> OmegaClosedLoopReport:
         p1 = self.petz_kl.run(seed=seed)
         p2 = self.qcl_su8.run(seed=seed)
         p3 = self.ssl_active.run(seed=seed)
         p4 = self.qam_oov.run(seed=seed)
-        return OmegaClosedLoopV21Report(**p1, **p2, **p3, **p4)
+        return OmegaClosedLoopReport(**p1, **p2, **p3, **p4)

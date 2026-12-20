@@ -1,6 +1,6 @@
-"""Pillar 33: Two-Photon Driven Kerr-Cat Bosonic Qubit & Exponential Noise-Bias Reservoir.
+"""Component 33: Two-Photon Driven Kerr-Cat Bosonic Qubit & Exponential Noise-Bias Reservoir.
 
-Implements a 100% pure-quantum bosonic Fock-space Kerr-Cat cognitive memory and gate engine:
+Implements a bosonic Fock-space Kerr-Cat cognitive memory and gate engine:
 1. Exact two-photon driven Kerr-nonlinear oscillator Hamiltonian in truncated Fock space (N=30):
       H_KC = -K (a^dag)^2 a^2 + eps_2 ((a^dag)^2 + a^2)
    whose degenerate top doublet spans the parity-protected cat manifold {|C_+>, |C_->}

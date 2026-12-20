@@ -1,4 +1,4 @@
-"""Configuration dataclasses for OpenQML Pure-Quantum Intelligence (HQ-QID v12.0)."""
+"""Configuration dataclasses for OpenQML Pure-Quantum Intelligence (HQ-QID)."""
 
 from __future__ import annotations
 

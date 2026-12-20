@@ -1,6 +1,6 @@
-"""HQ-QID v10.0 Apex — Higher-Order Quantum Logic: AGM Belief Revision, First-Order ∀/∃ & Abduction.
+"""HQ-QID Apex — Higher-Order Quantum Logic: AGM Belief Revision, First-Order ∀/∃ & Abduction.
 
-Implements 2025-2026 breakthroughs in non-monotonic and quantified quantum reasoning:
+Implements methods in non-monotonic and quantified quantum reasoning:
 - Entrenchment-Weighted Quantum AGM Contraction & Bures-Minimal / Petz Belief Revision
   resolving contradictory observations without 0/0 Luders collapse
   (arXiv:2512.19096; arXiv:2410.00319; arXiv:2610.40158; arXiv:2612.22818)

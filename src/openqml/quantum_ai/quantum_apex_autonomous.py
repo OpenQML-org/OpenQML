@@ -1,9 +1,7 @@
-"""HQ-QID v19.0 Apex Co-Evolving Pure-Quantum Intelligence (Super-Petz, Quotient-QNG, Stiefel-POVM
+"""HQ-QID Apex Co-Evolving Pure-Quantum Intelligence (Super-Petz, Quotient-QNG, Stiefel-POVM
 & Lindblad Cooling).
 
-Upgrades HQ-QID v18.0 across every frontier axis with five world-leading 2025-2026 pure-quantum
-breakthroughs (zero classical neural shells, zero state-leaking priors, zero classical probability
-weighting):
+The implementation combines five quantum-information methods:
 
 1. Higher-Order Riemannian Learning on SU(4) — Quotient-Space QNG & Riemannian CG:
      Combines Lie-algebraic Riemannian Conjugate Gradient (Polak-Ribiere) with exact geodesic
@@ -15,20 +13,20 @@ weighting):
      exact analytic gradients and Cayley retraction (arXiv:2511.15682, arXiv:2511.14579) —
      zero hardcoded filters or readouts.
 3. Super-Petz Strictly Blind Dual-Stiefel Uhlmann Recovery (Zero State Leakage):
-     Constructs ONLY the state-independent code-space environment-reference Gram matrix rho_{ES'},
+     Constructs the state-independent code-space environment-reference Gram matrix rho_{ES'},
      maximizes dual entanglement fidelity via Wu-Grossi-Kurkcuoglu-Zorzetti polar-retracted
      Stiefel optimization (arXiv:2607.24968), and extracts the exact closed-form Uhlmann blind
-     recovery channel — strictly beating standard blind Petz on the exact same noisy bosonic
+     recovery channel — compared with standard blind Petz on the exact same noisy bosonic
      switch+GQSP channel while never touching any test state.
 4. Exact Finite-Step Stinespring-Kraus Lindbladian Dissipative Cooling QAM:
      Implements Seki-Kikuchi-Hayata-Yunoki finite-step Fermi-Dirac dissipative cooling
      (arXiv:2601.08137) over Hu-Agarwal-Martin projector-sum associative Hamiltonians
      (arXiv:2609.28726), satisfying M_0^dag M_0 + M_1^dag M_1 == I to machine precision and
-     actively cooling 45%-depolarized unseen queries with massive fidelity gain (> +0.40).
-5. Zero-Forgetting Continual Quantum Learning (QEWC SLD-QFIM) + Orthomodular Sasaki Logic +
+     actively cooling 45%-depolarized unseen queries with measured fidelity gain in the study.
+5. Continual Quantum Learning (QEWC SLD-QFIM) + Orthomodular Sasaki Logic +
 Multi-Hop Analogy:
      - Mixed-state SLD Quantum Fisher Information Matrix natural-gradient consolidation
-       (arXiv:2607.16030) prevents catastrophic forgetting when learning domains sequentially.
+       (arXiv:2607.16030) aims to reduce forgetting when learning domains sequentially.
      - Exact orthocomplement negation P^perp = I - P, subspace meet/join, and non-commuting
        Sasaki conditionals P =>_S Q (arXiv:2607.09032).
      - Unitary multi-hop relational composition U_{r2} U_{r1}|h> and zero-shot analogy
@@ -89,7 +87,7 @@ def _su4_basis() -> np.ndarray:
     return np.stack(gens, axis=0)
 
 
-class MagnusLieTextEncoderV19:
+class MagnusLieTextEncoder:
     """Second-order Magnus time-ordered SU(4) encoder with exact prefix/suffix adjoint."""
 
     def __init__(
@@ -199,9 +197,7 @@ class QuotientQNGRiemannianLearner:
         m_herm -= (np.trace(m_herm) / float(len(lam))) * np.eye(len(lam), dtype=np.complex128)
         return m_herm
 
-    def povm_risk(
-        self, encoder: MagnusLieTextEncoderV19, corpus: Sequence[tuple[str, int]]
-    ) -> float:
+    def povm_risk(self, encoder: MagnusLieTextEncoder, corpus: Sequence[tuple[str, int]]) -> float:
         total = 0.0
         for txt, y in corpus:
             psi = self.u_sem @ encoder.encode_state(txt)
@@ -226,7 +222,7 @@ class QuotientQNGRiemannianLearner:
 
     def compute_mixed_sld_qfim(
         self,
-        encoder: MagnusLieTextEncoderV19,
+        encoder: MagnusLieTextEncoder,
         corpus: Sequence[tuple[str, int]],
         depol_p: float = 0.08,
     ) -> np.ndarray:
@@ -253,7 +249,7 @@ class QuotientQNGRiemannianLearner:
 
     def train_riemannian_cg_quotient_qng(
         self,
-        encoder: MagnusLieTextEncoderV19,
+        encoder: MagnusLieTextEncoder,
         corpus: Sequence[tuple[str, int]],
         epochs: int = 45,
         lr_token: float = 0.58,
@@ -768,8 +764,8 @@ class OrthomodularSasakiLogicEngine:
 
 
 @dataclass(frozen=True)
-class ApexAutonomousV19Report:
-    """Comprehensive verification report for HQ-QID v19.0 Apex Autonomous Co-Evolving Pure-Quantum
+class ApexAutonomousReport:
+    """Comprehensive verification report for HQ-QID Apex Autonomous Co-Evolving Pure-Quantum
     AI.
     """
 
@@ -814,11 +810,11 @@ class ApexAutonomousV19Report:
     sample_predicted_domain: str
     sample_born_probs_with_null: tuple[float, ...]
     sample_born_sum: float
-    all_v19_invariants_passed: bool
+    all_invariants_passed: bool
 
 
-class ApexAutonomousQuantumIntelligenceV19:
-    """HQ-QID v19.0 Apex Co-Evolving Pure-Quantum Intelligence Organism."""
+class ApexAutonomousQuantumIntelligence:
+    """HQ-QID Apex Co-Evolving Pure-Quantum Intelligence Organism."""
 
     DOMAINS: tuple[str, ...] = ("quantum_physics", "finance_market", "bio_medicine", "causal_logic")
 
@@ -879,7 +875,7 @@ class ApexAutonomousQuantumIntelligenceV19:
     )
 
     def __init__(self) -> None:
-        self.encoder = MagnusLieTextEncoderV19(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
+        self.encoder = MagnusLieTextEncoder(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
         self.learner = QuotientQNGRiemannianLearner(n_classes=4)
         self.optical = SuperPetzCoTrainableOpticalPipeline(
             n_fock=12, alpha=1.5, kappa_dt=0.06, p_phi=0.05
@@ -903,7 +899,7 @@ class ApexAutonomousQuantumIntelligenceV19:
 
         def _acc(
             lrn: QuotientQNGRiemannianLearner,
-            enc: MagnusLieTextEncoderV19,
+            enc: MagnusLieTextEncoder,
             data: Sequence[tuple[str, int]],
         ) -> float:
             hits = 0
@@ -915,7 +911,7 @@ class ApexAutonomousQuantumIntelligenceV19:
             return hits / max(len(data), 1)
 
         # 1. QEWC Agent (Mixed-State SLD QFIM Natural-Gradient consolidation, arXiv:2607.16030)
-        enc_q = MagnusLieTextEncoderV19(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
+        enc_q = MagnusLieTextEncoder(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
         lrn_q = QuotientQNGRiemannianLearner(n_classes=4)
         lrn_q.train_riemannian_cg_quotient_qng(
             enc_q, phase_a, epochs=30, lr_token=0.58, lr_sem=0.48
@@ -941,7 +937,7 @@ class ApexAutonomousQuantumIntelligenceV19:
         acc_b_after_qewc = _acc(lrn_q, enc_q, phase_b)
 
         # 2. Naive Sequential Agent (zero QEWC consolidation)
-        enc_n = MagnusLieTextEncoderV19(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
+        enc_n = MagnusLieTextEncoder(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
         lrn_n = QuotientQNGRiemannianLearner(n_classes=4)
         lrn_n.train_riemannian_cg_quotient_qng(
             enc_n, phase_a, epochs=30, lr_token=0.58, lr_sem=0.48
@@ -953,8 +949,8 @@ class ApexAutonomousQuantumIntelligenceV19:
 
         return acc_a_before, acc_a_after_qewc, acc_b_after_qewc, acc_a_after_naive
 
-    def run_apex_suite(self) -> ApexAutonomousV19Report:
-        """Run full v19.0 co-evolving autonomous learning + 6-axis verification suite."""
+    def run_apex_suite(self) -> ApexAutonomousReport:
+        """Run full co-evolving autonomous learning + 6-axis verification suite."""
         qng_init, qng_final = self.learner.train_riemannian_cg_quotient_qng(
             self.encoder, self.TRAIN_CORPUS, epochs=50, lr_token=0.64, lr_sem=0.48, lie_decay=0.90
         )
@@ -1067,7 +1063,7 @@ class ApexAutonomousQuantumIntelligenceV19:
             and abs(born_sum - 1.0) < 1e-12
         )
 
-        return ApexAutonomousV19Report(
+        return ApexAutonomousReport(
             total_stinespring_isometry_err=self.optical.total_isometry_err,
             super_petz_tp_err=self.optical.super_petz_tp_err,
             stiefel_povm_completeness_err=self.optical.povm_completeness_err,
@@ -1103,5 +1099,5 @@ class ApexAutonomousQuantumIntelligenceV19:
             sample_predicted_domain=self.DOMAINS[sample_pred],
             sample_born_probs_with_null=sample_probs,
             sample_born_sum=born_sum,
-            all_v19_invariants_passed=all_ok,
+            all_invariants_passed=all_ok,
         )

@@ -1,4 +1,4 @@
-"""Bures classification of states and circuits with the HQ-QID v21 kernels."""
+"""Bures classification of states and circuits with the HQ-QID kernels."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def _labels(y, count):
 
 
 class QuantumStateClassifier:
-    """Fit HQ-QID v21 Bures prototypes on user-supplied states or circuit outputs.
+    """Fit HQ-QID Bures prototypes on user-supplied states or circuit outputs.
 
     With a circuit, rows of X bind its parameters in `circuit.parameters` order.
     Optional wires specify a subsystem, most significant wire first. Otherwise

@@ -1,7 +1,7 @@
-"""HQ-QID v11.0 Genesis — Higher-Order Quantum Supermap Autopoietic Self-Evolver
+"""HQ-QID Genesis — Higher-Order Quantum Supermap Autopoietic Self-Evolver
 (`GenesisAutopoieticCore`).
 
-Unifies all 7 v11.0 Genesis original paradigms into a single self-evolving, zero-Softmax,
+Unifies all 7 Genesis original paradigms into a single self-evolving, zero-Softmax,
 one-shot Born-collapse quantum cognitive engine:
 - Treats the AI's own inference channel (Choi state chi_E = J(E) / d_in) as a quantum object
   evolved by a CPTP-preserving Higher-Order Quantum Supermap S (exact causal 1-comb).
@@ -276,7 +276,7 @@ class LieGeneratorPool:
 
 
 class GenesisPillarOperators:
-    """Pure-NumPy operators unifying all 7 OpenQML HQ-QID v11.0 Genesis pillars."""
+    """Pure-NumPy operators unifying all 7 OpenQML HQ-QID Genesis pillars."""
 
     @staticmethod
     def braid_encode(x: np.ndarray, d_in: int) -> np.ndarray:
@@ -374,7 +374,7 @@ class GenesisPillarOperators:
 
 
 class GenesisAutopoieticCore:
-    """Unified Higher-Order Quantum Supermap Autopoietic Self-Evolver (HQ-QID v11.0 Genesis)."""
+    """Unified Higher-Order Quantum Supermap Autopoietic Self-Evolver (HQ-QID Genesis)."""
 
     def __init__(
         self,
@@ -534,7 +534,7 @@ class GenesisAutopoieticCore:
         return [self.evolve_step(target_chois) for _ in range(int(n_steps))]
 
     def infer_one_shot(self, x: np.ndarray) -> dict[str, object]:
-        """End-to-end 7-pillar zero-Softmax one-shot Born-collapse inference."""
+        """End-to-end 7-component zero-Softmax one-shot Born-collapse inference."""
         rho0 = GenesisPillarOperators.braid_encode(x, self.config.d_in)
         ev_kraus, chi = self.compile_inference_choi()
         rho_out = _herm(sum(k @ rho0 @ k.conj().T for k in ev_kraus))

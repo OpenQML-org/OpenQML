@@ -1,4 +1,4 @@
-"""HQ-QID v11.0 Genesis — Quantum Darwinism Epistemic Consensus & Einselected Hallucination Filter.
+"""HQ-QID Genesis — Quantum Darwinism Epistemic Consensus & Einselected Hallucination Filter.
 
 Implements Spectrum Broadcast Structures (SBS) and Strong Quantum Darwinism in exact O(d^3)
 Gram-matrix complexity without exponential d_E^N state-vector blowup:

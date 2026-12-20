@@ -1,4 +1,4 @@
-"""Quantum Many-Body Scars, Discrete Time Crystals & Group/Gauge-Equivariant QNNs (v6.0).
+"""Quantum Many-Body Scars, Discrete Time Crystals & Group/Gauge-Equivariant QNNs.
 
 Implements 2025-2026 non-thermalizing quantum memory & symmetry-protected QNN primitives:
 1. PXP Quantum Many-Body Scar (QMBS) Non-Thermalizing Memory with persistent Z2 Neel

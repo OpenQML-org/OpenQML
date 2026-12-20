@@ -1,6 +1,6 @@
 """All-Quantum Logical Reasoning: Luders/Jeffrey Belief Updating, Sasaki Hook & Quantum k-SAT.
 
-Implements 2025-2026 breakthroughs in non-autoregressive Hilbert-space deductive & abductive
+Implements methods in non-autoregressive Hilbert-space deductive & abductive
 reasoning:
 - Exact projective Luders & soft Jeffrey quantum belief updating capturing non-commuting order
   effects and strict contradiction detection (PRA 113, 012204, 2026, arXiv:2506.06207;

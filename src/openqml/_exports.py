@@ -11,8 +11,8 @@ EXPORTS = {
     "NativeQuantumTrainReport": (".quantum_ai", "NativeQuantumTrainReport"),
     "QuantumWeightState": (".quantum_ai", "QuantumWeightState"),
     "QuantumStateClassifier": (".quantum_ai", "QuantumStateClassifier"),
-    "QuantumOmegaClosedLoopV21": (".quantum_ai", "QuantumOmegaClosedLoopV21"),
-    "OmegaClosedLoopV21Report": (".quantum_ai", "OmegaClosedLoopV21Report"),
+    "QuantumOmegaClosedLoop": (".quantum_ai", "QuantumOmegaClosedLoop"),
+    "OmegaClosedLoopReport": (".quantum_ai", "OmegaClosedLoopReport"),
     "CharacterQuantumEncoder": (".quantum_ai", "CharacterQuantumEncoder"),
     "CharacterQuantumVocabulary": (".quantum_ai", "CharacterQuantumVocabulary"),
     "QuantumEncodingConfig": (".quantum_ai", "QuantumEncodingConfig"),
@@ -708,7 +708,7 @@ MODULES = {
 
 PUBLIC = [
     "QuantumStateClassifier",
-    "QuantumOmegaClosedLoopV21",
+    "QuantumOmegaClosedLoop",
     "CharacterQuantumEncoder",
     "CharacterQuantumVocabulary",
     "QuantumEncodingConfig",

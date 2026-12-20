@@ -1,4 +1,4 @@
-"""HQ-QID v12.0 Pillar 5: Entanglement Swapping & CHSH Non-Local Knowledge Web.
+"""Entanglement Swapping & CHSH Non-Local Knowledge Web.
 
 Pure-quantum-physics-native associative knowledge linking where concepts A and C
 that have NEVER directly interacted become maximally entangled via Bell State

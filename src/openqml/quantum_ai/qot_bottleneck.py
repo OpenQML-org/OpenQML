@@ -1,4 +1,4 @@
-"""Quantum Optimal Transport, Lindblad BKM Entropy, QIB & Iterative Petz Recovery (v6.0).
+"""Quantum Optimal Transport, Lindblad BKM Entropy, QIB & Iterative Petz Recovery.
 
 Implements 2025-2026 quantum transport & thermodynamic information-compression primitives:
 1. Non-Commutative Entropic Quantum Optimal Transport (QOT) via linearly convergent

@@ -1,6 +1,6 @@
-"""HQ-QID v10.0 Apex — Quantum Integrated Information (Phi_Q), Global Workspace, VBQAI & QDP.
+"""HQ-QID Apex — Quantum Integrated Information (Phi_Q), Global Workspace, VBQAI & QDP.
 
-Implements 2025-2026 breakthroughs in cognitive integration, world modeling, cryptographic
+Implements methods in cognitive integration, world modeling, cryptographic
 verifiability, and quantum privacy:
 - Quantum Integrated Information (Phi_Q^QMI & Phi_Q^Bures) with O(2^n) pure-state Schmidt
   shortcut (arXiv:2502.12016; arXiv:2601.10958)
