@@ -309,8 +309,8 @@ def build_vasicek_credit_circuit(
     ):
         raise ValidationError("factor_qubits must be an integer >= 1.")
     n_z = int(factor_qubits)
-    if n_z < 1 or n_z > 6:
-        raise ValidationError(f"factor_qubits must be in [1, 6]; got {n_z}.")
+    if n_z < 1:
+        raise ValidationError(f"factor_qubits must be >= 1; got {n_z}.")
     if (
         isinstance(z_max, (bool, np.bool_))
         or not isinstance(z_max, (int, float, np.number))
@@ -324,11 +324,16 @@ def build_vasicek_credit_circuit(
     for ob in obs_list:
         if not isinstance(ob, Obligor):
             raise ValidationError("All entries in obligors must be Obligor instances.")
+    from ..compute.kernel import check_qubit_memory_budget
+
     n_k = len(obs_list)
-    if n_z + n_k > 14:
-        raise ValidationError(
-            f"Exact Vasicek credit circuit supports up to 14 total qubits; got {n_z + n_k}."
-        )
+    check_qubit_memory_budget(
+        n_z + n_k,
+        exponent_scale=1,
+        itemsize=16,
+        copies=4,
+        label="Vasicek credit circuit",
+    )
 
     z_grid, p_z = _discretized_normal_factor(n_z, z_max=float(z_max))
     cond_probs = _vasicek_conditional_probs(obs_list, z_grid)
@@ -360,10 +365,10 @@ class QuantumCreditRiskEstimator:
         if isinstance(factor_qubits, (bool, np.bool_)) or not isinstance(
             factor_qubits, (int, np.integer)
         ):
-            raise ValidationError("factor_qubits must be an integer in [1, 6].")
+            raise ValidationError("factor_qubits must be an integer >= 1.")
         n_z = int(factor_qubits)
-        if n_z < 1 or n_z > 6:
-            raise ValidationError(f"factor_qubits must be in [1, 6]; got {n_z}.")
+        if n_z < 1:
+            raise ValidationError(f"factor_qubits must be >= 1; got {n_z}.")
         if (
             isinstance(z_max, (bool, np.bool_))
             or not isinstance(z_max, (int, float, np.number))
@@ -437,12 +442,17 @@ class QuantumCreditRiskEstimator:
         if not math.isfinite(alpha_val) or not (0.0 < alpha_val < 1.0):
             raise ValidationError(f"alpha must lie strictly in (0, 1); got {alpha!r}.")
 
+        from ..compute.kernel import check_qubit_memory_budget
+
         n_k = len(obs_list)
         total_qubits = self.factor_qubits + n_k
-        if total_qubits > 14:
-            raise ValidationError(
-                f"Exact Vasicek credit circuit supports up to 14 total qubits; got {total_qubits}."
-            )
+        check_qubit_memory_budget(
+            total_qubits,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Vasicek credit risk evaluation",
+        )
 
         # 1. Compute exact Vasicek marginal default law directly via vectorized factor integration
         # Equivalent to tracing out the factor register of build_vasicek_credit_circuit.

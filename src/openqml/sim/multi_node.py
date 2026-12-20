@@ -709,7 +709,8 @@ class NodeTopologyConfig:
     bandwidth_inter_gbps: float = 25.0
     enable_swap_coalescing: bool = True
     dtype: str = "complex128"
-    max_qubits: int = 30
+    max_qubits: int | None = None
+    max_memory_mb: float | None = None
 
     def __post_init__(self) -> None:
         if not _is_power_of_two(self.n_nodes):
@@ -738,12 +739,12 @@ class NodeTopologyConfig:
             raise ValidationError("dtype must be 'complex64' or 'complex128'.") from exc
         if dt not in (np.dtype("complex64"), np.dtype("complex128")):
             raise ValidationError("dtype must be 'complex64' or 'complex128'.")
-        if (
+        if self.max_qubits is not None and (
             not isinstance(self.max_qubits, int)
             or isinstance(self.max_qubits, bool)
             or self.max_qubits < 1
         ):
-            raise ValidationError("max_qubits must be >= 1.")
+            raise ValidationError("max_qubits must be >= 1 or None.")
 
     @property
     def node_bits(self) -> int:
@@ -1206,10 +1207,18 @@ class MultiNodeStateSimulator:
         return mat, inv
 
     def _validate_circuit_width(self, num_qubits: int) -> tuple[int, int, int, int, int]:
-        if num_qubits > self.topology.max_qubits:
-            raise ValidationError(
-                f"Circuit has {num_qubits} qubits, exceeding max_qubits={self.topology.max_qubits}."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        itemsize = np.dtype(self.topology.dtype).itemsize
+        check_qubit_memory_budget(
+            num_qubits,
+            exponent_scale=1,
+            itemsize=itemsize,
+            copies=2,
+            max_memory_mb=self.topology.max_memory_mb,
+            max_qubits=self.topology.max_qubits,
+            label="MultiNodeStateSimulator statevector",
+        )
         node_bits = self.topology.node_bits
         local_rank_bits = self.topology.local_rank_bits
         rank_bits = node_bits + local_rank_bits

@@ -121,14 +121,15 @@ def _is_local_numpy_backend(backend, *, width=None, chunk_size=None, options=Non
         if width is None or options is None:
             return True
         max_qubits = options.get("max_qubits")
-        if width > 20 or (max_qubits is not None and width > max_qubits):
+        if max_qubits is not None and width > max_qubits:
             return False
-        budget_bytes = options["max_memory_mb"] * (1 << 20)
+        budget_bytes = int(options["max_memory_mb"] * (1 << 20))
         if adjoint:
-            return 192 * (1 << width) <= budget_bytes
+            return width < (budget_bytes // 192).bit_length()
         if chunk_size is None:
-            return True
-        return 64 * chunk_size * (1 << width) <= budget_bytes
+            return width < (budget_bytes // 64).bit_length()
+        denom = max(1, 64 * int(chunk_size))
+        return width < (budget_bytes // denom).bit_length()
     return False
 
 

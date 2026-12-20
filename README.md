@@ -5,7 +5,7 @@
 
 OpenQML is an open-source Python library for quantum AI, quantum-classical hybrid deep learning, quantitative finance, and cross-framework quantum programming.
 
-The core package depends only on NumPy and SciPy, backed by an optional C99 CPU extension and optional Triton CUDA / NVIDIA cuQuantum execution. All top-level symbols are lazily loaded from nine subpackages (`quantum_ai`, `qml`, `autodiff`, `finance`, `ir`, `interop`, `sim`, `compute`, `runtime`), so importing `openqml` stays lightweight even when optional SDKs are installed.
+The core package depends only on NumPy, SciPy, `packaging`, and `psutil`, backed by an optional C99 CPU extension and optional Triton CUDA / NVIDIA cuQuantum execution. All top-level symbols are lazily loaded from nine subpackages (`quantum_ai`, `qml`, `autodiff`, `finance`, `ir`, `interop`, `sim`, `compute`, `runtime`), so importing `openqml` stays lightweight even when optional SDKs are installed.
 
 ## Installation
 

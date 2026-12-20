@@ -163,17 +163,46 @@ def twirl_observable(
             if xy_count % 2 == 0:
                 accum[term.paulis] = accum.get(term.paulis, 0.0) + term.coefficient
     elif symmetry == "sn":
-        # Average over all unique qubit permutations (orbit of each Pauli word).
-        from itertools import permutations
+        # Average over the unique multiset permutation orbit of each Pauli word (no n <= 8 cap).
+        import math
+        from collections import Counter
 
-        if n > 8:
-            raise ValidationError("Exact S_n twirling supports up to 8 qubits.")
-        perms = list(permutations(range(n)))
-        inv_size = 1.0 / len(perms)
+        from ..compute.kernel import resolve_memory_budget_bytes
+
+        budget_bytes = resolve_memory_budget_bytes()
+        max_orbit_terms = max(1, budget_bytes // max(1024, 768 + 16 * max(1, n)))
+
+        def _unique_multiset_perms(counts: dict[str, int], length: int):
+            buf = [""] * length
+            letters = sorted(counts.keys())
+
+            def _bt(pos: int):
+                if pos == length:
+                    yield "".join(buf)
+                    return
+                for ch in letters:
+                    if counts[ch] > 0:
+                        counts[ch] -= 1
+                        buf[pos] = ch
+                        yield from _bt(pos + 1)
+                        counts[ch] += 1
+
+            yield from _bt(0)
+
         for term in terms:
-            for perm in perms:
-                p_str = _permute_pauli(term.paulis, perm)
-                accum[p_str] = accum.get(p_str, 0.0) + term.coefficient * inv_size
+            cnt = Counter(term.paulis)
+            orbit_size = math.factorial(n)
+            for c in cnt.values():
+                orbit_size //= math.factorial(c)
+            if orbit_size > max_orbit_terms:
+                from ..errors import ResourceError
+
+                raise ResourceError(
+                    f"S_n twirling orbit size ({orbit_size}) for {n} qubits exceeds memory budget."
+                )
+            weight = term.coefficient / float(orbit_size)
+            for p_str in _unique_multiset_perms(dict(cnt), n):
+                accum[p_str] = accum.get(p_str, 0.0) + weight
     else:
         raise ValidationError(
             f"Unsupported symmetry {symmetry!r}. Expected 'z2_flip', 'z2_parity', or 'sn'."

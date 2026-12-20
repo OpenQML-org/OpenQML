@@ -1384,8 +1384,15 @@ def compute_dla(
 
     killing_rank: int | None = None
     if compute_killing_rank and dim > 0:
-        if dim > 256:
-            raise ResourceError("compute_killing_rank is capped at dim <= 256 for memory safety.")
+        from ..compute.kernel import get_compute_kernel
+
+        kernel = get_compute_kernel()
+        budget_bytes = kernel._prepare_budget(kernel.policy.max_memory_mb or 256).max_bytes
+        if dim * dim * 8 * 4 > budget_bytes:
+            raise ResourceError(
+                f"compute_killing_rank matrix ({dim}x{dim}) exceeds memory budget "
+                f"({budget_bytes / float(1 << 20):.1f} MiB)."
+            )
         killing_rank = _compute_killing_rank_fast(basis, cache, n, tol)
 
     report = DLAReport(

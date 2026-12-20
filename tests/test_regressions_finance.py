@@ -26,18 +26,23 @@ def test_cvar_decomposer_num_qubits_upper_bound() -> None:
     decomp = QuantumPortfolioCVaRDecomposer(num_qubits=12)
     assert decomp.num_qubits == 12
 
-    for bad_nq in (0, 1, 13, 16, 20):
+    for bad_nq in (-1, 0, 1):
         with pytest.raises(ValidationError):
             QuantumPortfolioCVaRDecomposer(num_qubits=bad_nq)
+    for high_nq in (13, 16, 20):
+        hi_decomp = QuantumPortfolioCVaRDecomposer(num_qubits=high_nq)
+        assert hi_decomp.num_qubits == high_nq
 
 
 def test_factor_cvar_allocator_num_qubits_upper_bound() -> None:
     alloc = QuantumFactorCVaRAllocator(num_qubits=12)
     assert alloc.num_qubits == 12
 
-    for bad_nq in (0, 13, 16, 20):
-        with pytest.raises(ValidationError):
-            QuantumFactorCVaRAllocator(num_qubits=bad_nq)
+    with pytest.raises(ValidationError):
+        QuantumFactorCVaRAllocator(num_qubits=0)
+    for high_nq in (13, 16, 20):
+        hi_alloc = QuantumFactorCVaRAllocator(num_qubits=high_nq)
+        assert hi_alloc.num_qubits == high_nq
 
 
 def test_cir_ab_deterministic_sigma_zero_and_kappa_zero_limits() -> None:

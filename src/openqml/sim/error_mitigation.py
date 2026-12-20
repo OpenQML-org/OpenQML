@@ -1357,8 +1357,6 @@ def _counts_to_bitmasks(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Convert a bitstring counts dict or (bitmasks, counts) pair into integer bitmask arrays."""
     if isinstance(counts, tuple) and len(counts) == 2:
-        if n_qubits > 64:
-            raise ValidationError("Bitmask fast path supports up to 64 qubits.")
         raw_src = counts[0]
         vals = np.asarray(counts[1], dtype=np.float64)
         if isinstance(raw_src, np.ndarray):
@@ -1367,15 +1365,22 @@ def _counts_to_bitmasks(
                 raise ValidationError("bitmasks and counts must be 1D arrays of equal length.")
             if raw_bm.size == 0:
                 raise ValidationError("counts must be non-empty.")
-            if raw_bm.dtype == object:
+            if raw_bm.dtype == object or n_qubits > 64:
                 limit = 1 << n_qubits
                 items_bm = raw_bm.tolist()
+                clean_bm: list[int] = []
                 for item in items_bm:
                     if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
                         raise ValidationError("bitmasks must contain integer values.")
-                    if int(item) < 0 or int(item) >= limit:
+                    v = int(item)
+                    if v < 0 or v >= limit:
                         raise ValidationError(f"bitmasks must be in [0, 2^{n_qubits}).")
-                bitmasks = np.array(items_bm, dtype=np.uint64)
+                    clean_bm.append(v)
+                if n_qubits <= 64:
+                    bitmasks = np.array(clean_bm, dtype=np.uint64)
+                else:
+                    bitmasks = np.empty(len(clean_bm), dtype=object)
+                    bitmasks[:] = clean_bm
             else:
                 if raw_bm.dtype == np.bool_ or not np.issubdtype(raw_bm.dtype, np.integer):
                     raise ValidationError("bitmasks must contain integer values.")
@@ -1391,12 +1396,19 @@ def _counts_to_bitmasks(
             if not items_bm:
                 raise ValidationError("counts must be non-empty.")
             limit = 1 << n_qubits
+            clean_bm = []
             for item in items_bm:
                 if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
                     raise ValidationError("bitmasks must contain integer values.")
-                if int(item) < 0 or int(item) >= limit:
+                v = int(item)
+                if v < 0 or v >= limit:
                     raise ValidationError(f"bitmasks must be in [0, 2^{n_qubits}).")
-            bitmasks = np.array(items_bm, dtype=np.uint64)
+                clean_bm.append(v)
+            if n_qubits <= 64:
+                bitmasks = np.array(clean_bm, dtype=np.uint64)
+            else:
+                bitmasks = np.empty(len(clean_bm), dtype=object)
+                bitmasks[:] = clean_bm
         if np.any(vals < 0.0) or not np.isfinite(vals).all():
             raise ValidationError("counts must contain finite non-negative values.")
         total = float(np.sum(vals))
@@ -1435,7 +1447,16 @@ def _counts_to_bitmasks(
                     f"Expected binary bitstring of length {n_qubits}, got {bs!r}."
                 ) from exc
     else:
-        raise ValidationError("Bitmask fast path supports up to 64 qubits.")
+        bitmasks = np.empty(len(keys), dtype=object)
+        for i, bs in enumerate(keys):
+            if not isinstance(bs, str) or len(bs) != n_qubits:
+                raise ValidationError(f"Expected bitstring of length {n_qubits}, got {bs!r}.")
+            try:
+                bitmasks[i] = int(bs, 2)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"Expected binary bitstring of length {n_qubits}, got {bs!r}."
+                ) from exc
     pos = vals > 0.0
     bitmasks = bitmasks[pos]
     vals = vals[pos]
@@ -1444,8 +1465,13 @@ def _counts_to_bitmasks(
 
 def _extract_bit_matrix(bitmasks: np.ndarray, n_qubits: int) -> np.ndarray:
     """Return (K, n_qubits) uint8 array of bit values for integer bitmasks (MSB = qubit 0)."""
-    shifts = np.arange(n_qubits - 1, -1, -1, dtype=np.uint64)
-    return ((bitmasks[:, None] >> shifts[None, :]) & np.uint64(1)).astype(np.uint8)
+    if n_qubits <= 64 and bitmasks.dtype != object:
+        shifts = np.arange(n_qubits - 1, -1, -1, dtype=np.uint64)
+        return ((bitmasks[:, None] >> shifts[None, :]) & np.uint64(1)).astype(np.uint8)
+    k = bitmasks.size
+    fmt = f"0{n_qubits}b"
+    raw = "".join(format(int(bm), fmt) for bm in bitmasks.tolist()).encode("ascii")
+    return (np.frombuffer(raw, dtype=np.uint8).reshape(k, n_qubits) - np.uint8(48)).copy()
 
 
 class M3ReadoutMitigator:
@@ -1561,8 +1587,12 @@ class M3ReadoutMitigator:
             inv_diag = 1.0 / np.where(np.abs(diag) > 1e-15, diag, 1.0)
             tile_size = min(256, k)
 
-            lb = self._log_bilinear_params()
-            if lb is not None:
+            if k <= 4096:
+                m_cached = self._build_reduced_matrix(bits)
+
+                def _matvec(vec: np.ndarray) -> np.ndarray:
+                    return m_cached @ vec
+            elif (lb := self._log_bilinear_params()) is not None:
                 a_sum, r_vec, c_vec, d_vec = lb
                 bf = bits.astype(np.float64, copy=False)
                 row_log = a_sum + bf @ r_vec

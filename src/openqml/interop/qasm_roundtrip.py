@@ -734,11 +734,15 @@ def verify_cross_framework_roundtrip(
 ) -> RoundtripEquivalenceReport:
     """Execute full-chain cross-dialect roundtrip and verify process fidelity."""
     _validate_static_unitary_circuit(circuit, context="verify_cross_framework_roundtrip")
-    if circuit.num_qubits > _MAX_ROUNDTRIP_UNITARY_QUBITS:
-        raise ValidationError(
-            f"verify_cross_framework_roundtrip supports at most {_MAX_ROUNDTRIP_UNITARY_QUBITS} "
-            f"qubits for dense unitary equivalence verification; got {circuit.num_qubits}."
-        )
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        circuit.num_qubits,
+        exponent_scale=2,
+        itemsize=16,
+        copies=4,
+        label="Dense roundtrip unitary verification",
+    )
     if fidelity_threshold is not None and (
         isinstance(fidelity_threshold, bool)
         or not isinstance(fidelity_threshold, (int, float))

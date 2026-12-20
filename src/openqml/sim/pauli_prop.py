@@ -16,7 +16,7 @@ import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, Operation
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
 from ..ir.parameters import Expression, real
 
 try:
@@ -733,19 +733,36 @@ class PauliPropagationPlan:
         self.depolarizing_rate = float(depolarizing_rate)
         self._init_map = self._parse_observable(observable)
         self._compiled_ops = self._compile_ops(circuit.operations)
-        self._c99_ready = (
+        self._c99_u64_ready = (
             _CK is not None and hasattr(_CK, "pauli_prop_run_u64") and 1 <= self.num_qubits <= 64
         )
+        self._c99_mw_ready = (
+            not self._c99_u64_ready
+            and _CK is not None
+            and hasattr(_CK, "pauli_prop_run_mw")
+            and self.num_qubits > 64
+        )
+        self._c99_ready = self._c99_u64_ready or self._c99_mw_ready
         if self._c99_ready:
-            self._init_x_u64 = np.fromiter(
-                (k[0] for k in self._init_map), dtype=np.uint64, count=len(self._init_map)
-            )
-            self._init_z_u64 = np.fromiter(
-                (k[1] for k in self._init_map), dtype=np.uint64, count=len(self._init_map)
-            )
-            self._init_c_f64 = np.fromiter(
-                self._init_map.values(), dtype=np.float64, count=len(self._init_map)
-            )
+            n_init = len(self._init_map)
+            if self._c99_u64_ready:
+                self._init_x_u64 = np.fromiter(
+                    (k[0] for k in self._init_map), dtype=np.uint64, count=n_init
+                )
+                self._init_z_u64 = np.fromiter(
+                    (k[1] for k in self._init_map), dtype=np.uint64, count=n_init
+                )
+            else:
+                n_words = (self.num_qubits + 63) // 64
+                n_bytes = n_words * 8
+                ix_arr = np.empty((n_init, n_words), dtype=np.uint64)
+                iz_arr = np.empty((n_init, n_words), dtype=np.uint64)
+                for row_i, (xm, zm) in enumerate(self._init_map):
+                    ix_arr[row_i] = np.frombuffer(xm.to_bytes(n_bytes, "little"), dtype=np.uint64)
+                    iz_arr[row_i] = np.frombuffer(zm.to_bytes(n_bytes, "little"), dtype=np.uint64)
+                self._init_x_u64 = np.ascontiguousarray(ix_arr)
+                self._init_z_u64 = np.ascontiguousarray(iz_arr)
+            self._init_c_f64 = np.fromiter(self._init_map.values(), dtype=np.float64, count=n_init)
             op_codes: list[int] = []
             q0s: list[int] = []
             q1s: list[int] = []
@@ -796,14 +813,47 @@ class PauliPropagationPlan:
         return tuple(compiled)
 
     def _parse_observable(
-        self, observable: PauliString | Hamiltonian | str
+        self,
+        observable: PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian | str,
     ) -> dict[tuple[int, int], float]:
         if isinstance(observable, str):
             observable = PauliString(observable)
+        if isinstance(observable, (SparsePauliString, SparseHamiltonian)):
+            s_terms = (
+                (observable,) if isinstance(observable, SparsePauliString) else observable.terms
+            )
+            out: dict[tuple[int, int], float] = {}
+            for st in s_terms:
+                if st.num_qubits != self.num_qubits:
+                    raise ValidationError(
+                        f"Observable qubit count {st.num_qubits} does not match circuit qubits "
+                        f"{self.num_qubits}."
+                    )
+                if abs(np.imag(st.coefficient)) > 1e-12:
+                    raise ValidationError("PauliPropagationPlan requires Hermitian observables.")
+                xm = 0
+                zm = 0
+                for q_idx, ch in st.sites:
+                    bit = 1 << q_idx
+                    if ch == "X":
+                        xm |= bit
+                    elif ch == "Z":
+                        zm |= bit
+                    elif ch == "Y":
+                        xm |= bit
+                        zm |= bit
+                val = float(np.real(st.coefficient))
+                if abs(val) > 0.0:
+                    key = (xm, zm)
+                    out[key] = out.get(key, 0.0) + val
+            return {k: v for k, v in out.items() if abs(v) > 0.0}
         if not isinstance(observable, (PauliString, Hamiltonian)):
-            raise ValidationError("observable must be a PauliString, Hamiltonian, or Pauli string.")
+            raise ValidationError(
+                "observable must be a PauliString, Hamiltonian, SparsePauliString, "
+                "SparseHamiltonian, or Pauli string."
+            )
         terms = (observable,) if isinstance(observable, PauliString) else observable.terms
-        out: dict[tuple[int, int], float] = {}
+        out = {}
         for t in terms:
             if len(t.paulis) != self.num_qubits:
                 raise ValidationError(
@@ -1069,20 +1119,20 @@ class PauliPropagationPlan:
                 elif op_params:
                     angles[idx, 0] = _eval_angle(op_params[0], bind)
             exp_val, eps_hs, eps_op, hs_def, peak, final_terms, total_dropped = (
-                _CK.pauli_prop_run_u64(
-                    self._init_x_u64,
-                    self._init_z_u64,
-                    self._init_c_f64,
-                    self._c99_op_codes,
-                    self._c99_q0s,
-                    self._c99_q1s,
-                    angles,
-                    self.num_qubits,
-                    self.tau,
-                    -1 if self.w_max is None else self.w_max,
-                    self.max_terms,
-                    self.depolarizing_rate,
-                )
+                _CK.pauli_prop_run_u64 if self._c99_u64_ready else _CK.pauli_prop_run_mw
+            )(
+                self._init_x_u64,
+                self._init_z_u64,
+                self._init_c_f64,
+                self._c99_op_codes,
+                self._c99_q0s,
+                self._c99_q1s,
+                angles,
+                self.num_qubits,
+                self.tau,
+                -1 if self.w_max is None else self.w_max,
+                self.max_terms,
+                self.depolarizing_rate,
             )
             return PauliPropagationResult(
                 expectation=float(exp_val),

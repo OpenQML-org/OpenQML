@@ -86,8 +86,17 @@ class QuantumEquilibriumPropTrainer:
         temperature: float = 0.0,
         seed: int = 42,
     ) -> None:
-        if n_qubits < 3 or n_qubits > 9:
-            raise ValueError("n_qubits must be between 3 and 9 for exact diagonalization.")
+        if n_qubits < 3:
+            raise ValueError("n_qubits must be >= 3 for exact diagonalization.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            int(n_qubits),
+            exponent_scale=2,
+            itemsize=16,
+            copies=2,
+            label="Equilibrium MIPT exact diagonalization",
+        )
         self.n_qubits = int(n_qubits)
         self.input_sites = tuple(int(s) for s in input_sites)
         self.output_sites = tuple(int(s) for s in output_sites)

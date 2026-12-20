@@ -121,10 +121,6 @@ def _resolve_latent_and_depth(
     width_name = "hidden_dim" if hidden_dim is not None else "n_qubits"
     if width_val is not None:
         width = _validate_positive_int(width_val, width_name)
-        if width > _MAX_HIDDEN_DIM:
-            raise ValidationError(
-                f"{width_name} must be an integer between 1 and {_MAX_HIDDEN_DIM}; got {width}."
-            )
     else:
         width = base_dim
 
@@ -279,13 +275,54 @@ def _validate_array_nd(
     return np.ascontiguousarray(x.reshape(-1, expected_cols)), orig_batch, False
 
 
+class _ScalableMPSHybridAdapter:
+    """Drop-in scalable MPS adapter for hidden_dim > 16 without dense 2^n statevector allocation."""
+
+    def __init__(self, n_qubits: int, n_layers: int, *, seed: int | None = None) -> None:
+        from ..ir.observables import SparsePauliString
+        from .mps_layer import build_mps_brickwall_circuit, mps_layer_forward
+
+        self.n_qubits = int(n_qubits)
+        self.n_layers = int(n_layers)
+        self._mps_forward = mps_layer_forward
+        self._circuit, self._x_params, self._w_params = build_mps_brickwall_circuit(
+            self.n_qubits, self.n_layers, self.n_qubits
+        )
+        self._obs = tuple(
+            SparsePauliString(self.n_qubits, ((i, "Z"),)) for i in range(self.n_qubits)
+        )
+        self.n_params = len(self._w_params)
+        self.n_outputs = len(self._obs)
+        rng = np.random.default_rng(seed)
+        self.weights = rng.normal(0.0, 0.1, size=(self.n_params,)).astype(np.float64)
+        self.init_weights = self.weights.copy()
+
+    def forward(self, x: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+        w = self.weights if weights is None else np.asarray(weights, dtype=np.float64)
+        arr = np.asarray(x, dtype=np.float64)
+        single = arr.ndim == 1
+        x2d = arr[None, :] if single else arr.reshape(-1, self.n_qubits)
+        out = np.empty((x2d.shape[0], self.n_outputs), dtype=np.float64)
+        from ..sim._mps import MPSBackend
+
+        mps = MPSBackend(max_bond_dimension=32)
+        for i in range(x2d.shape[0]):
+            bind = dict(zip(self._x_params, x2d[i], strict=True))
+            bind.update(zip(self._w_params, w, strict=True))
+            bc = self._circuit.bind(bind)
+            out[i] = np.asarray(np.real(mps.readout(bc, self._obs).values), dtype=np.float64)
+        return out[0] if single else out.reshape(*arr.shape[:-1], self.n_outputs)
+
+
 def _build_dropin_hybrid_layer(
     n_qubits: int,
     n_layers: int,
     *,
     seed: int | None = None,
-) -> UnifiedHybridLayer:
-    return UnifiedHybridLayer.from_dims(n_qubits, n_layers, seed=seed)
+) -> Any:
+    if n_qubits <= _MAX_HIDDEN_DIM:
+        return UnifiedHybridLayer.from_dims(n_qubits, n_layers, seed=seed)
+    return _ScalableMPSHybridAdapter(n_qubits, n_layers, seed=seed)
 
 
 def _resolve_torch_dtype(torch_mod: Any, dtype: Any) -> Any:

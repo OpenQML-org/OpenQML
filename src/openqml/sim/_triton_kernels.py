@@ -1409,8 +1409,18 @@ def launch_trajectory_pauli_jump_(states, pauli_codes, n_qubits):
         _ensure_triton()
     from contextlib import nullcontext
 
-    if isinstance(n_qubits, bool) or not isinstance(n_qubits, int) or n_qubits < 0 or n_qubits > 32:
-        raise ValueError("2-bit int64 Pauli encoding supports 0 <= n_qubits <= 32.")
+    if isinstance(n_qubits, bool) or not isinstance(n_qubits, int) or n_qubits < 0:
+        raise ValueError("n_qubits must be a non-negative integer.")
+    if n_qubits > 32:
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n_qubits,
+            exponent_scale=1,
+            itemsize=states.element_size(),
+            copies=1,
+            label="launch_trajectory_pauli_jump_",
+        )
     if not states.is_complex():
         raise ValueError("In-place trajectory jump requires a complex tensor.")
     if states.ndim != 2:

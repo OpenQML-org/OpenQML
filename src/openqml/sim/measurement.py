@@ -391,11 +391,38 @@ def _counts_to_packed_outcomes(
             raise ValidationError("num_qubits is required when passing integer outcome arrays.")
         width = integer(num_qubits, "num_qubits", 1)
         if width > 64:
-            raise ValidationError("Integer outcome arrays support at most 64 qubits.")
+            return _ints_to_words(raw_out.tolist(), width, big_endian=True), cnt_arr, width, True
         out_arr = raw_out.astype(_compact_uint_dtype(width), copy=False)
         return out_arr, cnt_arr, width, True
 
     raise ValidationError("counts must be a bitstring mapping or an (outcomes, counts) tuple.")
+
+
+def _ints_to_words(
+    items: Sequence[int | np.integer],
+    width: int,
+    *,
+    big_endian: bool,
+) -> np.ndarray:
+    """Convert arbitrary-width non-negative integers in [0, 2^width) to (N, n_words) uint64."""
+    limit = 1 << width
+    clean: list[int] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+            raise ValidationError("Integer outcome/mask sequences must contain integers.")
+        v = int(item)
+        if v < 0 or v >= limit:
+            raise ValidationError(f"Integer values must be in [0, 2^{width}).")
+        clean.append(v)
+    if big_endian:
+        n_words = (width + 63) // 64
+        n_bytes = n_words * 8
+        buf = b"".join(v.to_bytes(n_bytes, "little") for v in clean)
+        return np.frombuffer(buf, dtype=np.uint64).reshape(len(clean), n_words).copy()
+    fmt = f"0{width}b"
+    raw = "".join(format(v, fmt) for v in clean).encode("ascii")
+    bits = np.frombuffer(raw, dtype=np.uint8).reshape(len(clean), width) - np.uint8(48)
+    return _pack_bits_compact(bits)
 
 
 def _paulis_to_masks(
@@ -420,13 +447,21 @@ def _paulis_to_masks(
             raise ValidationError("Diagonal Pauli words must contain only 'I' and 'Z'.")
         support = p_raw != 73  # 73 == ord('I')
         if big_endian:
+            if width > 64:
+                return _pack_bits_compact(support[:, ::-1].astype(np.uint8, copy=False))
             dtype = _compact_uint_dtype(width)
             weights = dtype(1) << np.arange(width - 1, -1, -1, dtype=dtype)
             return (support.astype(dtype) * weights[None, :]).sum(axis=1, dtype=dtype)
         return _pack_bits_compact(support)
 
     if width > 64:
-        raise ValidationError("Integer Z-masks support at most 64 qubits.")
+        if isinstance(paulis, np.ndarray):
+            if paulis.ndim != 1:
+                raise ValidationError("Integer Z-masks must be a 1D sequence.")
+            items_m = paulis.tolist()
+        else:
+            items_m = list(paulis)
+        return _ints_to_words(items_m, width, big_endian=big_endian)
     dtype = _compact_uint_dtype(width)
     if isinstance(paulis, np.ndarray):
         raw_masks = paulis
@@ -489,8 +524,22 @@ def diagonal_expectations_from_counts(
 
     p_count = masks.shape[0]
     n_unique = outcomes.shape[0]
-    chunk_size = max(128, min(512, n_unique))
     multi_word = outcomes.ndim == 2
+    if multi_word:
+        try:
+            from . import _cpu_kernels
+
+            fn = getattr(_cpu_kernels, "diagonal_exp_mw", None)
+            if fn is not None:
+                raw = fn(
+                    np.ascontiguousarray(outcomes, dtype=np.uint64),
+                    np.ascontiguousarray(weights, dtype=np.float64),
+                    np.ascontiguousarray(masks, dtype=np.uint64),
+                )
+                return np.frombuffer(raw, dtype=np.float64).copy()
+        except Exception:
+            pass
+    chunk_size = max(128, min(512, n_unique))
     odd_prob = np.zeros(p_count, dtype=np.float64)
 
     for start in range(0, n_unique, chunk_size):
@@ -499,7 +548,12 @@ def diagonal_expectations_from_counts(
         if not multi_word:
             parities = _popcount_uint(out_chunk[:, None] & masks[None, :]) & np.uint8(1)
         else:
-            parities = _popcount_uint(out_chunk[:, None, :] & masks[None, :, :]).sum(axis=-1) & 1
+            n_words = out_chunk.shape[1]
+            parities = np.zeros((end - start, p_count), dtype=np.uint8)
+            for w in range(n_words):
+                parities ^= (
+                    _popcount_uint(out_chunk[:, None, w] & masks[None, :, w]) & np.uint8(1)
+                ).astype(np.uint8, copy=False)
         odd_prob += weights[start:end] @ parities.astype(np.float64)
     return 1.0 - 2.0 * odd_prob
 

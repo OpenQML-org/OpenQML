@@ -208,9 +208,16 @@ def build_rydberg_hamiltonian(
     """
     coords = np.asarray(coords_um, dtype=np.float64)
     det = np.asarray(detunings, dtype=np.float64)
+    from ..compute.kernel import check_qubit_memory_budget
+
     n_atoms = coords.shape[0]
-    if n_atoms > 12:
-        raise ValueError("Sparse exact Rydberg solver supports up to 12 atoms in sandbox.")
+    check_qubit_memory_budget(
+        n_atoms,
+        exponent_scale=1,
+        itemsize=20 * (n_atoms + 1),
+        copies=3,
+        label="Rydberg exact solver",
+    )
     if det.shape[0] != n_atoms:
         raise ValueError("detunings length must match number of atoms.")
 

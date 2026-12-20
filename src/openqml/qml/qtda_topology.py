@@ -1166,12 +1166,19 @@ class QuantumHodgeLaplacian:
         time: float,
         *,
         initial_state: np.ndarray | None = None,
-        max_qubits: int = 10,
+        max_qubits: int | None = None,
+        max_memory_mb: float | None = None,
     ) -> Circuit:
         """Encode exp(-i * t * Delta_k) as a native OpenQML quantum Circuit."""
+        from ..compute.kernel import check_qubit_memory_budget
+
         k = _validate_positive_int(order, "order", min_value=0, max_value=2)
         t_val = _validate_finite_float(time, "time")
-        q_limit = _validate_positive_int(max_qubits, "max_qubits", min_value=1, max_value=14)
+        q_limit = (
+            None
+            if max_qubits is None
+            else _validate_positive_int(max_qubits, "max_qubits", min_value=1)
+        )
 
         dim = self._laplacian_dim(k)
         if dim == 0:
@@ -1179,11 +1186,15 @@ class QuantumHodgeLaplacian:
                 f"Cannot build quantum evolution circuit for empty order-{k} Hodge Laplacian."
             )
         num_qubits = max(1, int(math.ceil(math.log2(dim))))
-        if num_qubits > q_limit:
-            raise ValidationError(
-                f"Order-{k} Hodge Laplacian of dimension {dim} requires {num_qubits} qubits, "
-                f"exceeding max_qubits={q_limit}."
-            )
+        check_qubit_memory_budget(
+            num_qubits,
+            exponent_scale=2,
+            itemsize=16,
+            copies=2,
+            max_memory_mb=max_memory_mb,
+            max_qubits=q_limit,
+            label=f"Order-{k} Hodge Laplacian unitary",
+        )
 
         full_dim = 1 << num_qubits
         qubits = tuple(range(num_qubits))
@@ -1204,7 +1215,7 @@ class QuantumHodgeLaplacian:
         time: float,
         *,
         initial_state: np.ndarray | None = None,
-        max_qubits: int = 10,
+        max_qubits: int | None = None,
     ) -> np.ndarray:
         """Simulate exp(-i * t * Delta_k) |psi_0> using OpenQML's native statevector simulator."""
         circuit = self.build_quantum_evolution_circuit(
@@ -1221,7 +1232,7 @@ class QuantumHodgeLaplacian:
         time: float,
         *,
         initial_state: np.ndarray | None = None,
-        max_qubits: int = 10,
+        max_qubits: int | None = None,
     ) -> float:
         """Compute survival probability |<psi_0 | exp(-i * t * Delta_k) | psi_0>|^2 via OpenQML."""
         k = _validate_positive_int(order, "order", min_value=0, max_value=2)

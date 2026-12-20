@@ -102,6 +102,25 @@ def _merge_pauli_arrays(
             return xs[:0], zs[:0], cs[:0]
         return xs, zs, cs
 
+    if num_qubits > 64 or xs.dtype == object or zs.dtype == object:
+        acc: dict[tuple[int, int], complex] = {}
+        for x_v, z_v, c_v in zip(xs.tolist(), zs.tolist(), cs.tolist(), strict=False):
+            key = (int(x_v), int(z_v))
+            acc[key] = acc.get(key, 0.0j) + complex(c_v)
+        items = [
+            (k[0], k[1], c) for k, c in acc.items() if (abs(c) > tol if tol > 0.0 else c != 0.0j)
+        ]
+        m = len(items)
+        out_dtype = np.uint64 if num_qubits <= 64 else object
+        mxs = np.empty(m, dtype=out_dtype)
+        mzs = np.empty(m, dtype=out_dtype)
+        mcs = np.empty(m, dtype=np.complex128)
+        for i, (xv, zv, cv) in enumerate(items):
+            mxs[i] = xv
+            mzs[i] = zv
+            mcs[i] = cv
+        return mxs, mzs, mcs
+
     if num_qubits <= 32:
         keys = (xs << np.uint64(32)) | zs
         order = np.argsort(keys, kind="quicksort")
@@ -1038,8 +1057,61 @@ def walsh_pauli_z_decompose(
 # ---------------------------------------------------------------------------
 
 
+def _masks_need_object(*arrs: Any) -> bool:
+    for a in arrs:
+        raw = np.asarray(a)
+        if raw.dtype == object:
+            return True
+    return False
+
+
+def _object_pair_to_u64_words(xs_l: list[int], zs_l: list[int]) -> tuple[np.ndarray, np.ndarray]:
+    m = len(xs_l)
+    if m == 0:
+        return np.empty((0, 1), dtype=np.uint64), np.empty((0, 1), dtype=np.uint64)
+    max_bits = 1
+    for x, z in zip(xs_l, zs_l, strict=False):
+        b = (x | z).bit_length()
+        if b > max_bits:
+            max_bits = b
+    n_words = (max_bits + 63) // 64
+    n_bytes = n_words * 8
+    x_buf = b"".join(x.to_bytes(n_bytes, "little") for x in xs_l)
+    z_buf = b"".join(z.to_bytes(n_bytes, "little") for z in zs_l)
+    return (
+        np.frombuffer(x_buf, dtype=np.uint64).reshape(m, n_words).copy(),
+        np.frombuffer(z_buf, dtype=np.uint64).reshape(m, n_words).copy(),
+    )
+
+
 def pauli_commutation_matrix(x_masks: np.ndarray, z_masks: np.ndarray) -> np.ndarray:
     """Return the symmetric (M, M) boolean general-commutation matrix for bit-packed Paulis."""
+    if _masks_need_object(x_masks, z_masks):
+        xs_arr = np.asarray(x_masks, dtype=object)
+        zs_arr = np.asarray(z_masks, dtype=object)
+        if xs_arr.ndim != 1 or zs_arr.ndim != 1 or xs_arr.shape != zs_arr.shape:
+            raise ValidationError("x_masks and z_masks must be 1D arrays of equal length.")
+        xs_l = [int(v) for v in xs_arr.tolist()]
+        zs_l = [int(v) for v in zs_arr.tolist()]
+        m = len(xs_l)
+        if m == 0:
+            return np.empty((0, 0), dtype=bool)
+        xs_w, zs_w = _object_pair_to_u64_words(xs_l, zs_l)
+        try:
+            from . import _cpu_kernels
+
+            fn = getattr(_cpu_kernels, "pauli_comm_qwc_mw", None)
+            if fn is not None:
+                return np.frombuffer(fn(xs_w, zs_w, 0), dtype=np.bool_).reshape(m, m).copy()
+        except Exception:
+            pass
+        par = np.zeros((m, m), dtype=np.uint8)
+        for w in range(xs_w.shape[1]):
+            xw = xs_w[:, w]
+            zw = zs_w[:, w]
+            symp = (xw[:, None] & zw[None, :]) ^ (zw[:, None] & xw[None, :])
+            par ^= (_popcount_u64(symp) & np.uint16(1)).astype(np.uint8, copy=False)
+        return par == 0
     xs = np.asarray(x_masks, dtype=np.uint64)
     zs = np.asarray(z_masks, dtype=np.uint64)
     if xs.ndim != 1 or zs.ndim != 1 or xs.shape != zs.shape:
@@ -1050,6 +1122,35 @@ def pauli_commutation_matrix(x_masks: np.ndarray, z_masks: np.ndarray) -> np.nda
 
 def pauli_qwc_matrix(x_masks: np.ndarray, z_masks: np.ndarray) -> np.ndarray:
     """Return the symmetric (M, M) boolean qubit-wise commutation (QWC) matrix."""
+    if _masks_need_object(x_masks, z_masks):
+        xs_arr = np.asarray(x_masks, dtype=object)
+        zs_arr = np.asarray(z_masks, dtype=object)
+        if xs_arr.ndim != 1 or zs_arr.ndim != 1 or xs_arr.shape != zs_arr.shape:
+            raise ValidationError("x_masks and z_masks must be 1D arrays of equal length.")
+        xs_l = [int(v) for v in xs_arr.tolist()]
+        zs_l = [int(v) for v in zs_arr.tolist()]
+        m = len(xs_l)
+        if m == 0:
+            return np.empty((0, 0), dtype=bool)
+        xs_w, zs_w = _object_pair_to_u64_words(xs_l, zs_l)
+        try:
+            from . import _cpu_kernels
+
+            fn = getattr(_cpu_kernels, "pauli_comm_qwc_mw", None)
+            if fn is not None:
+                return np.frombuffer(fn(xs_w, zs_w, 1), dtype=np.bool_).reshape(m, m).copy()
+        except Exception:
+            pass
+        ok = np.ones((m, m), dtype=bool)
+        for w in range(xs_w.shape[1]):
+            xw = xs_w[:, w]
+            zw = zs_w[:, w]
+            sw = xw | zw
+            conflict = (sw[:, None] & sw[None, :]) & (
+                (xw[:, None] ^ xw[None, :]) | (zw[:, None] ^ zw[None, :])
+            )
+            ok &= conflict == _U64_ZERO
+        return ok
     xs = np.asarray(x_masks, dtype=np.uint64)
     zs = np.asarray(z_masks, dtype=np.uint64)
     if xs.ndim != 1 or zs.ndim != 1 or xs.shape != zs.shape:
@@ -1066,18 +1167,37 @@ def pauli_product_masks(
     x_b: np.ndarray,
     z_b: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized Pauli product P_a * P_b = phase * P_c in bit-packed symplectic form.
-
-    Parameters
-    ----------
-    x_a, z_a, x_b, z_b:
-        Broadcast-compatible ``uint64`` arrays of X and Z support bitmasks.
-
-    Returns
-    -------
-    tuple[np.ndarray, np.ndarray, np.ndarray]
-        ``(x_c, z_c, phase)`` where ``phase`` is ``complex128`` in ``{1, 1j, -1, -1j}``.
-    """
+    """Vectorized Pauli product P_a * P_b = phase * P_c in bit-packed symplectic form."""
+    if _masks_need_object(x_a, z_a, x_b, z_b):
+        xa_b, za_b, xb_b, zb_b = np.broadcast_arrays(
+            np.asarray(x_a, dtype=object),
+            np.asarray(z_a, dtype=object),
+            np.asarray(x_b, dtype=object),
+            np.asarray(z_b, dtype=object),
+        )
+        shape = xa_b.shape
+        xa_f = xa_b.ravel().tolist()
+        za_f = za_b.ravel().tolist()
+        xb_f = xb_b.ravel().tolist()
+        zb_f = zb_b.ravel().tolist()
+        n_el = len(xa_f)
+        xc_arr = np.empty(n_el, dtype=object)
+        zc_arr = np.empty(n_el, dtype=object)
+        phases = np.empty(n_el, dtype=np.complex128)
+        for i in range(n_el):
+            xa_i, za_i, xb_i, zb_i = int(xa_f[i]), int(za_f[i]), int(xb_f[i]), int(zb_f[i])
+            xc_i = xa_i ^ xb_i
+            zc_i = za_i ^ zb_i
+            exp = (
+                (xa_i & za_i).bit_count()
+                + (xb_i & zb_i).bit_count()
+                + 3 * (xc_i & zc_i).bit_count()
+                + 2 * (za_i & xb_i).bit_count()
+            ) & 3
+            xc_arr[i] = xc_i
+            zc_arr[i] = zc_i
+            phases[i] = _PHASE_POWERS[exp]
+        return xc_arr.reshape(shape), zc_arr.reshape(shape), phases.reshape(shape)
     xa = np.asarray(x_a, dtype=np.uint64)
     za = np.asarray(z_a, dtype=np.uint64)
     xb = np.asarray(x_b, dtype=np.uint64)
@@ -1137,21 +1257,35 @@ class SparsePauliSum:
 
     def __post_init__(self) -> None:
         n = integer(self.num_qubits, "num_qubits", 1)
-        if n > 64:
-            raise ValidationError(
-                "SparsePauliSum bit-packed uint64 representation supports <= 64 qubits."
-            )
-        xs = np.ascontiguousarray(self.x_masks, dtype=np.uint64)
-        zs = np.ascontiguousarray(self.z_masks, dtype=np.uint64)
         cs = np.ascontiguousarray(self.coeffs, dtype=np.complex128)
-        if xs.ndim != 1 or zs.ndim != 1 or cs.ndim != 1:
-            raise ValidationError("x_masks, z_masks, and coeffs must be 1D arrays.")
-        if not (len(xs) == len(zs) == len(cs)):
-            raise ValidationError("x_masks, z_masks, and coeffs must have equal length.")
-        if n < 64 and len(xs) > 0:
-            limit = np.uint64(1 << n)
-            if bool(np.any(xs >= limit)) or bool(np.any(zs >= limit)):
-                raise ValidationError("Bitmasks contain bits beyond num_qubits.")
+        if n <= 64:
+            xs = np.ascontiguousarray(self.x_masks, dtype=np.uint64)
+            zs = np.ascontiguousarray(self.z_masks, dtype=np.uint64)
+            if xs.ndim != 1 or zs.ndim != 1 or cs.ndim != 1:
+                raise ValidationError("x_masks, z_masks, and coeffs must be 1D arrays.")
+            if not (len(xs) == len(zs) == len(cs)):
+                raise ValidationError("x_masks, z_masks, and coeffs must have equal length.")
+            if n < 64 and len(xs) > 0:
+                limit = np.uint64(1 << n)
+                if bool(np.any(xs >= limit)) or bool(np.any(zs >= limit)):
+                    raise ValidationError("Bitmasks contain bits beyond num_qubits.")
+        else:
+            raw_x = np.asarray(self.x_masks, dtype=object)
+            raw_z = np.asarray(self.z_masks, dtype=object)
+            if raw_x.ndim != 1 or raw_z.ndim != 1 or cs.ndim != 1:
+                raise ValidationError("x_masks, z_masks, and coeffs must be 1D arrays.")
+            if not (len(raw_x) == len(raw_z) == len(cs)):
+                raise ValidationError("x_masks, z_masks, and coeffs must have equal length.")
+            limit_i = 1 << n
+            xs = np.empty(len(raw_x), dtype=object)
+            zs = np.empty(len(raw_z), dtype=object)
+            for i, (xv, zv) in enumerate(zip(raw_x.tolist(), raw_z.tolist(), strict=False)):
+                xi = int(xv)
+                zi = int(zv)
+                if xi < 0 or xi >= limit_i or zi < 0 or zi >= limit_i:
+                    raise ValidationError("Bitmasks contain bits beyond num_qubits.")
+                xs[i] = xi
+                zs[i] = zi
         xs.setflags(write=False)
         zs.setflags(write=False)
         cs.setflags(write=False)
@@ -1171,10 +1305,12 @@ class SparsePauliSum:
         z_masks: Sequence[int] | np.ndarray,
         coeffs: Sequence[complex] | np.ndarray,
     ) -> SparsePauliSum:
+        n = integer(num_qubits, "num_qubits", 1)
+        dtype = np.uint64 if n <= 64 else object
         return cls(
-            num_qubits,
-            np.asarray(x_masks, dtype=np.uint64),
-            np.asarray(z_masks, dtype=np.uint64),
+            n,
+            np.asarray(x_masks, dtype=dtype),
+            np.asarray(z_masks, dtype=dtype),
             np.asarray(coeffs, dtype=np.complex128),
         )
 
@@ -1192,10 +1328,12 @@ class SparsePauliSum:
                 raise ValidationError(
                     "num_qubits is required when constructing an empty SparsePauliSum."
                 )
+            n = integer(num_qubits, "num_qubits", 1)
+            mask_dtype = np.uint64 if n <= 64 else object
             return cls(
-                num_qubits,
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.uint64),
+                n,
+                np.empty(0, dtype=mask_dtype),
+                np.empty(0, dtype=mask_dtype),
                 np.empty(0, dtype=np.complex128),
             )
 
@@ -1205,10 +1343,6 @@ class SparsePauliSum:
         width = num_qubits
         if width is not None:
             width = integer(width, "num_qubits", 1)
-            if width > 64:
-                raise ValidationError(
-                    "SparsePauliSum bit-packed uint64 representation supports <= 64 qubits."
-                )
         if coeffs is not None and len(coeffs) != len(items):
             raise ValidationError("coeffs length must match paulis length.")
 
@@ -1218,10 +1352,6 @@ class SparsePauliSum:
                     raise ValidationError("Pauli string must be nonempty.")
                 if width is None:
                     width = len(item)
-                    if width > 64:
-                        raise ValidationError(
-                            "SparsePauliSum bit-packed uint64 representation supports <= 64 qubits."
-                        )
                 elif len(item) != width:
                     raise ValidationError("All Pauli strings must have the same width.")
                 x, z = _encode_pauli_string(item)
@@ -1229,10 +1359,6 @@ class SparsePauliSum:
             elif isinstance(item, PauliString):
                 if width is None:
                     width = len(item.paulis)
-                    if width > 64:
-                        raise ValidationError(
-                            "SparsePauliSum bit-packed uint64 representation supports <= 64 qubits."
-                        )
                 elif len(item.paulis) != width:
                     raise ValidationError("All Pauli strings must have the same width.")
                 x, z = _encode_pauli_string(item.paulis)
@@ -1244,10 +1370,6 @@ class SparsePauliSum:
             elif isinstance(item, SparsePauliString):
                 if width is None:
                     width = item.num_qubits
-                    if width > 64:
-                        raise ValidationError(
-                            "SparsePauliSum bit-packed uint64 representation supports <= 64 qubits."
-                        )
                 elif item.num_qubits != width:
                     raise ValidationError("All Pauli strings must have the same width.")
                 x = z = 0
@@ -1269,10 +1391,18 @@ class SparsePauliSum:
             cs_list.append(c)
 
         assert width is not None
+        if width <= 64:
+            x_arr = np.asarray(xs_list, dtype=np.uint64)
+            z_arr = np.asarray(zs_list, dtype=np.uint64)
+        else:
+            x_arr = np.empty(len(xs_list), dtype=object)
+            z_arr = np.empty(len(zs_list), dtype=object)
+            x_arr[:] = xs_list
+            z_arr[:] = zs_list
         return cls(
             width,
-            np.asarray(xs_list, dtype=np.uint64),
-            np.asarray(zs_list, dtype=np.uint64),
+            x_arr,
+            z_arr,
             np.asarray(cs_list, dtype=np.complex128),
         )
 
@@ -1351,6 +1481,15 @@ class SparsePauliSum:
             )
         return NotImplemented
 
+    def _empty_like(self) -> SparsePauliSum:
+        mask_dtype = np.uint64 if self.num_qubits <= 64 else object
+        return SparsePauliSum(
+            self.num_qubits,
+            np.empty(0, dtype=mask_dtype),
+            np.empty(0, dtype=mask_dtype),
+            np.empty(0, dtype=np.complex128),
+        )
+
     def compose(self, other: SparsePauliSum, *, tol: float = 1e-15) -> SparsePauliSum:
         """Vectorized operator product ``self @ other`` using bit-packed symplectic algebra."""
         if not isinstance(other, SparsePauliSum):
@@ -1358,12 +1497,7 @@ class SparsePauliSum:
         if self.num_qubits != other.num_qubits:
             raise ValidationError("Cannot multiply SparsePauliSum instances of different widths.")
         if len(self) == 0 or len(other) == 0:
-            return SparsePauliSum(
-                self.num_qubits,
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.complex128),
-            )
+            return self._empty_like()
         xc, zc, phases = pauli_product_masks(
             self.x_masks[:, None],
             self.z_masks[:, None],
@@ -1381,28 +1515,38 @@ class SparsePauliSum:
             return NotImplemented
         return self.compose(other)
 
+    def _symplectic_pairs(
+        self, other: SparsePauliSum, *, want_odd: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if self.num_qubits <= 64:
+            symp = (self.x_masks[:, None] & other.z_masks[None, :]) ^ (
+                self.z_masks[:, None] & other.x_masks[None, :]
+            )
+            par = _popcount_u64(symp) & np.uint16(1)
+            return np.nonzero(par) if want_odd else np.nonzero(par == 0)
+        xs_a = self.x_masks.tolist()
+        zs_a = self.z_masks.tolist()
+        xs_b = other.x_masks.tolist()
+        zs_b = other.z_masks.tolist()
+        ai_l: list[int] = []
+        bj_l: list[int] = []
+        target = 1 if want_odd else 0
+        for i, (xa, za) in enumerate(zip(xs_a, zs_a, strict=False)):
+            for j, (xb, zb) in enumerate(zip(xs_b, zs_b, strict=False)):
+                if (((xa & zb) ^ (za & xb)).bit_count() & 1) == target:
+                    ai_l.append(i)
+                    bj_l.append(j)
+        return np.asarray(ai_l, dtype=np.intp), np.asarray(bj_l, dtype=np.intp)
+
     def commutator(self, other: SparsePauliSum, *, tol: float = 1e-15) -> SparsePauliSum:
         """Vectorized commutator ``[self, other] = self @ other - other @ self``."""
         if not isinstance(other, SparsePauliSum) or self.num_qubits != other.num_qubits:
             raise ValidationError("commutator requires a SparsePauliSum of matching width.")
         if len(self) == 0 or len(other) == 0:
-            return SparsePauliSum(
-                self.num_qubits,
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.complex128),
-            )
-        symp = (self.x_masks[:, None] & other.z_masks[None, :]) ^ (
-            self.z_masks[:, None] & other.x_masks[None, :]
-        )
-        ai, bj = np.nonzero(_popcount_u64(symp) & np.uint16(1))
+            return self._empty_like()
+        ai, bj = self._symplectic_pairs(other, want_odd=True)
         if len(ai) == 0:
-            return SparsePauliSum(
-                self.num_qubits,
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.complex128),
-            )
+            return self._empty_like()
         xc, zc, phases = pauli_product_masks(
             self.x_masks[ai], self.z_masks[ai], other.x_masks[bj], other.z_masks[bj]
         )
@@ -1415,23 +1559,10 @@ class SparsePauliSum:
         if not isinstance(other, SparsePauliSum) or self.num_qubits != other.num_qubits:
             raise ValidationError("anticommutator requires a SparsePauliSum of matching width.")
         if len(self) == 0 or len(other) == 0:
-            return SparsePauliSum(
-                self.num_qubits,
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.complex128),
-            )
-        symp = (self.x_masks[:, None] & other.z_masks[None, :]) ^ (
-            self.z_masks[:, None] & other.x_masks[None, :]
-        )
-        ai, bj = np.nonzero((_popcount_u64(symp) & np.uint16(1)) == 0)
+            return self._empty_like()
+        ai, bj = self._symplectic_pairs(other, want_odd=False)
         if len(ai) == 0:
-            return SparsePauliSum(
-                self.num_qubits,
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.uint64),
-                np.empty(0, dtype=np.complex128),
-            )
+            return self._empty_like()
         xc, zc, phases = pauli_product_masks(
             self.x_masks[ai], self.z_masks[ai], other.x_masks[bj], other.z_masks[bj]
         )
@@ -1472,7 +1603,16 @@ class SparsePauliSum:
         return pauli_expectation_value(self, statevector)
 
     def to_dense_matrix(self) -> np.ndarray:
-        """Materialize the exact 2^n x 2^n dense matrix (for small-n verification)."""
+        """Materialize the exact 2^n x 2^n dense matrix (memory-budgeted)."""
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.num_qubits,
+            exponent_scale=2,
+            itemsize=16,
+            copies=2,
+            label="SparsePauliSum.to_dense_matrix",
+        )
         dim = 1 << self.num_qubits
         eye = np.eye(dim, dtype=np.complex128)
         # Apply to each computational basis vector via batched matrix-free action
@@ -1524,13 +1664,39 @@ def group_pauli_terms(
     abs_c = np.abs(sps.coeffs)
 
     if mode == "qwc" and strategy == "sorted_insertion":
-        # O(M * G) vectorized bit-mask clique tracking without allocating an M x M matrix.
+        # O(M * G) bit-mask clique tracking without allocating an M x M matrix.
         order = np.argsort(-abs_c, kind="stable").tolist()
+        if sps.num_qubits > 64 or xs.dtype == object:
+            xs_l = [int(v) for v in xs.tolist()]
+            zs_l = [int(v) for v in zs.tolist()]
+            group_xl: list[int] = []
+            group_zl: list[int] = []
+            group_sl: list[int] = []
+            groups = []
+            for idx in order:
+                xi = xs_l[idx]
+                zi = zs_l[idx]
+                si = xi | zi
+                placed = False
+                for g in range(len(groups)):
+                    if ((group_sl[g] & si) & ((group_xl[g] ^ xi) | (group_zl[g] ^ zi))) == 0:
+                        groups[g].append(idx)
+                        group_xl[g] |= xi
+                        group_zl[g] |= zi
+                        group_sl[g] |= si
+                        placed = True
+                        break
+                if not placed:
+                    group_xl.append(xi)
+                    group_zl.append(zi)
+                    group_sl.append(si)
+                    groups.append([idx])
+            return groups
         supps = xs | zs
         group_x = np.empty(m, dtype=np.uint64)
         group_z = np.empty(m, dtype=np.uint64)
         group_s = np.empty(m, dtype=np.uint64)
-        groups: list[list[int]] = []
+        groups = []
         n_groups = 0
         for idx in order:
             xi = xs[idx]
@@ -1628,6 +1794,15 @@ def apply_pauli_sum_to_statevector(
     if psi.ndim not in (1, 2):
         raise ValidationError(f"statevector must be 1D or 2D; got ndim={psi.ndim}.")
     n = sps.num_qubits
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n,
+        exponent_scale=1,
+        itemsize=16,
+        copies=2,
+        label="apply_pauli_sum_to_statevector",
+    )
     dim = 1 << n
     if psi.shape[-1] != dim:
         raise ValidationError(
@@ -1698,6 +1873,15 @@ def pauli_expectation_value(
     if psi.ndim not in (1, 2):
         raise ValidationError(f"statevector must be 1D or 2D; got ndim={psi.ndim}.")
     n = sps.num_qubits
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n,
+        exponent_scale=1,
+        itemsize=16,
+        copies=2,
+        label="pauli_expectation_value",
+    )
     dim = 1 << n
     if psi.shape[-1] != dim:
         raise ValidationError(

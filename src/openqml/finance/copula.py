@@ -114,9 +114,16 @@ class QuantumCopulaPlan:
         _check_int(config.n_layers, "n_layers", min_value=1)
         _check_int(config.max_iters, "max_iters", min_value=1)
         _check_int(config.seed, "seed", min_value=0)
+        from ..compute.kernel import check_qubit_memory_budget
+
         n_total = n_assets * qubits_per_asset
-        if n_total > 14:
-            raise ValidationError("Exact statevector QCBM Copula supports up to 14 total qubits.")
+        check_qubit_memory_budget(
+            n_total,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="QCBM Copula statevector",
+        )
         try:
             bw_mults = tuple(config.bandwidth_multipliers)
         except TypeError as exc:

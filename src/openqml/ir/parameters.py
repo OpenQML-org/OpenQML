@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -963,6 +964,31 @@ def _differentiate(value, name):
     return derivatives[id(value)]
 
 
+def _expr_order_key(expr: Expression) -> tuple[int, Any, Any]:
+    """Deterministic O(1)-amortized structural ordering key without O(2^N) repr()."""
+    cached = getattr(expr, "_order_key_cache", None)
+    if cached is not None:
+        return cached
+    if expr.op is None:
+        key: tuple[int, Any, Any] = (0, expr.terms, expr.constant)
+    else:
+        h = hashlib.blake2b(digest_size=16)
+        h.update(expr.op.encode("ascii"))
+        for child in expr.args:
+            ck = _expr_order_key(child)
+            if ck[0] == 0:
+                h.update(b"\x00")
+                h.update(repr(ck[1]).encode("utf-8"))
+                h.update(b"\x01")
+                h.update(repr(ck[2]).encode("utf-8"))
+            else:
+                h.update(b"\x02")
+                h.update(ck[2])
+        key = (1, expr.op, h.digest())
+    object.__setattr__(expr, "_order_key_cache", key)
+    return key
+
+
 @dataclass(frozen=True, eq=False)
 class Expression:
     """Canonical affine terms and shared nonlinear graphs with native tensor evaluation.
@@ -1031,7 +1057,9 @@ class Expression:
                 raise ValidationError("A nonlinear node cannot also contain affine terms.")
             coerced = tuple(expression(v) for v in self.args)
             if self.op in ("add", "mul") and len(coerced) == 2:
-                if repr(coerced[0]) > repr(coerced[1]):
+                if coerced[0] is not coerced[1] and _expr_order_key(coerced[0]) > _expr_order_key(
+                    coerced[1]
+                ):
                     coerced = (coerced[1], coerced[0])
             object.__setattr__(self, "args", coerced)
             if len(coerced) == 1:
@@ -1445,7 +1473,12 @@ def _make_affine(terms: tuple[tuple[str, float], ...], constant: float) -> Expre
 
 
 def _make_node(op: str, args: tuple[Expression, ...]) -> Expression:
-    if op in ("add", "mul") and len(args) == 2 and repr(args[0]) > repr(args[1]):
+    if (
+        op in ("add", "mul")
+        and len(args) == 2
+        and args[0] is not args[1]
+        and _expr_order_key(args[0]) > _expr_order_key(args[1])
+    ):
         args = (args[1], args[0])
     obj = object.__new__(Expression)
     object.__setattr__(obj, "terms", ())

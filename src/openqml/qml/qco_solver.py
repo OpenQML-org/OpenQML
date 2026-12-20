@@ -62,9 +62,12 @@ def _fwht(vec: np.ndarray) -> np.ndarray:
 
 def _bitstrings_table(n: int) -> np.ndarray:
     """Return (2^n, n) binary array in big-endian qubit order (q0 MSB)."""
-    idx = np.arange(1 << n, dtype=np.int64)[:, None]
-    shifts = np.arange(n - 1, -1, -1, dtype=np.int64)[None, :]
-    return ((idx >> shifts) & 1).astype(np.float64)
+    dim = 1 << n
+    out = np.empty((dim, n), dtype=np.float64)
+    idx = np.arange(dim, dtype=np.int64)
+    for col in range(n):
+        out[:, col] = (idx >> (n - 1 - col)) & 1
+    return out
 
 
 def _build_linear_diagonal(linear: np.ndarray, offset: float = 0.0) -> np.ndarray:
@@ -542,9 +545,16 @@ class QUBOInstance:
 
     def _all_energies_cached(self) -> np.ndarray:
         """Return read-only cached O(2^n) energy diagonal in big-endian order."""
+        from ..compute.kernel import check_qubit_memory_budget
+
         n = self.num_vars
-        if n > 18:
-            raise ValidationError("Exact enumeration is restricted to num_vars <= 18.")
+        check_qubit_memory_budget(
+            n,
+            exponent_scale=1,
+            itemsize=8,
+            copies=2,
+            label="QUBO exact energy enumeration",
+        )
         assert self.linear is not None
         return _cached_qubo_diagonal(self.Q, self.linear, self.offset)
 
@@ -1092,15 +1102,25 @@ class DifferentiableQUBOLayer:
         self._quad_cache: OrderedDict[tuple[int, bytes], np.ndarray] = OrderedDict()
 
     def _get_table(self, n: int) -> np.ndarray:
-        if n > 16:
-            raise ValidationError("Exact Boltzmann relaxation requires n <= 16.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n,
+            exponent_scale=1,
+            itemsize=8 * max(1, n),
+            copies=2,
+            label="Exact Boltzmann relaxation",
+        )
         if n not in self._table_cache:
             self._table_cache[n] = _bitstrings_table(n)
         return self._table_cache[n]
 
     def _get_quad_diag(self, n: int, Q_mat: np.ndarray) -> np.ndarray:
-        if n > 16:
-            raise ValidationError("Exact Boltzmann relaxation requires n <= 16.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n, exponent_scale=1, itemsize=8, copies=2, label="Exact Boltzmann relaxation"
+        )
         key = (n, _array_bytes(Q_mat))
         cached = self._quad_cache.get(key)
         if cached is not None:

@@ -449,16 +449,27 @@ class BlockEncoding:
             )
         return err
 
-    def to_padded_unitary(self, *, max_qubits: int = 8) -> tuple[np.ndarray, int]:
+    def to_padded_unitary(
+        self, *, max_qubits: int | None = None, max_memory_mb: float | None = None
+    ) -> tuple[np.ndarray, int]:
         """Return ``(U_pad, n_sys_qubits)`` padded to power-of-2 system dimension."""
-        max_q = _as_positive_int(max_qubits, "max_qubits", minimum=2)
+        from ..compute.kernel import check_qubit_memory_budget
+
+        max_q = (
+            None if max_qubits is None else _as_positive_int(max_qubits, "max_qubits", minimum=2)
+        )
         m, n = self.system_shape
         max_dim = max(m, n)
         n_sys = 1 if max_dim <= 2 else int(np.ceil(np.log2(max_dim)))
-        if n_sys + 1 > max_q:
-            raise ValidationError(
-                f"Block-encoding circuit requires {n_sys + 1} qubits, exceeding max_qubits={max_q}."
-            )
+        check_qubit_memory_budget(
+            n_sys + 1,
+            exponent_scale=2,
+            itemsize=16,
+            copies=2,
+            max_memory_mb=max_memory_mb,
+            max_qubits=max_q,
+            label="Block-encoding unitary",
+        )
         target_dim = 1 << n_sys
         if m == target_dim and n == target_dim:
             return self.unitary.copy(), n_sys
@@ -468,9 +479,11 @@ class BlockEncoding:
         U_pad, _ = _build_exact_block_unitary(padded)
         return U_pad, n_sys
 
-    def to_circuit(self, *, max_qubits: int = 8) -> Circuit:
+    def to_circuit(
+        self, *, max_qubits: int | None = None, max_memory_mb: float | None = None
+    ) -> Circuit:
         """Export the block encoding as an OpenQML ``Circuit`` with a custom unitary gate."""
-        U_pad, n_sys = self.to_padded_unitary(max_qubits=max_qubits)
+        U_pad, n_sys = self.to_padded_unitary(max_qubits=max_qubits, max_memory_mb=max_memory_mb)
         total_qubits = 1 + n_sys
         return Circuit(total_qubits).unitary(_to_python_matrix(U_pad), *range(total_qubits))
 
@@ -1294,7 +1307,9 @@ class QSVTTransform:
         an[:k] = a_eff_all[:k]
         return (Vh.conj().T * an) @ Vh
 
-    def to_circuit(self, *, max_qubits: int = 8) -> Circuit:
+    def to_circuit(
+        self, *, max_qubits: int | None = None, max_memory_mb: float | None = None
+    ) -> Circuit:
         """Export the QSVT sequence as an OpenQML ``Circuit`` using custom unitary gates.
 
         When ``real_part=False``, uses ``1 + n_sys`` qubits (qubit 0 is the block-encoding
@@ -1302,8 +1317,15 @@ class QSVTTransform:
         ancilla, qubit 1 is the block-encoding ancilla) with zero controlled-``U_A`` calls.
         """
         extra_ancilla = 1 if self.real_part else 0
-        max_q = _as_positive_int(max_qubits, "max_qubits", minimum=2 + extra_ancilla)
-        U_pad, n_sys = self.block_encoding.to_padded_unitary(max_qubits=max_q - extra_ancilla)
+        max_q = (
+            None
+            if max_qubits is None
+            else _as_positive_int(max_qubits, "max_qubits", minimum=2 + extra_ancilla)
+        )
+        U_pad, n_sys = self.block_encoding.to_padded_unitary(
+            max_qubits=None if max_q is None else max_q - extra_ancilla,
+            max_memory_mb=max_memory_mb,
+        )
         U_pad_py = _to_python_matrix(U_pad)
         U_pad_dag_py = _to_python_matrix(U_pad.conj().T)
         d = self.degree

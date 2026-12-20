@@ -784,6 +784,15 @@ class UniversalHybridBridge:
         n_obs = self._n_obs
         max_diag_bytes = plan._max_diag_bytes()
         if B == 1 and n_obs > 1:
+            from ..compute.kernel import check_qubit_memory_budget
+
+            check_qubit_memory_budget(
+                width,
+                exponent_scale=1,
+                itemsize=16,
+                copies=2 * (1 + n_obs),
+                label="Hybrid bridge multi-observable adjoint",
+            )
             state_1d = state[0]
             scalar_local = {name: float(value[0]) for name, value in local.items()}
             sc = np.empty((1 + n_obs, 1, 1 << width), dtype=np.complex128)
@@ -2178,13 +2187,17 @@ class UniversalHybridBridge:
         imported from Qiskit, PennyLane, Cirq, OpenQASM 2.0/3.0, or native OpenQML.
         M_2 == 0 iff |psi> is a pure stabilizer state (Clifford simulable); M_2(|T>) = log_2(4/3).
         """
+        from ..compute.kernel import check_qubit_memory_budget
         from ..sim.dense import statevector as _dense_sv
 
         n_q = int(self.circuit.num_qubits)
-        if n_q > 6:
-            raise ValidationError(
-                f"Exact 4^n Pauli magic computation supports up to 6 qubits; got {n_q}."
-            )
+        check_qubit_memory_budget(
+            n_q,
+            exponent_scale=2,
+            itemsize=16,
+            copies=2,
+            label="Exact 4^n Pauli magic computation",
+        )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("magic_and_entanglement_report requires a pure unitary circuit.")
 
@@ -5078,8 +5091,17 @@ def certify_channel_ptm_and_fidelity(
     from ..sim.dense import statevector
 
     n = int(ideal_circuit.num_qubits)
-    if n < 1 or n > 3:
-        raise ValidationError("certify_channel_ptm_and_fidelity supports 1 <= num_qubits <= 3.")
+    if n < 1:
+        raise ValidationError("certify_channel_ptm_and_fidelity requires num_qubits >= 1.")
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n,
+        exponent_scale=4,
+        itemsize=16,
+        copies=4,
+        label="Channel PTM and Choi certification",
+    )
     dim = 1 << n
 
     # Build exact ideal unitary U by evolving computational basis states
@@ -5215,8 +5237,15 @@ def certify_pec_and_pauli_twirling(
     if dim < 2 or (dim & (dim - 1)) != 0 or kraus[0].shape != (dim, dim):
         raise ValidationError("Kraus operators must be square (2^n, 2^n) matrices.")
     n = dim.bit_length() - 1
-    if n > 3:
-        raise ValidationError("Exact 4^n PEC certification supports n <= 3 qubits.")
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n,
+        exponent_scale=4,
+        itemsize=16,
+        copies=4,
+        label="Exact 4^n PEC certification",
+    )
 
     p1 = {
         "I": np.array([[1, 0], [0, 1]], dtype=np.complex128),

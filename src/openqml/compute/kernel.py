@@ -48,6 +48,7 @@ __all__ = (
     "floating_array",
     "get_compute_kernel",
     "memory_budget",
+    "check_qubit_memory_budget",
 )
 
 
@@ -1884,6 +1885,73 @@ def compute_operation(function):
 def memory_budget(requested):
     """Apply the shared ceiling to a caller's operation-specific workspace."""
     return get_compute_kernel().memory_budget(requested)
+
+
+def resolve_memory_budget_bytes(max_memory_mb: float | None = None) -> int:
+    """Resolve active byte budget (override, ComputeKernel policy, or half host RAM)."""
+    kernel = get_compute_kernel()
+    if max_memory_mb is not None:
+        return kernel._prepare_budget(max_memory_mb).max_bytes
+    if kernel.policy.max_memory_mb is not None:
+        return kernel._prepare_budget(kernel.policy.max_memory_mb).max_bytes
+    try:
+        import psutil
+
+        return max(1 << 20, int(psutil.virtual_memory().available) // 2)
+    except Exception:
+        return kernel._prepare_budget(256).max_bytes
+
+
+def check_qubit_memory_budget(
+    num_qubits: int,
+    *,
+    exponent_scale: int = 1,
+    itemsize: int = 16,
+    copies: int = 1,
+    max_memory_mb: float | None = None,
+    max_qubits: int | None = None,
+    label: str = "Quantum workspace",
+) -> int:
+    """Validate that a dense 2**(exponent_scale * num_qubits) allocation fits in memory budget.
+
+    Uses ``max_memory_mb`` if given, else the active ``ComputeKernel`` policy ceiling,
+    or half of currently available host RAM (via ``psutil``) when no explicit process-wide
+    ceiling is configured. Honors an optional caller-specified ``max_qubits`` override.
+    Raises ``ResourceError`` when the required bytes exceed the memory budget.
+    """
+    if isinstance(num_qubits, bool) or not isinstance(num_qubits, int) or num_qubits < 0:
+        raise ValidationError(f"num_qubits must be a non-negative integer; got {num_qubits!r}.")
+    if (
+        isinstance(exponent_scale, bool)
+        or not isinstance(exponent_scale, int)
+        or exponent_scale < 0
+    ):
+        raise ValidationError(
+            f"exponent_scale must be a non-negative integer; got {exponent_scale!r}."
+        )
+    if isinstance(itemsize, bool) or not isinstance(itemsize, int) or itemsize < 1:
+        raise ValidationError(f"itemsize must be a positive integer; got {itemsize!r}.")
+    if isinstance(copies, bool) or not isinstance(copies, int) or copies < 1:
+        raise ValidationError(f"copies must be a positive integer; got {copies!r}.")
+    if max_qubits is not None:
+        if isinstance(max_qubits, bool) or not isinstance(max_qubits, int) or max_qubits < 1:
+            raise ValidationError(f"max_qubits must be a positive integer; got {max_qubits!r}.")
+        if num_qubits > max_qubits:
+            raise ResourceError(
+                f"{label} requires {num_qubits} qubits, exceeding max_qubits={max_qubits}."
+            )
+    budget_bytes = resolve_memory_budget_bytes(max_memory_mb)
+
+    unit_bytes = max(1, int(copies) * int(itemsize))
+    exp = int(exponent_scale) * num_qubits
+    max_elements = budget_bytes // unit_bytes
+    if max_elements <= 0 or exp >= max_elements.bit_length():
+        budget_mib = budget_bytes / float(1 << 20)
+        raise ResourceError(
+            f"{label} for {num_qubits} qubits (2^{exp} x {unit_bytes} B) exceeds "
+            f"memory budget ({budget_mib:.1f} MiB)."
+        )
+    return budget_bytes
 
 
 class KernelOps:

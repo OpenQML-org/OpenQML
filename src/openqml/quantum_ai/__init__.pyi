@@ -262,6 +262,11 @@ from .mera_pt_symmetry import PTSymmetricEPAmplifier as PTSymmetricEPAmplifier
 from .mera_pt_symmetry import skew_hermitian_unitary as skew_hermitian_unitary
 from .mipt_critical_cognition import MIPTCriticalCognitionEngine as MIPTCriticalCognitionEngine
 from .mipt_critical_cognition import MIPTCriticalResult as MIPTCriticalResult
+from .native_quantum_ai import NativeQuantumAIConfig as NativeQuantumAIConfig
+from .native_quantum_ai import NativeQuantumPrediction as NativeQuantumPrediction
+from .native_quantum_ai import NativeQuantumStateAI as NativeQuantumStateAI
+from .native_quantum_ai import NativeQuantumTrainReport as NativeQuantumTrainReport
+from .native_quantum_ai import QuantumWeightState as QuantumWeightState
 from .non_hermitian_ep_reasoning import EP3AnomalySensor as EP3AnomalySensor
 from .non_hermitian_ep_reasoning import EP3DetectionResult as EP3DetectionResult
 from .non_hermitian_ep_reasoning import HatanoNelsonInferenceChain as HatanoNelsonInferenceChain

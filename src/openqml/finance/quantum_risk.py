@@ -80,7 +80,9 @@ def _gray_ctrl_indices(k: int) -> tuple[int, ...]:
     return tbl
 
 
-def _validate_probabilities(probabilities: np.ndarray | Sequence[float]) -> tuple[np.ndarray, int]:
+def _validate_probabilities(
+    probabilities: np.ndarray | Sequence[float], *, max_qubits: int | None = None
+) -> tuple[np.ndarray, int]:
     raw = np.asarray(probabilities)
     if raw.ndim != 1 or raw.dtype.kind not in "iuf":
         raise ValidationError("probabilities must be a real numeric 1D array.")
@@ -95,11 +97,16 @@ def _validate_probabilities(probabilities: np.ndarray | Sequence[float]) -> tupl
         raise ValidationError("probabilities must sum to a strictly positive value.")
     probs = probs / total
     n_qubits = int(math.ceil(math.log2(probs.size)))
-    if n_qubits > 12:
-        raise ValidationError(
-            f"Gate-level Grover-Rudolph state preparation supports up to 12 "
-            f"distribution qubits (4096 bins); got {n_qubits}."
-        )
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n_qubits,
+        exponent_scale=1,
+        itemsize=16,
+        copies=4,
+        max_qubits=max_qubits,
+        label="Grover-Rudolph distribution state",
+    )
     padded_size = 1 << n_qubits
     if probs.size < padded_size:
         padded = np.zeros(padded_size, dtype=np.float64)
@@ -349,7 +356,7 @@ class QuantumTailRiskEstimator:
             raise ValidationError("losses must be a real numeric 1D array.")
         loss_arr = np.asarray(raw_l, dtype=np.float64)
         raw_p = np.asarray(probabilities)
-        prob_arr, n_dist = _validate_probabilities(raw_p)
+        prob_arr, n_dist = _validate_probabilities(raw_p, max_qubits=None)
         if loss_arr.size != raw_p.size:
             raise ValidationError(
                 "losses and probabilities must be 1D arrays of equal length >= 2."
@@ -570,8 +577,8 @@ class QuantumPortfolioCVaRDecomposer:
         if isinstance(num_qubits, bool) or not isinstance(num_qubits, (int, np.integer)):
             raise ValidationError(f"num_qubits must be an integer; got {num_qubits!r}.")
         nq = int(num_qubits)
-        if not (2 <= nq <= 12):
-            raise ValidationError(f"num_qubits must be in [2, 12]; got {nq}.")
+        if nq < 2:
+            raise ValidationError(f"num_qubits must be >= 2; got {nq}.")
         if (
             isinstance(epsilon, (bool, complex, np.complexfloating))
             or not isinstance(epsilon, (int, float, np.number))
@@ -725,18 +732,25 @@ class QuantumPortfolioCVaRDecomposer:
         ana_var = mean_loss + std_loss * z_a
         ana_cvar = mean_loss + std_loss * tail_mult
 
-        n_bins = 1 << self.num_qubits
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.num_qubits,
+            exponent_scale=1,
+            itemsize=8,
+            copies=10,
+            label="QuantumPortfolioCVaRDecomposer",
+        )
+        grid_qubits = self.num_qubits
+        n_bins = 1 << grid_qubits
         z_max = max(4.5, z_a + 1.5)
         edges = np.linspace(-z_max, z_max, n_bins + 1, dtype=np.float64)
         z_mid = 0.5 * (edges[:-1] + edges[1:])
         # Exploit antisymmetry Phi(-x) = 1 - Phi(x) to halve erf evaluations
         half = n_bins >> 1
-        erf_fn = math.erf
-        pos_cdf = np.fromiter(
-            (0.5 * (1.0 + erf_fn(e * _INV_SQRT2)) for e in edges[half + 1 :].tolist()),
-            dtype=np.float64,
-            count=half,
-        )
+        from scipy.special import erf as sp_erf
+
+        pos_cdf = 0.5 * (1.0 + sp_erf(edges[half + 1 :] * _INV_SQRT2))
         cdf_vals = np.empty(n_bins + 1, dtype=np.float64)
         cdf_vals[half] = 0.5
         cdf_vals[half + 1 :] = pos_cdf
@@ -1023,7 +1037,7 @@ class QuantumFactorCVaRAllocator:
         self.alpha = alpha_val
         self.return_weight = rw_val
         self.max_weight = mw_val
-        self.num_qubits = _validate_int_scalar(num_qubits, "num_qubits", min_value=1, max_value=12)
+        self.num_qubits = _validate_int_scalar(num_qubits, "num_qubits", min_value=1)
         self.epsilon = eps_val
         self.seed = _validate_int_scalar(seed, "seed", min_value=0)
 

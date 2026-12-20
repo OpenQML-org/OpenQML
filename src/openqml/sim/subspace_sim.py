@@ -50,15 +50,44 @@ _T_PHASE = cmath.exp(1j * math.pi / 4.0)
 _TDG_PHASE = cmath.exp(-1j * math.pi / 4.0)
 
 
+def _int_to_words(val: int, n_words: int) -> np.ndarray:
+    """Split a non-negative Python int into a 1D (n_words,) uint64 array (word 0 = LSB)."""
+    out = np.zeros(n_words, dtype=np.uint64)
+    mask64 = (1 << 64) - 1
+    for w in range(n_words):
+        out[w] = (val >> (64 * w)) & mask64
+    return out
+
+
+def _bit_is_set(basis: np.ndarray, n: int, q: int) -> np.ndarray:
+    """Return 1D boolean mask where qubit q (MSB=0) is 1 in 1D or 2D uint64 basis."""
+    pos = n - 1 - q
+    if basis.ndim == 1:
+        return (basis & np.uint64(1 << pos)) != 0
+    return (basis[:, pos >> 6] & np.uint64(1 << (pos & 63))) != 0
+
+
 def _parity_u64(x: np.ndarray, mask: int) -> np.ndarray:
-    """Return boolean parity (True if odd) of (x & mask) for uint64 array x."""
-    masked = x & np.uint64(mask)
-    return (_popcount_uint(masked) & np.uint64(1)) != 0
+    """Return boolean parity (True if odd) of (x & mask) for 1D or 2D uint64 array x."""
+    if x.ndim == 1:
+        masked = x & np.uint64(mask)
+        return (_popcount_uint(masked) & np.uint64(1)) != 0
+    acc = np.zeros(x.shape[0], dtype=np.uint8)
+    mask64 = (1 << 64) - 1
+    for w in range(x.shape[1]):
+        mw = (mask >> (64 * w)) & mask64
+        if mw:
+            acc ^= (_popcount_uint(x[:, w] & np.uint64(mw)) & np.uint64(1)).astype(
+                np.uint8, copy=False
+            )
+    return acc != 0
 
 
 def _pascal_table(n: int, k: int) -> np.ndarray:
     """Precompute binomial coefficients C[m, r] for 0 <= m <= n, 0 <= r <= k + 1."""
-    table = np.zeros((n + 1, k + 2), dtype=np.int64)
+    max_c = math.comb(n, min(k + 1, n // 2)) if n > 0 else 1
+    dtype = np.int64 if max_c < (1 << 62) else object
+    table = np.zeros((n + 1, k + 2), dtype=dtype)
     table[:, 0] = 1
     for m in range(1, n + 1):
         limit = min(m, k + 1)
@@ -67,8 +96,56 @@ def _pascal_table(n: int, k: int) -> np.ndarray:
     return table
 
 
+def _build_subspace_basis_mw(n: int, k: int) -> np.ndarray:
+    """Build sorted 2D (C(n, k), n_words) uint64 basis for n > 64 via Pascal DP."""
+    n_words = (n + 63) >> 6
+    if k == 0:
+        return np.zeros((1, n_words), dtype=np.uint64)
+    if k == n:
+        return _int_to_words((1 << n) - 1, n_words)[None, :]
+    if k == 1:
+        arr = np.zeros((n, n_words), dtype=np.uint64)
+        pos = np.arange(n, dtype=np.intp)
+        arr[pos, pos >> 6] = np.uint64(1) << (pos & 63).astype(np.uint64)
+        return arr
+    if k > n - k:
+        comp = _build_subspace_basis_mw(n, n - k)
+        full_words = _int_to_words((1 << n) - 1, n_words)
+        return np.ascontiguousarray((full_words[None, :] ^ comp)[::-1])
+
+    dp: dict[int, np.ndarray] = {
+        0: np.zeros((1, n_words), dtype=np.uint64),
+        1: np.zeros((1, n_words), dtype=np.uint64),
+    }
+    dp[1][0, 0] = np.uint64(1)
+    for m in range(2, n + 1):
+        w_idx = (m - 1) >> 6
+        bit_val = np.uint64(1 << ((m - 1) & 63))
+        r_min = max(0, k - (n - m))
+        r_max = min(m, k)
+        next_dp: dict[int, np.ndarray] = {}
+        for r in range(r_min, r_max + 1):
+            if r == 0:
+                next_dp[0] = np.zeros((1, n_words), dtype=np.uint64)
+            elif r == m:
+                next_dp[m] = _int_to_words((1 << m) - 1, n_words)[None, :]
+            else:
+                lo = dp[r]
+                hi = dp[r - 1]
+                a = lo.shape[0]
+                arr = np.empty((a + hi.shape[0], n_words), dtype=np.uint64)
+                arr[:a] = lo
+                arr[a:] = hi
+                arr[a:, w_idx] |= bit_val
+                next_dp[r] = arr
+        dp = next_dp
+    return dp[k]
+
+
 def _build_subspace_basis(n: int, k: int) -> np.ndarray:
     """Build sorted uint64 basis integers of length C(n, k) via vectorized Pascal DP."""
+    if n > 64:
+        return _build_subspace_basis_mw(n, k)
     if k == 0:
         return np.zeros(1, dtype=np.uint64)
     if k == n:
@@ -117,7 +194,47 @@ def _generate_subspace_basis(n: int, k: int) -> np.ndarray:
 
 
 def _combinadic_rank(states: np.ndarray, pascal: np.ndarray, k: int) -> np.ndarray:
-    """Map uint64 states of Hamming weight k to their lexicographical rank in [0, C(n, k))."""
+    """Map 1D/2D uint64 states of Hamming weight k to lexicographical rank in [0, C(n, k))."""
+    if states.ndim == 2:
+        n_rows, n_words = states.shape
+        if k == 0:
+            return np.zeros(n_rows, dtype=np.int64)
+        if pascal.dtype == np.int64:
+            try:
+                from . import _cpu_kernels
+
+                fn = getattr(_cpu_kernels, "combinadic_rank_mw", None)
+                if fn is not None:
+                    raw = fn(
+                        np.ascontiguousarray(states, dtype=np.uint64),
+                        np.ascontiguousarray(pascal, dtype=np.int64),
+                        int(k),
+                    )
+                    return np.frombuffer(raw, dtype=np.int64).copy()
+            except Exception:
+                pass
+        ranks_dtype = object if pascal.dtype == object else np.int64
+        ranks = np.zeros(n_rows, dtype=ranks_dtype)
+        rank_j = np.ones(n_rows, dtype=np.int64)
+        shift52 = np.uint64(52)
+        bias = np.uint64(1023)
+        one = np.uint64(1)
+        for w in range(n_words):
+            rem_w = states[:, w].copy()
+            base_bit = 64 * w
+            while True:
+                nz = np.flatnonzero(rem_w)
+                if nz.size == 0:
+                    break
+                cur = rem_w[nz]
+                lsb = cur & (~cur + one)
+                bit_pos = ((lsb.astype(np.float64).view(np.uint64) >> shift52) - bias).astype(
+                    np.int64, copy=False
+                ) + base_bit
+                ranks[nz] += pascal[bit_pos, rank_j[nz]]
+                rank_j[nz] += 1
+                rem_w[nz] = cur ^ lsb
+        return ranks
     if k == 0:
         return np.zeros(states.shape, dtype=np.int64)
     if k == 1:
@@ -198,7 +315,7 @@ class _SubspaceSector:
         self.k = k
         self.basis = _build_subspace_basis(n, k)
         self.basis.setflags(write=False)
-        self.dim = int(self.basis.size)
+        self.dim = int(self.basis.shape[0])
         self.idx_dtype = np.int32 if self.dim < (1 << 31) else np.int64
         self.pascal = _pascal_table(n, k)
         self.pascal.setflags(write=False)
@@ -214,10 +331,25 @@ class _SubspaceSector:
     def get_byte(self, byte_idx: int) -> np.ndarray:
         arr = self._byte_cache.get(byte_idx)
         if arr is None:
-            if _IS_LITTLE_ENDIAN:
-                arr = np.ascontiguousarray(self.basis.view(np.uint8).reshape(-1, 8)[:, byte_idx])
+            if self.basis.ndim == 1:
+                if _IS_LITTLE_ENDIAN:
+                    arr = np.ascontiguousarray(
+                        self.basis.view(np.uint8).reshape(-1, 8)[:, byte_idx]
+                    )
+                else:
+                    arr = ((self.basis >> np.uint64(byte_idx * 8)) & np.uint64(0xFF)).astype(
+                        np.uint8
+                    )
             else:
-                arr = ((self.basis >> np.uint64(byte_idx * 8)) & np.uint64(0xFF)).astype(np.uint8)
+                n_words = self.basis.shape[1]
+                if _IS_LITTLE_ENDIAN:
+                    arr = np.ascontiguousarray(
+                        self.basis.view(np.uint8).reshape(self.dim, n_words * 8)[:, byte_idx]
+                    )
+                else:
+                    w = byte_idx >> 3
+                    b = (byte_idx & 7) << 3
+                    arr = ((self.basis[:, w] >> np.uint64(b)) & np.uint64(0xFF)).astype(np.uint8)
             arr.setflags(write=False)
             self._byte_cache[byte_idx] = arr
         return arr
@@ -225,8 +357,9 @@ class _SubspaceSector:
     def get_idx1(self, q: int) -> np.ndarray:
         arr = self._idx1_cache.get(q)
         if arr is None:
-            bit = np.uint64(1 << (self.n - 1 - q))
-            arr = np.flatnonzero((self.basis & bit) != 0).astype(self.idx_dtype, copy=False)
+            arr = np.flatnonzero(_bit_is_set(self.basis, self.n, q)).astype(
+                self.idx_dtype, copy=False
+            )
             arr.setflags(write=False)
             self._idx1_cache[q] = arr
         return arr
@@ -234,8 +367,9 @@ class _SubspaceSector:
     def get_idx0(self, q: int) -> np.ndarray:
         arr = self._idx0_cache.get(q)
         if arr is None:
-            bit = np.uint64(1 << (self.n - 1 - q))
-            arr = np.flatnonzero((self.basis & bit) == 0).astype(self.idx_dtype, copy=False)
+            arr = np.flatnonzero(~_bit_is_set(self.basis, self.n, q)).astype(
+                self.idx_dtype, copy=False
+            )
             arr.setflags(write=False)
             self._idx0_cache[q] = arr
         return arr
@@ -249,12 +383,8 @@ class _SubspaceSector:
         a, b = (q1, q0) if swapped else (q0, q1)
         pair = self._pair_hop_cache.get((a, b))
         if pair is None:
-            bit_a = np.uint64(1 << (self.n - 1 - a))
-            bit_b = np.uint64(1 << (self.n - 1 - b))
-            # Flipping (0, 1) -> (1, 0) adds a positive constant (bit_a - bit_b),
-            # preserving the ascending order of `basis` in exact 1-to-1 correspondence.
-            m_a = (self.basis & bit_a) != 0
-            m_b = (self.basis & bit_b) != 0
+            m_a = _bit_is_set(self.basis, self.n, a)
+            m_b = _bit_is_set(self.basis, self.n, b)
             idx_01 = np.flatnonzero((~m_a) & m_b).astype(self.idx_dtype, copy=False)
             idx_10 = np.flatnonzero(m_a & (~m_b)).astype(self.idx_dtype, copy=False)
             idx_01.setflags(write=False)
@@ -269,8 +399,9 @@ class _SubspaceSector:
         key = (q1, q0) if q0 > q1 else (q0, q1)
         arr = self._pair_11_cache.get(key)
         if arr is None:
-            bit_ab = np.uint64((1 << (self.n - 1 - key[0])) | (1 << (self.n - 1 - key[1])))
-            arr = np.flatnonzero((self.basis & bit_ab) == bit_ab).astype(self.idx_dtype, copy=False)
+            m_a = _bit_is_set(self.basis, self.n, key[0])
+            m_b = _bit_is_set(self.basis, self.n, key[1])
+            arr = np.flatnonzero(m_a & m_b).astype(self.idx_dtype, copy=False)
             arr.setflags(write=False)
             self._pair_11_cache[key] = arr
         return arr
@@ -281,8 +412,9 @@ class _SubspaceSector:
         key = (q1, q0) if q0 > q1 else (q0, q1)
         arr = self._pair_00_cache.get(key)
         if arr is None:
-            bit_ab = np.uint64((1 << (self.n - 1 - key[0])) | (1 << (self.n - 1 - key[1])))
-            arr = np.flatnonzero((self.basis & bit_ab) == 0).astype(self.idx_dtype, copy=False)
+            m_a = _bit_is_set(self.basis, self.n, key[0])
+            m_b = _bit_is_set(self.basis, self.n, key[1])
+            arr = np.flatnonzero((~m_a) & (~m_b)).astype(self.idx_dtype, copy=False)
             arr.setflags(write=False)
             self._pair_00_cache[key] = arr
         return arr
@@ -435,12 +567,20 @@ def _compile_observable(sector: _SubspaceSector, observable) -> _CompiledObserva
             if cand_idx.size == 0:
                 continue
             cand_states = basis[cand_idx]
-            half_bc = np.uint64(bc >> 1)
-            valid = _popcount_uint(cand_states & np.uint64(flip_mask)) == half_bc
-            if not np.any(valid):
-                continue
-            src_idx = cand_idx[valid]
-            dst_states = basis[src_idx] ^ np.uint64(flip_mask)
+            if basis.ndim == 1:
+                half_bc = np.uint64(bc >> 1)
+                valid = _popcount_uint(cand_states & np.uint64(flip_mask)) == half_bc
+                if not np.any(valid):
+                    continue
+                src_idx = cand_idx[valid]
+                dst_states = basis[src_idx] ^ np.uint64(flip_mask)
+            else:
+                flip_words = _int_to_words(flip_mask, basis.shape[1])
+                valid = _popcount_uint(cand_states & flip_words[None, :]).sum(axis=1) == (bc >> 1)
+                if not np.any(valid):
+                    continue
+                src_idx = cand_idx[valid]
+                dst_states = basis[src_idx] ^ flip_words[None, :]
             dst_idx = _combinadic_rank(dst_states, pascal, k).astype(idx_dtype, copy=False)
 
         src_states = basis[src_idx]
@@ -615,15 +755,16 @@ def _flush_pending_diagonal(
 class SubspaceSimConfig:
     """Configuration for symmetry-subspace and checkpointed statevector simulators."""
 
-    max_qubits: int = 28
+    max_qubits: int | None = None
     max_subspace_dim: int = 1 << 20
+    max_memory_mb: float | None = None
     tolerance: float = 1e-12
     dtype: str = "complex128"
     segments: int = 4
 
     def __post_init__(self) -> None:
-        if integer(self.max_qubits, "max_qubits", 1) > 64:
-            raise ValidationError("max_qubits must be <= 64 for uint64 basis encoding.")
+        if self.max_qubits is not None:
+            integer(self.max_qubits, "max_qubits", 1)
         integer(self.max_subspace_dim, "max_subspace_dim", 1)
         if (
             not isinstance(self.tolerance, (int, float))
@@ -747,8 +888,7 @@ class SymmetrySubspaceSimulator:
         d0: complex,
         d1: complex,
     ) -> None:
-        bit = np.uint64(1 << (num_qubits - 1 - qubit))
-        mask1 = (basis & bit) != 0
+        mask1 = _bit_is_set(basis, num_qubits, qubit)
         ctype = state.dtype.type
         if d0 != 1.0:
             state[~mask1] *= ctype(d0)
@@ -771,10 +911,8 @@ class SymmetrySubspaceSimulator:
         u10_01: complex,
         u10_10: complex,
     ) -> None:
-        bit0 = np.uint64(1 << (num_qubits - 1 - q0))
-        bit1 = np.uint64(1 << (num_qubits - 1 - q1))
-        m0 = (basis & bit0) != 0
-        m1 = (basis & bit1) != 0
+        m0 = _bit_is_set(basis, num_qubits, q0)
+        m1 = _bit_is_set(basis, num_qubits, q1)
         ctype = state.dtype.type
 
         if u00 != 1.0:
@@ -810,8 +948,16 @@ class SymmetrySubspaceSimulator:
 
     def expand_statevector(self, report: SubspaceSimReport) -> np.ndarray:
         """Expand a subspace statevector into the full 2^n Hilbert space."""
-        if report.num_qubits > 24:
-            raise ValidationError("expand_statevector is restricted to num_qubits <= 24.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            report.num_qubits,
+            exponent_scale=1,
+            itemsize=report.statevector_subspace.dtype.itemsize,
+            copies=1,
+            max_memory_mb=self.config.max_memory_mb,
+            label="Expanded dense statevector",
+        )
         sector = _get_sector(report.num_qubits, report.particle_number)
         full = np.zeros(report.full_dim, dtype=report.statevector_subspace.dtype)
         full[sector.basis] = report.statevector_subspace
@@ -832,7 +978,7 @@ class SymmetrySubspaceSimulator:
                 "SymmetrySubspaceSimulator requires a unitary circuit without effects."
             )
         n = circuit.num_qubits
-        if n > self.config.max_qubits:
+        if self.config.max_qubits is not None and n > self.config.max_qubits:
             raise ValidationError(
                 f"Circuit has {n} qubits, exceeding max_qubits={self.config.max_qubits}."
             )
@@ -1125,11 +1271,17 @@ class CheckpointStatevectorSimulator:
             raise ValidationError(
                 "CheckpointStatevectorSimulator requires a unitary circuit without effects."
             )
-        if circuit.num_qubits > self.config.max_qubits:
-            raise ValidationError(
-                f"Circuit has {circuit.num_qubits} qubits, exceeding max_qubits="
-                f"{self.config.max_qubits}."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            circuit.num_qubits,
+            exponent_scale=1,
+            itemsize=np.dtype(self.config.dtype).itemsize,
+            copies=2,
+            max_memory_mb=self.config.max_memory_mb,
+            max_qubits=self.config.max_qubits,
+            label="Checkpointed statevector",
+        )
         resolved = _normalize_scalar_bindings(circuit, bindings)
         ops = _TensorOps()
         cdtype = np.dtype(self.config.dtype)
@@ -1168,11 +1320,17 @@ class CheckpointStatevectorSimulator:
             raise ValidationError(
                 "Adjoint differentiation requires a unitary circuit without effects."
             )
-        if circuit.num_qubits > self.config.max_qubits:
-            raise ValidationError(
-                f"Circuit has {circuit.num_qubits} qubits, exceeding max_qubits="
-                f"{self.config.max_qubits}."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            circuit.num_qubits,
+            exponent_scale=1,
+            itemsize=np.dtype(self.config.dtype).itemsize,
+            copies=2,
+            max_memory_mb=self.config.max_memory_mb,
+            max_qubits=self.config.max_qubits,
+            label="Checkpointed statevector",
+        )
 
         if isinstance(observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)):
             obs_input = (observable,)

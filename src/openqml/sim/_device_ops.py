@@ -602,8 +602,18 @@ def device_trajectory_pauli_jump_(states, pauli_codes, n_qubits, torch):
 
         return launch_trajectory_pauli_jump_(states, pauli_codes, n_qubits)
 
-    if n_qubits < 0 or n_qubits > 32:
-        raise ValueError("2-bit int64 Pauli encoding supports 0 <= n_qubits <= 32.")
+    if n_qubits < 0:
+        raise ValueError("n_qubits must be non-negative.")
+    if n_qubits > 32:
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n_qubits,
+            exponent_scale=1,
+            itemsize=states.element_size(),
+            copies=1,
+            label="device_trajectory_pauli_jump_",
+        )
     if not states.is_complex():
         raise ValueError("In-place trajectory jump requires a complex tensor.")
     if states.ndim != 2:

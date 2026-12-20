@@ -120,12 +120,14 @@ def test_universal_ir_qasm31_register_oom_and_modifier_bounds():
     with pytest.raises(ValidationError, match="limit"):
         conv.to_ir(huge_qasm31, source="openqasm3")
 
-    # Exponential multi-control synthesis must be bounded
+    # Exponential multi-control synthesis must be bounded by memory budget (no hardcoded qubit cap)
+    from openqml.errors import ResourceError
+
     lowerer = GateModifierLowerer()
-    op = Operation("x", (25,))
-    with pytest.raises(ValidationError, match="at most 20"):
+    op = Operation("x", (40,))
+    with pytest.raises(ResourceError):
         lowerer.lower_operation(
-            op, [GateModifier("ctrl", num_controls=25)], control_wires=list(range(25))
+            op, [GateModifier("ctrl", num_controls=40)], control_wires=list(range(40))
         )
 
 

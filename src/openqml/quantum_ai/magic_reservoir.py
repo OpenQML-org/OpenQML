@@ -162,6 +162,11 @@ class FeedbackQRCAndTDQELM:
 
     @staticmethod
     def _build_mfim_unitary(n: int, j_c: float, hx: float, hz: float, dt: float) -> np.ndarray:
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n, exponent_scale=2, itemsize=16, copies=4, label="Magic Reservoir MFIM unitary"
+        )
         eye = np.eye(2, dtype=np.complex128)
         sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
         sz = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)

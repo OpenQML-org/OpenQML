@@ -112,13 +112,14 @@ def _routed(circuit, order):
     for gate in circuit.operations:
         if gate.name == "barrier":
             continue
-        sites = tuple(position[q] for q in gate.qubits)
-        if len(sites) == 1:
-            yield gate, sites
+        qs = gate.qubits
+        nq = len(qs)
+        if nq == 1:
+            yield gate, (position[qs[0]],)
             continue
-        if len(sites) != 2:
+        if nq != 2:
             raise ResourceError("MPS requires gates on at most two wires.")
-        a, b = sites
+        a, b = position[qs[0]], position[qs[1]]
         if gate.name == "swap":
             exchange(a, b)
             continue
@@ -237,9 +238,21 @@ def _layout(circuit, max_bond_dimension, max_work, *, truncate=False, initial_or
     }, "Routed MPS tensor shapes and workspace admitted."
 
 
+_SCIPY_SVD = None
+
+
+def _get_scipy_svd():
+    global _SCIPY_SVD
+    if _SCIPY_SVD is None:
+        from scipy.linalg import svd
+
+        _SCIPY_SVD = svd
+    return _SCIPY_SVD
+
+
 def _svd_gesdd(block: np.ndarray, *, recompute=None):
     """Fast LAPACK gesdd SVD with automatic gesvd fallback on convergence failure."""
-    from scipy.linalg import svd
+    svd = _get_scipy_svd()
 
     try:
         if min(block.shape) < 32:

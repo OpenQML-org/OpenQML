@@ -70,6 +70,8 @@ def _detect_simd_flags(compiler, compiler_type: str) -> list[str]:
 
 
 def _detect_openmp_flags(compiler, compiler_type: str) -> tuple[list[str], list[str]]:
+    if os.environ.get("OPENQML_NO_OPENMP", "").strip().lower() in {"1", "true", "yes"}:
+        return [], []
     if _env_disabled("OPENQML_NO_OPENMP"):
         return [], []
     # Match the unsigned loop indices and atomic writes in the native kernels.

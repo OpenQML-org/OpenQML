@@ -197,7 +197,10 @@ def test_multi_qubit_pauli_product_commutator_anticommutator_exact(num_qubits: i
     mat_b = _dense_sum_matrix(pb, cb_cplx)
 
     assert np.max(np.abs((sa @ sb).to_dense_matrix() - (mat_a @ mat_b))) < 1e-13
-    assert np.max(np.abs(sa.commutator(sb).to_dense_matrix() - (mat_a @ mat_b - mat_b @ mat_a))) < 1e-13
+    assert (
+        np.max(np.abs(sa.commutator(sb).to_dense_matrix() - (mat_a @ mat_b - mat_b @ mat_a)))
+        < 1e-13
+    )
     assert (
         np.max(np.abs(sa.anticommutator(sb).to_dense_matrix() - (mat_a @ mat_b + mat_b @ mat_a)))
         < 1e-13
@@ -238,8 +241,13 @@ def test_sparse_pauli_sum_roundtrip_and_validation():
         SparsePauliSum.from_pauli_strings(["IX", "XYZ"])
     with pytest.raises(ValidationError):
         SparsePauliSum.from_pauli_strings(["IQ"])
+    sps65 = SparsePauliSum(
+        65, np.zeros(1, dtype=object), np.array([1 << 64], dtype=object), np.ones(1)
+    )
+    assert sps65.num_qubits == 65
+    assert sps65.to_pauli_strings() == ("I" * 64 + "Z",)
     with pytest.raises(ValidationError):
-        SparsePauliSum(65, np.zeros(1, dtype=np.uint64), np.zeros(1, dtype=np.uint64), np.ones(1))
+        SparsePauliSum(65, np.zeros(1, dtype=object), np.array([1 << 65], dtype=object), np.ones(1))
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +284,9 @@ def test_group_pauli_terms_valid_cliques_and_exact_sum(mode: str, strategy: str)
     compat = sps.qwc_matrix() if mode == "qwc" else sps.commutation_matrix()
     for grp in groups:
         sub = compat[np.ix_(grp, grp)]
-        assert bool(np.all(sub)), f"Invalid non-commuting clique in mode={mode}, strategy={strategy}"
+        assert bool(np.all(sub)), (
+            f"Invalid non-commuting clique in mode={mode}, strategy={strategy}"
+        )
 
     psi = rng.normal(size=1 << num_qubits) + 1j * rng.normal(size=1 << num_qubits)
     psi /= np.linalg.norm(psi)
@@ -409,7 +419,9 @@ def test_radix4_fwht_and_walsh_decompose_exact(n: int):
     assert np.max(np.abs(fast_hadamard_transform(x_real, normalize="none") - hn @ x_real)) < 1e-13
     assert (
         np.max(
-            np.abs(fast_hadamard_transform(x_real, normalize="unitary") - (hn @ x_real) / np.sqrt(dim))
+            np.abs(
+                fast_hadamard_transform(x_real, normalize="unitary") - (hn @ x_real) / np.sqrt(dim)
+            )
         )
         < 1e-13
     )

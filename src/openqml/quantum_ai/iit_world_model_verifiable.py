@@ -80,6 +80,11 @@ class QuantumIITResult:
 
 def quantum_iit_phi(rho: np.ndarray, n_qubits: int) -> QuantumIITResult:
     """Compute exact minimum-bipartition Phi_Q^QMI and Phi_Q^Bures."""
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n_qubits, exponent_scale=2, itemsize=16, copies=4, label="Quantum IIT Phi"
+    )
     s_whole = _vn_entropy_bits(rho)
     min_qmi, min_bures = np.inf, np.inf
     mip_qmi: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
@@ -155,7 +160,12 @@ def quantum_global_workspace_ignition(
     """Softmax-free Hamiltonian ignition broadcasting salient concept modules into workspace qubit
     0.
     """
+    from ..compute.kernel import check_qubit_memory_budget
+
     n_qubits = 1 + n_modules
+    check_qubit_memory_budget(
+        n_qubits, exponent_scale=2, itemsize=16, copies=4, label="Quantum Global Workspace ignition"
+    )
     h_ign = np.zeros((2**n_qubits, 2**n_qubits), dtype=np.complex128)
     saliences: list[float] = []
     for k in range(1, n_qubits):

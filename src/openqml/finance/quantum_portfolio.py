@@ -523,12 +523,15 @@ class WarmStartCVaRQAOAPlan:
         self._h = h / norm
         self._J = J / norm
         self._num_qubits = n
-        # Precompute exact objective values for all 2^n bitstrings (small-medium N <= 16)
-        if n > 16:
-            raise ValidationError(
-                "Statevector WS-CVaR-QAOA supports up to 16 assets; use "
-                "RecursiveQAOAPlan for larger N."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="WS-CVaR-QAOA statevector",
+        )
         self._raw_energies = _qubo_energies_msb(Q, b, problem.offset)
         self._feasible_mask = _popcounts_uint8(n) == int(k)
         self._feas_indices = np.flatnonzero(self._feasible_mask)

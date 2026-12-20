@@ -225,6 +225,11 @@ class FloquetDTCReservoir:
 
 def su2_swap_generator(n_qubits: int, i: int, j: int) -> np.ndarray:
     """SU(2)-equivariant 2-qubit Heisenberg exchange generator X_i X_j + Y_i Y_j + Z_i Z_j."""
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n_qubits, exponent_scale=2, itemsize=16, copies=3, label="SU(2) swap generator"
+    )
     total = np.zeros((1 << n_qubits, 1 << n_qubits), dtype=np.complex128)
     for P in (_X2, _Y2, _Z2):
         ops = [_I2] * n_qubits
@@ -236,7 +241,12 @@ def su2_swap_generator(n_qubits: int, i: int, j: int) -> np.ndarray:
 
 def permutation_matrix(perm: tuple[int, ...]) -> np.ndarray:
     """Qubit-permutation representation Pi(sigma) on (C^2)^{tensor n}."""
+    from ..compute.kernel import check_qubit_memory_budget
+
     n = len(perm)
+    check_qubit_memory_budget(
+        n, exponent_scale=2, itemsize=16, copies=2, label="Qubit permutation matrix"
+    )
     dim = 1 << n
     U = np.zeros((dim, dim), dtype=np.complex128)
     for idx in range(dim):

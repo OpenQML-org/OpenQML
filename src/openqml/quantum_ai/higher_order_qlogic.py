@@ -208,6 +208,11 @@ def quantum_abductive_synthesis(
     restarts: int = 2,
 ) -> QuantumAbductionResult:
     """Infer minimum-complexity explanatory hypothesis via Quantum Mirror Descent."""
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n_qubits, exponent_scale=4, itemsize=16, copies=2, label="Quantum abductive synthesis"
+    )
     dim = 2**n_qubits
     basis = _pauli_basis(n_qubits)
     non_id = [(p_op, w) for p_op, w in basis if w != 0]

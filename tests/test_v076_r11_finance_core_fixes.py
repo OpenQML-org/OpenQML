@@ -236,7 +236,6 @@ def test_heston_cos_deep_otm_itm_non_negative_gamma_and_vega() -> None:
     [
         {"factor_qubits": True},
         {"factor_qubits": 0},
-        {"factor_qubits": 7},
         {"z_max": True},
         {"z_max": 0.0},
         {"z_max": -2.0},

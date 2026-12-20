@@ -601,6 +601,7 @@ class _CHFormState:
         "s",
         "omega",
         "_amp_tables",
+        "_gt_int_cache",
     )
 
     def __init__(self, n: int) -> None:
@@ -625,6 +626,7 @@ class _CHFormState:
 
     def left_s(self, q: int) -> None:
         self._amp_tables = None
+        self._gt_int_cache = None
         self.M[q] ^= self.G[q]
         if self._fast64:
             self.gamma[q] = (self.gamma[q] + _U8_3) & _U8_3
@@ -633,6 +635,7 @@ class _CHFormState:
 
     def left_sdg(self, q: int) -> None:
         self._amp_tables = None
+        self._gt_int_cache = None
         self.M[q] ^= self.G[q]
         if self._fast64:
             self.gamma[q] = (self.gamma[q] + _U8_1) & _U8_3
@@ -641,6 +644,7 @@ class _CHFormState:
 
     def left_z(self, q: int) -> None:
         self._amp_tables = None
+        self._gt_int_cache = None
         if self._fast64:
             self.gamma[q] ^= _U8_2
         else:
@@ -648,11 +652,13 @@ class _CHFormState:
 
     def left_cz(self, q: int, r: int) -> None:
         self._amp_tables = None
+        self._gt_int_cache = None
         self.M[q] ^= self.G[r]
         self.M[r] ^= self.G[q]
 
     def left_cx(self, q: int, r: int) -> None:
         self._amp_tables = None
+        self._gt_int_cache = None
         if self._fast64:
             par = int(self.M[q] & self.F[r]).bit_count() & 1
             self.gamma[q] = (int(self.gamma[q]) + int(self.gamma[r]) + (par << 1)) & 3
@@ -668,6 +674,7 @@ class _CHFormState:
         if a == b:
             return
         self._amp_tables = None
+        self._gt_int_cache = None
         self.F[a], self.F[b] = self.F[b], self.F[a]
         self.G[a], self.G[b] = self.G[b], self.G[a]
         self.M[a], self.M[b] = self.M[b], self.M[a]
@@ -676,6 +683,7 @@ class _CHFormState:
     def left_x(self, q: int) -> None:
         """Exact O(1) left-multiplication by X_q without modifying U_C or U_H."""
         self._amp_tables = None
+        self._gt_int_cache = None
         v = self.v
         s = self.s
         fq = int(self.F[q])
@@ -776,6 +784,7 @@ class _CHFormState:
 
     def left_h(self, q: int) -> None:
         self._amp_tables = None
+        self._gt_int_cache = None
         v = self.v
         s = self.s
         gq = int(self.G[q])
@@ -1039,6 +1048,53 @@ class _CHFormState:
         for c in range(1, n_bytes):
             y ^= T_GT[c, ub[:, c]]
         return y
+
+    def sample_support_ints(self, count: int, rng: np.random.Generator) -> list[int]:
+        """Draw `count` uniform bitstrings from |phi_0> support as arbitrary-width Python ints."""
+        n = self.n
+        if n == 0:
+            return [0] * count
+        if self._fast64:
+            return [int(v) for v in self.sample_support_u64(count, rng).tolist()]
+        gt_cache = getattr(self, "_gt_int_cache", None)
+        if gt_cache is None:
+            G_T = [0] * n
+            for p in range(n):
+                gp = int(self.G[p])
+                bit_p = 1 << p
+                while gp:
+                    lsb = gp & -gp
+                    G_T[lsb.bit_length() - 1] |= bit_p
+                    gp ^= lsb
+            self._gt_int_cache = G_T
+        else:
+            G_T = gt_cache
+        v_int = int(self.v)
+        s_nv = int(self.s) & ~v_int
+        n_words = (n + 63) // 64
+        out: list[int] = []
+        if v_int == 0:
+            y0 = 0
+            rem = s_nv
+            while rem:
+                lsb = rem & -rem
+                y0 ^= G_T[lsb.bit_length() - 1]
+                rem ^= lsb
+            return [y0] * count
+        words = rng.integers(0, 1 << 64, size=(count, n_words), dtype=np.uint64)
+        for i in range(count):
+            r = 0
+            for w in range(n_words):
+                r |= int(words[i, w]) << (64 * w)
+            u = s_nv | (r & v_int)
+            y = 0
+            rem = u
+            while rem:
+                lsb = rem & -rem
+                y ^= G_T[lsb.bit_length() - 1]
+                rem ^= lsb
+            out.append(y)
+        return out
 
     def amplitude(self, x_int: int) -> complex:
         """Exact <x | omega U_C U_H | s> with full global phase."""
@@ -1802,7 +1858,74 @@ class ExtendedStabilizerPlan:
             return {format(int(u), f"0{n}b"): int(c) for u, c in zip(uniq, cnts, strict=True)}
 
         if n > 64:
-            raise ValidationError("Metropolis sampling currently supports up to 64 qubits.")
+            from collections import Counter
+
+            decomp = self._prepare_ch_decomposition()
+            ch_state: _CHFormState = decomp["ch_state"]
+            pauli_branches: list[tuple[complex, int, int]] = decomp["branches"]
+            bx_list = [bx for _, bx, _ in pauli_branches]
+            chi = len(bx_list)
+
+            def _eval_prob_int(x_target: int) -> float:
+                re_terms: list[float] = []
+                im_terms: list[float] = []
+                for coeff, bx_i, bz_i in pauli_branches:
+                    y_b = x_target ^ bx_i
+                    amp0 = ch_state.amplitude(y_b)
+                    if amp0 == 0.0j:
+                        continue
+                    y_cnt = (bx_i & bz_i).bit_count()
+                    z_par = _bit_parity(bz_i & y_b)
+                    p_elem = (-1 if z_par else 1) * (1.0, 1.0j, -1.0, -1.0j)[y_cnt & 3]
+                    val = coeff * p_elem * amp0
+                    re_terms.append(val.real)
+                    im_terms.append(val.imag)
+                amp = self._global_phase * complex(math.fsum(re_terms), math.fsum(im_terms))
+                return float(amp.real * amp.real + amp.imag * amp.imag)
+
+            num_chains = min(shots, 64)
+            state_x = ch_state.sample_support_ints(num_chains, rng)
+            if chi > 1:
+                picks = rng.integers(0, chi, size=num_chains).tolist()
+                state_x = [sx ^ bx_list[pk] for sx, pk in zip(state_x, picks, strict=True)]
+            cur_prob = [_eval_prob_int(sx) for sx in state_x]
+
+            for _ in range(8):
+                dead_idx = [i for i, pr in enumerate(cur_prob) if pr <= 1e-30]
+                if not dead_idx:
+                    break
+                cands = ch_state.sample_support_ints(len(dead_idx), rng)
+                if chi > 1:
+                    picks = rng.integers(0, chi, size=len(dead_idx)).tolist()
+                    cands = [cx ^ bx_list[pk] for cx, pk in zip(cands, picks, strict=True)]
+                for idx_c, cx in zip(dead_idx, cands, strict=True):
+                    state_x[idx_c] = cx
+                    cur_prob[idx_c] = _eval_prob_int(cx)
+
+            steps_per_chain = (shots + num_chains - 1) // num_chains
+            thin_eff = max(1, thin)
+            total_steps = burn_in + steps_per_chain * thin_eff
+            collected_ints: list[int] = []
+
+            for step in range(total_steps):
+                if chi > 1 and (step & 1):
+                    picks = rng.integers(0, chi, size=num_chains).tolist()
+                    props = [sx ^ bx_list[pk] for sx, pk in zip(state_x, picks, strict=True)]
+                else:
+                    flips = rng.integers(0, n, size=num_chains).tolist()
+                    props = [sx ^ (1 << fl) for sx, fl in zip(state_x, flips, strict=True)]
+                us = rng.random(num_chains).tolist()
+                for c_idx in range(num_chains):
+                    p_pr = _eval_prob_int(props[c_idx])
+                    c_pr = cur_prob[c_idx]
+                    if c_pr <= 1e-30 or p_pr >= c_pr or us[c_idx] * c_pr < p_pr:
+                        state_x[c_idx] = props[c_idx]
+                        cur_prob[c_idx] = p_pr
+                if step >= burn_in and ((step - burn_in) % thin_eff == 0):
+                    collected_ints.extend(state_x)
+
+            counts_ctr = Counter(collected_ints[:shots])
+            return {_wire_int_to_bitstring(u, n): int(c) for u, c in counts_ctr.items()}
 
         decomp = self._prepare_ch_decomposition()
         ch_state: _CHFormState = decomp["ch_state"]

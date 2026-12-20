@@ -187,10 +187,15 @@ def _emit_multi_ctrl_1q_unitary(
         return ops
     if m == 1:
         return _emit_ctrl_1q_unitary(ctrls[0], tgt, U, atol=atol)
-    if m > 20:
-        raise ValidationError(
-            f"Ancilla-free multi-control synthesis supports at most 20 control qubits; got {m}."
-        )
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        m,
+        exponent_scale=1,
+        itemsize=64,
+        copies=4,
+        label="Ancilla-free multi-control synthesis",
+    )
 
     # V = U^{1 / 2^{m-1}}, V_inv = V^dag; traverse 2^m - 1 non-empty Gray-code subsets
     V = unitary_power(U, 1.0 / (1 << (m - 1)), atol=atol)

@@ -56,8 +56,17 @@ class QuantumBatterySuperabsorptionEngine:
     """N-qubit collective quantum battery & ergotropy-gated quantum activation engine."""
 
     def __init__(self, n_qubits: int = 4, omega: float = 1.0, g: float = 1.0) -> None:
-        if n_qubits < 2 or n_qubits > 8:
-            raise ValueError("n_qubits must be in [2, 8].")
+        if n_qubits < 2:
+            raise ValueError("n_qubits must be >= 2.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            int(n_qubits),
+            exponent_scale=2,
+            itemsize=16,
+            copies=2,
+            label="Quantum battery exact Hamiltonian",
+        )
         self.N: int = int(n_qubits)
         self.omega: float = float(omega)
         self.g: float = float(g)

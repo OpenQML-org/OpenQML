@@ -73,7 +73,7 @@ class MemoryBudgetExceededError(ResourceError, MemoryError):
 class RouterConfig:
     max_memory_mb: float = 2048.0
     eps_target: float = 1e-4
-    sv_max_qubits: int = 18
+    sv_max_qubits: int | None = None
     ext_stab_min_qubits: int = 17
     ext_stab_max_non_clifford: int = 10
     mps_max_bond_dim: int = 64
@@ -93,8 +93,10 @@ class RouterConfig:
             )
         if not math.isfinite(self.eps_target) or self.eps_target < 0.0:
             raise ValidationError(f"eps_target must be finite and >= 0; got {self.eps_target!r}.")
-        if self.sv_max_qubits < 0:
-            raise ValidationError(f"sv_max_qubits must be >= 0; got {self.sv_max_qubits!r}.")
+        if self.sv_max_qubits is not None and self.sv_max_qubits < 0:
+            raise ValidationError(
+                f"sv_max_qubits must be >= 0 or None; got {self.sv_max_qubits!r}."
+            )
         if self.ext_stab_min_qubits < 1:
             raise ValidationError(
                 f"ext_stab_min_qubits must be >= 1; got {self.ext_stab_min_qubits!r}."
@@ -505,18 +507,16 @@ class UnifiedSimRouter:
         else:
             sv_mb = (4.0 * elem_bytes * (1 << (2 * n))) / mb if n <= 20 else float("inf")
             sv_flops = float(max(1, profile.n_raw_gates) * (1 << min(2 * n, 30)) * 8)
+        sv_width_ok = cfg.sv_max_qubits is None or n <= cfg.sv_max_qubits
         sv_ok = (
-            noiseless
-            and profile.observable_is_pauli
-            and n <= cfg.sv_max_qubits
-            and sv_mb <= cfg.max_memory_mb
+            noiseless and profile.observable_is_pauli and sv_width_ok and sv_mb <= cfg.max_memory_mb
         )
         out[EngineKind.FUSED_STATEVECTOR_C] = ResourceEstimate(
             engine=EngineKind.FUSED_STATEVECTOR_C,
             peak_memory_mb=sv_mb,
             estimated_flops=sv_flops,
             feasible=sv_ok,
-            reason="" if sv_ok else f"n={n} > {cfg.sv_max_qubits} or noise/RAM limit",
+            reason="" if sv_ok else "noise, max_qubits, or RAM budget limit",
         )
 
         # 3. Extended-Stabilizer Branching (unclamped branch estimate matching
@@ -606,13 +606,12 @@ class UnifiedSimRouter:
             params={"max_bond_dim": chi},
         )
 
-        # 6. Quantum Trajectory MCWF (for noisy circuits up to 22 qubits)
-        traj_mb = (2.0 * elem_bytes * (1 << n)) / mb if n <= 24 else float("inf")
+        # 6. Quantum Trajectory MCWF (governed by RAM budget)
+        traj_mb = math.ldexp(2.0 * elem_bytes / mb, n) if n <= 60 else float("inf")
         traj_ok = (
             profile.has_noise_model
             and pure_unitary
             and profile.observable_is_pauli
-            and n <= 22
             and traj_mb <= cfg.max_memory_mb
         )
         out[EngineKind.QUANTUM_TRAJECTORY] = ResourceEstimate(
@@ -622,7 +621,7 @@ class UnifiedSimRouter:
                 cfg.trajectory_samples * profile.n_raw_gates * (1 << min(n, 24)) * 8
             ),
             feasible=traj_ok,
-            reason="" if traj_ok else "requires noise_model & n <= 22 within RAM budget",
+            reason="" if traj_ok else "requires noise_model within RAM budget",
         )
 
         return out
@@ -658,7 +657,9 @@ class UnifiedSimRouter:
 
         if profile.has_noise_model:
             order = [EngineKind.QUANTUM_TRAJECTORY]
-        elif profile.n_qubits <= self.config.sv_max_qubits:
+        elif (
+            self.config.sv_max_qubits is not None and profile.n_qubits <= self.config.sv_max_qubits
+        ) or (self.config.sv_max_qubits is None and profile.n_qubits <= 18):
             order = [
                 EngineKind.CLIFFORD_TABLEAU,
                 EngineKind.FUSED_STATEVECTOR_C,
@@ -746,7 +747,10 @@ class UnifiedSimRouter:
 
         for engine in chain:
             engine_obs = obs_tuple
-            if sparse and engine is not EngineKind.MPS_TENSOR_TRAIN:
+            if sparse and engine not in (
+                EngineKind.MPS_TENSOR_TRAIN,
+                EngineKind.HEISENBERG_PAULI_PROP,
+            ):
                 from .adaptive import _dense_readouts
 
                 # Charge dense adapters only to engines that require them.
@@ -967,10 +971,15 @@ class UnifiedSimRouter:
             max_err = 0.0
             kept = 0
             for o in obs_tuple:
-                terms_o = _pauli_terms(o)
-                obs_max_w = max(
-                    (sum(1 for ch in t.paulis if ch != "I") for t in terms_o), default=0
-                )
+                if isinstance(o, SparsePauliString):
+                    obs_max_w = len(o.sites)
+                elif isinstance(o, SparseHamiltonian):
+                    obs_max_w = max((len(t.sites) for t in o.terms), default=0)
+                else:
+                    terms_o = _pauli_terms(o)
+                    obs_max_w = max(
+                        (sum(1 for ch in t.paulis if ch != "I") for t in terms_o), default=0
+                    )
                 pp = PauliPropagationPlan(
                     circuit,
                     o,

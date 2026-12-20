@@ -1469,21 +1469,28 @@ class CircuitEquivalenceChecker:
                 phase = _wrap_phase(phase_acc) if is_equiv else 0.0
                 return is_equiv, f_pro, phase, op_norm, None, "pauli_propagation"
 
-            # Tier 4A: Batched randomized statevector probe screening (11..18 qubits)
-            if n_comp <= _PROBE_MAX_QUBITS:
-                is_equiv, f_pro, phase, op_norm, local_w = _probe_medium_component(
-                    comp_nodes, n_comp, phase_acc, eff_atol, self.seed
+            # Tier 4A: Batched randomized statevector probe screening (governed by memory budget)
+            from ..compute.kernel import check_qubit_memory_budget
+            from ..errors import ResourceError
+
+            try:
+                check_qubit_memory_budget(
+                    n_comp,
+                    exponent_scale=1,
+                    itemsize=16,
+                    copies=4,
+                    label="Randomized statevector probe",
                 )
-                return is_equiv, f_pro, phase, op_norm, None, "randomized_probe"
+            except ResourceError:
+                # Tier 4B: Large non-Clifford local lightcone disproof when dense probe exceeds RAM
+                if _lightcone_disprove_large_non_clifford(comp_nodes, n_comp, eff_atol):
+                    return False, 0.0, 0.0, 2.0, None, "lightcone_probe"
+                raise
 
-            # Tier 4B: Large non-Clifford (>18q) local lightcone disproof
-            if _lightcone_disprove_large_non_clifford(comp_nodes, n_comp, eff_atol):
-                return False, 0.0, 0.0, 2.0, None, "lightcone_probe"
-
-            raise ValidationError(
-                f"Unreduced non-Clifford component of {n_comp} qubits exceeds exact dense "
-                f"verification limit ({_PROBE_MAX_QUBITS})."
+            is_equiv, f_pro, phase, op_norm, local_w = _probe_medium_component(
+                comp_nodes, n_comp, phase_acc, eff_atol, self.seed
             )
+            return is_equiv, f_pro, phase, op_norm, None, "randomized_probe"
 
         # Multiple disconnected components: M = exp(i * phase_acc) * kron_j M_j
         total_active = sum(len(qs) for qs, _ in components)
@@ -1538,25 +1545,40 @@ class CircuitEquivalenceChecker:
                         all_equiv = False
                         prod_norm_tr *= math.sqrt(f_j)
                         max_comp_op_norm = max(max_comp_op_norm, op_j)
-                elif n_comp <= _PROBE_MAX_QUBITS:
-                    eq_j, f_j, ph_j, op_j, _ = _probe_medium_component(
-                        comp_nodes, n_comp, 0.0, eff_atol, self.seed
-                    )
-                    used_method = "randomized_probe"
-                    prod_norm_tr *= math.sqrt(f_j) * complex(math.cos(ph_j), math.sin(ph_j))
-                    if not eq_j:
-                        all_equiv = False
-                    max_comp_op_norm = max(max_comp_op_norm, op_j)
-                elif _lightcone_disprove_large_non_clifford(comp_nodes, n_comp, eff_atol):
-                    all_equiv = False
-                    prod_norm_tr = 0.0
-                    max_comp_op_norm = max(max_comp_op_norm, 2.0)
-                    used_method = "lightcone_probe"
                 else:
-                    raise ValidationError(
-                        f"Unreduced non-Clifford component of {n_comp} qubits exceeds exact dense "
-                        f"verification limit ({_PROBE_MAX_QUBITS})."
-                    )
+                    from ..compute.kernel import check_qubit_memory_budget
+                    from ..errors import ResourceError
+
+                    can_probe = True
+                    try:
+                        check_qubit_memory_budget(
+                            n_comp,
+                            exponent_scale=1,
+                            itemsize=16,
+                            copies=4,
+                            label="Tensor equivalence randomized probe",
+                        )
+                    except ResourceError:
+                        can_probe = False
+                    if can_probe:
+                        eq_j, f_j, ph_j, op_j, _ = _probe_medium_component(
+                            comp_nodes, n_comp, 0.0, eff_atol, self.seed
+                        )
+                        used_method = "randomized_probe"
+                        prod_norm_tr *= math.sqrt(f_j) * complex(math.cos(ph_j), math.sin(ph_j))
+                        if not eq_j:
+                            all_equiv = False
+                        max_comp_op_norm = max(max_comp_op_norm, op_j)
+                    elif _lightcone_disprove_large_non_clifford(comp_nodes, n_comp, eff_atol):
+                        all_equiv = False
+                        prod_norm_tr = 0.0
+                        max_comp_op_norm = max(max_comp_op_norm, 2.0)
+                        used_method = "lightcone_probe"
+                    else:
+                        raise ResourceError(
+                            f"Unreduced non-Clifford component of {n_comp} qubits exceeds "
+                            f"configured memory budget for dense probe verification."
+                        )
 
         f_pro = min(1.0, float(abs(prod_norm_tr) ** 2))
         phase = float(np.angle(prod_norm_tr)) if abs(prod_norm_tr) > 1e-15 else 0.0

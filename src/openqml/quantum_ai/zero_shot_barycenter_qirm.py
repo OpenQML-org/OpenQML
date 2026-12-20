@@ -212,6 +212,11 @@ def fit_quantum_irm(
 
 def build_su2_commutant_basis(n_qubits: int) -> list[np.ndarray]:
     """Compute exact orthonormal Hilbert-Schmidt basis of the SU(2)^{otimes n} commutant algebra."""
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        n_qubits, exponent_scale=4, itemsize=16, copies=4, label="SU(2) commutant basis"
+    )
     d = 2**n_qubits
     generators: list[np.ndarray] = []
     for p_mat in (_X, _Y, _Z):

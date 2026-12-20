@@ -69,7 +69,8 @@ class HPCBatchConfig:
     reuse_buffers: bool = True
     enable_diagonal_fusion: bool = True
     chunk_size: int | None = None
-    max_qubits: int = 26
+    max_qubits: int | None = None
+    max_memory_mb: float | None = None
 
     def __post_init__(self) -> None:
         if self.max_fused_qubits not in (2, 3, 4):
@@ -86,12 +87,12 @@ class HPCBatchConfig:
             or self.chunk_size < 1
         ):
             raise ValidationError("chunk_size must be a positive integer or None.")
-        if (
+        if self.max_qubits is not None and (
             not isinstance(self.max_qubits, int)
             or isinstance(self.max_qubits, bool)
             or self.max_qubits < 1
         ):
-            raise ValidationError("max_qubits must be >= 1.")
+            raise ValidationError("max_qubits must be >= 1 or None.")
 
 
 @dataclass(frozen=True)
@@ -1645,10 +1646,17 @@ class HPCBatchSimulator:
         _require_circuit(circuit)
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        if n > self.config.max_qubits:
-            raise ValidationError(
-                f"Circuit has {n} qubits, exceeding max_qubits={self.config.max_qubits}."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n,
+            exponent_scale=1,
+            itemsize=16,
+            copies=2,
+            max_memory_mb=self.config.max_memory_mb,
+            max_qubits=self.config.max_qubits,
+            label="HPCBatchSimulator statevector",
+        )
 
         batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
         blocks = self._get_fused_blocks(circuit)
@@ -1685,10 +1693,17 @@ class HPCBatchSimulator:
         _require_circuit(circuit)
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        if n > self.config.max_qubits:
-            raise ValidationError(
-                f"Circuit has {n} qubits, exceeding max_qubits={self.config.max_qubits}."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n,
+            exponent_scale=1,
+            itemsize=16,
+            copies=2,
+            max_memory_mb=self.config.max_memory_mb,
+            max_qubits=self.config.max_qubits,
+            label="HPCBatchSimulator statevector",
+        )
 
         batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
         dim = 1 << n
@@ -1898,10 +1913,17 @@ class HPCBatchSimulator:
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
             raise ValidationError("batch_size must be a positive integer.")
         n = circuit.num_qubits
-        if n > self.config.max_qubits:
-            raise ValidationError(
-                f"Circuit has {n} qubits, exceeding max_qubits={self.config.max_qubits}."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n,
+            exponent_scale=1,
+            itemsize=16,
+            copies=2,
+            max_memory_mb=self.config.max_memory_mb,
+            max_qubits=self.config.max_qubits,
+            label="HPCBatchSimulator statevector",
+        )
         dim = 1 << n
         blocks = self._get_fused_blocks(circuit)
         flops_per_circuit = 0.0
@@ -1954,10 +1976,17 @@ class HPCBatchSimulator:
         _require_circuit(circuit)
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        if n > self.config.max_qubits:
-            raise ValidationError(
-                f"Circuit has {n} qubits, exceeding max_qubits={self.config.max_qubits}."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n,
+            exponent_scale=1,
+            itemsize=16,
+            copies=2,
+            max_memory_mb=self.config.max_memory_mb,
+            max_qubits=self.config.max_qubits,
+            label="HPCBatchSimulator statevector",
+        )
 
         batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
         single_obs = isinstance(

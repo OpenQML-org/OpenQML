@@ -24,6 +24,8 @@ from .df_dro import DecisionFocusedWDROPlan as DecisionFocusedWDROPlan
 from .df_dro import WDROResult as WDROResult
 from .df_dro import deadzone_projection_vjp as deadzone_projection_vjp
 from .df_dro import solve_deadzone_projection as solve_deadzone_projection
+from .dropin import HybridControlVariateResult as HybridControlVariateResult
+from .dropin import HybridQuantumClassicalPricer as HybridQuantumClassicalPricer
 from .dropin import PortfolioAllocation as PortfolioAllocation
 from .dropin import QuantAlphaSignal as QuantAlphaSignal
 from .dropin import QuantBacktestSummary as QuantBacktestSummary

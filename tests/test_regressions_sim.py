@@ -172,10 +172,16 @@ def test_m3_mitigator_deduplicates_tuple_bitmasks_and_drops_zeros(method):
 
 
 def test_m3_mitigator_tuple_enforces_64_qubit_limit_and_bounds():
-    """Tuple input enforces n_qubits <= 64 and bitmasks in [0, 2^n_qubits)."""
+    """Tuple input supports arbitrary n_qubits > 64 and enforces bitmasks in [0, 2^n_qubits)."""
     mit65 = M3ReadoutMitigator(_sample_cal_matrices(65))
-    with pytest.raises(ValidationError, match="64"):
-        mit65.apply((np.array([0, 1], dtype=np.uint64), np.array([10, 20])))
+    bm65, p65 = mit65.apply(
+        (np.array([0, 1 << 64], dtype=object), np.array([10, 20])),
+        return_bitmasks=True,
+    )
+    assert bm65.shape == (2,)
+    assert np.all(np.isfinite(p65))
+    with pytest.raises(ValidationError):
+        mit65.apply(([0, 1 << 65], [10, 20]))
 
     mit2 = M3ReadoutMitigator(_sample_cal_matrices(2))
     with pytest.raises(ValidationError):
@@ -278,18 +284,22 @@ def test_shadow_plan_randomized_mom_high_weight_no_nan_or_warning():
 
 
 def test_sparse_pauli_sum_from_pauli_strings_gt_64_raises_validation_error():
-    """Exceeding 64 qubits raises ValidationError (never OverflowError) across all input types."""
-    with pytest.raises(ValidationError, match="64"):
-        SparsePauliSum.from_pauli_strings(["I" * 64 + "Z"])
+    """SparsePauliSum supports > 64 qubits across all input types without OverflowError."""
+    s1 = SparsePauliSum.from_pauli_strings(["I" * 64 + "Z"])
+    assert s1.num_qubits == 65
+    assert s1.to_pauli_strings() == ("I" * 64 + "Z",)
 
-    with pytest.raises(ValidationError, match="64"):
-        SparsePauliSum.from_pauli_strings([PauliString("I" * 64 + "X", 0.5)])
+    s2 = SparsePauliSum.from_pauli_strings([PauliString("I" * 64 + "X", 0.5)])
+    assert s2.num_qubits == 65
+    assert s2.to_pauli_strings() == ("I" * 64 + "X",)
 
-    with pytest.raises(ValidationError, match="64"):
-        SparsePauliSum.from_pauli_strings([SparsePauliString(65, ((64, "Z"),), 1.0)])
+    s3 = SparsePauliSum.from_pauli_strings([SparsePauliString(65, ((64, "Z"),), 1.0)])
+    assert s3.num_qubits == 65
+    assert s3.to_pauli_strings() == ("I" * 64 + "Z",)
 
-    with pytest.raises(ValidationError, match="64"):
-        SparsePauliSum.from_pauli_strings(["Z" * 65], num_qubits=65)
+    s4 = SparsePauliSum.from_pauli_strings(["Z" * 65], num_qubits=65)
+    assert s4.num_qubits == 65
+    assert s4.to_pauli_strings() == ("Z" * 65,)
 
     # Boundary: exactly 64 qubits succeeds
     sps = SparsePauliSum.from_pauli_strings(["I" * 63 + "Z"])

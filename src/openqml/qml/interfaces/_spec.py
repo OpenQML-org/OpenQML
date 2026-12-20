@@ -325,6 +325,118 @@ def prepare_readout(circuit, observables, *, enabled, backend):
     return plan.circuit, plan.observables, plan
 
 
+class _ScalableReadoutPlan:
+    """Expectation-plan adapter wrapping MPSBackend, PauliPropagationPlan, or UnifiedSimRouter."""
+
+    def __init__(self, circuit, observables, method: str = "mps") -> None:
+        self.circuit = circuit
+        self.observables = tuple(observables)
+        self.method = method
+        self.active_parameters = frozenset(circuit.parameters)
+
+    def evaluate(self, bindings=None, *, backend="numpy", like=None, batch_shape=None, **options):
+        return self.expectations(
+            bindings, backend=backend, like=like, batch_shape=batch_shape, **options
+        )
+
+    def expectations(
+        self, bindings=None, *, backend="numpy", like=None, batch_shape=None, **options
+    ):
+        import numpy as np
+
+        bind_map = {} if bindings is None else dict(bindings)
+        sample_vals = [
+            v.detach().cpu().numpy() if hasattr(v, "detach") else np.asarray(v)
+            for v in bind_map.values()
+        ]
+        if batch_shape is None:
+            batch_shape = (
+                np.broadcast_shapes(*(v.shape for v in sample_vals)) if sample_vals else ()
+            )
+        flat_n = int(np.prod(batch_shape)) if batch_shape else 1
+        out = np.empty((flat_n, len(self.observables)), dtype=np.float64)
+
+        bcast_maps = {
+            k: np.broadcast_to(
+                np.asarray(
+                    v.detach().cpu().numpy() if hasattr(v, "detach") else v, dtype=np.float64
+                ),
+                batch_shape,
+            ).reshape(flat_n)
+            for k, v in bind_map.items()
+        }
+
+        if self.method == "mps":
+            from ...sim._mps import MPSBackend
+
+            mps = MPSBackend()
+            for i in range(flat_n):
+                row = {k: float(v[i]) for k, v in bcast_maps.items()}
+                bc = self.circuit.bind(row) if row else self.circuit
+                out[i] = np.asarray(
+                    np.real(mps.readout(bc, self.observables).values), dtype=np.float64
+                )
+        elif self.method == "pauli-prop":
+            import warnings
+
+            from ...sim.pauli_prop import PauliPropagationPlan
+
+            pp_kwargs = {
+                k: options[k]
+                for k in ("max_weight", "max_terms", "coeff_threshold")
+                if k in options
+            }
+            truncation_tol = float(options.get("truncation_tol", 1e-2))
+            allow_truncated = bool(options.get("allow_truncated", False))
+            plans = [
+                PauliPropagationPlan(self.circuit, obs, **pp_kwargs) for obs in self.observables
+            ]
+            max_eps = 0.0
+            total_truncated = 0
+            diagnostics: list[tuple[float, int]] = []
+            for i in range(flat_n):
+                row = {k: float(v[i]) for k, v in bcast_maps.items()}
+                for j, p in enumerate(plans):
+                    res = p.run(row)
+                    out[i, j] = float(res.expectation)
+                    eps_hs = float(getattr(res, "eps_trunc_hs", 0.0))
+                    n_trunc = int(getattr(res, "truncated_terms", 0))
+                    diagnostics.append((eps_hs, n_trunc))
+                    if eps_hs > max_eps:
+                        max_eps = eps_hs
+                    total_truncated += n_trunc
+            self.last_diagnostics = tuple(diagnostics)
+            self.last_max_truncation_error = max_eps
+            if total_truncated > 0 and max_eps > truncation_tol and not allow_truncated:
+                warnings.warn(
+                    f"PauliPropagationPlan truncated {total_truncated} term(s) with max "
+                    f"HS error bound eps_trunc_hs={max_eps:.4g} > {truncation_tol:.4g}; "
+                    f"increase max_weight/max_terms or use method='mps'/'router'.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        else:
+            from ...sim.router import UnifiedSimRouter
+
+            router = UnifiedSimRouter()
+            for i in range(flat_n):
+                row = {k: float(v[i]) for k, v in bcast_maps.items()}
+                bc = self.circuit.bind(row) if row else self.circuit
+                rep = router.run(bc, self.observables)
+                vals = (rep.value,) if len(self.observables) == 1 else rep.value
+                out[i] = np.asarray(np.real(vals), dtype=np.float64)
+
+        res = out.reshape(*batch_shape, len(self.observables))
+        if backend == "torch":
+            import torch
+
+            ref = next((v for v in bind_map.values() if isinstance(v, torch.Tensor)), None)
+            dtype = ref.dtype if ref is not None else torch.float64
+            device = ref.device if ref is not None else None
+            return torch.as_tensor(res, dtype=dtype, device=device)
+        return res
+
+
 def prepare_execution(
     circuit,
     observables,
@@ -345,10 +457,13 @@ def prepare_execution(
         "planned",
         "components",
         "tensor-network",
+        "mps",
+        "pauli-prop",
+        "router",
     }:
         raise ValidationError(
             "execution_method must be auto, pauli, pauli-transfer, planned, "
-            "components or tensor-network."
+            "components, tensor-network, mps, pauli-prop or router."
         )
     if tensor_options is not None and (
         method != "tensor-network" or not isinstance(tensor_options, Mapping)
@@ -384,6 +499,8 @@ def prepare_execution(
             max_memory_mb=limits["max_memory_mb"],
             max_branches=limits.get("max_branches", 256),
         )
+    if method in {"mps", "pauli-prop", "router"}:
+        return _ScalableReadoutPlan(circuit, observables, method=method)
     if method == "tensor-network":
         from ...compute._contraction import TensorNetworkPlan
 
@@ -514,9 +631,12 @@ def admit_native_execution(circuit, observables, plan, *, backend, method, limit
             except (ConversionError, ResourceError):
                 pass
 
-            return _shared_plan(
-                TensorNetworkPlan, circuit, observables, max_memory_mb=limits["max_memory_mb"]
-            )
+            try:
+                return _shared_plan(
+                    TensorNetworkPlan, circuit, observables, max_memory_mb=limits["max_memory_mb"]
+                )
+            except (ConversionError, ResourceError):
+                return _ScalableReadoutPlan(circuit, observables, method="mps")
     return None
 
 

@@ -264,10 +264,15 @@ def build_lognormal_circuit(
     vol = _validate_pos(sigma, "sigma")
     q = _validate_finite(dividend_yield, "dividend_yield")
     if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(num_qubits, (int, np.integer)):
-        raise ValidationError("num_qubits must be an integer in [2, 10].")
+        raise ValidationError("num_qubits must be an integer >= 2.")
     nq = int(num_qubits)
-    if nq < 2 or nq > 10:
-        raise ValidationError(f"num_qubits must be in [2, 10]; got {nq}.")
+    if nq < 2:
+        raise ValidationError(f"num_qubits must be >= 2; got {nq}.")
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        nq, exponent_scale=1, itemsize=16, copies=4, label="Quantum Greeks grid"
+    )
 
     z_grid, probs = _discretized_normal_grid(nq, z_max=float(z_max))
     s_grid = s0 * np.exp((r - q - 0.5 * vol * vol) * t + vol * math.sqrt(t) * z_grid)
@@ -291,10 +296,15 @@ class QuantumGreeksEstimator:
         if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
             num_qubits, (int, np.integer)
         ):
-            raise ValidationError("num_qubits must be an integer in [2, 10].")
+            raise ValidationError("num_qubits must be an integer >= 2.")
         self.num_qubits = int(num_qubits)
-        if self.num_qubits < 2 or self.num_qubits > 10:
-            raise ValidationError(f"num_qubits must be in [2, 10]; got {self.num_qubits}.")
+        if self.num_qubits < 2:
+            raise ValidationError(f"num_qubits must be >= 2; got {self.num_qubits}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.num_qubits, exponent_scale=1, itemsize=16, copies=4, label="Quantum Greeks grid"
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -464,12 +474,19 @@ class QuantumBasketPricer:
         if isinstance(qubits_per_asset, (bool, np.bool_)) or not isinstance(
             qubits_per_asset, (int, np.integer)
         ):
-            raise ValidationError("qubits_per_asset must be an integer in [2, 5].")
+            raise ValidationError("qubits_per_asset must be an integer >= 2.")
         self.qubits_per_asset = int(qubits_per_asset)
-        if self.qubits_per_asset < 2 or self.qubits_per_asset > 5:
-            raise ValidationError(
-                f"qubits_per_asset must be in [2, 5]; got {self.qubits_per_asset}."
-            )
+        if self.qubits_per_asset < 2:
+            raise ValidationError(f"qubits_per_asset must be >= 2; got {self.qubits_per_asset}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.qubits_per_asset,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum Greeks qubits_per_asset",
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -660,10 +677,19 @@ class QuantumBarrierPricer:
         if isinstance(qubits_per_step, (bool, np.bool_)) or not isinstance(
             qubits_per_step, (int, np.integer)
         ):
-            raise ValidationError("qubits_per_step must be an integer in [2, 5].")
+            raise ValidationError("qubits_per_step must be an integer >= 2.")
         self.qubits_per_step = int(qubits_per_step)
-        if self.qubits_per_step < 2 or self.qubits_per_step > 5:
-            raise ValidationError(f"qubits_per_step must be in [2, 5]; got {self.qubits_per_step}.")
+        if self.qubits_per_step < 2:
+            raise ValidationError(f"qubits_per_step must be >= 2; got {self.qubits_per_step}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.qubits_per_step,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum Greeks qubits_per_step",
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -815,10 +841,19 @@ class QuantumAsianPricer:
         if isinstance(qubits_per_step, (bool, np.bool_)) or not isinstance(
             qubits_per_step, (int, np.integer)
         ):
-            raise ValidationError("qubits_per_step must be an integer in [2, 5].")
+            raise ValidationError("qubits_per_step must be an integer >= 2.")
         self.qubits_per_step = int(qubits_per_step)
-        if self.qubits_per_step < 2 or self.qubits_per_step > 5:
-            raise ValidationError(f"qubits_per_step must be in [2, 5]; got {self.qubits_per_step}.")
+        if self.qubits_per_step < 2:
+            raise ValidationError(f"qubits_per_step must be >= 2; got {self.qubits_per_step}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.qubits_per_step,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum Greeks qubits_per_step",
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -954,10 +989,15 @@ class QuantumJumpDiffusionPricer:
         if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
             num_qubits, (int, np.integer)
         ):
-            raise ValidationError("num_qubits must be an integer in [3, 10].")
+            raise ValidationError("num_qubits must be an integer >= 3.")
         self.num_qubits = int(num_qubits)
-        if self.num_qubits < 3 or self.num_qubits > 10:
-            raise ValidationError(f"num_qubits must be in [3, 10]; got {self.num_qubits}.")
+        if self.num_qubits < 3:
+            raise ValidationError(f"num_qubits must be >= 3; got {self.num_qubits}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.num_qubits, exponent_scale=1, itemsize=16, copies=4, label="Quantum Greeks grid"
+        )
         self.z_max = float(z_max)
         self.max_jumps = int(max_jumps)
         self.epsilon = float(epsilon)
@@ -1169,10 +1209,19 @@ class QuantumLookbackPricer:
         if isinstance(qubits_per_step, (bool, np.bool_)) or not isinstance(
             qubits_per_step, (int, np.integer)
         ):
-            raise ValidationError("qubits_per_step must be an integer in [2, 5].")
+            raise ValidationError("qubits_per_step must be an integer >= 2.")
         self.qubits_per_step = int(qubits_per_step)
-        if self.qubits_per_step < 2 or self.qubits_per_step > 5:
-            raise ValidationError(f"qubits_per_step must be in [2, 5]; got {self.qubits_per_step}.")
+        if self.qubits_per_step < 2:
+            raise ValidationError(f"qubits_per_step must be >= 2; got {self.qubits_per_step}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.qubits_per_step,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum Greeks qubits_per_step",
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -1337,12 +1386,19 @@ class QuantumRainbowPricer:
         if isinstance(qubits_per_asset, (bool, np.bool_)) or not isinstance(
             qubits_per_asset, (int, np.integer)
         ):
-            raise ValidationError("qubits_per_asset must be an integer in [2, 5].")
+            raise ValidationError("qubits_per_asset must be an integer >= 2.")
         self.qubits_per_asset = int(qubits_per_asset)
-        if self.qubits_per_asset < 2 or self.qubits_per_asset > 5:
-            raise ValidationError(
-                f"qubits_per_asset must be in [2, 5]; got {self.qubits_per_asset}."
-            )
+        if self.qubits_per_asset < 2:
+            raise ValidationError(f"qubits_per_asset must be >= 2; got {self.qubits_per_asset}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.qubits_per_asset,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum Greeks qubits_per_asset",
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -1535,10 +1591,19 @@ class QuantumAutocallablePricer:
         if isinstance(qubits_per_step, (bool, np.bool_)) or not isinstance(
             qubits_per_step, (int, np.integer)
         ):
-            raise ValidationError("qubits_per_step must be an integer in [2, 5].")
+            raise ValidationError("qubits_per_step must be an integer >= 2.")
         self.qubits_per_step = int(qubits_per_step)
-        if self.qubits_per_step < 2 or self.qubits_per_step > 5:
-            raise ValidationError(f"qubits_per_step must be in [2, 5]; got {self.qubits_per_step}.")
+        if self.qubits_per_step < 2:
+            raise ValidationError(f"qubits_per_step must be >= 2; got {self.qubits_per_step}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.qubits_per_step,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum Greeks qubits_per_step",
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -1668,10 +1733,15 @@ class QuantumHestonPricer:
         if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
             num_qubits, (int, np.integer)
         ):
-            raise ValidationError("num_qubits must be an integer in [3, 10].")
+            raise ValidationError("num_qubits must be an integer >= 3.")
         self.num_qubits = int(num_qubits)
-        if self.num_qubits < 3 or self.num_qubits > 10:
-            raise ValidationError(f"num_qubits must be in [3, 10]; got {self.num_qubits}.")
+        if self.num_qubits < 3:
+            raise ValidationError(f"num_qubits must be >= 3; got {self.num_qubits}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.num_qubits, exponent_scale=1, itemsize=16, copies=4, label="Quantum Greeks grid"
+        )
         self.cos_terms = int(cos_terms)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -1972,12 +2042,19 @@ class QuantumCreditCVAPricer:
         if isinstance(qubits_per_factor, (bool, np.bool_)) or not isinstance(
             qubits_per_factor, (int, np.integer)
         ):
-            raise ValidationError("qubits_per_factor must be an integer in [2, 5].")
+            raise ValidationError("qubits_per_factor must be an integer >= 2.")
         self.qubits_per_factor = int(qubits_per_factor)
-        if self.qubits_per_factor < 2 or self.qubits_per_factor > 5:
-            raise ValidationError(
-                f"qubits_per_factor must be in [2, 5]; got {self.qubits_per_factor}."
-            )
+        if self.qubits_per_factor < 2:
+            raise ValidationError(f"qubits_per_factor must be >= 2; got {self.qubits_per_factor}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.qubits_per_factor,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum Greeks qubits_per_factor",
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -2126,10 +2203,15 @@ class QuantumSABRPricer:
         if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
             num_qubits, (int, np.integer)
         ):
-            raise ValidationError("num_qubits must be an integer in [3, 10].")
+            raise ValidationError("num_qubits must be an integer >= 3.")
         self.num_qubits = int(num_qubits)
-        if self.num_qubits < 3 or self.num_qubits > 10:
-            raise ValidationError(f"num_qubits must be in [3, 10]; got {self.num_qubits}.")
+        if self.num_qubits < 3:
+            raise ValidationError(f"num_qubits must be >= 3; got {self.num_qubits}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.num_qubits, exponent_scale=1, itemsize=16, copies=4, label="Quantum Greeks grid"
+        )
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
         self.shots_per_round = int(shots_per_round)
@@ -2523,10 +2605,19 @@ class QuantumBermudanPricer:
         if isinstance(qubits_per_step, (bool, np.bool_)) or not isinstance(
             qubits_per_step, (int, np.integer)
         ):
-            raise ValidationError("qubits_per_step must be an integer in [2, 5].")
+            raise ValidationError("qubits_per_step must be an integer >= 2.")
         self.qubits_per_step = int(qubits_per_step)
-        if self.qubits_per_step < 2 or self.qubits_per_step > 5:
-            raise ValidationError(f"qubits_per_step must be in [2, 5]; got {self.qubits_per_step}.")
+        if self.qubits_per_step < 2:
+            raise ValidationError(f"qubits_per_step must be >= 2; got {self.qubits_per_step}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.qubits_per_step,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum Greeks qubits_per_step",
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -2681,10 +2772,15 @@ class QuantumVarianceSwapPricer:
         if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
             num_qubits, (int, np.integer)
         ):
-            raise ValidationError("num_qubits must be an integer in [3, 10].")
+            raise ValidationError("num_qubits must be an integer >= 3.")
         self.num_qubits = int(num_qubits)
-        if self.num_qubits < 3 or self.num_qubits > 10:
-            raise ValidationError(f"num_qubits must be in [3, 10]; got {self.num_qubits}.")
+        if self.num_qubits < 3:
+            raise ValidationError(f"num_qubits must be >= 3; got {self.num_qubits}.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            self.num_qubits, exponent_scale=1, itemsize=16, copies=4, label="Quantum Greeks grid"
+        )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -3070,8 +3166,17 @@ class QuantumSwaptionPricer:
         shots_per_round: int = 128,
         seed: int = 42,
     ) -> None:
-        if not isinstance(num_rate_qubits, int) or num_rate_qubits < 3 or num_rate_qubits > 10:
-            raise ValidationError("num_rate_qubits must be an integer in [3, 10].")
+        if (
+            isinstance(num_rate_qubits, bool)
+            or not isinstance(num_rate_qubits, int)
+            or num_rate_qubits < 3
+        ):
+            raise ValidationError("num_rate_qubits must be an integer >= 3.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            num_rate_qubits, exponent_scale=1, itemsize=16, copies=4, label="Quantum rate grid"
+        )
         if epsilon <= 0.0 or epsilon >= 0.5:
             raise ValidationError("epsilon must be in (0, 0.5).")
         self.num_rate_qubits = num_rate_qubits
@@ -3300,8 +3405,13 @@ class QuantumCIRBondPricer:
         shots_per_round: int = 128,
         seed: int | None = None,
     ) -> None:
-        if num_rate_qubits < 2 or num_rate_qubits > 10:
-            raise ValidationError("num_rate_qubits must be between 2 and 10.")
+        if num_rate_qubits < 2:
+            raise ValidationError("num_rate_qubits must be >= 2.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            int(num_rate_qubits), exponent_scale=1, itemsize=16, copies=4, label="Quantum rate grid"
+        )
         self.num_rate_qubits = int(num_rate_qubits)
         self.epsilon = float(epsilon)
         self.alpha = float(alpha)
@@ -3583,8 +3693,17 @@ class QuantumDupireLocalVolPricer:
         shots_per_round: int = 128,
         seed: int | None = None,
     ) -> None:
-        if num_price_qubits < 3 or num_price_qubits > 9:
-            raise ValidationError("num_price_qubits must be between 3 and 9.")
+        if num_price_qubits < 3:
+            raise ValidationError("num_price_qubits must be >= 3.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            int(num_price_qubits),
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            label="Quantum price grid",
+        )
         if time_steps < 4:
             raise ValidationError("time_steps must be at least 4.")
         self.num_price_qubits = int(num_price_qubits)

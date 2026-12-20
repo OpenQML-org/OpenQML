@@ -2375,8 +2375,17 @@ class QuantumHamiltonianLearning:
         if not pauli_basis:
             raise ValidationError("pauli_basis must contain at least one Pauli string.")
         n_q = len(pauli_basis[0])
-        if n_q < 1 or n_q > 8:
-            raise ValidationError("QuantumHamiltonianLearning supports 1 to 8 qubits.")
+        if n_q < 1:
+            raise ValidationError("QuantumHamiltonianLearning requires >= 1 qubit.")
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n_q,
+            exponent_scale=2,
+            itemsize=16,
+            copies=max(2, len(pauli_basis)),
+            label="QuantumHamiltonianLearning dense Pauli matrices",
+        )
         for p in pauli_basis:
             if len(p) != n_q or any(ch not in "IXYZ" for ch in p):
                 raise ValidationError(f"Invalid Pauli string {p!r} for {n_q} qubits.")
@@ -2575,8 +2584,8 @@ class IterativeQuantumPhaseEstimator:
     """
 
     def __init__(self, *, num_bits: int = 8) -> None:
-        if num_bits < 1 or num_bits > 24:
-            raise ValidationError("num_bits must be between 1 and 24.")
+        if num_bits < 1:
+            raise ValidationError("num_bits must be >= 1.")
         self.num_bits: int = int(num_bits)
 
     def estimate(
@@ -2607,10 +2616,21 @@ class IterativeQuantumPhaseEstimator:
             raise ValidationError("eigenstate must be non-zero.")
         psi = psi / norm
 
-        # Precompute U^{2^j} by repeated squaring: O(num_bits) matrix multiplications
-        powers: list[np.ndarray] = [u_mat]
+        # Compute unitary complex Schur decomposition U = Z T Z^H (T diagonal for unitary U)
+        # and propagate eigenphases via exact mod-1 binary doubling so arbitrary num_bits
+        # never amplify floating-point non-unitary drift into inf/nan.
+        from scipy.linalg import schur
+
+        t_mat, z_mat = schur(u_mat, output="complex")
+        eigvals = np.diag(t_mat)
+        base_phases = (np.angle(eigvals) / (2.0 * math.pi)) % 1.0
+        psi_z = z_mat.conj().T @ psi
+        weights = np.abs(psi_z) ** 2
+        n_u = float(np.sum(weights))
+
+        phase_powers: list[np.ndarray] = [base_phases]
         for _ in range(1, self.num_bits):
-            powers.append(powers[-1] @ powers[-1])
+            phase_powers.append((2.0 * phase_powers[-1]) % 1.0)
 
         bits = [0] * self.num_bits
         probs = [0.0] * self.num_bits
@@ -2619,20 +2639,14 @@ class IterativeQuantumPhaseEstimator:
 
         # Extract bits from LSB (k = num_bits - 1) down to MSB (k = 0)
         for k in range(self.num_bits - 1, -1, -1):
-            u_pow = powers[k]
             total_powers += 1 << k
-            # Ancilla |0> -> H -> |+>, Controlled-U^{2^k} on |psi>, Rz(-2*pi*phase_feedback), H
-            # The control applies the feedback phase before the final Hadamard.
-            # After final H:
-            #   |0> branch: 0.5 * (|psi> + e^{-i*omega} U^{2^k}|psi>)
-            #   |1> branch: 0.5 * (|psi> - e^{-i*omega} U^{2^k}|psi>)
-            u_psi = u_pow @ psi
+            eig_pow = np.exp(2.0j * math.pi * phase_powers[k])
+            vdot_psi_u_psi = complex(np.sum(weights * eig_pow))
             omega_k = 0.5 * phase_feedback
             fb_factor = np.exp(-2.0j * math.pi * omega_k)
-            n_u = float(np.real(np.vdot(u_psi, u_psi)))
-            cross = float(np.real(fb_factor * np.vdot(psi, u_psi)))
-            p0 = 0.25 * (1.0 + n_u + 2.0 * cross)
-            p1 = 0.25 * (1.0 + n_u - 2.0 * cross)
+            cross = float(np.real(fb_factor * vdot_psi_u_psi))
+            p0 = max(0.0, min(1.0, 0.25 * (1.0 + n_u + 2.0 * cross)))
+            p1 = max(0.0, min(1.0, 0.25 * (1.0 + n_u - 2.0 * cross)))
             bit = 1 if p1 > p0 else 0
             bits[k] = bit
             probs[k] = max(p0, p1)

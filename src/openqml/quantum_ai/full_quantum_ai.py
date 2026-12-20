@@ -28,7 +28,6 @@ import numpy as np
 from ..ir.core import Circuit, Operation
 from ..sim._mps import _apply_1q_site, _move_center, _two_site, mps_inner_product
 from .associative_flow import QuantumEntangledDAM
-from .knowledge_sheaf_rag import quantum_interference_retrieve
 from .qsvt_lchs import GQSPFitResult, fit_gqsp_angles, gqsvt_apply_operator
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
@@ -587,7 +586,6 @@ class FullQuantumAI:
         consistent_local = [int(i) for i in order[:max_marked] if raw_probs[int(i)] > 0.25 / m]
         if not consistent_local:
             consistent_local = [int(order[0])]
-        _ = quantum_interference_retrieve(m, consistent_local)
 
         # Stage 5: Coherent Grover oracle + Householder reflection on evolved_state, then Born POVM
         amp_state = evolved_state.copy()

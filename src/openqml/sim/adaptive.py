@@ -1506,7 +1506,7 @@ class AdaptiveBackend:
                 can_dense_fast
                 and sel in {"statevector", "mps"}
                 and not profile.has_effects
-                and profile.num_qubits <= 16
+                and profile.num_qubits <= 22
                 and (options.max_qubits is None or profile.num_qubits <= options.max_qubits)
                 and profile.all_unitary_gates
             ):

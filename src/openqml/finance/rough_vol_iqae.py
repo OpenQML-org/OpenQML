@@ -1112,6 +1112,15 @@ class IterativeQuantumAmplitudeEstimator:
         if k == 0:
             return state_prep
 
+        from ..compute.kernel import check_qubit_memory_budget
+
+        check_qubit_memory_budget(
+            n_qubits,
+            exponent_scale=2,
+            itemsize=16,
+            copies=2,
+            label="Grover operator dense unitary",
+        )
         psi = np.asarray(statevector(state_prep, fusion=False), dtype=np.complex128)
         q_mat = self._grover_operator_matrix(psi, n_qubits, obj_q)
         q_pow = np.linalg.matrix_power(q_mat, k)
@@ -1135,6 +1144,8 @@ class IterativeQuantumAmplitudeEstimator:
         state_prep: Circuit | float,
         *,
         objective_qubit: int = -1,
+        backend: str = "auto",
+        dense_qubit_limit: int = 16,
     ) -> IQAEResult:
         """Run Grinko et al. IQAE until confidence interval half-width <= epsilon."""
         if isinstance(state_prep, (bool, np.bool_)):
@@ -1151,10 +1162,34 @@ class IterativeQuantumAmplitudeEstimator:
                 raise ValidationError(
                     f"objective_qubit {objective_qubit} out of range for {n_qubits}-qubit circuit."
                 )
-            psi_a = np.asarray(statevector(state_prep, fusion=False), dtype=np.complex128)
-            bit_shift = n_qubits - 1 - obj_q
-            good = psi_a.reshape(-1, 2, 1 << bit_shift)[:, 1, :]
-            p0 = min(1.0, max(0.0, float(np.vdot(good, good).real)))
+            if backend not in {"auto", "dense", "mps", "pauli_prop", "router"}:
+                raise ValidationError(
+                    f"backend must be one of 'auto', 'dense', 'mps', 'pauli_prop', 'router'; "
+                    f"got {backend!r}."
+                )
+            use_dense = backend == "dense" or (backend == "auto" and n_qubits <= dense_qubit_limit)
+            if use_dense:
+                psi_a = np.asarray(statevector(state_prep, fusion=False), dtype=np.complex128)
+                bit_shift = n_qubits - 1 - obj_q
+                good = psi_a.reshape(-1, 2, 1 << bit_shift)[:, 1, :]
+                p0 = min(1.0, max(0.0, float(np.vdot(good, good).real)))
+            else:
+                from ..ir.observables import SparsePauliString
+
+                z_obs = SparsePauliString(n_qubits, ((obj_q, "Z"),))
+                if backend in {"auto", "mps"}:
+                    from ..sim._mps import MPSBackend
+
+                    z_exp = float(np.real(MPSBackend().readout(state_prep, (z_obs,)).values[0]))
+                elif backend == "pauli_prop":
+                    from ..sim.pauli_prop import PauliPropagationPlan
+
+                    z_exp = float(PauliPropagationPlan(state_prep, z_obs).run().expectation)
+                else:
+                    from ..sim.router import UnifiedSimRouter
+
+                    z_exp = float(np.real(UnifiedSimRouter().run(state_prep, z_obs).value))
+                p0 = min(1.0, max(0.0, 0.5 * (1.0 - z_exp)))
         else:
             raise ValidationError(
                 f"state_prep must be an OpenQML Circuit or float in [0, 1]; got "

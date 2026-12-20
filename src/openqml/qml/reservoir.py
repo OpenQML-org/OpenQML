@@ -37,6 +37,8 @@ class ReservoirConfig:
     include_pair_corrs: bool = True
     trotter_steps: int = 4
     seed: int | None = None
+    backend: str = "auto"
+    max_bond_dimension: int = 64
 
     def __post_init__(self) -> None:
         if (
@@ -193,6 +195,7 @@ class QuantumReservoirComputer:
     """Quantum Reservoir Computing (QRC) & Quantum Extreme Learning Machine (QELM)."""
 
     _EXACT_QUBIT_LIMIT = 10
+    _DENSE_SV_LIMIT = 16
 
     def __init__(
         self,
@@ -207,6 +210,8 @@ class QuantumReservoirComputer:
         include_pair_corrs: bool = True,
         trotter_steps: int = 4,
         seed: int | None = None,
+        backend: str = "auto",
+        max_bond_dimension: int = 64,
     ) -> None:
         self.config = ReservoirConfig(
             n_qubits=n_qubits,
@@ -219,10 +224,19 @@ class QuantumReservoirComputer:
             include_pair_corrs=include_pair_corrs,
             trotter_steps=trotter_steps,
             seed=seed,
+            backend=backend,
+            max_bond_dimension=max_bond_dimension,
         )
         self._lock = RLock()
         self._rng = np.random.default_rng(seed)
-        self._exact_mode = n_qubits <= self._EXACT_QUBIT_LIMIT
+        if backend not in {"auto", "dense", "mps", "pauli_prop"}:
+            raise ValidationError(
+                f"backend must be 'auto', 'dense', 'mps', or 'pauli_prop'; got {backend!r}."
+            )
+        self._scalable_mode = backend in {"mps", "pauli_prop"} or (
+            backend == "auto" and n_qubits > self._DENSE_SV_LIMIT
+        )
+        self._exact_mode = (not self._scalable_mode) and (n_qubits <= self._EXACT_QUBIT_LIMIT)
 
         self._couplings = coupling_strength * self._rng.uniform(0.5, 1.5, size=max(n_qubits - 1, 0))
         self._transverse = transverse_field * self._rng.uniform(0.5, 1.5, size=n_qubits)
@@ -294,12 +308,16 @@ class QuantumReservoirComputer:
     def reset(self) -> None:
         """Reset reservoir state to |0...0>."""
         n = self.config.n_qubits
-        dim = 1 << n
         with self._lock:
-            if self._exact_mode:
+            if self._scalable_mode:
+                self._psi = np.empty(0, dtype=np.complex128)
+                self._phi_prev = np.zeros(len(self._paulis), dtype=np.float64)
+            elif self._exact_mode:
+                dim = 1 << n
                 self._rho = np.zeros((dim, dim), dtype=np.complex128)
                 self._rho[0, 0] = 1.0 + 0.0j
             else:
+                dim = 1 << n
                 self._psi = np.zeros(dim, dtype=np.complex128)
                 self._psi[0] = 1.0 + 0.0j
                 self._phi_prev = np.zeros(len(self._paulis), dtype=np.float64)
@@ -317,6 +335,10 @@ class QuantumReservoirComputer:
 
     def _make_initial_state(self) -> dict[str, object]:
         n = self.config.n_qubits
+        if self._scalable_mode:
+            phi_prev = np.zeros(len(self._paulis), dtype=np.float64)
+            rng = np.random.default_rng(self.config.seed)
+            return {"psi": np.empty(0, dtype=np.complex128), "phi_prev": phi_prev, "rng": rng}
         dim = 1 << n
         if self._exact_mode:
             rho = np.zeros((dim, dim), dtype=np.complex128)
@@ -393,6 +415,29 @@ class QuantumReservoirComputer:
         rng: np.random.Generator,
         u_t: NDArray[np.float64],
     ) -> tuple[NDArray[np.complex128], NDArray[np.float64], NDArray[np.float64]]:
+        if self._scalable_mode:
+            qc = self._build_trotter_circuit(self._encode_angles(u_t))
+            if self.config.backend == "pauli_prop":
+                from ..sim.pauli_prop import PauliPropagationPlan
+
+                raw_feats = np.array(
+                    [
+                        float(PauliPropagationPlan(qc, obs).run().expectation)
+                        for obs in self._paulis_tuple
+                    ],
+                    dtype=np.float64,
+                )
+            else:
+                from ..sim._mps import MPSBackend
+
+                mps = MPSBackend(max_bond_dimension=int(self.config.max_bond_dimension))
+                raw_feats = np.asarray(
+                    np.real(mps.readout(qc, self._paulis_tuple).values), dtype=np.float64
+                )
+            alpha = self.config.leak_rate
+            phi_next = (1.0 - alpha) * phi_prev + alpha * raw_feats
+            return psi, phi_next, phi_next.copy()
+
         n_in = self.config.input_qubits
         n_mem = self.config.n_qubits - n_in
         dim_in = 1 << n_in

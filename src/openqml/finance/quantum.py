@@ -496,7 +496,7 @@ class CardinalityQAOAPlan:
         values = _fixed(weights, (len(self.spec.weight_parameters),))
         return self.spec.circuit.bind(dict(zip(self.spec.weight_parameters, values, strict=True)))
 
-    def expectation(self, weights, *, backend=None, **options):
+    def expectation(self, weights, *, backend=None, dense_qubit_limit=16, **options):
         from ..sim.dense import expectations
 
         ops = Ops(weights)
@@ -507,6 +507,36 @@ class CardinalityQAOAPlan:
             return ops.sum(w) * 0
         options.setdefault("max_memory_mb", self.problem.max_memory_mb)
         selected = ops.name if backend is None else backend
+        scalable_req = isinstance(selected, str) and selected in {"mps", "pauli_prop", "router"}
+        auto_scalable = selected in {"auto", "numpy"} and self.problem.num_assets > int(
+            dense_qubit_limit
+        )
+        if scalable_req or auto_scalable:
+            values = _fixed(w)
+            flat_rows = values.reshape(-1, values.shape[-1])
+            out_vals = np.empty(flat_rows.shape[0], dtype=np.float64)
+            obs = self.spec.observables[0]
+            engine = selected if scalable_req else "mps"
+            if engine == "mps":
+                from ..sim._mps import MPSBackend
+
+                mps = MPSBackend()
+                for idx_r, row in enumerate(flat_rows):
+                    out_vals[idx_r] = float(np.real(mps.readout(self.bound(row), (obs,)).values[0]))
+            elif engine == "pauli_prop":
+                from ..sim.pauli_prop import PauliPropagationPlan
+
+                plan = PauliPropagationPlan(self.spec.circuit, obs)
+                for idx_r, row in enumerate(flat_rows):
+                    bind = dict(zip(self.spec.weight_parameters, row, strict=True))
+                    out_vals[idx_r] = float(plan.run(bind).expectation)
+            else:
+                from ..sim.router import UnifiedSimRouter
+
+                router = UnifiedSimRouter()
+                for idx_r, row in enumerate(flat_rows):
+                    out_vals[idx_r] = float(np.real(router.run(self.bound(row), obs).value))
+            return out_vals.reshape(values.shape[:-1])
         if not (isinstance(selected, str) and selected in {"numpy", "torch", "jax"}):
             from ..sim.batch import expectations_batch
 

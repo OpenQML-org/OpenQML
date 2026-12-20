@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import ResourceError, ValidationError
 from ..ir.observables import (
     Hamiltonian,
     PauliString,
@@ -302,14 +302,23 @@ def tfim_hamiltonian(
     return Hamiltonian(tuple(terms))
 
 
-def hamiltonian_to_matrix(observable: _Observable, *, max_qubits: int = 12) -> np.ndarray:
+def hamiltonian_to_matrix(
+    observable: _Observable, *, max_qubits: int | None = None, max_memory_mb: float | None = None
+) -> np.ndarray:
     """Convert an OpenQML Pauli observable or Hamiltonian to a dense Hermitian matrix."""
+    from ..compute.kernel import check_qubit_memory_budget
+
     n = _observable_num_qubits(observable)
-    max_q = _require_int(max_qubits, "max_qubits", minimum=1)
-    if n > max_q:
-        raise ValidationError(
-            f"Exact matrix construction supports at most {max_q} qubits; got {n}."
-        )
+    max_q = None if max_qubits is None else _require_int(max_qubits, "max_qubits", minimum=1)
+    check_qubit_memory_budget(
+        n,
+        exponent_scale=2,
+        itemsize=16,
+        copies=2,
+        max_memory_mb=max_memory_mb,
+        max_qubits=max_q,
+        label="Dense Hamiltonian matrix",
+    )
 
     dim = 1 << n
     mat = np.zeros((dim, dim), dtype=np.complex128)
@@ -332,10 +341,10 @@ def hamiltonian_to_matrix(observable: _Observable, *, max_qubits: int = 12) -> n
 
 
 def exact_ground_state(
-    observable: _Observable, *, max_qubits: int = 12
+    observable: _Observable, *, max_qubits: int | None = None, max_memory_mb: float | None = None
 ) -> tuple[float, np.ndarray]:
     """Compute the exact ground state energy E0 and normalized eigenvector via diagonalization."""
-    mat = hamiltonian_to_matrix(observable, max_qubits=max_qubits)
+    mat = hamiltonian_to_matrix(observable, max_qubits=max_qubits, max_memory_mb=max_memory_mb)
     evals, evecs = np.linalg.eigh(mat)
     return float(evals[0].real), np.asarray(evecs[:, 0], dtype=np.complex128)
 
@@ -563,13 +572,22 @@ class ComplexRBMWavefunction:
         out = self._log_derivatives_unchecked(s2d)
         return out[0] if is_single else out
 
-    def statevector(self, *, max_qubits: int = 14) -> np.ndarray:
+    def statevector(
+        self, *, max_qubits: int | None = None, max_memory_mb: float | None = None
+    ) -> np.ndarray:
         """Return the normalized dense statevector in big-endian computational basis."""
-        max_q = _require_int(max_qubits, "max_qubits", minimum=1)
-        if self.num_qubits > max_q:
-            raise ValidationError(
-                f"statevector() supports at most {max_q} qubits; got {self.num_qubits}."
-            )
+        from ..compute.kernel import check_qubit_memory_budget
+
+        max_q = None if max_qubits is None else _require_int(max_qubits, "max_qubits", minimum=1)
+        check_qubit_memory_budget(
+            self.num_qubits,
+            exponent_scale=1,
+            itemsize=16,
+            copies=4,
+            max_memory_mb=max_memory_mb,
+            max_qubits=max_q,
+            label="NQS dense statevector",
+        )
         all_spins = _all_spin_configurations(self.num_qubits)
         lp = self._log_psi_unchecked(all_spins)
         shift = float(np.max(lp.real))
@@ -850,9 +868,15 @@ class QuantumVMCSolver:
             raise ValidationError(
                 f"sr_solver must be 'auto', 'minsr', or 'primal'; got {sr_solver!r}."
             )
-        if sampler == "exact" and n_ham > 14:
-            raise ValidationError(
-                f"Exact sampler supports at most 14 qubits; got {n_ham}. Use sampler='metropolis'."
+        if sampler == "exact":
+            from ..compute.kernel import check_qubit_memory_budget
+
+            check_qubit_memory_budget(
+                n_ham,
+                exponent_scale=1,
+                itemsize=16,
+                copies=4,
+                label="NQS exact sampler",
             )
 
         self.hamiltonian = hamiltonian
@@ -883,7 +907,9 @@ class QuantumVMCSolver:
             seed = _require_int(seed, "seed", minimum=0)
         self._rng = np.random.default_rng(seed)
         self._all_spins: np.ndarray | None = (
-            _all_spin_configurations(self.num_qubits) if self.num_qubits <= 14 else None
+            _all_spin_configurations(self.num_qubits)
+            if (self.sampler == "exact" or self.num_qubits <= 14)
+            else None
         )
         # Prepack compiled Pauli terms into flat CSR buffers for optional native C99 kernel
         self._csr_coeffs = np.array([complex(t.coeff) for t in compiled_terms], dtype=np.complex128)
@@ -1163,9 +1189,16 @@ class QuantumVMCSolver:
 
     def _exact_statevector(self) -> np.ndarray:
         if self._all_spins is None:
-            raise ValidationError(
-                f"Exact energy evaluation supports at most 14 qubits; got {self.num_qubits}."
+            from ..compute.kernel import check_qubit_memory_budget
+
+            check_qubit_memory_budget(
+                self.num_qubits,
+                exponent_scale=1,
+                itemsize=16,
+                copies=4,
+                label="NQS exact energy evaluation",
             )
+            self._all_spins = _all_spin_configurations(self.num_qubits)
         lp = self.wavefunction._log_psi_unchecked(self._all_spins)
         max_re = float(np.max(lp.real))
         if not np.isfinite(max_re):
@@ -1733,8 +1766,14 @@ class QuantumVMCSolver:
         exact_e0: float | None = None
         rel_err: float | None = None
         fidelity: float | None = None
-        if exact_reference and self.num_qubits <= 12:
-            h_mat = hamiltonian_to_matrix(self.hamiltonian, max_qubits=12)
+        if exact_reference:
+            try:
+                h_mat = hamiltonian_to_matrix(self.hamiltonian)
+            except ResourceError:
+                h_mat = None
+        else:
+            h_mat = None
+        if h_mat is not None:
             evals, evecs = np.linalg.eigh(h_mat)
             exact_e0 = float(evals[0].real)
             ref_e = exact_e if exact_e is not None else final_energy

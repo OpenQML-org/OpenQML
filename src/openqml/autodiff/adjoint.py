@@ -98,8 +98,7 @@ def _check_adjoint(circuit, max_qubits, max_memory_mb):
     # Conservative transient arrays per row, including batched local matrices.
     # Existing circuit, symbolic/input metadata and result arrays are separate.
     if (
-        width >= 63
-        or (max_qubits is not None and width > max_qubits)
+        (max_qubits is not None and width > max_qubits)
         or width + math.log2(12 * 16) > log_bytes
         or 2 * local + math.log2(8 * 16) > log_bytes
     ):

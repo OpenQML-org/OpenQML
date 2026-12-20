@@ -14139,6 +14139,919 @@ cleanup:
 
 
 /* -------------------------------------------------------------------------
+ * GIL-free Multi-Word Bitpacked C99 Heisenberg Pauli Propagation (n_qubits >= 1)
+ * Supports arbitrary qubit counts (e.g., 65..10,000+) via n_words = (n+63)>>6.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    uint64_t *x;
+    uint64_t *z;
+    double *c;
+    size_t *order;
+    uint64_t *tmp_x;
+    uint64_t *tmp_z;
+    double *tmp_c;
+    size_t cap;
+    size_t order_cap;
+    size_t tmp_cap;
+    size_t n_words;
+} pp_terms_mw_t;
+
+typedef struct {
+    uint64_t *kx;
+    uint64_t *kz;
+    uint64_t *kh;
+    double *val;
+    uint8_t *occ;
+    size_t *used;
+    size_t cap;
+    size_t count;
+    size_t n_words;
+} pp_table_mw_t;
+
+static inline uint64_t pp_hash_mw(const uint64_t *x, const uint64_t *z, size_t n_words)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t w = 0; w < n_words; ++w) {
+        h ^= x[w];
+        h *= UINT64_C(1099511628211);
+        h ^= z[w];
+        h *= UINT64_C(1099511628211);
+    }
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h *= UINT64_C(0x94d049bb133111eb);
+    return h ^ (h >> 31);
+}
+
+static inline int pp_key_eq_mw(
+    const uint64_t *ax,
+    const uint64_t *az,
+    const uint64_t *bx,
+    const uint64_t *bz,
+    size_t n_words
+)
+{
+    for (size_t w = 0; w < n_words; ++w) {
+        if (ax[w] != bx[w] || az[w] != bz[w]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int pp_weight_exceeds_mw(
+    const uint64_t *x,
+    const uint64_t *z,
+    size_t n_words,
+    int w_max
+)
+{
+    int wt = 0;
+    for (size_t w = 0; w < n_words; ++w) {
+        uint64_t u = x[w] | z[w];
+        if (u) {
+            wt += pp_popcount64(u);
+            if (wt > w_max) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int pp_is_pure_z_mw(const uint64_t *x, size_t n_words)
+{
+    for (size_t w = 0; w < n_words; ++w) {
+        if (x[w] != 0ULL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void pp_terms_mw_free(pp_terms_mw_t *p)
+{
+    free(p->x);
+    free(p->z);
+    free(p->c);
+    free(p->order);
+    free(p->tmp_x);
+    free(p->tmp_z);
+    free(p->tmp_c);
+    memset(p, 0, sizeof(*p));
+}
+
+static int pp_terms_mw_ensure(pp_terms_mw_t *p, size_t need)
+{
+    if (need <= p->cap) {
+        return 1;
+    }
+    size_t ncap = p->cap ? p->cap : 64;
+    while (ncap < need) {
+        if (ncap > (SIZE_MAX >> 1)) {
+            return 0;
+        }
+        ncap <<= 1;
+    }
+    if (ncap > SIZE_MAX / p->n_words || ncap * p->n_words > SIZE_MAX / sizeof(uint64_t)) {
+        return 0;
+    }
+    size_t words_bytes = ncap * p->n_words * sizeof(uint64_t);
+    uint64_t *nx = (uint64_t *)realloc(p->x, words_bytes);
+    if (!nx) return 0;
+    p->x = nx;
+    uint64_t *nz = (uint64_t *)realloc(p->z, words_bytes);
+    if (!nz) return 0;
+    p->z = nz;
+    double *nc = (double *)realloc(p->c, ncap * sizeof(double));
+    if (!nc) return 0;
+    p->c = nc;
+    p->cap = ncap;
+    return 1;
+}
+
+static void pp_table_mw_free(pp_table_mw_t *t)
+{
+    free(t->kx);
+    free(t->kz);
+    free(t->kh);
+    free(t->val);
+    free(t->occ);
+    free(t->used);
+    memset(t, 0, sizeof(*t));
+}
+
+static void pp_table_mw_reset(pp_table_mw_t *t)
+{
+    for (size_t i = 0; i < t->count; ++i) {
+        t->occ[t->used[i]] = 0;
+    }
+    t->count = 0;
+}
+
+static int pp_table_mw_grow(pp_table_mw_t *t, size_t min_cap)
+{
+    size_t ncap = t->cap ? (t->cap << 1) : 64;
+    while (ncap < min_cap) {
+        if (ncap > (SIZE_MAX >> 1)) {
+            return 0;
+        }
+        ncap <<= 1;
+    }
+    size_t nw = t->n_words;
+    if (ncap > SIZE_MAX / nw || ncap * nw > SIZE_MAX / sizeof(uint64_t)) {
+        return 0;
+    }
+    uint64_t *nkx = (uint64_t *)malloc(ncap * nw * sizeof(uint64_t));
+    uint64_t *nkz = (uint64_t *)malloc(ncap * nw * sizeof(uint64_t));
+    uint64_t *nkh = (uint64_t *)malloc(ncap * sizeof(uint64_t));
+    double *nval = (double *)malloc(ncap * sizeof(double));
+    uint8_t *nocc = (uint8_t *)calloc(ncap, sizeof(uint8_t));
+    size_t *nused = (size_t *)malloc(ncap * sizeof(size_t));
+    if (!nkx || !nkz || !nkh || !nval || !nocc || !nused) {
+        free(nkx); free(nkz); free(nkh); free(nval); free(nocc); free(nused);
+        return 0;
+    }
+    size_t mask = ncap - 1;
+    size_t new_count = 0;
+    for (size_t i = 0; i < t->count; ++i) {
+        size_t old_pos = t->used[i];
+        double v = t->val[old_pos];
+        if (v == 0.0) continue;
+        uint64_t h = t->kh[old_pos];
+        size_t pos = (size_t)h & mask;
+        while (nocc[pos]) {
+            pos = (pos + 1) & mask;
+        }
+        nocc[pos] = 1;
+        memcpy(nkx + pos * nw, t->kx + old_pos * nw, nw * sizeof(uint64_t));
+        memcpy(nkz + pos * nw, t->kz + old_pos * nw, nw * sizeof(uint64_t));
+        nkh[pos] = h;
+        nval[pos] = v;
+        nused[new_count++] = pos;
+    }
+    free(t->kx); free(t->kz); free(t->kh); free(t->val); free(t->occ); free(t->used);
+    t->kx = nkx; t->kz = nkz; t->kh = nkh; t->val = nval; t->occ = nocc; t->used = nused;
+    t->cap = ncap;
+    t->count = new_count;
+    return 1;
+}
+
+static int pp_table_mw_add(pp_table_mw_t *t, const uint64_t *x, const uint64_t *z, double v)
+{
+    if (v == 0.0) return 1;
+    if (t->cap == 0 || (t->count + 1) * 10 >= t->cap * 7) {
+        size_t need = t->cap ? (t->cap << 1) : 64;
+        if (!pp_table_mw_grow(t, need)) return 0;
+    }
+    size_t nw = t->n_words;
+    uint64_t h = pp_hash_mw(x, z, nw);
+    size_t mask = t->cap - 1;
+    size_t pos = (size_t)h & mask;
+    while (t->occ[pos]) {
+        if (t->kh[pos] == h && pp_key_eq_mw(t->kx + pos * nw, t->kz + pos * nw, x, z, nw)) {
+            t->val[pos] += v;
+            return 1;
+        }
+        pos = (pos + 1) & mask;
+    }
+    t->occ[pos] = 1;
+    memcpy(t->kx + pos * nw, x, nw * sizeof(uint64_t));
+    memcpy(t->kz + pos * nw, z, nw * sizeof(uint64_t));
+    t->kh[pos] = h;
+    t->val[pos] = v;
+    t->used[t->count++] = pos;
+    return 1;
+}
+
+static int pp_append_table_mw(pp_terms_mw_t *pool, size_t *n_terms_io, const pp_table_mw_t *t)
+{
+    size_t n = *n_terms_io;
+    size_t nw = pool->n_words;
+    if (!pp_terms_mw_ensure(pool, n + t->count)) return 0;
+    for (size_t i = 0; i < t->count; ++i) {
+        size_t pos = t->used[i];
+        double v = t->val[pos];
+        if (v != 0.0) {
+            memcpy(pool->x + n * nw, t->kx + pos * nw, nw * sizeof(uint64_t));
+            memcpy(pool->z + n * nw, t->kz + pos * nw, nw * sizeof(uint64_t));
+            pool->c[n] = v;
+            ++n;
+        }
+    }
+    *n_terms_io = n;
+    return 1;
+}
+
+static int pp_truncate_inplace_mw(
+    pp_terms_mw_t *pool,
+    size_t *n_io,
+    double tau,
+    int w_max,
+    size_t max_terms,
+    double *l2_out,
+    double *l1_out,
+    uint64_t *nd_out
+)
+{
+    size_t n = *n_io;
+    size_t nw = pool->n_words;
+    size_t kept = 0;
+    double scale = 0.0, ssq = 1.0, l1 = 0.0;
+    uint64_t nd = 0;
+#define PP_ACCUM_L2_MW(val)                                          \
+    do {                                                             \
+        double _a = (val);                                           \
+        if (_a > 0.0) {                                              \
+            if (_a > scale) {                                        \
+                double _r = scale / _a;                              \
+                ssq = 1.0 + ssq * _r * _r;                           \
+                scale = _a;                                          \
+            } else {                                                 \
+                double _r = _a / scale;                              \
+                ssq += _r * _r;                                      \
+            }                                                        \
+        }                                                            \
+    } while (0)
+    for (size_t i = 0; i < n; ++i) {
+        double v = pool->c[i];
+        if (v == 0.0) continue;
+        double av = fabs(v);
+        const uint64_t *xi = pool->x + i * nw;
+        const uint64_t *zi = pool->z + i * nw;
+        if (av < tau || (w_max >= 0 && pp_weight_exceeds_mw(xi, zi, nw, w_max))) {
+            PP_ACCUM_L2_MW(av);
+            l1 += av;
+            ++nd;
+        } else {
+            if (kept != i) {
+                memcpy(pool->x + kept * nw, xi, nw * sizeof(uint64_t));
+                memcpy(pool->z + kept * nw, zi, nw * sizeof(uint64_t));
+                pool->c[kept] = v;
+            }
+            ++kept;
+        }
+    }
+    if (kept > max_terms) {
+        if (kept > pool->order_cap) {
+            size_t ncap = pool->order_cap ? pool->order_cap : 64;
+            while (ncap < kept) ncap <<= 1;
+            size_t *ord = (size_t *)realloc(pool->order, ncap * sizeof(size_t));
+            if (!ord) return 0;
+            pool->order = ord;
+            pool->order_cap = ncap;
+        }
+        if (max_terms > pool->tmp_cap) {
+            size_t tcap = max_terms;
+            uint64_t *tx = (uint64_t *)realloc(pool->tmp_x, tcap * nw * sizeof(uint64_t));
+            if (!tx) return 0;
+            pool->tmp_x = tx;
+            uint64_t *tz = (uint64_t *)realloc(pool->tmp_z, tcap * nw * sizeof(uint64_t));
+            if (!tz) return 0;
+            pool->tmp_z = tz;
+            double *tc = (double *)realloc(pool->tmp_c, tcap * sizeof(double));
+            if (!tc) return 0;
+            pool->tmp_c = tc;
+            pool->tmp_cap = tcap;
+        }
+        size_t *ord = pool->order;
+        uint64_t *tx = pool->tmp_x;
+        uint64_t *tz = pool->tmp_z;
+        double *tc = pool->tmp_c;
+        for (size_t i = 0; i < kept; ++i) ord[i] = i;
+        /* O(kept) Hoare quickselect partitioning top max_terms by |coeff| descending */
+        if (max_terms > 0 && max_terms < kept) {
+            size_t lo = 0, hi = kept - 1;
+            while (lo < hi) {
+                size_t mid = lo + ((hi - lo) >> 1);
+                double a0 = fabs(pool->c[ord[lo]]);
+                double a1 = fabs(pool->c[ord[mid]]);
+                double a2 = fabs(pool->c[ord[hi]]);
+                size_t piv_idx = (a0 >= a1) ? ((a1 >= a2) ? mid : ((a0 >= a2) ? hi : lo))
+                                            : ((a0 >= a2) ? lo : ((a1 >= a2) ? hi : mid));
+                double piv = fabs(pool->c[ord[piv_idx]]);
+                size_t tmp_s = ord[piv_idx];
+                ord[piv_idx] = ord[hi];
+                ord[hi] = tmp_s;
+                size_t store = lo;
+                for (size_t j = lo; j < hi; ++j) {
+                    if (fabs(pool->c[ord[j]]) > piv) {
+                        size_t t = ord[store];
+                        ord[store] = ord[j];
+                        ord[j] = t;
+                        ++store;
+                    }
+                }
+                tmp_s = ord[store];
+                ord[store] = ord[hi];
+                ord[hi] = tmp_s;
+                if (store == max_terms) {
+                    break;
+                } else if (store < max_terms) {
+                    lo = store + 1;
+                } else {
+                    if (store == 0) break;
+                    hi = store - 1;
+                }
+            }
+        }
+        for (size_t i = max_terms; i < kept; ++i) {
+            double av = fabs(pool->c[ord[i]]);
+            PP_ACCUM_L2_MW(av);
+            l1 += av;
+            ++nd;
+        }
+        for (size_t i = 0; i < max_terms; ++i) {
+            size_t src_i = ord[i];
+            memcpy(tx + i * nw, pool->x + src_i * nw, nw * sizeof(uint64_t));
+            memcpy(tz + i * nw, pool->z + src_i * nw, nw * sizeof(uint64_t));
+            tc[i] = pool->c[src_i];
+        }
+        memcpy(pool->x, tx, max_terms * nw * sizeof(uint64_t));
+        memcpy(pool->z, tz, max_terms * nw * sizeof(uint64_t));
+        memcpy(pool->c, tc, max_terms * sizeof(double));
+        kept = max_terms;
+    }
+    *n_io = kept;
+    *l2_out = scale > 0.0 ? scale * sqrt(ssq) : 0.0;
+    *l1_out = l1;
+#undef PP_ACCUM_L2_MW
+    *nd_out = nd;
+    return 1;
+}
+
+static int pp_apply_rot1q_mw(
+    pp_terms_mw_t *pool,
+    size_t *n_io,
+    pp_table_mw_t *tab,
+    uint64_t *scratch_x,
+    uint64_t *scratch_z,
+    int axis,
+    size_t wa,
+    uint64_t ba,
+    double theta
+)
+{
+    double c_th = cos(theta), s_th = sin(theta);
+    size_t n = *n_io;
+    size_t nw = pool->n_words;
+    if (fabs(s_th) <= 1e-15) {
+        if (c_th < 0.0) {
+            for (size_t i = 0; i < n; ++i) {
+                uint64_t xv = pool->x[i * nw + wa] & ba;
+                uint64_t zv = pool->z[i * nw + wa] & ba;
+                int flip = (axis == 0) ? (zv != 0) : (axis == 1) ? ((xv != 0) ^ (zv != 0)) : (xv != 0);
+                if (flip) pool->c[i] = -pool->c[i];
+            }
+        }
+        return 1;
+    }
+    if (fabs(c_th) <= 1e-15) {
+        double sgn = (s_th > 0.0) ? 1.0 : -1.0;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t *xi = pool->x + i * nw;
+            uint64_t *zi = pool->z + i * nw;
+            uint64_t xv = xi[wa] & ba, zv = zi[wa] & ba;
+            if (axis == 0) {
+                if (zv) { xi[wa] ^= ba; pool->c[i] = xv ? (-sgn * pool->c[i]) : (sgn * pool->c[i]); }
+            } else if (axis == 1) {
+                if ((xv != 0) ^ (zv != 0)) {
+                    xi[wa] ^= ba; zi[wa] ^= ba;
+                    pool->c[i] = xv ? (sgn * pool->c[i]) : (-sgn * pool->c[i]);
+                }
+            } else {
+                if (xv) { zi[wa] ^= ba; pool->c[i] = zv ? (sgn * pool->c[i]) : (-sgn * pool->c[i]); }
+            }
+        }
+        return 1;
+    }
+    pp_table_mw_reset(tab);
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t *xi = pool->x + i * nw;
+        uint64_t *zi = pool->z + i * nw;
+        uint64_t xv = xi[wa] & ba, zv = zi[wa] & ba;
+        double v = pool->c[i];
+        int anti = (axis == 0) ? (zv != 0) : (axis == 1) ? ((xv != 0) ^ (zv != 0)) : (xv != 0);
+        if (!anti) {
+            if (!pp_table_mw_add(tab, xi, zi, v)) return 0;
+        } else {
+            if (!pp_table_mw_add(tab, xi, zi, v * c_th)) return 0;
+            memcpy(scratch_x, xi, nw * sizeof(uint64_t));
+            memcpy(scratch_z, zi, nw * sizeof(uint64_t));
+            double bv;
+            if (axis == 0) {
+                scratch_x[wa] ^= ba;
+                bv = xv ? (-v * s_th) : (v * s_th);
+            } else if (axis == 1) {
+                scratch_x[wa] ^= ba; scratch_z[wa] ^= ba;
+                bv = xv ? (v * s_th) : (-v * s_th);
+            } else {
+                scratch_z[wa] ^= ba;
+                bv = zv ? (v * s_th) : (-v * s_th);
+            }
+            if (!pp_table_mw_add(tab, scratch_x, scratch_z, bv)) return 0;
+        }
+    }
+    *n_io = 0;
+    return pp_append_table_mw(pool, n_io, tab);
+}
+
+static int pp_apply_rot2q_mw(
+    pp_terms_mw_t *pool,
+    size_t *n_io,
+    pp_table_mw_t *tab,
+    uint64_t *scratch_x,
+    uint64_t *scratch_z,
+    int axis,
+    size_t wa,
+    uint64_t ba,
+    size_t wb,
+    uint64_t bb,
+    double theta
+)
+{
+    double c_th = cos(theta), s_th = sin(theta);
+    size_t n = *n_io;
+    size_t nw = pool->n_words;
+    if (fabs(s_th) <= 1e-15) {
+        if (c_th < 0.0) {
+            for (size_t i = 0; i < n; ++i) {
+                const uint64_t *xi = pool->x + i * nw;
+                const uint64_t *zi = pool->z + i * nw;
+                int xa = (xi[wa] & ba) != 0, za = (zi[wa] & ba) != 0;
+                int xb = (xi[wb] & bb) != 0, zb = (zi[wb] & bb) != 0;
+                int anti = (axis == 0) ? (za != zb)
+                         : (axis == 1) ? ((xa ^ za) != (xb ^ zb))
+                         : (xa != xb);
+                if (anti) pool->c[i] = -pool->c[i];
+            }
+        }
+        return 1;
+    }
+    if (fabs(c_th) <= 1e-15) {
+        double sgn = (s_th > 0.0) ? 1.0 : -1.0;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t *xi = pool->x + i * nw;
+            uint64_t *zi = pool->z + i * nw;
+            int xa = (xi[wa] & ba) != 0, za = (zi[wa] & ba) != 0;
+            int xb = (xi[wb] & bb) != 0, zb = (zi[wb] & bb) != 0;
+            if (axis == 0) {
+                if (za != zb) {
+                    int hx = za ? xa : xb;
+                    xi[wa] ^= ba; xi[wb] ^= bb;
+                    pool->c[i] = hx ? (-sgn * pool->c[i]) : (sgn * pool->c[i]);
+                }
+            } else if (axis == 1) {
+                int ma = xa ^ za, mb = xb ^ zb;
+                if (ma != mb) {
+                    int hx = ma ? xa : xb;
+                    xi[wa] ^= ba; xi[wb] ^= bb; zi[wa] ^= ba; zi[wb] ^= bb;
+                    pool->c[i] = hx ? (sgn * pool->c[i]) : (-sgn * pool->c[i]);
+                }
+            } else {
+                if (xa != xb) {
+                    int hz = xa ? za : zb;
+                    zi[wa] ^= ba; zi[wb] ^= bb;
+                    pool->c[i] = hz ? (sgn * pool->c[i]) : (-sgn * pool->c[i]);
+                }
+            }
+        }
+        return 1;
+    }
+    pp_table_mw_reset(tab);
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t *xi = pool->x + i * nw;
+        const uint64_t *zi = pool->z + i * nw;
+        int xa = (xi[wa] & ba) != 0, za = (zi[wa] & ba) != 0;
+        int xb = (xi[wb] & bb) != 0, zb = (zi[wb] & bb) != 0;
+        double v = pool->c[i];
+        int anti = (axis == 0) ? (za != zb)
+                 : (axis == 1) ? ((xa ^ za) != (xb ^ zb))
+                 : (xa != xb);
+        if (!anti) {
+            if (!pp_table_mw_add(tab, xi, zi, v)) return 0;
+        } else {
+            if (!pp_table_mw_add(tab, xi, zi, v * c_th)) return 0;
+            memcpy(scratch_x, xi, nw * sizeof(uint64_t));
+            memcpy(scratch_z, zi, nw * sizeof(uint64_t));
+            double bv;
+            if (axis == 0) {
+                int hx = za ? xa : xb;
+                scratch_x[wa] ^= ba; scratch_x[wb] ^= bb;
+                bv = hx ? (-v * s_th) : (v * s_th);
+            } else if (axis == 1) {
+                int hx = (xa ^ za) ? xa : xb;
+                scratch_x[wa] ^= ba; scratch_x[wb] ^= bb;
+                scratch_z[wa] ^= ba; scratch_z[wb] ^= bb;
+                bv = hx ? (v * s_th) : (-v * s_th);
+            } else {
+                int hz = xa ? za : zb;
+                scratch_z[wa] ^= ba; scratch_z[wb] ^= bb;
+                bv = hz ? (v * s_th) : (-v * s_th);
+            }
+            if (!pp_table_mw_add(tab, scratch_x, scratch_z, bv)) return 0;
+        }
+    }
+    *n_io = 0;
+    return pp_append_table_mw(pool, n_io, tab);
+}
+
+static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
+{
+    PyObject *ix_obj, *iz_obj, *ic_obj, *op_obj, *q0_obj, *q1_obj, *ang_obj;
+    int n_qubits = 0, w_max = -1;
+    Py_ssize_t max_terms_ss = 0;
+    double tau = 0.0, depol = 0.0;
+    (void)self;
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOidind",
+            &ix_obj, &iz_obj, &ic_obj, &op_obj, &q0_obj, &q1_obj, &ang_obj,
+            &n_qubits, &tau, &w_max, &max_terms_ss, &depol)) {
+        return NULL;
+    }
+    if (n_qubits < 1 || max_terms_ss < 1 || tau < 0.0 || !isfinite(tau)
+        || depol < 0.0 || depol > 1.0 || !isfinite(depol) || w_max < -1) {
+        PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid configuration parameters.");
+        return NULL;
+    }
+    size_t n_words = ((size_t)n_qubits + 63U) >> 6;
+    Py_buffer ix = {0}, iz = {0}, ic = {0}, op = {0}, q0 = {0}, q1 = {0}, ang = {0};
+    PyObject *result = NULL;
+    pp_terms_mw_t pool = {0};
+    pp_table_mw_t tab = {0};
+    uint64_t *scratch_x = NULL;
+    uint64_t *scratch_z = NULL;
+
+    if (PyObject_GetBuffer(ix_obj, &ix, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
+    if (PyObject_GetBuffer(iz_obj, &iz, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
+    if (PyObject_GetBuffer(ic_obj, &ic, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
+    if (PyObject_GetBuffer(op_obj, &op, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
+    if (PyObject_GetBuffer(q0_obj, &q0, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
+    if (PyObject_GetBuffer(q1_obj, &q1, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
+    if (PyObject_GetBuffer(ang_obj, &ang, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
+
+    size_t n_init = (size_t)ic.len / sizeof(double);
+    size_t n_ops = (size_t)op.len / sizeof(int32_t);
+    if ((size_t)ix.len != n_init * n_words * sizeof(uint64_t)
+        || (size_t)iz.len != n_init * n_words * sizeof(uint64_t)
+        || (size_t)ic.len != n_init * sizeof(double)
+        || (size_t)op.len != n_ops * sizeof(int32_t)
+        || (size_t)q0.len != n_ops * sizeof(int32_t)
+        || (size_t)q1.len != n_ops * sizeof(int32_t)
+        || (size_t)ang.len != n_ops * 3 * sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: buffer length mismatch.");
+        goto cleanup;
+    }
+
+    const uint64_t *ix_p = (const uint64_t *)ix.buf;
+    const uint64_t *iz_p = (const uint64_t *)iz.buf;
+    const double *ic_p = (const double *)ic.buf;
+    const int32_t *op_p = (const int32_t *)op.buf;
+    const int32_t *q0_p = (const int32_t *)q0.buf;
+    const int32_t *q1_p = (const int32_t *)q1.buf;
+    const double *ang_p = (const double *)ang.buf;
+
+    for (size_t k = 0; k < n_ops; ++k) {
+        int code = op_p[k];
+        int qa = q0_p[k], qb = q1_p[k];
+        if (code < 0 || code > 19 || qa < 0 || qa >= n_qubits) {
+            PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid opcode or qubit index.");
+            goto cleanup;
+        }
+        if (code >= 11 && code <= 18 && (qb < 0 || qb >= n_qubits || qb == qa)) {
+            PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid 2Q qubit indices.");
+            goto cleanup;
+        }
+    }
+
+    pool.n_words = n_words;
+    tab.n_words = n_words;
+    size_t n_terms = n_init;
+    if (!pp_terms_mw_ensure(&pool, n_init > 64 ? n_init : 64)) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    scratch_x = (uint64_t *)malloc(n_words * sizeof(uint64_t));
+    scratch_z = (uint64_t *)malloc(n_words * sizeof(uint64_t));
+    if (!scratch_x || !scratch_z) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    if (n_init > 0) {
+        memcpy(pool.x, ix_p, n_init * n_words * sizeof(uint64_t));
+        memcpy(pool.z, iz_p, n_init * n_words * sizeof(uint64_t));
+        memcpy(pool.c, ic_p, n_init * sizeof(double));
+    }
+
+    size_t max_terms = (size_t)max_terms_ss;
+    double eps_hs = 0.0, eps_op = 0.0, hs_def = 0.0, exp_val = 0.0;
+    uint64_t total_dropped = 0, peak = (uint64_t)n_init;
+    int oom = 0;
+
+    Py_BEGIN_ALLOW_THREADS
+    double init_l2 = 0.0, init_l1 = 0.0;
+    uint64_t init_nd = 0;
+    if (!pp_truncate_inplace_mw(&pool, &n_terms, tau, w_max, max_terms, &init_l2, &init_l1, &init_nd)) {
+        oom = 1;
+    } else {
+        if ((uint64_t)n_terms > peak) peak = (uint64_t)n_terms;
+        if (init_nd > 0) {
+            eps_hs = init_l2; eps_op = init_l1; hs_def = init_l2;
+            total_dropped = init_nd;
+        }
+        double damp = 1.0 - 4.0 * depol / 3.0;
+        for (size_t k = 0; k < n_ops && n_terms > 0; ++k) {
+            int code = op_p[k];
+            size_t qa = (size_t)q0_p[k];
+            size_t wa = qa >> 6;
+            uint64_t ba = UINT64_C(1) << (qa & 63U);
+            int is_2q = (code >= 11 && code <= 18);
+            size_t qb = is_2q ? (size_t)q1_p[k] : 0;
+            size_t wb = qb >> 6;
+            uint64_t bb = is_2q ? (UINT64_C(1) << (qb & 63U)) : 0ULL;
+
+            int hit = 0;
+            for (size_t i = 0; i < n_terms; ++i) {
+                uint64_t u_a = pool.x[i * n_words + wa] | pool.z[i * n_words + wa];
+                if (u_a & ba) { hit = 1; break; }
+                if (is_2q) {
+                    uint64_t u_b = pool.x[i * n_words + wb] | pool.z[i * n_words + wb];
+                    if (u_b & bb) { hit = 1; break; }
+                }
+            }
+            if (!hit) continue;
+
+            if (depol > 0.0) {
+                for (size_t i = 0; i < n_terms; ++i) {
+                    const uint64_t *xi = pool.x + i * n_words;
+                    const uint64_t *zi = pool.z + i * n_words;
+                    int has_a = ((xi[wa] | zi[wa]) & ba) != 0;
+                    if (is_2q) {
+                        int has_b = ((xi[wb] | zi[wb]) & bb) != 0;
+                        if (has_a && has_b) pool.c[i] *= damp * damp;
+                        else if (has_a || has_b) pool.c[i] *= damp;
+                    } else if (has_a) {
+                        pool.c[i] *= damp;
+                    }
+                }
+            }
+
+            const double *a = ang_p + 3 * k;
+            int branched = 0;
+            switch (code) {
+            case 0:
+                for (size_t i = 0; i < n_terms; ++i)
+                    if (pool.z[i * n_words + wa] & ba) pool.c[i] = -pool.c[i];
+                break;
+            case 1:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    int xv = (pool.x[i * n_words + wa] & ba) != 0;
+                    int zv = (pool.z[i * n_words + wa] & ba) != 0;
+                    if (xv ^ zv) pool.c[i] = -pool.c[i];
+                }
+                break;
+            case 2:
+                for (size_t i = 0; i < n_terms; ++i)
+                    if (pool.x[i * n_words + wa] & ba) pool.c[i] = -pool.c[i];
+                break;
+            case 3:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    int xv = (xi[wa] & ba) != 0, zv = (zi[wa] & ba) != 0;
+                    if (xv && zv) pool.c[i] = -pool.c[i];
+                    else if (xv ^ zv) { xi[wa] ^= ba; zi[wa] ^= ba; }
+                }
+                break;
+            case 4:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    if (xi[wa] & ba) {
+                        int zv = (zi[wa] & ba) != 0;
+                        zi[wa] ^= ba;
+                        if (!zv) pool.c[i] = -pool.c[i];
+                    }
+                }
+                break;
+            case 5:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    if (xi[wa] & ba) {
+                        int zv = (zi[wa] & ba) != 0;
+                        zi[wa] ^= ba;
+                        if (zv) pool.c[i] = -pool.c[i];
+                    }
+                }
+                break;
+            case 6:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    if (zi[wa] & ba) {
+                        int xv = (xi[wa] & ba) != 0;
+                        xi[wa] ^= ba;
+                        if (xv) pool.c[i] = -pool.c[i];
+                    }
+                }
+                break;
+            case 7:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    if (zi[wa] & ba) {
+                        int xv = (xi[wa] & ba) != 0;
+                        xi[wa] ^= ba;
+                        if (!xv) pool.c[i] = -pool.c[i];
+                    }
+                }
+                break;
+            case 8:
+                if (!pp_apply_rot1q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 0, wa, ba, a[0])) { oom = 1; break; }
+                branched = 1; break;
+            case 9:
+                if (!pp_apply_rot1q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 1, wa, ba, a[0])) { oom = 1; break; }
+                branched = 1; break;
+            case 10:
+                if (!pp_apply_rot1q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 2, wa, ba, a[0])) { oom = 1; break; }
+                branched = 1; break;
+            case 11:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    int xa = (xi[wa] & ba) != 0, za = (zi[wa] & ba) != 0;
+                    int xb = (xi[wb] & bb) != 0, zb = (zi[wb] & bb) != 0;
+                    if (xa && zb && (xb == za)) pool.c[i] = -pool.c[i];
+                    if (xa) xi[wb] ^= bb;
+                    if (zb) zi[wa] ^= ba;
+                }
+                break;
+            case 12:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    int xa = (xi[wa] & ba) != 0, za = (zi[wa] & ba) != 0;
+                    int xb = (xi[wb] & bb) != 0, zb = (zi[wb] & bb) != 0;
+                    if (xa && xb && (za == zb)) pool.c[i] = -pool.c[i];
+                    if (xb) zi[wa] ^= ba;
+                    if (xa) zi[wb] ^= bb;
+                }
+                break;
+            case 13:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    int xa = (xi[wa] & ba) != 0, za = (zi[wa] & ba) != 0;
+                    int xb = (xi[wb] & bb) != 0, zb = (zi[wb] & bb) != 0;
+                    int idx = (xa << 3) | (za << 2) | (xb << 1) | zb;
+                    if (PP_CY_DX0[idx]) xi[wa] ^= ba;
+                    if (PP_CY_DZ0[idx]) zi[wa] ^= ba;
+                    if (PP_CY_DX1[idx]) xi[wb] ^= bb;
+                    if (PP_CY_DZ1[idx]) zi[wb] ^= bb;
+                    if (PP_CY_SGN[idx] < 0) pool.c[i] = -pool.c[i];
+                }
+                break;
+            case 14:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    int xa = (xi[wa] & ba) != 0, xb = (xi[wb] & bb) != 0;
+                    int za = (zi[wa] & ba) != 0, zb = (zi[wb] & bb) != 0;
+                    if (xa != xb) { xi[wa] ^= ba; xi[wb] ^= bb; }
+                    if (za != zb) { zi[wa] ^= ba; zi[wb] ^= bb; }
+                }
+                break;
+            case 15:
+                for (size_t i = 0; i < n_terms; ++i) {
+                    uint64_t *xi = pool.x + i * n_words;
+                    uint64_t *zi = pool.z + i * n_words;
+                    int xa = (xi[wa] & ba) != 0, za = (zi[wa] & ba) != 0;
+                    int xb = (xi[wb] & bb) != 0, zb = (zi[wb] & bb) != 0;
+                    int idx = (xa << 3) | (za << 2) | (xb << 1) | zb;
+                    if (PP_ISWAP_DX0[idx]) xi[wa] ^= ba;
+                    if (PP_ISWAP_DZ0[idx]) zi[wa] ^= ba;
+                    if (PP_ISWAP_DX1[idx]) xi[wb] ^= bb;
+                    if (PP_ISWAP_DZ1[idx]) zi[wb] ^= bb;
+                    if (PP_ISWAP_SGN[idx] < 0) pool.c[i] = -pool.c[i];
+                }
+                break;
+            case 16:
+                if (!pp_apply_rot2q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 0, wa, ba, wb, bb, a[0])) { oom = 1; break; }
+                branched = 1; break;
+            case 17:
+                if (!pp_apply_rot2q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 1, wa, ba, wb, bb, a[0])) { oom = 1; break; }
+                branched = 1; break;
+            case 18:
+                if (!pp_apply_rot2q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 2, wa, ba, wb, bb, a[0])) { oom = 1; break; }
+                branched = 1; break;
+            case 19:
+                if (!pp_apply_rot1q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 2, wa, ba, a[1])) { oom = 1; break; }
+                if (!pp_apply_rot1q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 1, wa, ba, a[0])) { oom = 1; break; }
+                if (!pp_apply_rot1q_mw(&pool, &n_terms, &tab, scratch_x, scratch_z, 2, wa, ba, a[2])) { oom = 1; break; }
+                branched = 1; break;
+            default:
+                break;
+            }
+            if (oom) break;
+            if ((uint64_t)n_terms > peak) peak = (uint64_t)n_terms;
+            if (branched || depol > 0.0 || code == 11 || code == 12 || code == 13 || code == 15) {
+                double step_l2 = 0.0, step_l1 = 0.0;
+                uint64_t step_nd = 0;
+                if (!pp_truncate_inplace_mw(&pool, &n_terms, tau, w_max, max_terms, &step_l2, &step_l1, &step_nd)) {
+                    oom = 1;
+                    break;
+                }
+                if (step_nd > 0) {
+                    eps_hs += step_l2;
+                    eps_op += step_l1;
+                    hs_def = hypot(hs_def, step_l2);
+                    total_dropped += step_nd;
+                }
+            }
+        }
+        if (!oom) {
+            for (size_t i = 0; i < n_terms; ++i) {
+                if (pp_is_pure_z_mw(pool.x + i * n_words, n_words)) {
+                    exp_val += pool.c[i];
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (oom) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    result = Py_BuildValue(
+        "(ddddKKK)",
+        exp_val,
+        eps_hs,
+        eps_op,
+        hs_def,
+        (unsigned long long)peak,
+        (unsigned long long)n_terms,
+        (unsigned long long)total_dropped
+    );
+
+cleanup:
+    free(scratch_z);
+    free(scratch_x);
+    pp_table_mw_free(&tab);
+    pp_terms_mw_free(&pool);
+    if (ang.obj) PyBuffer_Release(&ang);
+    if (q1.obj) PyBuffer_Release(&q1);
+    if (q0.obj) PyBuffer_Release(&q0);
+    if (op.obj) PyBuffer_Release(&op);
+    if (ic.obj) PyBuffer_Release(&ic);
+    if (iz.obj) PyBuffer_Release(&iz);
+    if (ix.obj) PyBuffer_Release(&ix);
+    return result;
+}
+
+/* -------------------------------------------------------------------------
  * Fused GIL-free OpenMP/SIMD Density-Matrix Gate & Superoperator Tape Engine
  * Exploits exact 2n-qubit Liouville isomorphism (ket: 0..n-1, bra: n..2n-1)
  * with zero temporary 4^n allocations and adaptive batch/inner parallelism.
@@ -14582,6 +15495,246 @@ cleanup:
     return NULL;
 }
 
+
+static inline int _ctz64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(v);
+#else
+    int c = 0;
+    while ((v & 1ULL) == 0ULL) {
+        v >>= 1;
+        ++c;
+    }
+    return c;
+#endif
+}
+
+static PyObject *diagonal_exp_mw(PyObject *self, PyObject *args)
+{
+    PyObject *out_obj, *w_obj, *msk_obj;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OOO", &out_obj, &w_obj, &msk_obj)) {
+        return NULL;
+    }
+    Py_buffer out_buf, w_buf, msk_buf;
+    if (PyObject_GetBuffer(out_obj, &out_buf, PyBUF_ND | PyBUF_C_CONTIGUOUS) != 0) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(w_obj, &w_buf, PyBUF_ND | PyBUF_C_CONTIGUOUS) != 0) {
+        PyBuffer_Release(&out_buf);
+        return NULL;
+    }
+    if (PyObject_GetBuffer(msk_obj, &msk_buf, PyBUF_ND | PyBUF_C_CONTIGUOUS) != 0) {
+        PyBuffer_Release(&w_buf);
+        PyBuffer_Release(&out_buf);
+        return NULL;
+    }
+    if (out_buf.ndim != 2 || msk_buf.ndim != 2 || w_buf.ndim != 1 ||
+        out_buf.itemsize != 8 || msk_buf.itemsize != 8 || w_buf.itemsize != 8 ||
+        out_buf.shape[0] != w_buf.shape[0] || out_buf.shape[1] != msk_buf.shape[1]) {
+        PyBuffer_Release(&msk_buf);
+        PyBuffer_Release(&w_buf);
+        PyBuffer_Release(&out_buf);
+        PyErr_SetString(PyExc_ValueError, "diagonal_exp_mw expects (K, W) uint64, (K,) float64, (P, W) uint64.");
+        return NULL;
+    }
+    const Py_ssize_t K = out_buf.shape[0];
+    const Py_ssize_t nw = out_buf.shape[1];
+    const Py_ssize_t P = msk_buf.shape[0];
+    PyObject *res_bytes = PyBytes_FromStringAndSize(NULL, P * (Py_ssize_t)sizeof(double));
+    if (!res_bytes) {
+        PyBuffer_Release(&msk_buf);
+        PyBuffer_Release(&w_buf);
+        PyBuffer_Release(&out_buf);
+        return NULL;
+    }
+    const uint64_t *outcomes = (const uint64_t *)out_buf.buf;
+    const double *weights = (const double *)w_buf.buf;
+    const uint64_t *masks = (const uint64_t *)msk_buf.buf;
+    double *out_exp = (double *)PyBytes_AsString(res_bytes);
+
+    Py_BEGIN_ALLOW_THREADS
+    Py_ssize_t p;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(P * K >= 32768)
+#endif
+    for (p = 0; p < P; ++p) {
+        const uint64_t *mp = masks + p * nw;
+        double odd = 0.0;
+        for (Py_ssize_t i = 0; i < K; ++i) {
+            const uint64_t *oi = outcomes + i * nw;
+            unsigned int parity = 0U;
+            for (Py_ssize_t w = 0; w < nw; ++w) {
+                uint64_t v = oi[w] & mp[w];
+                if (v) {
+                    parity ^= (unsigned int)pp_popcount64(v);
+                }
+            }
+            if (parity & 1U) {
+                odd += weights[i];
+            }
+        }
+        out_exp[p] = 1.0 - 2.0 * odd;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyBuffer_Release(&msk_buf);
+    PyBuffer_Release(&w_buf);
+    PyBuffer_Release(&out_buf);
+    return res_bytes;
+}
+
+static PyObject *pauli_comm_qwc_mw(PyObject *self, PyObject *args)
+{
+    PyObject *xs_obj, *zs_obj;
+    int mode = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OOi", &xs_obj, &zs_obj, &mode)) {
+        return NULL;
+    }
+    Py_buffer xs_buf, zs_buf;
+    if (PyObject_GetBuffer(xs_obj, &xs_buf, PyBUF_ND | PyBUF_C_CONTIGUOUS) != 0) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(zs_obj, &zs_buf, PyBUF_ND | PyBUF_C_CONTIGUOUS) != 0) {
+        PyBuffer_Release(&xs_buf);
+        return NULL;
+    }
+    if (xs_buf.ndim != 2 || zs_buf.ndim != 2 || xs_buf.itemsize != 8 || zs_buf.itemsize != 8 ||
+        xs_buf.shape[0] != zs_buf.shape[0] || xs_buf.shape[1] != zs_buf.shape[1]) {
+        PyBuffer_Release(&zs_buf);
+        PyBuffer_Release(&xs_buf);
+        PyErr_SetString(PyExc_ValueError, "pauli_comm_qwc_mw expects equal-shape (M, W) uint64 arrays.");
+        return NULL;
+    }
+    const Py_ssize_t M = xs_buf.shape[0];
+    const Py_ssize_t nw = xs_buf.shape[1];
+    PyObject *res_bytes = PyBytes_FromStringAndSize(NULL, M * M);
+    if (!res_bytes) {
+        PyBuffer_Release(&zs_buf);
+        PyBuffer_Release(&xs_buf);
+        return NULL;
+    }
+    const uint64_t *xs = (const uint64_t *)xs_buf.buf;
+    const uint64_t *zs = (const uint64_t *)zs_buf.buf;
+    uint8_t *mat = (uint8_t *)PyBytes_AsString(res_bytes);
+
+    Py_BEGIN_ALLOW_THREADS
+    Py_ssize_t i;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16) if(M >= 128)
+#endif
+    for (i = 0; i < M; ++i) {
+        const uint64_t *xi = xs + i * nw;
+        const uint64_t *zi = zs + i * nw;
+        mat[i * M + i] = 1;
+        if (mode == 0) {
+            for (Py_ssize_t j = i + 1; j < M; ++j) {
+                const uint64_t *xj = xs + j * nw;
+                const uint64_t *zj = zs + j * nw;
+                unsigned int parity = 0U;
+                for (Py_ssize_t w = 0; w < nw; ++w) {
+                    uint64_t v = (xi[w] & zj[w]) ^ (zi[w] & xj[w]);
+                    if (v) {
+                        parity ^= (unsigned int)pp_popcount64(v);
+                    }
+                }
+                uint8_t ok = (uint8_t)((parity & 1U) == 0U);
+                mat[i * M + j] = ok;
+                mat[j * M + i] = ok;
+            }
+        } else {
+            for (Py_ssize_t j = i + 1; j < M; ++j) {
+                const uint64_t *xj = xs + j * nw;
+                const uint64_t *zj = zs + j * nw;
+                uint8_t ok = 1;
+                for (Py_ssize_t w = 0; w < nw; ++w) {
+                    uint64_t shared = (xi[w] | zi[w]) & (xj[w] | zj[w]);
+                    if (shared & ((xi[w] ^ xj[w]) | (zi[w] ^ zj[w]))) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                mat[i * M + j] = ok;
+                mat[j * M + i] = ok;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    PyBuffer_Release(&zs_buf);
+    PyBuffer_Release(&xs_buf);
+    return res_bytes;
+}
+
+static PyObject *combinadic_rank_mw(PyObject *self, PyObject *args)
+{
+    PyObject *st_obj, *pas_obj;
+    int k = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OOi", &st_obj, &pas_obj, &k)) {
+        return NULL;
+    }
+    Py_buffer st_buf, pas_buf;
+    if (PyObject_GetBuffer(st_obj, &st_buf, PyBUF_ND | PyBUF_C_CONTIGUOUS) != 0) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(pas_obj, &pas_buf, PyBUF_ND | PyBUF_C_CONTIGUOUS) != 0) {
+        PyBuffer_Release(&st_buf);
+        return NULL;
+    }
+    if (st_buf.ndim != 2 || pas_buf.ndim != 2 || st_buf.itemsize != 8 || pas_buf.itemsize != 8) {
+        PyBuffer_Release(&pas_buf);
+        PyBuffer_Release(&st_buf);
+        PyErr_SetString(PyExc_ValueError, "combinadic_rank_mw expects (N, W) uint64 and (n+1, k+2) int64.");
+        return NULL;
+    }
+    const Py_ssize_t N = st_buf.shape[0];
+    const Py_ssize_t nw = st_buf.shape[1];
+    const Py_ssize_t p_rows = pas_buf.shape[0];
+    const Py_ssize_t p_cols = pas_buf.shape[1];
+    PyObject *res_bytes = PyBytes_FromStringAndSize(NULL, N * (Py_ssize_t)sizeof(int64_t));
+    if (!res_bytes) {
+        PyBuffer_Release(&pas_buf);
+        PyBuffer_Release(&st_buf);
+        return NULL;
+    }
+    const uint64_t *states = (const uint64_t *)st_buf.buf;
+    const int64_t *pascal = (const int64_t *)pas_buf.buf;
+    int64_t *ranks = (int64_t *)PyBytes_AsString(res_bytes);
+    (void)k;
+
+    Py_BEGIN_ALLOW_THREADS
+    Py_ssize_t i;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(N >= 16384)
+#endif
+    for (i = 0; i < N; ++i) {
+        const uint64_t *row = states + i * nw;
+        int64_t r = 0;
+        Py_ssize_t j = 1;
+        for (Py_ssize_t w = 0; w < nw; ++w) {
+            uint64_t v = row[w];
+            Py_ssize_t base = w << 6;
+            while (v) {
+                Py_ssize_t bp = base + (Py_ssize_t)_ctz64(v);
+                if (bp < p_rows && j < p_cols) {
+                    r += pascal[bp * p_cols + j];
+                }
+                ++j;
+                v &= v - 1ULL;
+            }
+        }
+        ranks[i] = r;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyBuffer_Release(&pas_buf);
+    PyBuffer_Release(&st_buf);
+    return res_bytes;
+}
+
 static PyMethodDef methods[] = {
     {"small_complex_matmul", small_complex_matmul, METH_VARARGS,
      "Multiply batches of small complex128 matrices with an optional shared operand."},
@@ -14685,6 +15838,14 @@ static PyMethodDef methods[] = {
      "Execute fused 1Q superoperator + 2Q unitary/CX/CZ/SWAP density-matrix tape in-place in GIL-free OpenMP/SIMD C99."},
     {"pauli_prop_run_u64", pauli_prop_run_u64, METH_VARARGS,
      "GIL-free 64-bit bitpacked C99 Heisenberg Pauli-propagation engine with fused weight/tau truncation."},
+    {"pauli_prop_run_mw", pauli_prop_run_mw, METH_VARARGS,
+     "GIL-free multi-word bitpacked C99 Heisenberg Pauli-propagation engine for arbitrary qubit counts."},
+    {"diagonal_exp_mw", diagonal_exp_mw, METH_VARARGS,
+     "GIL-free OpenMP C99 multi-word popcount diagonal Pauli-Z expectation evaluator for arbitrary qubits."},
+    {"pauli_comm_qwc_mw", pauli_comm_qwc_mw, METH_VARARGS,
+     "GIL-free OpenMP C99 multi-word Pauli commutation and QWC matrix builder for arbitrary qubits."},
+    {"combinadic_rank_mw", combinadic_rank_mw, METH_VARARGS,
+     "GIL-free OpenMP C99 multi-word combinadic rank evaluator for arbitrary-qubit subspace simulation."},
     {"kernel_capabilities", kernel_capabilities, METH_NOARGS,
      "Return active SIMD and OpenMP capabilities of the compiled CPU kernel."},
     {"simd_capabilities", simd_capabilities, METH_NOARGS,
