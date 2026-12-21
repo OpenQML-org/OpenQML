@@ -14,6 +14,11 @@ def main():
     fit.add_argument("pairs", type=Path)
     fit.add_argument("checkpoint", type=Path)
     fit.add_argument("--bond-dim", type=int, required=True)
+    fit.add_argument(
+        "--trace-preserving",
+        action="store_true",
+        help="Train a memory channel without postselection",
+    )
     fit.add_argument("--iterations", type=int, required=True)
     fit.add_argument("--symbols", default="", help="Optional group of interchangeable characters")
     fit.add_argument("--symbol-slots", type=int, default=1)
@@ -38,6 +43,7 @@ def main():
                     parser.error(f"Invalid training record on line {i} ({error})")
         config = QuantumTransducerConfig(
             bond_dim=args.bond_dim,
+            trace_preserving=args.trace_preserving,
             seed=args.seed,
             max_memory_mb=args.memory_mb,
             exchangeable_symbols=args.symbols,

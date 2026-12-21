@@ -52,6 +52,20 @@ class QuantumSequenceOutput:
     log_success_probability: float
     _budget: int | None = field(default=None, repr=False, compare=False)
 
+    _symbol_width: int = field(default=1, repr=False)
+    _control_width: int = field(default=0, repr=False)
+    memory_qubits: int = 0
+
+    @property
+    def output_wires(self) -> tuple[int, ...]:
+        """Ordered answer bits, excluding retained controls and terminal memory."""
+        stride = self._symbol_width + self._control_width
+        return tuple(
+            i
+            for i in range(len(self.sites) - self.memory_qubits)
+            if i % stride < self._symbol_width
+        )
+
     def reduced_density(
         self, wires: Sequence[int], *, max_memory_mb: float | None = None
     ) -> np.ndarray:

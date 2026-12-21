@@ -162,10 +162,11 @@ static double transfer_sweep(const Complex *weights, Complex *grad, const uint64
  * output symbols or paired density environments. */
 static double transfer_joint(const Complex *weights, Complex *grad, const uint64_t *x,
                              const uint64_t *y, size_t n, size_t nx, size_t ny,
-                             size_t d, Complex *work)
+                             size_t d, Complex *work, int channel)
 {
     Complex *prefix = work, *next = work+d;
-    double loss = n ? (double)(n-1)*log((double)d) : 0.0;
+    const double normalization = channel ? (double)nx*(double)d : 1.0;
+    double loss = (!channel && n) ? (double)(n-1)*log((double)d) : 0.0;
     prefix[0].real = 1.0;
     for (size_t t = 0; t < n; ++t) {
         const uint64_t in = x[t], out = y[t];
@@ -181,21 +182,27 @@ static double transfer_joint(const Complex *weights, Complex *grad, const uint64
         }
         if (!grad && scale == 0.0) return INFINITY;
         if (!(scale > 0.0) || !isfinite(scale)) return NAN;
-        loss -= log(scale);
+        loss -= log(scale*normalization);
         transfer_rescale(next, d, sqrt(scale));
         Complex *old = prefix;
         prefix = next;
         next = grad ? prefix+d : old;
     }
-    const double amp = hypot(prefix[0].real, prefix[0].imag);
+    /* A channel traces the final memory. The joint projection instead
+     * selects the open zero boundary. */
+    const double amp = channel ? 1.0 : hypot(prefix[0].real, prefix[0].imag);
     if (!grad && amp == 0.0) return INFINITY;
     if (!(amp > 0.0) || !isfinite(amp)) return NAN;
     loss -= 2.0 * log(amp);
     if (!isfinite(loss)) return NAN;
     if (!grad) return fmax(0.0, loss);
     Complex *suffix = prefix;
-    memset(suffix, 0, d*sizeof(Complex));
-    suffix[0].real = 1.0;
+    if (channel) {
+        for (size_t j = 0; j < d; ++j) suffix[j] = transfer_conj(prefix[j]);
+    } else {
+        memset(suffix, 0, d*sizeof(Complex));
+        suffix[0].real = 1.0;
+    }
     for (size_t t = n; t-- > 0;) {
         const uint64_t in = x[t], out = y[t];
         if (in >= nx || out >= ny) return -1.0;
@@ -238,8 +245,9 @@ static PyObject *state_transfer_loss(PyObject *self, PyObject *args)
     PyObject *wo, *xo, *yo, *go, *result = NULL;
     Py_buffer w = {0}, x = {0}, y = {0}, g = {0};
     const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
-    int joint = 0;
-    if (!PyArg_ParseTuple(args, "OOOO|p", &wo, &xo, &yo, &go, &joint)) return NULL;
+    int joint = 0, channel = 0;
+    if (!PyArg_ParseTuple(args, "OOOO|pp", &wo, &xo, &yo, &go, &joint, &channel)) return NULL;
+    if (channel) joint = 1;
     if (PyObject_GetBuffer(wo, &w, flags) || PyObject_GetBuffer(xo, &x, flags) ||
         PyObject_GetBuffer(yo, &y, flags) ||
         (go != Py_None && PyObject_GetBuffer(go, &g, flags | PyBUF_WRITABLE))) goto done;
@@ -268,8 +276,15 @@ static PyObject *state_transfer_loss(PyObject *self, PyObject *args)
     }
     double loss;
     Py_BEGIN_ALLOW_THREADS
-    loss = (joint ? transfer_joint : transfer_sweep)((const Complex *)w.buf, (Complex *)g.buf,
-                          (const uint64_t *)x.buf, (const uint64_t *)y.buf, n, nx, ny, d, work);
+    if (joint) {
+        loss = transfer_joint((const Complex *)w.buf, (Complex *)g.buf,
+                              (const uint64_t *)x.buf, (const uint64_t *)y.buf,
+                              n, nx, ny, d, work, channel);
+    } else {
+        loss = transfer_sweep((const Complex *)w.buf, (Complex *)g.buf,
+                              (const uint64_t *)x.buf, (const uint64_t *)y.buf,
+                              n, nx, ny, d, work);
+    }
     Py_END_ALLOW_THREADS
     free(work);
     if (loss < 0.0) PyErr_SetString(PyExc_ValueError, "Symbol outside the transfer state.");

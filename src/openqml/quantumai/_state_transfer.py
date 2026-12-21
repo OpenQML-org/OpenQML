@@ -21,8 +21,9 @@ def _positive(value: float) -> float:
     return value
 
 
-def sequence_loss(state, inputs, targets, grad=None, *, joint=False) -> float:
+def sequence_loss(state, inputs, targets, grad=None, *, joint=False, channel=False) -> float:
     """Use the fused CPU sweep for small cell products and BLAS for large ones."""
+    joint = joint or channel
     if (
         _native_loss is not None
         and (state.shape[-1] ** 2 if joint else state.shape[1] * state.shape[-1] ** 3) <= 8192
@@ -37,22 +38,24 @@ def sequence_loss(state, inputs, targets, grad=None, *, joint=False) -> float:
             np.ascontiguousarray(targets, dtype=np.int64),
             grad,
             joint,
+            channel,
         )
         if math.isnan(loss):
             raise NumericalError("Zero or non-finite support in the quantum transfer chain.")
         return loss
     if joint:
-        return _joint_loss_numpy(state, inputs, targets, grad)
+        return _joint_loss_numpy(state, inputs, targets, grad, channel=channel)
     return _sequence_loss_numpy(state, inputs, targets, grad)
 
 
-def _joint_loss_numpy(state, inputs, targets, grad=None):
+def _joint_loss_numpy(state, inputs, targets, grad=None, *, channel=False):
     """Negative log probability including projection outcomes, in O(L D²) work."""
     d = state.shape[-1]
     edge = np.zeros(d, dtype=np.complex128)
     edge[0] = 1.0
     prefix = edge
-    loss = max(0, len(inputs) - 1) * math.log(d)
+    loss = 0.0 if channel else max(0, len(inputs) - 1) * math.log(d)
+    normalization = math.sqrt(len(state) * d) if channel else 1.0
     tape = []
     for x, y in zip(inputs, targets, strict=True):
         if grad is not None:
@@ -61,13 +64,16 @@ def _joint_loss_numpy(state, inputs, targets, grad=None):
         scale = float(np.linalg.norm(prefix))
         if grad is None and scale == 0:
             return math.inf
-        loss -= 2 * math.log(_positive(scale))
+        loss -= 2 * math.log(_positive(scale * normalization))
         prefix /= scale
-    amp = float(abs(prefix[0]))
-    if grad is None and amp == 0:
-        return math.inf
-    loss -= 2 * math.log(_positive(amp))
-    suffix = edge
+    if channel:
+        suffix = prefix.conj()
+    else:
+        amp = float(abs(prefix[0]))
+        if grad is None and amp == 0:
+            return math.inf
+        loss -= 2 * math.log(_positive(amp))
+        suffix = edge
     for pos in reversed(range(len(tape))):
         x, y = inputs[pos], targets[pos]
         nxt = state[x, y] @ suffix

@@ -202,3 +202,119 @@ def test_batched_measurement_preserves_seeded_joint_draws():
     assert model.sample(query, shots=shots, seed=14) == expected
     with pytest.raises(ResourceError):
         model.sample(query, shots=10**12)
+
+
+@pytest.mark.parametrize("bond", [1, 2, 3, 5])
+def test_memory_channel_polar_gradient_and_native_path(bond):
+    from openqml.quantumai._state_channel import polar_channel
+    from openqml.quantumai._state_transfer import _joint_loss_numpy
+
+    rng = np.random.default_rng(812)
+    shape = (3, 4, bond, bond)
+
+    def random_block():
+        return rng.normal(size=shape) + 1j * rng.normal(size=shape)
+
+    raw = random_block()
+    x, y = [1, 2, 1, 0], [2, 1, 3, 0]
+    # A normalized isometry also tests equal nonzero singular values.
+    for point in (raw, polar_channel(raw)[0]):
+        state, pullback = polar_channel(point)
+        assert np.linalg.norm(state) == pytest.approx(1)
+        grad = np.zeros_like(state)
+        reference = np.zeros_like(state)
+        loss = sequence_loss(state, x, y, grad, channel=True)
+        expected = _joint_loss_numpy(state, x, y, reference, channel=True)
+        assert loss == pytest.approx(expected, abs=1e-11)
+        np.testing.assert_allclose(grad, reference, atol=1e-10)
+        direction = random_block()
+        step = 1e-7
+        plus = sequence_loss(polar_channel(point + step * direction)[0], x, y, channel=True)
+        minus = sequence_loss(polar_channel(point - step * direction)[0], x, y, channel=True)
+        slope = np.vdot(pullback(grad), direction).real
+        assert slope == pytest.approx((plus - minus) / (2 * step), abs=2e-6)
+
+
+@pytest.mark.parametrize("bond", [1, 3])
+def test_complete_memory_channel_and_blank_coarse_graining(bond):
+    model = QuantumStateTransducer(QuantumTransducerConfig(bond, seed=42, trace_preserving=True))
+    model.fit(["a", "b", "a"], ["yz", "", "z"], iterations=2)
+    for symbol in [None, *model.input_symbols]:
+        ops = model.transfer_instrument(symbol, first=True)
+        np.testing.assert_allclose(ops, model.transfer_instrument(symbol, first=False))
+        np.testing.assert_allclose(sum(op.conj().T @ op for op in ops), np.eye(bond), atol=1e-12)
+    output = model.condition("a")
+    assert output.success_probability == 1
+    expected = output.reduced_density(output.output_wires).diagonal().real.reshape(4, 4)
+    assert model.fidelity("a", "") == pytest.approx(expected[0].sum(), abs=1e-12)
+    total = model.fidelity("a", "")
+    for i, y in enumerate(model.output_symbols, 1):
+        for j, z in enumerate(("", *model.output_symbols)):
+            p = model.fidelity("a", y + z)
+            assert p == pytest.approx(expected[i, j], abs=1e-12)
+            assert p == model.fidelity("a", y + z, joint=True)
+            total += p
+    assert total == pytest.approx(1.0, abs=1e-12)
+    assert model.fidelity("a", "zzz") == 0.0
+    assert all(len(s) <= 2 for s in model.sample("a", shots=64, seed=7))
+
+
+def test_channel_coherent_input_retains_control_phase_and_memory():
+    model = QuantumStateTransducer(QuantumTransducerConfig(3, seed=73, trace_preserving=True))
+    words = _binary(2)
+    model.fit(words, words, iterations=3)
+    a, b = model.encode_input(words[0]), model.encode_input(words[-1])
+    ca, cb = model.condition_state(a), model.condition_state(b)
+    a[0] /= np.sqrt(2)
+    b[0] *= 1j / np.sqrt(2)
+    pure = model.condition_state(_mps_add(a, b))
+    assert pure.success_probability == 1 and pure.memory_qubits == 2
+    np.testing.assert_allclose(
+        _dense(pure.sites), (_dense(ca.sites) + 1j * _dense(cb.sites)) / np.sqrt(2), atol=1e-12
+    )
+    states = [model.condition(s) for s in (words[0], words[-1])]
+    reduced = [s.reduced_density(s.output_wires) for s in states]
+    np.testing.assert_allclose(
+        pure.reduced_density(pure.output_wires), sum(reduced) / 2, atol=1e-12
+    )
+    unknown = [np.array([0, 1], complex).reshape(1, 2, 1)] * 2
+    with pytest.raises(ValidationError, match="alphabet"):
+        model.condition_state(unknown)
+
+
+def test_memory_channel_retains_success_on_long_unseen_strings(tmp_path):
+    train = sum((_binary(n) for n in range(1, 4)), [])
+    model = QuantumStateTransducer(QuantumTransducerConfig(2, seed=42, trace_preserving=True))
+    report = model.fit(train, list(map(_prefix, train)), iterations=100, tolerance=1e-12)
+    assert report.loss_history[-1] < 1e-7
+    path = model.save_quantum_weights(tmp_path / "memory")
+    loaded = model.load_quantum_weights(path, max_memory_mb=16)
+    assert loaded.config.trace_preserving
+    np.testing.assert_allclose(loaded.amplitudes, model.amplitudes)
+    for query in [*_binary(6), "10" * 600]:
+        assert loaded.fidelity(query, _prefix(query)) > 0.99999
+    output = loaded.condition(query)
+    assert output.log_success_probability == 0
+    assert mps_inner_product(output.sites, output.sites) == pytest.approx(1.0, abs=1e-9)
+    assert loaded.generate(query, seed=10) == _prefix(query)
+    with np.load(path, allow_pickle=False) as data:
+        state, metadata = data["amplitudes"], data["metadata"]
+    state[0] = 0
+    state /= np.linalg.norm(state)
+    np.savez(path, amplitudes=state, metadata=metadata)
+    with pytest.raises(ValidationError, match="trace-preserving"):
+        model.load_quantum_weights(path)
+
+
+def test_channel_memory_admission_and_exchangeable_inputs(tmp_path):
+    cfg = QuantumTransducerConfig(
+        1, exchangeable_symbols="ab", seed=11, trace_preserving=True, max_memory_mb=1
+    )
+    model = QuantumStateTransducer(cfg)
+    model.fit(["ab"], ["ba"], iterations=3)
+    restored = model.load_quantum_weights(model.save_quantum_weights(tmp_path / "state"))
+    assert restored.fidelity("ab", "ba") == pytest.approx(restored.fidelity("ba", "ab"))
+    with pytest.raises(ResourceError, match="Channel output"):
+        restored.condition("a" * 3000)
+    with pytest.raises(ValidationError, match="boolean"):
+        QuantumTransducerConfig(1, trace_preserving=1)

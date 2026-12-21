@@ -76,6 +76,67 @@ The sparse encoding contracts that basis vector directly with $W$.
 `condition_state` also accepts a normalized, possibly entangled input MPS.
 Neither path uses attention or feeds measured output back into the model.
 
+### Trace-preserving memory channel
+
+Set `trace_preserving=True` to learn an ordered transformation without
+postselection. For each input symbol $x$, the model applies an isometry
+to a quantum memory and a fresh output register. It stores the isometries
+as one normalized weight state. With $N$ input codes (including blank)
+and memory dimension $D$, the Kraus matrices obey
+
+$$
+K_{x,y}=\sqrt{ND}\,W_{x,y,:,:}^{T}, \qquad
+\sum_y K_{x,y}^\dagger K_{x,y}=I_D .
+$$
+
+The model uses a row polar decomposition to enforce completeness at
+each optimizer evaluation. Its analytic derivative solves a Sylvester
+equation. The CPU kernel contracts the joint amplitude path, rescales
+at each step and propagates the adjoint from the full final memory.
+A path of $t$ symbols takes $O(tD^2)$ arithmetic and $O(tD)$ gradient
+storage after factoring the shared state. The NumPy path uses the same
+objective when the extension is unavailable.
+
+The memory starts in $|0\rangle$. The probability of an output string is
+$\|K_{x_t,y_t}\cdots K_{x_1,y_1}|0\rangle\|^2$. The first blank terminates
+the answer. If the answer is shorter than the register, the probability
+includes that blank and sums over every later outcome. No measured symbol
+is fed back. Both values of `joint` give the same probability because the
+instrument has unit success probability. The probability of a particular
+answer can still be small.
+
+```python
+from openqml.quantumai import QuantumStateTransducer, QuantumTransducerConfig
+
+
+def train_channel(inputs, targets, query, memory_dim, iterations, budget_mb):
+    config = QuantumTransducerConfig(
+        bond_dim=memory_dim, trace_preserving=True, max_memory_mb=budget_mb
+    )
+    model = QuantumStateTransducer(config)
+    report = model.fit(inputs, targets, iterations=iterations)
+    output = model.condition(query)
+    return model, report, output
+```
+
+`output.sites` purifies the answer together with the final memory.
+`condition_state` additionally retains the coherent input controls after
+each emitted register. Use `output.output_wires` to select answer bits
+for a joint measurement. Tracing out the controls discards coherences
+between distinct input strings. The channel rejects input states with
+support on unassigned codes. For a basis input the simulator factors
+each distinct symbol once per query.
+
+This channel is causal in the input. An early output marginal cannot
+depend on a later input. Use the projection path for transformations
+that need such dependencies. Both modes save the normalized complex
+state and alphabet in a pickle-free checkpoint.
+
+### Projected shared state
+
+The default configuration retains the projection model and can load
+existing projection checkpoints.
+
 For input $x$, let $A_i(y) = W_{x_i,y,:,:}$. Joining adjacent virtual
 registers with normalized Bell bras and projecting the ends onto zero gives
 
@@ -105,6 +166,7 @@ def train_and_measure(inputs, targets, query, bond_dim, iterations, path):
 The [command-line example](../examples/state_transducer.py) reads UTF-8
 JSON Lines. Each record needs string fields `input` and `target`.
 Supply the training file, bond dimension and optimization budget.
+Append `--trace-preserving` to the training command for the channel model.
 
 ```bash
 python examples/state_transducer.py train "$DATA" state.npz --bond-dim "$D" --iterations "$STEPS"

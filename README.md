@@ -55,8 +55,11 @@ python -m openqml doctor --table
 `QuantumStateTransducer` learns string transformations from paired examples.
 It encodes input characters as quantum basis states, shares a normalized
 complex weight state across positions and measures the entire output register.
-It also accepts entangled inputs. Neither attention nor a next-token predictor
-is used. See [training and measurement](docs/quantum-ai.md#shared-state-transducer).
+It also accepts entangled inputs. The model uses neither attention nor a
+next-token predictor. Set `trace_preserving=True` in `QuantumTransducerConfig`
+to train a causal [quantum memory channel](docs/quantum-ai.md#trace-preserving-memory-channel)
+without postselection. The [projection model](docs/quantum-ai.md#projected-shared-state)
+can also fit transformations that use later input symbols to determine earlier outputs.
 
 `QuantumStateSequenceAI` learns a joint input/output state for text or numeric
 inputs. Its UTF-8 output register grows with the training targets unless a

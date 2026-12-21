@@ -1,8 +1,8 @@
 """A shared quantum state for supervised, variable-length string transformations.
 
 A normalized four-register state has amplitudes W[input, output, left, right].
-Postselect each input, join adjacent virtual registers with maximally entangled
-bras and project both open ends onto zero. The resulting output is one MPS.
+The memory can evolve by controlled isometries or by postselected Bell
+projections. Each path returns a single output MPS.
 All positions share W. No output symbol is used as the next input.
 """
 
@@ -21,6 +21,7 @@ from scipy.optimize import minimize
 from ..errors import NumericalError, ValidationError
 from ..ir.core import integer
 from ..sim._mps import mps_inner_product
+from ._state_channel import basis_output, check_channel, coherent_output, polar_channel
 from ._state_transfer import frame_block, sequence_loss, split_register
 from ._state_workspace import budget_bytes, require_bytes, state_bytes, state_factorization
 from .native_quantumai import QuantumWeightState
@@ -38,6 +39,7 @@ class QuantumTransducerConfig:
     max_memory_mb: float | None = None
     factorization_device: str = "cpu"
     seed: int | None = None
+    trace_preserving: bool = False
 
     def __post_init__(self):
         for name, minimum in (
@@ -49,6 +51,8 @@ class QuantumTransducerConfig:
             if name in ("extra_steps", "seed") and getattr(self, name) is None:
                 continue
             object.__setattr__(self, name, integer(getattr(self, name), name, minimum))
+        if type(self.trace_preserving) is not bool:
+            raise ValidationError("trace_preserving must be a boolean.")
         _check_text(self.exchangeable_symbols)
         if len(set(self.exchangeable_symbols)) != len(self.exchangeable_symbols):
             raise ValidationError("Exchangeable symbols must be distinct.")
@@ -144,7 +148,7 @@ def _orbits(shape, config):
     return first, inv.ravel(), np.sqrt(multiplicity)
 
 
-def _optimize(state, pairs, iterations, tolerance, orbits, joint):
+def _optimize(state, pairs, iterations, tolerance, orbits, joint, channel):
     """Differentiate exact whole-string log likelihood on the complex unit sphere."""
     history = []
     current = 0.0
@@ -168,8 +172,14 @@ def _optimize(state, pairs, iterations, tolerance, orbits, joint):
             raise NumericalError("Invalid weight-state norm during optimization.")
         unit = raw / norm
         w = expand(unit)
+        if channel:
+            w, pullback = polar_channel(w)
         g = np.zeros_like(w)
-        current = math.fsum(sequence_loss(w, x, y, g, joint=joint) for x, y in pairs) / len(pairs)
+        current = math.fsum(
+            sequence_loss(w, x, y, g, joint=joint, channel=channel) for x, y in pairs
+        ) / len(pairs)
+        if channel:
+            g = pullback(g)
         if not history:
             history.append(current)
         # Pull back through normalization, removing the radial component.
@@ -191,6 +201,8 @@ def _optimize(state, pairs, iterations, tolerance, orbits, joint):
     if not np.isfinite(result.fun) or result.status not in (0, 1):
         raise NumericalError(f"Quantum-state optimization failed: {result.message}")
     trained = expand(result.x.view(np.complex128))
+    if channel:
+        trained, _ = polar_channel(trained)
     trained = trained / np.linalg.norm(trained)
     return trained, tuple(history), result.nit, result.success
 
@@ -260,6 +272,8 @@ class QuantumStateTransducer:
         )
 
     def _install(self, state, inputs, outputs, extra):
+        if self.config.trace_preserving:
+            check_channel(state)
         self._inputs, self._outputs = inputs, outputs
         self._in_map, self._out_map = _indices(inputs), _indices(outputs)
         self._extra, self._state = extra, state
@@ -321,8 +335,16 @@ class QuantumStateTransducer:
         )
         source = _symbols(inputs, self._inputs)
         dest = _symbols(targets, self._outputs)
-        longest = max(1, max(map(len, inputs)) + extra)
-        total = sum(max(1, len(x) + extra) for x in inputs)
+        channel = self.config.trace_preserving
+
+        def length(x, y):
+            steps = max(1, len(x) + extra)
+            # All suffix outcomes after the first blank sum to one for a
+            # complete channel. They have no likelihood or gradient cost.
+            return min(steps, len(y) + 1) if channel else steps
+
+        longest = max(length(x, y) for x, y in zip(inputs, targets, strict=True))
+        total = sum(length(x, y) for x, y in zip(inputs, targets, strict=True))
         d = self._bond
         shape = (len(source) + 1, len(dest) + 1, d, d)
         # Complex cell and gradient, real L-BFGS work arrays and correction
@@ -331,7 +353,7 @@ class QuantumStateTransducer:
             self._resident()
             + (16 * 64 + (32 * self.config.symbol_slots if self.config.exchangeable_symbols else 0))
             * math.prod(shape)
-            + (128 * d * d + 1024) * longest
+            + (128 * (d if joint or channel else d * d) + 1024) * longest
             + 48 * total
             + 512 * (len(source) + len(dest) + len(inputs))
             + 64 * iterations,
@@ -341,10 +363,10 @@ class QuantumStateTransducer:
         in_map, out_map = _indices(source), _indices(dest)
         pairs = []
         for x, y in zip(inputs, targets, strict=True):
-            steps = max(1, len(x) + extra)
+            steps = length(x, y)
             pairs.append(
                 (
-                    np.asarray(_codes(x, in_map, steps), dtype=np.int64),
+                    np.asarray(_codes(x[:steps], in_map, steps), dtype=np.int64),
                     np.asarray(_codes(y, out_map, steps), dtype=np.int64),
                 )
             )
@@ -359,7 +381,7 @@ class QuantumStateTransducer:
                 initial[: old.shape[0], : old.shape[1]] = old
                 initial /= np.linalg.norm(initial)
         trained, losses, nit, converged = _optimize(
-            initial, pairs, iterations, tolerance, _orbits(shape, self.config), joint
+            initial, pairs, iterations, tolerance, _orbits(shape, self.config), joint, channel
         )
         self._install(trained, source, dest, extra)
         return QuantumTransducerTrainReport(
@@ -381,10 +403,10 @@ class QuantumStateTransducer:
         return _basis_state([(c >> j) & 1 for c in codes for j in reversed(range(k))])
 
     def transfer_instrument(self, symbol: str | None, *, first: bool) -> np.ndarray:
-        """Local Kraus operators for blank, output symbols in order, and failure.
+        """Kraus operators for blank and output symbols, plus failure for projections.
 
-        Use None for an input padding site. Interior links project onto a
-        normalized Bell state. Summing all outcomes gives a CPTP channel.
+        Use None for a padded input. The trace-preserving model uses the same
+        instrument at every position, including the first.
         """
         state = self._trained()
         if type(first) is not bool:
@@ -396,6 +418,8 @@ class QuantumStateTransducer:
         require_bytes(
             self._resident() + 16 * (len(cell) + 12) * d**2, self._budget, "Transfer instrument"
         )
+        if self.config.trace_preserving:
+            return cell.swapaxes(1, 2) * math.sqrt(len(state) * d)
         ops = np.empty((len(cell) + 1, d, d), dtype=np.complex128)
         np.divide(cell.swapaxes(1, 2), 1 if first else math.sqrt(d), out=ops[:-1])
         residual = np.eye(d, dtype=np.complex128)
@@ -416,6 +440,16 @@ class QuantumStateTransducer:
         if len(target) > len(codes) or any(c not in self._out_map for c in target):
             return -math.inf
         w = self._trained()
+        if self.config.trace_preserving:
+            steps = min(len(codes), len(target) + 1)
+            require_bytes(
+                self._resident() + 64 * len(codes) + 128 * self._bond**2,
+                self._budget,
+                "Channel probability",
+            )
+            return -sequence_loss(
+                w, codes[:steps], _codes(target, self._out_map, steps), channel=True
+            )
         require_bytes(
             self._resident() + 64 * len(codes) + 12 * w[0].nbytes, self._budget, "Transfer fidelity"
         )
@@ -468,18 +502,52 @@ class QuantumStateTransducer:
         output.reverse()
         return QuantumSequenceOutput(output, min(0.0, log_mass), self._budget - self._resident())
 
+    @state_factorization
+    def _channel_output(self, inputs, steps, rank, *, coherent):
+        w = self._trained()
+        width = _width(self._outputs)
+        controls = _width(self._inputs) if coherent else 0
+        memory = (self._bond - 1).bit_length()
+        local = width + controls
+        block = 16 * (rank * self._bond) ** 2 * (1 << local)
+        resident = state_bytes(inputs) if coherent else 32 * steps
+        cached = 0 if coherent else min(steps, len(w))
+        require_bytes(
+            self._resident()
+            + resident
+            + 24 * block
+            + ((steps + cached) * local + memory) * (block + 384),
+            self._budget,
+            "Channel output",
+        )
+        if coherent:
+            sites = coherent_output(w, inputs, controls, width)
+        else:
+            sites = basis_output(w, inputs, width)
+        return QuantumSequenceOutput(
+            sites,
+            0.0,
+            self._budget - self._resident(),
+            _symbol_width=width,
+            _control_width=controls,
+            memory_qubits=memory,
+        )
+
     def condition(self, query: str) -> QuantumSequenceOutput:
-        """Contract the sparse basis input, returning a right-canonical output MPS."""
+        """Prepare the output register and any retained memory as one MPS."""
         codes = self._encode(query)
         w = self._trained()
+        if self.config.trace_preserving:
+            return self._channel_output(codes, len(codes), 1, coherent=False)
         self._readout_budget(len(codes), 1, 0)
         return self._contract(lambda pos: w[codes[pos]].transpose(1, 0, 2), len(codes))
 
     def condition_state(self, sites: Sequence[np.ndarray]) -> QuantumSequenceOutput:
-        """Project a normalized, possibly entangled, input MPS onto the shared chain.
+        """Apply the shared chain to a normalized, possibly entangled input MPS.
 
         Input uses the same qubit order as encode_input, including any extra
-        sites. Unassigned codes are projected out. No input measurements are made.
+        sites. The channel retains the controls and rejects unassigned codes.
+        The projection model removes unassigned codes. Neither measures the input.
         """
         w = self._trained()
         width = _width(self._inputs)
@@ -501,10 +569,18 @@ class QuantumStateTransducer:
         if previous != 1:
             raise ValidationError("Input MPS must have open boundaries.")
         steps = len(sites) // width
-        self._readout_budget(steps, rank, state_bytes(sites) + (1 << width) * 128 * rank**2)
+        if self.config.trace_preserving:
+            require_bytes(
+                self._resident() + state_bytes(sites) + 128 * rank**2, self._budget, "Channel input"
+            )
+        else:
+            self._readout_budget(steps, rank, state_bytes(sites) + (1 << width) * 128 * rank**2)
         norm = mps_inner_product(sites, sites)
         if not np.isclose(norm, 1, rtol=0, atol=1e-8):
             raise ValidationError("Input MPS must have unit norm.")
+
+        if self.config.trace_preserving:
+            return self._channel_output(sites, steps, rank, coherent=True)
 
         def block_at(pos):
             start = pos * width
@@ -531,6 +607,8 @@ class QuantumStateTransducer:
             for bit in bits[i : i + width]:
                 code = 2 * code + bit
             if code == 0:
+                if self.config.trace_preserving:
+                    break
                 ended = True
             elif ended or code > len(self._outputs):
                 raise NumericalError("Invalid measured symbol in a projected output state.")
@@ -545,10 +623,11 @@ class QuantumStateTransducer:
     def sample(self, query: str, *, shots: int, seed: int | None = None) -> list[str]:
         """Draw independent Born samples from a single conditional state."""
         shots = integer(shots, "shots", 1)
-        sites = self.condition(query).sites
+        output = self.condition(query)
+        sites = output.sites[: len(output.sites) - output.memory_qubits]
         fixed = (
             self._resident()
-            + state_bytes(sites)
+            + state_bytes(output.sites)
             + 64 * len(sites)
             + shots * (128 + 4 * len(sites) // _width(self._outputs))
         )
@@ -633,6 +712,8 @@ class QuantumStateTransducer:
                 model._budget,
                 "Transfer checkpoint",
             )
+            if model.config.trace_preserving:
+                require_bytes(3 * size + 64 * math.prod(shape), model._budget, "Channel validation")
             state = data["amplitudes"]
             if (
                 state.shape != shape
@@ -644,7 +725,10 @@ class QuantumStateTransducer:
             orbits = _orbits(shape, model.config)
             if orbits is not None:
                 first, inv, _ = orbits
-                if not np.array_equal(state.ravel(), state.ravel()[first][inv]):
+                tied = state.ravel()[first][inv]
+                if not np.allclose(
+                    state.ravel(), tied, atol=1e-12 if model.config.trace_preserving else 0, rtol=0
+                ):
                     raise ValidationError("Inconsistent symbol symmetry in checkpoint.")
             model._install(np.ascontiguousarray(state), inputs, outputs, extra)
             return model

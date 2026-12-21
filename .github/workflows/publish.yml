@@ -81,7 +81,10 @@ jobs:
         model = NativeQuantumStateAI(NativeQuantumAIConfig(num_qubits=128));
         sites = model.encode_input('quantum state');
         from openqml.sim._mps import mps_inner_product;
-        valid = (all(callable(f) for f in (_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _cpu_kernels.state_transfer_loss, _cpu_kernels.born_readout))
+        w = np.eye(2, dtype=np.complex128).reshape(1, 1, 2, 2) / np.sqrt(2);
+        indices = np.zeros(2, dtype=np.int64);
+        loss = _cpu_kernels.state_transfer_loss(w, indices, indices, np.zeros_like(w), False, True);
+        valid = (np.isclose(loss, 0) and all(callable(f) for f in (_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _cpu_kernels.state_transfer_loss, _cpu_kernels.born_readout))
         and np.allclose(oq.statevector(circuit, backend='numpy')[[0, 513]], 2 ** -.5)
         and np.isclose(mps_inner_product(sites, sites), 1));
         sys.exit(0 if valid else 'Native wheel smoke test failed.')"
@@ -194,6 +197,22 @@ jobs:
           from openqml.sim import _cpu_kernels
           if not callable(getattr(_cpu_kernels, "mps_contract_2q_gate", None)):
               raise SystemExit("Published wheel lacks native CPU kernels.")
+          from openqml.quantumai import QuantumStateTransducer, QuantumTransducerConfig
+          from openqml.quantumai._state_transfer import _native_loss
+
+          if _native_loss is not _cpu_kernels.state_transfer_loss:
+              raise SystemExit("The installed training backend did not load the native kernel.")
+          model = QuantumStateTransducer(QuantumTransducerConfig(2, trace_preserving=True, seed=7))
+          inputs = list(map(str, range(2)))
+          report = model.fit(inputs, inputs, iterations=5)
+          if report.loss_history[-1] >= report.loss_history[0]:
+              raise SystemExit("Memory channel optimization did not reduce the loss.")
+          for x in inputs:
+              ops = model.transfer_instrument(x, first=True)
+              np.testing.assert_allclose(sum(k.conj().T @ k for k in ops), np.eye(2), atol=1e-10)
+              mass = sum(model.fidelity(x, y) for y in ["", *inputs])
+              np.testing.assert_allclose(mass, 1.0, atol=1e-10, rtol=0)
+          print("Installed native channel training and Born probabilities verified.")
           from openqml.finance.credit_risk import HestonCOSParams, HestonCOSPricer
           from openqml.sim.sparse_pauli import fast_hadamard_transform
 
