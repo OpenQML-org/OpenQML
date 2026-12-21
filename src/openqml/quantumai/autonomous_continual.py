@@ -81,8 +81,8 @@ def qewc_ogp_step(
     theta_a: np.ndarray,
     subspace: QFIMSubspaceResult,
     *,
-    eta: float = 0.15,
-    lam: float = 2.0,
+    eta: float,
+    lam: float,
 ) -> np.ndarray:
     """Unconditionally stable Orthogonal Gradient Projection + Proximal QFIM-EWC update."""
     theta_next = theta - float(eta) * (subspace.p_nullspace @ grad_b)
@@ -100,7 +100,7 @@ def holevo_information_gain(
     weights: np.ndarray,
     ensemble_u: list[np.ndarray],
     *,
-    noise_p: float = 0.05,
+    noise_p: float,
 ) -> float:
     """Holevo expected information gain chi(q) = S(sum_m w_m rho_{q,m}) - sum_m w_m S(rho_{q,m})."""
     psi = np.asarray(psi_q, dtype=np.complex128)
@@ -124,7 +124,7 @@ def select_epistemic_query(
     weights: np.ndarray,
     ensemble_u: list[np.ndarray],
     *,
-    noise_p: float = 0.05,
+    noise_p: float,
 ) -> EpistemicQueryResult:
     """Autonomously select the unlabeled probe state maximizing Holevo information gain."""
     if not available_idx:

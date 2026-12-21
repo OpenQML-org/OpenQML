@@ -34,7 +34,7 @@ def test_vqls_exact_gradients_scaled_and_shared_parameters(cost_type: str) -> No
     t0, t1 = Parameter("t0"), Parameter("t1")
     # Scaled parameter (2 * t0) + shared parameter (t0 on both qubits) + linear combo
     ansatz = Circuit(2).ry(2.0 * t0, 0).ry(t0, 1).cx(0, 1).rz(t0 + 1.5 * t1, 0).rx(0.5 * t1, 1)
-    vqls = VariationalQuantumLinearSolver(ansatz, cost_type=cost_type, steps=20, seed=0)
+    vqls = VariationalQuantumLinearSolver(ansatz, cost_type=cost_type, steps=20, seed=0, lr=0.08)
 
     a_mat = np.array(
         [

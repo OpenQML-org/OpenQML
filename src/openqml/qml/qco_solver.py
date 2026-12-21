@@ -670,12 +670,12 @@ class QuantumNeuralCOSolver:
 
     def __init__(
         self,
-        n_layers: int = 2,
+        n_layers: int,
         *,
-        hidden_dim: int = 32,
-        cvar_alpha: float = 0.25,
-        lr: float = 0.01,
-        grad_clip: float | None = 5.0,
+        hidden_dim: int,
+        cvar_alpha: float,
+        lr: float,
+        grad_clip: float | None,
         seed: int | None = None,
     ) -> None:
         if not _is_int(n_layers) or n_layers < 1:
@@ -924,7 +924,7 @@ class QuantumNeuralCOSolver:
         self,
         instances: Sequence[QUBOInstance],
         *,
-        epochs: int = 40,
+        epochs: int,
         batch_size: int | None = None,
         cvar_alpha: float | None = None,
     ) -> QCOReport:

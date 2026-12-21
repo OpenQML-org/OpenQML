@@ -199,19 +199,19 @@ class QuantumReservoirComputer:
 
     def __init__(
         self,
-        n_qubits: int = 4,
+        n_qubits: int,
         *,
-        input_qubits: int = 1,
-        coupling_strength: float = 1.0,
-        transverse_field: float = 0.8,
-        dt: float = 0.5,
-        leak_rate: float = 0.3,
-        ridge_alpha: float = 1e-3,
+        input_qubits: int,
+        coupling_strength: float,
+        transverse_field: float,
+        dt: float,
+        leak_rate: float,
+        ridge_alpha: float,
         include_pair_corrs: bool = True,
-        trotter_steps: int = 4,
+        trotter_steps: int,
         seed: int | None = None,
         backend: str = "auto",
-        max_bond_dimension: int = 64,
+        max_bond_dimension: int,
     ) -> None:
         self.config = ReservoirConfig(
             n_qubits=n_qubits,

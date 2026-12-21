@@ -274,7 +274,18 @@ def test_heston_cos_deep_otm_itm_non_negative_gamma_and_vega() -> None:
 )
 def test_quantum_credit_risk_estimator_eager_init_validation(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
-        QuantumCreditRiskEstimator(**kwargs)  # type: ignore[arg-type]
+        QuantumCreditRiskEstimator(
+            **(
+                dict(
+                    factor_qubits=3,
+                    z_max=3.0,
+                    epsilon=0.01,
+                    confidence_alpha=0.05,
+                    shots_per_round=32,
+                )
+                | kwargs
+            )
+        )  # type: ignore[arg-type]
 
 
 def test_quantum_credit_risk_euler_rc_box_simplex_bounds() -> None:
@@ -283,7 +294,9 @@ def test_quantum_credit_risk_euler_rc_box_simplex_bounds() -> None:
         Obligor("B", pd0=0.10, lgd=20.0, rho=0.3),
         Obligor("C", pd0=0.02, lgd=15.0, rho=0.15),
     ]
-    est = QuantumCreditRiskEstimator(factor_qubits=2, epsilon=0.03, shots_per_round=32, seed=42)
+    est = QuantumCreditRiskEstimator(
+        factor_qubits=2, epsilon=0.03, shots_per_round=32, seed=42, z_max=3.0, confidence_alpha=0.05
+    )
     for alpha in (0.80, 0.90, 0.95, 0.99):
         res = est.estimate(obligors, alpha=alpha)
         rc_sum = sum(res.euler_risk_contributions.values())
@@ -362,6 +375,7 @@ def test_svi_calibrate_high_vol_long_dated_surface() -> None:
         market_vols_by_maturity=[[0.80, 0.80, 0.80], [0.80, 0.80, 0.80]],
         mc_paths=200,
         mc_steps=10,
+        rate=0.0,
     )
     assert np.isfinite(res.rmse_vol)
 
@@ -385,19 +399,23 @@ def test_quantum_risk_simplex_projection_and_validation() -> None:
             cvar_penalty=float("inf"), num_regimes=2, kelly_fraction=0.5, cvar_alpha=0.95
         )
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(return_weight=float("nan"), alpha=0.95, max_weight=0.5)
+        QuantumFactorCVaRAllocator(
+            return_weight=float("nan"), alpha=0.95, max_weight=0.5, num_qubits=5, epsilon=0.02
+        )
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(return_weight=float("inf"), alpha=0.95, max_weight=0.5)
+        QuantumFactorCVaRAllocator(
+            return_weight=float("inf"), alpha=0.95, max_weight=0.5, num_qubits=5, epsilon=0.02
+        )
 
     R = np.random.default_rng(0).normal(0.001, 0.02, size=(20, 3))
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(seed=0, alpha=0.95, return_weight=0.5, max_weight=0.5).allocate(
-            R + 1j * R
-        )
+        QuantumFactorCVaRAllocator(
+            seed=0, alpha=0.95, return_weight=0.5, max_weight=0.5, num_qubits=5, epsilon=0.02
+        ).allocate(R + 1j * R)
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(seed=0, alpha=0.95, return_weight=0.5, max_weight=0.5).allocate(
-            R > 0
-        )
+        QuantumFactorCVaRAllocator(
+            seed=0, alpha=0.95, return_weight=0.5, max_weight=0.5, num_qubits=5, epsilon=0.02
+        ).allocate(R > 0)
     with pytest.raises(ValidationError):
         QuantumRegimeKellyAllocator(
             num_regimes=2, kelly_fraction=0.5, cvar_alpha=0.95, cvar_penalty=1.5

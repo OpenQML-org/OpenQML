@@ -192,7 +192,9 @@ def test_build_vasicek_credit_circuit_rejects_invalid_z_max(bad_z: object) -> No
 
 def test_credit_risk_estimator_rejects_duplicate_obligor_names() -> None:
     dup_obs = [Obligor("CorpA", 0.15, 10.0, 0.2), Obligor("CorpA", 0.20, 20.0, 0.3)]
-    est = QuantumCreditRiskEstimator(factor_qubits=2, epsilon=0.05, shots_per_round=16, seed=42)
+    est = QuantumCreditRiskEstimator(
+        factor_qubits=2, epsilon=0.05, shots_per_round=16, seed=42, z_max=3.0, confidence_alpha=0.05
+    )
     with pytest.raises(ValidationError, match="Duplicate obligor name"):
         est.estimate(dup_obs, alpha=0.8)
 
@@ -303,7 +305,7 @@ def test_qsvt_block_encoding_rejects_nonfinite(bad_mat: np.ndarray) -> None:
 def test_vqls_solve_rejects_singular_matrix(singular_a: np.ndarray) -> None:
     b1 = CircuitBuilder(1)
     b1.ry(Parameter("t0"), 0)
-    vqls = training.VariationalQuantumLinearSolver(b1.build(), steps=2)
+    vqls = training.VariationalQuantumLinearSolver(b1.build(), steps=2, lr=0.08)
     with pytest.raises(ValidationError):
         vqls.solve(singular_a, np.array([1.0, 0.0]))
 

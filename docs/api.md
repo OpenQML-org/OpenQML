@@ -10,8 +10,11 @@ The standard installation includes SciPy. Import these interfaces from `openqml.
 
 ### Native quantum state models
 
+The study interfaces take explicit preparation and optimization settings. `MagnusSettings` controls the subword width, word fraction, initialization scale and spectral limit. `LudersProbe` accepts a density and two unit vectors. `FisherSchedule` specifies continual learning rates, damping, penalties and bounds. When no effects are given, the continual learner partitions the basis across contiguous class indices. Supply a complete POVM for other readouts. `MIPTStudy` and `ZenoStudy` hold measurement and feedback schedules.
+
 | Symbol | Purpose |
 | --- | --- |
+| `QuantumChannelLearner` | Fits complete inputs with `fit` or `fit_records`. See [training on your data](quantum-ai.md#train-on-your-own-data). |
 | `NativeQuantumAIConfig` | Configures the shared MPS input encoder with `num_qubits`, `born_order` and `encoding_layers` plus optional `max_bond_dim` or `max_memory_mb` limits on a chosen `factorization_device`. |
 | `NativeQuantumStateAI` | Fits normalized class-prototype quantum states via `.fit(inputs, labels, epochs=epochs, learning_rate=lr, repulsion_scale=repulsion, lr_decay=decay)` and scores inputs via `.predict(item)`. Supports inspecting and saving learned MPS tensors. |
 | `QuantumStateSequenceAI` | Fits input-target text pairs via `.fit(inputs, targets, epochs=epochs, learning_rate=lr)` or `.train_step(query, target, learning_rate=lr)`. Exposes `.condition(query)` for normalized output MPS states and `.generate(query, seed=seed)` for whole-sequence sampling. Checkpoints via `.save_quantum_weights(path)` and `.load_quantum_weights(path)`. |
@@ -35,7 +38,7 @@ The standard installation includes SciPy. Import these interfaces from `openqml.
 | `QAMReadout` | Configures channel noise (`p_flip` and `p_depolarize`) with `readout_std` and `trials_per_class`. Set `subword_width`, `angle` and `decay` for the input rotations. Labels determine the register width. |
 | `PureQuantumIntelligence` | Runs optical quantum intelligence studies from a supplied `optical` specification. See [optical studies](quantum-ai.md#optical-and-continual-studies). |
 | `ApexAutonomousQuantumIntelligence` | Extends optical studies with an explicit `cooling` specification. See [optical studies](quantum-ai.md#optical-and-continual-studies). |
-| `FullSLDQFIMContinualLearner` | Compares continual-learning updates on caller-supplied density matrices via `.run_continual_benchmark(tasks, task_steps=steps)`. |
+| `FullSLDQFIMContinualLearner` | Compares continual-learning updates on caller-supplied density matrices via `.run_continual_benchmark(tasks, task_steps=steps, schedule=schedule, effects=effects)`. |
 | `QuantumOmegaClosedLoop` | Runs the full closed-loop suite via `.run_full_closedloop_benchmark(data, readout=readout, seed=seed, recovery=recovery, continual=continual, transfer=transfer)` and returns an `OmegaClosedLoopReport`. `.backend` reports the selected execution path. |
 | `AdaptiveMirroredPetzAndKLSeesaw` | Standalone Petz recovery and KL-seesaw engine (`petz_kl` on `QuantumOmegaClosedLoop`). Executes via `.run(recovery)`. |
 | `ZeroForgettingSU8ContinualEngine` | Standalone SU(8) continual-learning engine (`qcl_su8` on `QuantumOmegaClosedLoop`). Executes via `.run(continual)`. |

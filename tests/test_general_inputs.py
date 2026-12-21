@@ -110,3 +110,54 @@ def test_transfer_from_three_dimensional_density_ensembles():
     out = ClosedLoopQuantumSSLAndActiveEngine(backend="cpu").run(study)
     assert out["ssl_ood_pretrained_acc"] == pytest.approx(1.0)
     assert all(np.isfinite(v) for v in out.values())
+
+
+def test_sequential_measurements_match_direct_luders_products():
+    from openqml.quantumai import LudersProbe, MagnusSettings, MultiscaleMagnusSU4Encoder
+
+    settings = MagnusSettings(
+        init_scale=0.3, word_fraction=0.65, subword_width=2, spectral_limit=1.9
+    )
+    encoder = MultiscaleMagnusSU4Encoder(3, 17, 11, 0.4, seed=43, settings=settings)
+    text = " ".join(map(str, range(4)))
+    rho = np.diag([0.53, 0.31, 0.16])
+    x, y = np.eye(3, dtype=complex)[:2]
+    y = (x + 1j * y) / np.sqrt(2)
+    px, py = (np.outer(v, v.conj()) for v in (x, y))
+    result = encoder.polysemy_and_bch_witness(text, context=LudersProbe(rho, x, y))
+    delta = np.trace(py @ px @ rho @ px @ py - px @ py @ rho @ py @ px)
+    assert result["luders_order_witness"] == pytest.approx(abs(delta))
+    assert result["magnus_spectral_budget"] <= settings.spectral_limit
+    assert (
+        encoder.polysemy_and_bch_witness(text, context=LudersProbe(rho, x, x))[
+            "luders_order_witness"
+        ]
+        == 0
+    )
+    with pytest.raises(ValueError, match="unit vectors"):
+        LudersProbe(rho, x, 2 * y).measure(3)
+    with pytest.raises(ValueError, match="nonempty"):
+        encoder.encode_unitary(" ")
+
+
+def test_continual_learning_accepts_more_effects_than_register_dimensions():
+    from openqml.quantumai import FullSLDQFIMContinualLearner
+    from tests._study_inputs import fisher_schedule
+
+    phases = 2 * np.pi * np.arange(3) / 3
+    states = np.stack(
+        [
+            np.outer(v, v.conj())
+            for v in np.column_stack((np.ones(3), np.exp(1j * phases))) / np.sqrt(2)
+        ]
+    )
+    effects = states * (2 / 3)
+    task = [(state, i) for i, state in enumerate(states)]
+    engine = FullSLDQFIMContinualLearner(d=2, seed=16)
+    options = dict(task_steps=[1], schedule=fisher_schedule())
+    result = engine.run_continual_benchmark([task], effects=effects, **options)
+    assert all(row["ACC"] == 1 and row["BWT"] == 0 for row in result.values())
+    with pytest.raises(ValueError, match="POVM"):
+        engine.run_continual_benchmark([task], effects=states, **options)
+    with pytest.raises(ValueError, match="POVM"):
+        engine.run_continual_benchmark([task], **options)

@@ -51,7 +51,9 @@ class TestQCOSolverApproximationRatio:
             Q=np.array([[-5.0, 2.0, 2.0], [2.0, -5.0, 2.0], [2.0, 2.0, -5.0]]),
             linear=np.array([-1.0, -1.0, -1.0]),
         )
-        solver = QuantumNeuralCOSolver(n_layers=1, seed=0)
+        solver = QuantumNeuralCOSolver(
+            n_layers=1, seed=0, hidden_dim=32, cvar_alpha=0.25, lr=0.01, grad_clip=5.0
+        )
         rep = solver.solve(qubo_neg, n_shots=32, seed=0)
         assert rep.approximation_ratio is not None
         assert 0.0 <= rep.approximation_ratio <= 1.0 + 1e-12
@@ -188,23 +190,36 @@ class TestEBMFixes:
         with pytest.raises(ValidationError):
             PauliTerm("ZZ", bad_coeff)
         with pytest.raises(ValidationError):
-            QuantumBoltzmannMachine(2, observables=[("ZZ", bad_coeff)], seed=0)
+            QuantumBoltzmannMachine(
+                2,
+                observables=[("ZZ", bad_coeff)],
+                seed=0,
+                n_hidden=0,
+                beta=1.0,
+                transverse_field=0.5,
+                qite_steps=20,
+                qite_samples=64,
+            )
 
     def test_fit_and_free_energy_reject_bool_and_complex(self) -> None:
-        qbm = QuantumBoltzmannMachine(2, seed=0)
+        qbm = QuantumBoltzmannMachine(
+            2, seed=0, n_hidden=0, beta=1.0, transverse_field=0.5, qite_steps=20, qite_samples=64
+        )
         with pytest.raises(ValidationError):
-            qbm.fit(np.array([[True, False], [False, True]]), epochs=1)
+            qbm.fit(np.array([[True, False], [False, True]]), epochs=1, lr=0.1, l2_reg=0.0001)
         with pytest.raises(ValidationError):
-            qbm.fit(np.array([[1.0 + 0j, 0.0], [0.0, 1.0]]), epochs=1)
+            qbm.fit(np.array([[1.0 + 0j, 0.0], [0.0, 1.0]]), epochs=1, lr=0.1, l2_reg=0.0001)
         with pytest.raises(ValidationError):
             qbm.free_energy(np.array([True, False]))
         with pytest.raises(ValidationError):
             qbm.free_energy(np.array([1.0 + 0j, 0.0]))
 
     def test_large_n_gibbs_sampling_and_nan_metrics(self) -> None:
-        qbm = QuantumBoltzmannMachine(11, seed=0, qite_samples=32, transverse_field=0.1)
+        qbm = QuantumBoltzmannMachine(
+            11, seed=0, qite_samples=32, transverse_field=0.1, n_hidden=0, beta=1.0, qite_steps=20
+        )
         data = np.zeros((16, 11), dtype=int)
-        res = qbm.fit(data, epochs=6, lr=0.2)
+        res = qbm.fit(data, epochs=6, lr=0.2, l2_reg=0.0001)
         assert math.isnan(res.kl_divergence)
         assert math.isnan(res.free_energy)
         assert res.exact_gibbs_probs is None
@@ -307,19 +322,33 @@ class TestExpressibilityFixes:
         with pytest.raises(ValidationError):
             expressibility_kl(circ, num_pairs=4, seed=True)
         with pytest.raises(ValidationError):
-            quantum_effective_dimension(circ, fd_eps=0.0, num_samples=2)
+            quantum_effective_dimension(
+                circ, fd_eps=0.0, num_samples=2, dataset_sizes=(100, 1000, 10000)
+            )
         with pytest.raises(ValidationError):
-            quantum_effective_dimension(circ, fd_eps=True, num_samples=2)
+            quantum_effective_dimension(
+                circ, fd_eps=True, num_samples=2, dataset_sizes=(100, 1000, 10000)
+            )
         with pytest.raises(ValidationError):
-            quantum_effective_dimension(circ, rank_tol=-1e-8, num_samples=2)
+            quantum_effective_dimension(
+                circ, rank_tol=-1e-8, num_samples=2, dataset_sizes=(100, 1000, 10000)
+            )
         with pytest.raises(ValidationError):
-            quantum_effective_dimension(circ, rank_tol=False, num_samples=2)
+            quantum_effective_dimension(
+                circ, rank_tol=False, num_samples=2, dataset_sizes=(100, 1000, 10000)
+            )
         with pytest.raises(ValidationError):
-            quantum_effective_dimension(circ, max_bond_dimension=0, num_samples=2)
+            quantum_effective_dimension(
+                circ, max_bond_dimension=0, num_samples=2, dataset_sizes=(100, 1000, 10000)
+            )
         with pytest.raises(ValidationError):
-            quantum_effective_dimension(circ, seed=-1, num_samples=2)
+            quantum_effective_dimension(
+                circ, seed=-1, num_samples=2, dataset_sizes=(100, 1000, 10000)
+            )
         with pytest.raises(ValidationError):
-            quantum_effective_dimension(circ, gamma=True, num_samples=2)
+            quantum_effective_dimension(
+                circ, gamma=True, num_samples=2, dataset_sizes=(100, 1000, 10000)
+            )
 
 
 # 10. reservoir.py: non-numeric config fields, ground_truth finiteness, bool rejection
@@ -339,7 +368,18 @@ class TestReservoirFixes:
             ReservoirConfig(**kwargs)
 
     def test_fit_and_predict_reject_bool_and_nonfinite_gt(self) -> None:
-        qrc = QuantumReservoirComputer(n_qubits=2, seed=0)
+        qrc = QuantumReservoirComputer(
+            n_qubits=2,
+            seed=0,
+            input_qubits=1,
+            coupling_strength=1.0,
+            transverse_field=0.8,
+            dt=0.5,
+            leak_rate=0.3,
+            ridge_alpha=0.001,
+            trotter_steps=4,
+            max_bond_dimension=64,
+        )
         with pytest.raises(ValidationError):
             qrc.fit(np.array([True, False, True, False, True, False]), washout=1)
 

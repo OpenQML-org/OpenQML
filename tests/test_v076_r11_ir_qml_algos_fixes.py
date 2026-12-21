@@ -95,7 +95,18 @@ class TestReservoirMemoryCapacityOutOfSample:
         rng = np.random.default_rng(42)
         u = rng.uniform(-1.0, 1.0, size=(250, 2))
         # n_qubits == input_qubits and leak_rate == 1.0 -> strictly memoryless
-        qrc = QuantumReservoirComputer(n_qubits=2, input_qubits=2, leak_rate=1.0, seed=0)
+        qrc = QuantumReservoirComputer(
+            n_qubits=2,
+            input_qubits=2,
+            leak_rate=1.0,
+            seed=0,
+            coupling_strength=1.0,
+            transverse_field=0.8,
+            dt=0.5,
+            ridge_alpha=0.001,
+            trotter_steps=4,
+            max_bond_dimension=64,
+        )
         qrc.fit(u, washout=20)
         res = qrc.predict_autoregressive(u[-10:], horizon=5)
         assert 0.0 <= res.effective_memory_capacity < 0.35
@@ -104,7 +115,16 @@ class TestReservoirMemoryCapacityOutOfSample:
         rng = np.random.default_rng(7)
         u = rng.uniform(-1.0, 1.0, size=250)
         qrc_mem = QuantumReservoirComputer(
-            n_qubits=4, input_qubits=1, leak_rate=0.35, ridge_alpha=1e-3, seed=0
+            n_qubits=4,
+            input_qubits=1,
+            leak_rate=0.35,
+            ridge_alpha=1e-3,
+            seed=0,
+            coupling_strength=1.0,
+            transverse_field=0.8,
+            dt=0.5,
+            trotter_steps=4,
+            max_bond_dimension=64,
         )
         qrc_mem.fit(u, washout=20)
         res_mem = qrc_mem.predict_autoregressive(u[-10:], horizon=5)
@@ -112,7 +132,18 @@ class TestReservoirMemoryCapacityOutOfSample:
 
     def test_short_series_guard_returns_finite_nonnegative(self) -> None:
         u = np.linspace(0.0, 1.0, 12)
-        qrc = QuantumReservoirComputer(n_qubits=3, input_qubits=1, seed=0)
+        qrc = QuantumReservoirComputer(
+            n_qubits=3,
+            input_qubits=1,
+            seed=0,
+            coupling_strength=1.0,
+            transverse_field=0.8,
+            dt=0.5,
+            leak_rate=0.3,
+            ridge_alpha=0.001,
+            trotter_steps=4,
+            max_bond_dimension=64,
+        )
         qrc.fit(u, washout=2)
         res = qrc.predict_autoregressive(u[-4:], horizon=2)
         assert math.isfinite(res.effective_memory_capacity)
@@ -359,7 +390,9 @@ class TestQCOSolverMaxCutApproximationRatio:
             dtype=np.float64,
         )
         inst = QUBOInstance.from_maxcut(adj)
-        solver = QuantumNeuralCOSolver(n_layers=1, seed=0)
+        solver = QuantumNeuralCOSolver(
+            n_layers=1, seed=0, hidden_dim=32, cvar_alpha=0.25, lr=0.01, grad_clip=5.0
+        )
         rep = solver.solve(inst, n_shots=32, seed=0)
         assert rep.approximation_ratio is not None
         assert 0.0 <= rep.approximation_ratio <= 1.0

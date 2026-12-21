@@ -151,7 +151,7 @@ class EntanglementSwappingWeb:
         den = f * f + (2.0 * f * (1.0 - f)) / 3.0 + 5.0 * ((1.0 - f) / 3.0) ** 2
         return float(num / max(den, 1e-15))
 
-    def run_swapping_web(self, n_hops: int = 3, per_hop_p: float = 0.92) -> SwappingWebReport:
+    def run_swapping_web(self, n_hops: int, per_hop_p: float) -> SwappingWebReport:
         """Execute 4-qubit ideal swap, N-hop Werner repeater closure, and BBPSSW distillation."""
         min_fid, conc, chsh_s, born_probs = self.execute_4qubit_bsm_swap()
 

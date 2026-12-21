@@ -698,10 +698,12 @@ from .qml.mps_layer import jax_mps_layer as jax_mps_layer
 from .qml.mps_layer import (
     mps_layer_forward as mps_layer_forward,
 )
+from .quantumai import ChannelFitReport as ChannelFitReport
 from .quantumai import NativeQuantumAIConfig as NativeQuantumAIConfig
 from .quantumai import NativeQuantumPrediction as NativeQuantumPrediction
 from .quantumai import NativeQuantumStateAI as NativeQuantumStateAI
 from .quantumai import NativeQuantumTrainReport as NativeQuantumTrainReport
+from .quantumai import QuantumChannelLearner as QuantumChannelLearner
 from .quantumai import QuantumSequenceConfig as QuantumSequenceConfig
 from .quantumai import QuantumSequenceOutput as QuantumSequenceOutput
 from .quantumai import QuantumSequenceTrainReport as QuantumSequenceTrainReport

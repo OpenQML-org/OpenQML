@@ -476,7 +476,9 @@ def test_quantum_tail_risk_grover_rudolph_and_iqae_var_cvar() -> None:
 def test_quantum_tail_risk_resolves_discrete_threshold_and_bounds_cvar():
     from openqml.finance import QuantumTailRiskEstimator
 
-    estimator = QuantumTailRiskEstimator(epsilon=0.03, seed=11)
+    estimator = QuantumTailRiskEstimator(
+        epsilon=0.03, seed=11, confidence_alpha=0.05, shots_per_round=32
+    )
     result = estimator.estimate([0.0, 1.0, 1000.0], [0.95, 0.05, 0.0], alpha=0.95)
     assert result.var == 0.0
     assert 0.0 <= result.cvar_interval[0] <= result.cvar <= result.cvar_interval[1] <= 1.0
@@ -564,7 +566,7 @@ def test_quantum_credit_risk_vasicek_and_euler_allocation() -> None:
         Obligor("BBB_Ind", pd0=0.12, lgd=2.0, rho=0.30),
         Obligor("HY_Energy", pd0=0.20, lgd=3.0, rho=0.35),
     ]
-    vc = build_vasicek_credit_circuit(obligors, factor_qubits=3)
+    vc = build_vasicek_credit_circuit(obligors, factor_qubits=3, z_max=3.0)
     assert {op.name for op in vc.operations} <= {"ry", "cx"}
     probs_full = np.abs(np.asarray(statevector(vc), dtype=np.complex128)) ** 2
     assert abs(float(np.sum(probs_full)) - 1.0) < 1e-13
@@ -576,7 +578,12 @@ def test_quantum_credit_risk_vasicek_and_euler_allocation() -> None:
     exact_el = float(np.dot(probs_d, losses))
 
     res = QuantumCreditRiskEstimator(
-        factor_qubits=3, epsilon=0.012, shots_per_round=64, seed=42
+        factor_qubits=3,
+        epsilon=0.012,
+        shots_per_round=64,
+        seed=42,
+        z_max=3.0,
+        confidence_alpha=0.05,
     ).estimate(obligors, alpha=0.80)
     assert abs(res.expected_loss - exact_el) < 0.15
     assert res.cvar >= res.var - 1e-9
@@ -665,7 +672,7 @@ def test_quantum_greeks_and_correlated_basket_pricer() -> None:
     bs_vega = 100.0 * pdf_d1 * 1.0
 
     q_res = QuantumGreeksEstimator(
-        num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42
+        num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42, z_max=4.0, confidence_alpha=0.05
     ).estimate(spec)
     assert abs(q_res.price - bs_p) < 1.2
     assert abs(q_res.delta - bs_delta) < 0.05
@@ -673,7 +680,14 @@ def test_quantum_greeks_and_correlated_basket_pricer() -> None:
     assert abs(q_res.vega - bs_vega) < 3.5
     assert q_res.quantum_speedup_ratio > 1.0
 
-    bp = QuantumBasketPricer(qubits_per_asset=3, epsilon=0.012, shots_per_round=64, seed=42)
+    bp = QuantumBasketPricer(
+        qubits_per_asset=3,
+        epsilon=0.012,
+        shots_per_round=64,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+    )
     corr_circ, z1, z2 = bp.build_correlated_circuit(0.6)
     assert {op.name for op in corr_circ.operations} <= {"ry", "cx"}
     p2d = (np.abs(np.asarray(statevector(corr_circ))) ** 2).reshape(8, 8)
@@ -778,7 +792,14 @@ def test_quantum_barrier_pricer_bounds_and_monotonicity() -> None:
     from openqml.finance import QuantumBarrierPricer
     from openqml.finance.rough_vol_iqae import black_scholes_price
 
-    pricer = QuantumBarrierPricer(qubits_per_step=3, epsilon=0.015, shots_per_round=64, seed=42)
+    pricer = QuantumBarrierPricer(
+        qubits_per_step=3,
+        epsilon=0.015,
+        shots_per_round=64,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+    )
     bs_vanilla = black_scholes_price(100.0, 100.0, 1.0, 0.05, 0.20, "european_call")
 
     # Up-and-Out call: higher barrier => higher price, and always <= vanilla European call
@@ -967,7 +988,14 @@ def test_quantum_barrier_in_out_parity() -> None:
     from openqml.finance import QuantumBarrierPricer
     from openqml.finance.rough_vol_iqae import black_scholes_price
 
-    pricer = QuantumBarrierPricer(qubits_per_step=3, epsilon=0.012, shots_per_round=64, seed=42)
+    pricer = QuantumBarrierPricer(
+        qubits_per_step=3,
+        epsilon=0.012,
+        shots_per_round=64,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+    )
     bs_vanilla = black_scholes_price(100.0, 100.0, 1.0, 0.05, 0.20, "european_call")
 
     uo = pricer.price(
@@ -1093,7 +1121,14 @@ def test_quantum_asian_pricer_am_gm_bound_and_copula_tie_invariance() -> None:
     from openqml.finance.copula import _empirical_pit
     from openqml.finance.rough_vol_iqae import black_scholes_price
 
-    pricer = QuantumAsianPricer(qubits_per_step=3, epsilon=0.012, shots_per_round=64, seed=42)
+    pricer = QuantumAsianPricer(
+        qubits_per_step=3,
+        epsilon=0.012,
+        shots_per_round=64,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+    )
     bs_vanilla = black_scholes_price(100.0, 100.0, 1.0, 0.05, 0.20, "european_call")
     ac = pricer.price(
         spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="asian_call"
@@ -1231,7 +1266,15 @@ def test_quantum_jump_diffusion_pricer_vs_merton_analytical() -> None:
     """
     from openqml.finance import QuantumJumpDiffusionPricer
 
-    pricer = QuantumJumpDiffusionPricer(num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42)
+    pricer = QuantumJumpDiffusionPricer(
+        num_qubits=6,
+        epsilon=0.008,
+        shots_per_round=64,
+        seed=42,
+        z_max=4.5,
+        max_jumps=16,
+        confidence_alpha=0.05,
+    )
     res_call = pricer.price(
         spot=100.0,
         strike=100.0,
@@ -1379,7 +1422,14 @@ def test_quantum_lookback_pricer_dominance_and_accuracy() -> None:
     """
     from openqml.finance import QuantumAsianPricer, QuantumLookbackPricer
 
-    lb = QuantumLookbackPricer(qubits_per_step=3, epsilon=0.01, shots_per_round=64, seed=42)
+    lb = QuantumLookbackPricer(
+        qubits_per_step=3,
+        epsilon=0.01,
+        shots_per_round=64,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+    )
     res_fixed = lb.price(
         spot=100.0,
         strike=100.0,
@@ -1391,9 +1441,14 @@ def test_quantum_lookback_pricer_dominance_and_accuracy() -> None:
     res_float = lb.price(
         spot=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="floating_strike_call"
     )
-    asian = QuantumAsianPricer(qubits_per_step=3, epsilon=0.01, shots_per_round=64, seed=42).price(
-        spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="asian_call"
-    )
+    asian = QuantumAsianPricer(
+        qubits_per_step=3,
+        epsilon=0.01,
+        shots_per_round=64,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+    ).price(spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="asian_call")
 
     assert abs(res_fixed.price - res_fixed.discrete_exact_price) < 1.5
     assert abs(res_float.price - res_float.discrete_exact_price) < 1.5
@@ -1522,7 +1577,14 @@ def test_quantum_rainbow_pricer_margrabe_and_dominance() -> None:
     """
     from openqml.finance import QuantumRainbowPricer
 
-    pricer = QuantumRainbowPricer(qubits_per_asset=3, epsilon=0.01, shots_per_round=64, seed=42)
+    pricer = QuantumRainbowPricer(
+        qubits_per_asset=3,
+        epsilon=0.01,
+        shots_per_round=64,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+    )
     res_exch = pricer.price(
         spot1=100.0,
         spot2=100.0,
@@ -2825,7 +2887,7 @@ def test_quantum_singular_value_transformation_phase_synthesis_and_block_encodin
         return 0.5 * np.cos(1.6 * x)
 
     phases, max_err = qsvt.synthesize_phases(
-        target_fn, domain=(-0.85, 0.85), steps=280, restarts=2, seed=42
+        target_fn, domain=(-0.85, 0.85), steps=280, restarts=2, seed=42, num_points=41, lr=0.06
     )
     assert max_err < 5e-3
 
@@ -3200,7 +3262,7 @@ def test_quantum_portfolio_cvar_decomposer_euler_additivity_and_iqae() -> None:
         dtype=np.float64,
     )
     decomp = QuantumPortfolioCVaRDecomposer(
-        num_qubits=6, epsilon=0.01, alpha=0.95, shots_per_round=128, seed=42
+        num_qubits=6, epsilon=0.01, alpha=0.95, shots_per_round=128, seed=42, confidence_alpha=0.05
     )
     res = decomp.decompose(w, mu, cov)
     assert isinstance(res, QuantumPortfolioCVaRResult)
@@ -3821,6 +3883,10 @@ def test_qiskit_estimator_v2_and_ebm_paulis_regression() -> None:
         n_hidden=0,
         observables=(EBMPauliTerm("ZI", 0.5), EBMPauliTerm("ZZ", 0.3)),
         seed=7,
+        beta=1.0,
+        transverse_field=0.5,
+        qite_steps=20,
+        qite_samples=64,
     )
     H = qbm.build_hamiltonian()
     assert (
@@ -4810,7 +4876,7 @@ def test_frontier_dsb_qubo_kfac_nss_yield_and_qwc_grouping():
     lin10 = 0.25 * rng.standard_normal(10)
     bits = ((np.arange(1 << 10)[:, None] >> np.arange(10)) & 1).astype(np.float64)
     exact_min = float(np.min(np.einsum("bi,ij,bj->b", bits, Q10, bits) + bits @ lin10))
-    sb = QuantumBifurcationQUBOSolver(n_trajectories=24, n_steps=120, seed=7)
+    sb = QuantumBifurcationQUBOSolver(n_trajectories=24, n_steps=120, seed=7, dt=0.5, a0=1.0)
     sres = sb.solve_qubo(Q10, lin10)
     assert sres["best_qubo_value"] - exact_min < 1e-6
 

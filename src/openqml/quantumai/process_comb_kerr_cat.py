@@ -213,7 +213,7 @@ def kerr_cat_liouvillian_rates(
     kappa1: float,
     kappa2: float,
     *,
-    n_th: float = 0.05,
+    n_th: float,
 ) -> KerrCatBiasResult:
     """Compute bit-flip rate Gamma_X, phase-flip rate Gamma_Z, and noise bias from sparse
     Liouvillian.

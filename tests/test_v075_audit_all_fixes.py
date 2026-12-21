@@ -163,7 +163,15 @@ def test_finance_contains_only_genuine_quantum_classical_hybrid_modules() -> Non
     )
     alloc = opt.optimize(returns)
     assert alloc.is_quantum_path is True
-    bt = opt.backtest(returns, lookback=40, rebalance_every=20, transaction_cost_bps=25.0)
+    bt = opt.backtest(
+        returns,
+        lookback=40,
+        rebalance_every=20,
+        transaction_cost_bps=25.0,
+        slippage_bps=0.0,
+        risk_free_rate=0.0,
+        periods_per_year=252,
+    )
     assert bt.total_transaction_costs >= 0.0
 
 
@@ -416,11 +424,17 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
     mu = np.array([0.08, 0.14, 0.05, 0.11])
     A = rng.normal(size=(4, 4)) * 0.05
     cov = A @ A.T + 0.02 * np.eye(4)
-    r1 = optimize_cardinality_portfolio(expected_returns=mu, cov=cov, cardinality=2, seed=7)
+    r1 = optimize_cardinality_portfolio(
+        expected_returns=mu, cov=cov, cardinality=2, seed=7, risk_aversion=1.0
+    )
     perm = np.array([2, 0, 3, 1])
     inv_perm = np.argsort(perm)
     r2 = optimize_cardinality_portfolio(
-        expected_returns=mu[perm], cov=cov[np.ix_(perm, perm)], cardinality=2, seed=7
+        expected_returns=mu[perm],
+        cov=cov[np.ix_(perm, perm)],
+        cardinality=2,
+        seed=7,
+        risk_aversion=1.0,
     )
     np.testing.assert_allclose(r1.weights, r2.weights[inv_perm], atol=1e-6)
 

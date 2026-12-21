@@ -145,7 +145,26 @@ def test_example_script_runs_cleanly(example_path: Path, tmp_path: Path) -> None
         ["info", "--json"],
         ["doctor", "--json"],
         ["quickstart", "--json"],
-        ["benchmark", "--json"],
+        [
+            "benchmark",
+            "--qubits",
+            "3",
+            "--depth",
+            "2",
+            "--repeats",
+            "1",
+            "--warmup",
+            "0",
+            "--trajectories",
+            "10",
+            "--bond-dim",
+            "4",
+            "--truncation",
+            "0.0001",
+            "--memory-mb",
+            "128",
+            "--json",
+        ],
         ["doctor", "--extra", "torch", "--check-imports"],
     ],
     ids=["info", "doctor", "quickstart", "benchmark", "doctor-torch"],
@@ -212,7 +231,9 @@ def test_zero_physics_api_contracts_and_fields() -> None:
     for attr in ("var", "cvar", "volatility", "tail_ratio", "qmc_std_error", "confidence"):
         assert hasattr(risk, attr)
 
-    card = oq.optimize_cardinality_portfolio(returns, cardinality=2, max_weight=0.6, seed=42)
+    card = oq.optimize_cardinality_portfolio(
+        returns, cardinality=2, max_weight=0.6, seed=42, risk_aversion=1.0
+    )
     for attr in (
         "weights",
         "selected_assets",

@@ -54,6 +54,8 @@ from .bures_qfim_eftqc import bures_natural_gradient_step as bures_natural_gradi
 from .bures_qfim_eftqc import compute_sld_qfim_and_uhlmann as compute_sld_qfim_and_uhlmann
 from .bures_qfim_eftqc import estimate_eftqc_resources as estimate_eftqc_resources
 from .bures_qfim_eftqc import magic_sparsity_penalty as magic_sparsity_penalty
+from .channel_learner import ChannelFitReport as ChannelFitReport
+from .channel_learner import QuantumChannelLearner as QuantumChannelLearner
 from .channel_readout import QuantumChannelReadout as QuantumChannelReadout
 from .config import BarrenPlateauReport as BarrenPlateauReport
 from .config import BornDecoderConfig as BornDecoderConfig
@@ -486,9 +488,12 @@ from .quantum_singularity_autonomous import (
     EntangledSURelationalReasoner as EntangledSURelationalReasoner,
 )
 from .quantum_singularity_autonomous import ExactAnalyticGQSPBlock as ExactAnalyticGQSPBlock
+from .quantum_singularity_autonomous import FisherSchedule as FisherSchedule
 from .quantum_singularity_autonomous import (
     FullSLDQFIMContinualLearner as FullSLDQFIMContinualLearner,
 )
+from .quantum_singularity_autonomous import LudersProbe as LudersProbe
+from .quantum_singularity_autonomous import MagnusSettings as MagnusSettings
 from .quantum_singularity_autonomous import (
     MultiscaleMagnusSU4Encoder as MultiscaleMagnusSU4Encoder,
 )
@@ -542,6 +547,7 @@ from .quantum_walk_qudit import QuditEntangledSlotDecoder as QuditEntangledSlotD
 from .quantum_walk_qudit import QuditSlotDecodeResult as QuditSlotDecodeResult
 from .quantum_zeno_steering import QuantumZenoSteeringEngine as QuantumZenoSteeringEngine
 from .quantum_zeno_steering import ZenoSteeringReport as ZenoSteeringReport
+from .quantum_zeno_steering import ZenoStudy as ZenoStudy
 from .scar_dtc_equivariant import DTCSubharmonicResult as DTCSubharmonicResult
 from .scar_dtc_equivariant import FloquetDTCReservoir as FloquetDTCReservoir
 from .scar_dtc_equivariant import GaugeEquivarianceResult as GaugeEquivarianceResult

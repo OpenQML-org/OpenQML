@@ -71,13 +71,24 @@ class PureQuantumSingularityOrganism:
         *,
         genesis: PureQuantumGenesisBrain,
         n_majoranas: int,
+        theta_a: float,
+        theta_b: float,
+        j_coupling: float,
+        beta: float,
+        t0: float,
+        t1: float,
+        g_shock: float,
         lattice_size: int,
         seed: int,
         phase_rates: Sequence[float],
     ) -> None:
         self.phase_rates = tuple(phase_rates)
+        self._ico = (theta_a, theta_b)
+        self._wormhole = (beta, t0, t1, g_shock)
         self.ico_engine = IndefiniteCausalGravityEngine()
-        self.wormhole_engine = TraversableWormholeSYKEngine(n_majoranas=n_majoranas, seed=seed)
+        self.wormhole_engine = TraversableWormholeSYKEngine(
+            n_majoranas=n_majoranas, seed=seed, j_coupling=j_coupling
+        )
         self.fracton_engine = FractonSubsystemMemoryEngine()
         self.tsvf_engine = TwoStateWeakValueEngine()
         self.bio_engine = QuantumBioRadicalPairEngine()
@@ -91,8 +102,8 @@ class PureQuantumSingularityOrganism:
         if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
             raise ValueError("Supply finite input phases.")
         phases = register_phases(semantic_phases, 4)
-        ico_rep = self.ico_engine.run_acausal_cognition()
-        wh_rep = self.wormhole_engine.run_wormhole_teleportation()
+        ico_rep = self.ico_engine.run_acausal_cognition(*self._ico)
+        wh_rep = self.wormhole_engine.run_wormhole_teleportation(*self._wormhole)
         frac_rep = self.fracton_engine.run_fracton_memory(tuple(int(x) for x in np.cos(phases) < 0))
         tsvf_rep = self.tsvf_engine.run_tsvf_cognition()
         bio_rep = self.bio_engine.run_quantum_bio_enaqt()

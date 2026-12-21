@@ -161,7 +161,7 @@ class QuantumEquilibriumPropTrainer:
         x: np.ndarray,
         y_target: np.ndarray,
         *,
-        beta: float = 1e-4,
+        beta: float,
         symmetric: bool = True,
     ) -> QEPStepResult:
         """Compute exact all-parameter gradient via free + weakly nudged equilibrium states."""
@@ -200,8 +200,8 @@ class QuantumEquilibriumPropTrainer:
         x: np.ndarray,
         y_target: np.ndarray,
         *,
-        lr: float = 0.15,
-        beta: float = 1e-4,
+        lr: float,
+        beta: float,
     ) -> QEPStepResult:
         res = self.qep_gradient(x, y_target, beta=beta, symmetric=True)
         self.theta = self.theta - lr * res.qep_grad

@@ -55,7 +55,7 @@ class QuantumBatteryResult:
 class QuantumBatterySuperabsorptionEngine:
     """N-qubit collective quantum battery & ergotropy-gated quantum activation engine."""
 
-    def __init__(self, n_qubits: int, omega: float = 1.0, g: float = 1.0) -> None:
+    def __init__(self, n_qubits: int, omega: float, g: float) -> None:
         if n_qubits < 2:
             raise ValueError("n_qubits must be >= 2.")
         from ..compute.kernel import check_qubit_memory_budget

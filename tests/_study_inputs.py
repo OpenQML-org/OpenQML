@@ -120,9 +120,30 @@ def context_probe(dim):
     return ContextualProbe((p, q), eye[0], [(u, target) for target in np.roll(eye, -1, axis=0)])
 
 
+def fisher_schedule():
+    from openqml.quantumai import FisherSchedule
+
+    return FisherSchedule(
+        init_scale=0.25,
+        rate=0.28,
+        regularized_rate=0.14,
+        natural_rate=0.24,
+        diagonal_penalty=2.2,
+        full_penalty=2.8,
+        natural_penalty=2.0,
+        null_threshold=0.28,
+        protected_weight=8,
+        full_weight=4,
+        damping=0.06,
+        gradient_bound=3.0,
+        step_bound=1.5,
+    )
+
+
 def singularity_parameters(d):
     from scipy.linalg import expm
 
+    from openqml.quantumai import LudersProbe, MagnusSettings
     from openqml.quantumai.quantum_singularity_autonomous import _random_su
 
     n = 6
@@ -159,6 +180,7 @@ def singularity_parameters(d):
         n_word_buckets=256,
         n_subword_buckets=128,
         magnus_gamma=0.65,
+        settings=MagnusSettings(0.06, 0.15, 3, 2.8),
         basin_dim=3,
         gamma=0.88,
         seed=2026,
@@ -184,7 +206,13 @@ def singularity_parameters(d):
                 rows.append((0.92 * np.outer(vector, vector.conj()) + 0.08 * eye / d, label))
         tasks.append(rows)
     beta = 1.5
+    rho = 0.7 * np.outer(eye[0], eye[0]) + 0.3 * eye / d
     analysis = dict(
+        context=LudersProbe(rho, eye[0], (eye[0] + eye[1]) / np.sqrt(2)),
+        schedule=fisher_schedule(),
+        dual_iterations=60,
+        order_threshold=0.05,
+        moment_decay=(0.85, 0.99),
         ssl_steps=55,
         ssl_rate=0.6,
         ssl_margin=0.55,

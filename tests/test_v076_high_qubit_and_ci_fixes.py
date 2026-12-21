@@ -105,13 +105,13 @@ def test_finance_high_qubit_iqae_and_risk_no_artificial_cap() -> None:
     # > 4096 bins (13-qubit distribution) in QuantumTailRiskEstimator
     losses = np.linspace(-2.0, 5.0, 5000)
     probs = np.exp(-0.5 * losses**2)
-    est = QuantumTailRiskEstimator(epsilon=0.02, shots_per_round=64, seed=11)
+    est = QuantumTailRiskEstimator(epsilon=0.02, shots_per_round=64, seed=11, confidence_alpha=0.05)
     tr = est.estimate(losses, probs, alpha=0.95)
     assert math.isfinite(tr.var) and math.isfinite(tr.cvar)
 
     # 20-qubit QuantumPortfolioCVaRDecomposer without 2^20 dense bin allocation
     decomp = QuantumPortfolioCVaRDecomposer(
-        num_qubits=20, epsilon=0.02, shots_per_round=64, seed=11
+        num_qubits=20, epsilon=0.02, shots_per_round=64, seed=11, alpha=0.95, confidence_alpha=0.05
     )
     cov = np.array([[0.04, 0.01], [0.01, 0.09]], dtype=np.float64)
     cvar_res = decomp.decompose(np.array([0.6, 0.4]), np.array([0.05, 0.08]), cov)
@@ -141,7 +141,17 @@ def test_qml_dropin_and_reservoir_above_16_qubits() -> None:
     assert np.all(np.isfinite(y))
 
     qrc = QuantumReservoirComputer(
-        n_qubits=24, input_qubits=1, include_pair_corrs=False, trotter_steps=1, seed=5
+        n_qubits=24,
+        input_qubits=1,
+        include_pair_corrs=False,
+        trotter_steps=1,
+        seed=5,
+        coupling_strength=1.0,
+        transverse_field=0.8,
+        dt=0.5,
+        leak_rate=0.3,
+        ridge_alpha=0.001,
+        max_bond_dimension=64,
     )
     assert qrc._scalable_mode is True
     series = np.sin(np.linspace(0.0, 2.0, 6, dtype=np.float64))
@@ -190,9 +200,16 @@ def test_no_hard_qubit_caps_governed_by_memory_budget() -> None:
     assert SubspaceSimConfig().max_qubits is None
 
     # Previously hard-capped at <= 10 qubits; now works above 10q within memory budget
-    greeks = QuantumGreeksEstimator(num_qubits=12)
+    greeks = QuantumGreeksEstimator(
+        num_qubits=12, z_max=4.0, epsilon=0.008, confidence_alpha=0.05, shots_per_round=64
+    )
     assert greeks.num_qubits == 12
-    assert QuantumCreditRiskEstimator(factor_qubits=7).factor_qubits == 7
+    assert (
+        QuantumCreditRiskEstimator(
+            factor_qubits=7, z_max=3.0, epsilon=0.01, confidence_alpha=0.05, shots_per_round=32
+        ).factor_qubits
+        == 7
+    )
 
     # Previously hard-capped at <= 8 qubits for S_n twirling; now works at 10q via unique orbit
     h10 = Hamiltonian((PauliString("Z" + "I" * 9, 1.0),))
@@ -204,7 +221,9 @@ def test_no_hard_qubit_caps_governed_by_memory_budget() -> None:
         with pytest.raises(ResourceError):
             check_qubit_memory_budget(16, exponent_scale=1, itemsize=16, copies=4)
         with pytest.raises(ResourceError):
-            QuantumGreeksEstimator(num_qubits=16)
+            QuantumGreeksEstimator(
+                num_qubits=16, z_max=4.0, epsilon=0.008, confidence_alpha=0.05, shots_per_round=64
+            )
 
 
 def test_m3_readout_mitigator_70_qubits_dict_and_tuple():
@@ -408,11 +427,15 @@ def test_cvar_decomposer_no_silent_12_qubit_clamp():
     cov = np.array([[0.04, 0.01], [0.01, 0.09]])
     w = np.array([0.5, 0.5])
 
-    dec14 = QuantumPortfolioCVaRDecomposer(num_qubits=14, shots_per_round=32, seed=7)
+    dec14 = QuantumPortfolioCVaRDecomposer(
+        num_qubits=14, shots_per_round=32, seed=7, epsilon=0.008, alpha=0.95, confidence_alpha=0.05
+    )
     res14 = dec14.decompose(w, mu, cov)
     assert res14.num_qubits == 15  # 14 grid qubits + 1 ancilla
 
-    dec50 = QuantumPortfolioCVaRDecomposer(num_qubits=50, shots_per_round=32, seed=7)
+    dec50 = QuantumPortfolioCVaRDecomposer(
+        num_qubits=50, shots_per_round=32, seed=7, epsilon=0.008, alpha=0.95, confidence_alpha=0.05
+    )
     with pytest.raises(ResourceError):
         dec50.decompose(w, mu, cov)
 

@@ -426,7 +426,7 @@ def _eval_gqsp_response(
 def spectral_qsp_activate(
     pkt: QuantumStatePacket,
     *,
-    sharpness: float = 2.0,
+    sharpness: float,
 ) -> QuantumStatePacket:
     """Apply a coherent 1-ancilla GQSP mixed-parity polynomial channel in the cached eigenbasis.
 
@@ -548,6 +548,9 @@ class UnifiedFusedQuantumBrain:
         tgt_protos: list[np.ndarray],
         *,
         steps: int,
+        lam_mmd: float,
+        gamma: float,
+        lr: float,
     ) -> float:
         """Fit the Stage-2 Cayley-Stiefel unitary domain adapter (returns BW^2 reduction ratio)."""
         if not self.use_domain_adapter:
@@ -558,6 +561,9 @@ class UnifiedFusedQuantumBrain:
             tgt_ens,
             src_protos=src_protos,
             tgt_protos=tgt_protos,
+            lam_mmd=lam_mmd,
+            gamma=gamma,
+            lr=lr,
             steps=steps,
         )
         # U_hat maps source to target. Retain source-frame prototypes so
@@ -592,7 +598,7 @@ class UnifiedFusedQuantumBrain:
         self,
         pkt: QuantumStatePacket,
         *,
-        geodesic_t: float = 0.25,
+        geodesic_t: float,
         noise_kraus: list[np.ndarray] | None = None,
     ) -> FusedBrainInferenceResult:
         """Run all 5 fused stages on a ``QuantumStatePacket`` and collapse in one shot via PGM."""

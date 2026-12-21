@@ -232,7 +232,7 @@ def ite_ksat_solver(
     n_vars: int,
     clauses: list[tuple[int, ...]],
     *,
-    tau: float = 4.0,
+    tau: float,
 ) -> QuantumSATResult:
     """Imaginary-time ground-state projection exp(-tau H_C)|s> / ||...|| for deductive k-SAT."""
     energies = build_ksat_hamiltonian_diag(n_vars, clauses)

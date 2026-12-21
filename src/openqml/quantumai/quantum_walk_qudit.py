@@ -166,8 +166,8 @@ class QuditEntangledSlotDecoder:
 
     def decode(
         self,
-        prompt_conditioning: np.ndarray | None = None,
-        entangle_strength: float = 0.7,
+        prompt_conditioning: np.ndarray | None,
+        entangle_strength: float,
     ) -> QuditSlotDecodeResult:
         """Prepare uniform qudit superposition, apply conditioned SU(d) + CZ_d, and collapse."""
         shape = (self.qudit_dim,) * self.num_slots

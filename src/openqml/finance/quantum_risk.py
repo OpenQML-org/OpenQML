@@ -328,10 +328,10 @@ class QuantumTailRiskEstimator:
     def __init__(
         self,
         *,
-        epsilon: float = 0.01,
-        confidence_alpha: float = 0.05,
+        epsilon: float,
+        confidence_alpha: float,
         confint_method: str = "beta",
-        shots_per_round: int = 32,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         validated = IterativeQuantumAmplitudeEstimator(
@@ -513,7 +513,7 @@ class QuantumTailRiskEstimator:
         losses: np.ndarray | Sequence[float],
         probabilities: np.ndarray | Sequence[float],
         *,
-        alphas: Sequence[float] = (0.90, 0.95, 0.99, 0.995),
+        alphas: Sequence[float],
     ) -> list[QuantumTailRiskResult]:
         """Estimate VaR and CVaR across multiple confidence levels in a single pass."""
         alpha_vals = [
@@ -568,11 +568,11 @@ class QuantumPortfolioCVaRDecomposer:
 
     def __init__(
         self,
-        num_qubits: int = 6,
-        epsilon: float = 0.008,
-        alpha: float = 0.95,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 128,
+        num_qubits: int,
+        epsilon: float,
+        alpha: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         seed = resolve_seed(seed)
@@ -1024,8 +1024,8 @@ class QuantumFactorCVaRAllocator:
         alpha: float,
         return_weight: float,
         max_weight: float,
-        num_qubits: int = 5,
-        epsilon: float = 0.02,
+        num_qubits: int,
+        epsilon: float,
         seed: int | None = None,
     ) -> None:
         seed = resolve_seed(seed)

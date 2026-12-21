@@ -437,7 +437,7 @@ def test_simulated_bifurcation_and_cardinality_portfolio_consistency() -> None:
     J = 0.5 * (J + J.T)
     np.fill_diagonal(J, 0.0)
     h = rng.normal(0.0, 0.3, n)
-    sb = QuantumBifurcationQUBOSolver(n_trajectories=16, n_steps=60, seed=7)
+    sb = QuantumBifurcationQUBOSolver(n_trajectories=16, n_steps=60, seed=7, dt=0.5, a0=1.0)
     res_ising = sb.solve_ising(J, h)
     s = res_ising["best_spins"].astype(np.float64)
     np.testing.assert_allclose(
@@ -457,7 +457,7 @@ def test_simulated_bifurcation_and_cardinality_portfolio_consistency() -> None:
     cov = F @ F.T + 0.02 * np.eye(40)
     mu = rng.uniform(0.01, 0.12, 40)
     port = optimize_cardinality_portfolio(
-        expected_returns=mu, cov=cov, cardinality=40, max_weight=0.2
+        expected_returns=mu, cov=cov, cardinality=40, max_weight=0.2, risk_aversion=1.0
     )
     np.testing.assert_allclose(np.sum(port.weights), 1.0, rtol=1e-10, atol=1e-10)
     assert np.all(port.weights <= 0.2 + 1e-10)

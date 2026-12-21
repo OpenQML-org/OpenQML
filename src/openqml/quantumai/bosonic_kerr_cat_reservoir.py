@@ -143,7 +143,7 @@ class BosonicKerrCatReservoirEngine:
         return gamma_x, gamma_z, bias
 
     def run_bias_preserving_z_gate(
-        self, alpha: float, angle: float = np.pi / 2.0, eps_z: float = 0.05
+        self, alpha: float, angle: float, eps_z: float
     ) -> tuple[float, float, float, float, np.ndarray]:
         """Execute bias-preserving Z(angle) gate via weak single-photon drive eps_z (a + a^dag)."""
         c_even, c_odd, _, _ = self.extract_cat_manifold(alpha, detuning=0.0)
@@ -188,8 +188,8 @@ class BosonicKerrCatReservoirEngine:
     def evaluate(
         self,
         stimulus: Sequence[float],
-        alpha_low: float = 1.0,
-        alpha_high: float = 2.0,
+        alpha_low: float,
+        alpha_high: float,
     ) -> KerrCatBosonicReport:
         """Verify exponential noise-bias scaling and bias-preserving Z(pi/2) gate."""
         vec = np.asarray(stimulus, dtype=np.float64).ravel()

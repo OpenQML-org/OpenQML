@@ -246,18 +246,18 @@ def _time_call(
 
 
 def run_simulator_benchmark(
-    qubit_counts: Sequence[int] = (8, 10, 12),
+    qubit_counts: Sequence[int],
     *,
-    depth: int = 4,
+    depth: int,
     engines: Sequence[str] | None = None,
     cases: Sequence[BenchmarkCase] | None = None,
-    n_warmup: int = 1,
-    n_repeats: int = 3,
-    n_trajectories: int = 256,
-    mps_max_bond_dim: int = 32,
-    pauli_truncation: float = 1e-4,
+    n_warmup: int,
+    n_repeats: int,
+    n_trajectories: int,
+    mps_max_bond_dim: int,
+    pauli_truncation: float,
     include_noisy: bool = True,
-    max_memory_mb: float = 2048.0,
+    max_memory_mb: float,
     seed: int | None = None,
 ) -> BenchmarkSuite:
     """Run unified timing, fusion, C/NumPy speedup, and cross-engine agreement benchmarks."""

@@ -7,12 +7,57 @@
 
 | Model | Representation | Use Case |
 | --- | --- | --- |
+| `QuantumChannelLearner` | Learned unitary memory and readout isometry | Text or numeric data, class labels or output strings |
 | `NativeQuantumStateAI` | Normalized `n`-qubit MPS per class prototype | Text or vector classification with quantum-state weights |
 | `QuantumStateSequenceAI` | Joint MPS over input and output registers | Whole-register sequence readout without autoregression |
 | `QuantumStateTransducer` | Shared four-register quantum state | Supervised variable-length string transformations |
 | `FullQuantumAI` | Encoded MPS knowledge entries | Document and vector retrieval |
 | `QuantumStateClassifier` | Regularized Bures barycenters | Classification over statevectors, density matrices, or circuits |
 | `QuantumChannelReadout` | Pulled-back POVM through noise and Petz recovery | Calibrated joint measurement under channel noise |
+
+## Train on your own data
+
+Use the installed CLI with your own paths, field names, memory dimension and iteration budget. The shell variables below represent values you supply. Run `python -m openqml quantumai train --help` to see the arguments.
+
+```bash
+python -m openqml quantumai train "$DATA" "$WEIGHTS" \
+  --input "$SOURCE_FIELD" --target "$TARGET_FIELD" --task sequence \
+  --memory-dim "$DIM" --iterations "$STEPS" --backend auto
+python -m openqml quantumai predict "$WEIGHTS" --text "$QUERY"
+```
+
+Use a path ending in `.npz` for the weights. The training command prints the actual path, selected backend, record count and loss before and after training. It checks for an existing checkpoint before writing. The Python API also supports continued training.
+
+| Input | How to select observations |
+| --- | --- |
+| UTF-8 CSV | Use a unique header for each field. Use `--input` for one text column or `--features` followed by one or more numeric column names in feature order. |
+| UTF-8 JSONL or NDJSON | Provide one object per line. Select a text or real vector field and its target by name. |
+| NPZ | Select numeric or Unicode arrays with equal row counts. Loading never enables pickle. |
+| Python | Pass an iterable of mappings to `fit_records`, or paired iterables of observations and targets to `fit`. |
+
+```python
+from openqml import QuantumChannelLearner
+
+
+def fit_numeric(rows, columns, label, *, dim, iterations, path, query, backend="auto"):
+    model = QuantumChannelLearner(dim, task="classification", backend=backend)
+    report = model.fit_records(rows, features=columns, target=label, iterations=iterations)
+    saved = model.save_quantum_weights(path)
+    restored = QuantumChannelLearner.load_quantum_weights(saved, backend=backend)
+    return report, restored.predict_proba(query)
+```
+
+For classification, provide string or integer labels. The model stores class names as strings. For sequence tasks, provide Unicode target strings. A later call to `fit` can extend the set of output symbols. Use `condition(query)` for the whole register, `generate(query, seed=seed)` for a single Born sample and `probability(query, target)` for an exact outcome probability. The readout length comes from the longest training target. Pass `output_steps` to change the number of measured sites, using the same length when comparing probabilities. The first blank ends the decoded string. Later registers are marginalized.
+
+Text enters as UTF-8 computational basis bits. Numeric elements control phase rotations with angle `2 atan(x)`. The memory evolves under a learned unitary and a diagonal rotation for every input position. A second isometry writes all output sites before measurement. Each class effect is the product of a Kraus operator with its adjoint. The training objective is the mean negative log probability of the supplied targets. It uses analytic derivatives through both polar factors. The checkpoint stores the two normalized state tensors, target alphabet or class names, input kind and register length. It stores no training rows.
+
+The memory dimension governs model capacity. Increasing it increases matrix storage quadratically. Training keeps encoded paths in memory for repeated optimization. Set `max_memory_mb` or `--memory-mb` to limit estimated workspace. The budget does not include all runtime or allocator overhead.
+
+### CPU and CUDA execution
+
+The CPU path uses OpenQML's compiled transfer sweep where available, with NumPy for other shapes and source builds without a compiler. `backend="auto"` selects CUDA when PyTorch, Triton and a compatible NVIDIA device are available. `backend="cuda"` requires that path. `report.backend` identifies the training backend.
+
+The CUDA path groups examples by path length. OpenQML's Triton kernels contract the indexed complex matrices, accumulate gradients of shared amplitudes and compute class probabilities. SciPy optimization, polar decompositions and output MPS factorization run on the CPU. The position-aligned `QuantumStateTransducer` also accepts `backend="cuda"` in `fit` when `trace_preserving=True`. Its early output sites only depend on earlier input positions. Choose `QuantumChannelLearner` for targets that require the entire observation.
 
 ## Usage
 

@@ -51,7 +51,7 @@ class MajoranaBraidingResult:
 class MajoranaZeroModeBraidingEngine:
     """Kitaev 1D topological superconductor & 4-Majorana Ising braiding engine."""
 
-    def __init__(self, n_sites: int, hopping_t: float = 1.0, pairing_delta: float = 1.0) -> None:
+    def __init__(self, n_sites: int, hopping_t: float, pairing_delta: float) -> None:
         if isinstance(n_sites, bool) or int(n_sites) < 2:
             raise ValueError(f"n_sites must be an integer >= 2, got {n_sites!r}.")
         self.N: int = int(n_sites)

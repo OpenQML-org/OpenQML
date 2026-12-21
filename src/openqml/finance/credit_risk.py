@@ -293,8 +293,8 @@ class QuantumCreditRiskResult:
 def build_vasicek_credit_circuit(
     obligors: Sequence[Obligor],
     *,
-    factor_qubits: int = 3,
-    z_max: float = 3.0,
+    factor_qubits: int,
+    z_max: float,
 ) -> Circuit:
     """Build a pure native ``{RY, CX}`` Vasicek multi-obligor quantum credit circuit.
 
@@ -355,11 +355,11 @@ class QuantumCreditRiskEstimator:
     def __init__(
         self,
         *,
-        factor_qubits: int = 3,
-        z_max: float = 3.0,
-        epsilon: float = 0.01,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 32,
+        factor_qubits: int,
+        z_max: float,
+        epsilon: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         if isinstance(factor_qubits, (bool, np.bool_)) or not isinstance(
@@ -1006,8 +1006,8 @@ class QuantumCVAEngine:
         strike: float,
         maturity: float,
         *,
-        n_steps: int = 12,
-        n_paths: int = 2000,
+        n_steps: int,
+        n_paths: int,
         seed: int | None = None,
     ) -> CVAResult:
         """Simulate Heston exposure paths and integrate unilateral/bilateral CVA with WWR."""

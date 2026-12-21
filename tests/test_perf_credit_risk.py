@@ -178,9 +178,7 @@ def _ref_compute_cva(
         v_pos = np.maximum(v, 0.0)
         s = s * np.exp((p.r - p.q - 0.5 * v_pos) * dt + np.sqrt(v_pos) * sqrt_dt * z1)
         v = np.maximum(
-            v_pos
-            + p.kappa * (p.theta - v_pos) * dt
-            + p.sigma_v * np.sqrt(v_pos) * sqrt_dt * z2,
+            v_pos + p.kappa * (p.theta - v_pos) * dt + p.sigma_v * np.sqrt(v_pos) * sqrt_dt * z2,
             1e-8,
         )
         z_cum += z1 * sqrt_dt
@@ -309,10 +307,7 @@ def test_vasicek_marginal_default_probs_match_statevector(n_z: int, n_k: int) ->
     lgds = np.array([ob.lgd for ob in obligors], dtype=np.float64)
     losses_fast = _default_bitstring_losses(lgds)
     losses_ref = np.array(
-        [
-            sum(lgds[k] for k in range(n_k) if (d >> (n_k - 1 - k)) & 1)
-            for d in range(1 << n_k)
-        ],
+        [sum(lgds[k] for k in range(n_k) if (d >> (n_k - 1 - k)) & 1) for d in range(1 << n_k)],
         dtype=np.float64,
     )
     np.testing.assert_allclose(losses_fast, losses_ref, atol=1e-15)
@@ -403,7 +398,9 @@ def test_credit_risk_performance_budgets() -> None:
         Obligor(f"Corp_{i}", pd0=0.02 + 0.015 * i, lgd=1.0 + 0.5 * i, rho=0.15 + 0.04 * i)
         for i in range(8)
     ]
-    est = QuantumCreditRiskEstimator(factor_qubits=4, epsilon=0.02, shots_per_round=32, seed=42)
+    est = QuantumCreditRiskEstimator(
+        factor_qubits=4, epsilon=0.02, shots_per_round=32, seed=42, z_max=3.0, confidence_alpha=0.05
+    )
     est.estimate(obs_8, alpha=0.95)  # warmup
     t0 = time.perf_counter()
     res = est.estimate(obs_8, alpha=0.95)

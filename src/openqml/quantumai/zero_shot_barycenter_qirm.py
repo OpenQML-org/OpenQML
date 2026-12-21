@@ -153,10 +153,10 @@ def _domain_loss_and_grad(
 def fit_quantum_irm(
     domains: list[tuple[np.ndarray, np.ndarray]],
     *,
-    lam_irm: float = 50.0,
-    lam_gradvar: float = 100.0,
-    rel_sv_thresh: float = 0.15,
-    l2_reg: float = 1e-3,
+    lam_irm: float,
+    lam_gradvar: float,
+    rel_sv_thresh: float,
+    l2_reg: float,
 ) -> QIRMResult:
     """Fit Q-IRM observable weights orthogonal to spurious cross-domain drift generators."""
     if not domains:

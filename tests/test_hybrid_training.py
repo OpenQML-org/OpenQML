@@ -20,11 +20,11 @@ def test_thermalizer_preserves_uniform_state_angles_and_respects_energy_shifts()
     h = np.array([[1, 1j, 0, 2], [-1j, -2, 3, 0], [0, 3, 0, -1j], [2, 0, 1j, 3]])
     theta = np.array([0.43, -0.132, 0.16])
     model = oq.qml.QuantumThermalizer(circuit, h, beta=1.2)
-    first = model.prepare(init_circuit_params=theta, steps=1)
+    first = model.prepare(init_circuit_params=theta, steps=1, lr=0.25)
     np.testing.assert_array_equal(first.circuit_params, theta)
     assert np.any(first.latent_logits)
 
-    options = dict(init_circuit_params=theta, init_latent_logits=[0.1, -0.3], steps=3)
+    options = dict(init_circuit_params=theta, init_latent_logits=[0.1, -0.3], steps=3, lr=0.25)
     result = model.prepare(**options)
     shift = 4096.0
     shifted = oq.qml.QuantumThermalizer(circuit, h + shift * np.eye(4), beta=1.2).prepare(**options)

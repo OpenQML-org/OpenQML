@@ -70,7 +70,7 @@ def _build_peres_mermin_grid() -> list[list[np.ndarray]]:
 def verify_peres_mermin_contextuality(
     rho: np.ndarray | None = None,
     *,
-    depolarizing_p: float = 0.023,
+    depolarizing_p: float,
 ) -> ContextualityWitnessResult:
     """Verify Peres-Mermin magic square algebra, exact NCHV bound (4), and quantum witness (6)."""
     grid = _build_peres_mermin_grid()
@@ -121,11 +121,11 @@ class QuantumMemristorCell:
 
     def __init__(
         self,
-        r_init: float = 0.5,
-        lam: float = 0.15,
-        alpha: float = 0.10,
-        beta: float = 0.85,
-        r_bounds: tuple[float, float] = (0.05, 0.95),
+        r_init: float,
+        lam: float,
+        alpha: float,
+        beta: float,
+        r_bounds: tuple[float, float],
     ) -> None:
         r_val = float(r_init)
         lo_b, hi_b = float(r_bounds[0]), float(r_bounds[1])
@@ -161,12 +161,12 @@ class QuantumMemristorCell:
 def simulate_memristor_hysteresis(
     omega: float,
     *,
+    cell: QuantumMemristorCell,
     steps_per_cycle: int,
     n_cycles: int,
 ) -> MemristorHysteresisResult:
     """Drive QuantumMemristorCell periodically and compute pinched-origin hysteresis area."""
     t = np.linspace(0.0, n_cycles * 2.0 * np.pi / omega, n_cycles * steps_per_cycle, endpoint=False)
-    cell = QuantumMemristorCell()
     n_in = np.empty_like(t)
     n_out = np.empty_like(t)
 

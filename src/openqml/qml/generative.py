@@ -518,8 +518,8 @@ class MPSBornMachine:
         self,
         samples: np.ndarray,
         *,
-        epochs: int = 8,
-        lr: float = 0.08,
+        epochs: int,
+        lr: float,
     ) -> MPSBornMachineResult:
         """Train MPS Born Machine via two-site DMRG-style exact NLL gradient sweeps."""
         x_raw = np.asarray(samples)

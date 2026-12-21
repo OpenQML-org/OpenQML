@@ -28,9 +28,9 @@ class MagnusLieTextEncoder:
 
     def __init__(
         self,
-        init_scale: float = 0.95,
-        gamma_nc: float = 0.85,
-        max_token_norm: float = 1.80,
+        init_scale: float,
+        gamma_nc: float,
+        max_token_norm: float,
         *,
         dim: int,
         max_memory_mb: float | None = None,
@@ -166,7 +166,7 @@ class QuotientQNGRiemannianLearner:
         self,
         encoder: MagnusLieTextEncoder,
         corpus: Sequence[tuple[str, int]],
-        depol_p: float = 0.08,
+        depol_p: float,
     ) -> np.ndarray:
         """Exact mixed-state SLD QFIM for QEWC continual learning (arXiv:2607.16030)."""
         n_gen = len(self.generators)
@@ -762,18 +762,25 @@ class ApexAutonomousQuantumIntelligence:
     """Measure a text study in a shared optical and dissipative code space."""
 
     def __init__(
-        self, optical: SuperPetzCoTrainableOpticalPipeline, cooling: LindbladDissipativeCoolingQAM
+        self,
+        optical: SuperPetzCoTrainableOpticalPipeline,
+        cooling: LindbladDissipativeCoolingQAM,
+        *,
+        init_scale: float,
+        gamma_nc: float,
+        max_token_norm: float,
     ) -> None:
         if optical.d_code != cooling.dim:
             raise ValueError("Cooling and optical code dimensions must match.")
         self.optical = optical
+        self._encoder_args = (init_scale, gamma_nc, max_token_norm)
         self.lindblad_qam = cooling
         self.encoder, self.learner = self._new_learner()
 
     def _new_learner(self):
         dim, limit = self.optical.d_code, self.optical.max_memory_mb
         return (
-            MagnusLieTextEncoder(dim=dim, max_memory_mb=limit),
+            MagnusLieTextEncoder(*self._encoder_args, dim=dim, max_memory_mb=limit),
             QuotientQNGRiemannianLearner(dim, max_memory_mb=limit),
         )
 

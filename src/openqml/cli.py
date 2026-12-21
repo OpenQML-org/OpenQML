@@ -133,6 +133,29 @@ def main(argv=None):
     parser.add_argument("-V", "--version", action="version", version=f"openqml {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    quantum = commands.add_parser("quantumai", help="Train and measure a quantum memory channel")
+    actions = quantum.add_subparsers(dest="action", required=True)
+    train = actions.add_parser("train", help="Fit paired records from CSV, JSONL, or NPZ")
+    train.add_argument("data", type=Path)
+    train.add_argument("weights", type=Path)
+    train.add_argument("--task", required=True, choices=("classification", "sequence"))
+    fields = train.add_mutually_exclusive_group(required=True)
+    fields.add_argument("--input", help="Text or vector field")
+    fields.add_argument("--features", nargs="+", help="Numeric fields in encoding order")
+    train.add_argument("--target", required=True)
+    train.add_argument("--memory-dim", type=int, required=True)
+    train.add_argument("--iterations", type=int, required=True)
+    train.add_argument("--force", action="store_true")
+    measure = actions.add_parser("predict", help="Measure a saved channel")
+    measure.add_argument("weights", type=Path)
+    query = measure.add_mutually_exclusive_group(required=True)
+    query.add_argument("--text")
+    query.add_argument("--vector", nargs="+", type=float)
+    for sub in (train, measure):
+        sub.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
+        sub.add_argument("--memory-mb", type=float)
+        sub.add_argument("--seed", type=int)
+
     doctor = commands.add_parser(
         "doctor",
         help="Check hardware readiness, ML/optional dependencies, and auto-backend status",
@@ -181,12 +204,12 @@ def main(argv=None):
         "benchmark",
         help="Benchmark execution engines, SIMD speedup, and numerical agreement",
     )
-    bench_cmd.add_argument(
-        "--qubits", default="6,8", help="Comma-separated problem widths (default: 6,8)"
-    )
-    bench_cmd.add_argument("--depth", type=int, default=3, help="Layer depth (default: 3)")
-    bench_cmd.add_argument("--repeats", type=int, default=2, help="Timed repeats (default: 2)")
-    bench_cmd.add_argument("--warmup", type=int, default=1, help="Warmup runs (default: 1)")
+    bench_cmd.add_argument("--qubits", required=True, help="Comma-separated problem widths")
+    for option in ("depth", "repeats", "warmup", "trajectories", "bond-dim"):
+        bench_cmd.add_argument("--" + option, type=int, required=True)
+    bench_cmd.add_argument("--truncation", type=float, required=True)
+    bench_cmd.add_argument("--memory-mb", type=float, required=True)
+    bench_cmd.add_argument("--seed", type=int)
     bench_cmd.add_argument(
         "--engines",
         help="Optional comma-separated engine list (e.g. statevector_c,statevector_numpy)",
@@ -272,6 +295,43 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "quantumai":
+            from .quantumai import QuantumChannelLearner
+
+            options = dict(backend=args.backend, max_memory_mb=args.memory_mb, seed=args.seed)
+            if args.action == "train":
+                path = args.weights
+                if path.suffix != ".npz":
+                    path = Path(str(path) + ".npz")
+                if path.resolve() == args.data.resolve():
+                    raise ValueError("The checkpoint must differ from the input file.")
+                if path.exists() and not args.force:
+                    raise ValueError("Checkpoint exists. Use --force to replace it.")
+                learner = QuantumChannelLearner(args.memory_dim, task=args.task, **options)
+                report = learner.fit_records(
+                    args.data,
+                    features=args.input or args.features,
+                    target=args.target,
+                    iterations=args.iterations,
+                )
+                saved = learner.save_quantum_weights(path)
+                print(
+                    json.dumps(
+                        dict(
+                            checkpoint=str(saved),
+                            backend=report.backend,
+                            samples=report.samples,
+                            iterations=report.iterations,
+                            initial_loss=report.loss_history[0],
+                            loss=report.loss_history[-1],
+                        )
+                    )
+                )
+            else:
+                learner = QuantumChannelLearner.load_quantum_weights(args.weights, **options)
+                value = args.vector if args.text is None else args.text
+                print(learner.predict(value, seed=args.seed))
+            return 0
         if args.command == "doctor":
             if (
                 args.report
@@ -391,6 +451,11 @@ def main(argv=None):
                 depth=args.depth,
                 engines=engines,
                 n_warmup=args.warmup,
+                n_trajectories=args.trajectories,
+                mps_max_bond_dim=args.bond_dim,
+                pauli_truncation=args.truncation,
+                max_memory_mb=args.memory_mb,
+                seed=args.seed,
                 n_repeats=args.repeats,
                 include_noisy=not args.no_noisy,
             )

@@ -14,6 +14,7 @@ from scipy.special import gammaln
 # Pure-Quantum Linear-Algebra & Information Primitives
 # ---------------------------------------------------------------------------
 from ..ir.core import integer
+from ..ir.parameters import real
 from ._lie_basis import hermitian_basis, lie_workspace, reference_ket, token_coordinates
 from ._optical import checked_channel, checked_isometry
 from ._state_workspace import budget_bytes, require_bytes
@@ -404,6 +405,96 @@ class BiconvexStiefelBlindQEC:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class MagnusSettings:
+    """Scale, word fraction, subword length and norm bound for Magnus evolution."""
+
+    init_scale: float
+    word_fraction: float
+    subword_width: int
+    spectral_limit: float
+
+    def __post_init__(self):
+        integer(self.subword_width, "subword_width", 1)
+        if real(self.init_scale) < 0 or not 0 <= real(self.word_fraction) <= 1:
+            raise ValueError("Require nonnegative initial scale and word fraction in [0,1].")
+        if not 0 < real(self.spectral_limit) < np.pi:
+            raise ValueError("The Magnus spectral limit must lie strictly between zero and pi.")
+
+
+@dataclass(frozen=True)
+class LudersProbe:
+    """A density matrix and two unit vectors for sequential Lüders measurements."""
+
+    density: np.ndarray
+    first: np.ndarray
+    second: np.ndarray
+
+    def measure(self, dimension: int):
+        from ..sim.qinfo_bottleneck import _validate_density_matrix
+
+        if np.shape(self.density) != (dimension, dimension):
+            raise ValueError("The probe density must match the encoder dimension.")
+        rho = _validate_density_matrix(self.density)
+        vectors = np.asarray((self.first, self.second), dtype=np.complex128)
+        if (
+            vectors.shape != (2, dimension)
+            or not np.isfinite(vectors).all()
+            or not np.allclose(np.linalg.norm(vectors, axis=1), 1, rtol=0, atol=1e-10)
+        ):
+            raise ValueError("Supply a pair of unit vectors on the encoder register.")
+        x, y = vectors
+        px = float(np.vdot(x, rho @ x).real)
+        py = float(np.vdot(y, rho @ y).real)
+        # Rank-one Lüders conditioning leaves a pure state on a supported branch.
+        order = abs(px - py) * abs(np.vdot(x, y)) ** 2
+        if px <= 0:
+            raise ValueError("The first projector has zero support on this density.")
+        return float(order), _von_neumann_entropy(rho)
+
+
+@dataclass(frozen=True)
+class FisherSchedule:
+    """Learning rates, protection strength and damping for continual updates."""
+
+    init_scale: float
+    rate: float
+    regularized_rate: float
+    natural_rate: float
+    diagonal_penalty: float
+    full_penalty: float
+    natural_penalty: float
+    null_threshold: float
+    protected_weight: float
+    full_weight: float
+    damping: float
+    gradient_bound: float
+    step_bound: float
+
+    def __post_init__(self):
+        for value in (
+            self.init_scale,
+            self.diagonal_penalty,
+            self.full_penalty,
+            self.natural_penalty,
+            self.null_threshold,
+            self.protected_weight,
+            self.full_weight,
+        ):
+            if real(value) < 0:
+                raise ValueError("Scales, penalties and thresholds must be nonnegative.")
+        for value in (
+            self.rate,
+            self.regularized_rate,
+            self.natural_rate,
+            self.damping,
+            self.gradient_bound,
+            self.step_bound,
+        ):
+            if real(value) <= 0:
+                raise ValueError("Rates, damping and bounds must be positive.")
+
+
 class MultiscaleMagnusSU4Encoder:
     """Multi-scale word + ordered character n-gram Lie-algebraic Magnus SU(d)
     semantic encoder with:
@@ -411,7 +502,7 @@ class MultiscaleMagnusSU4Encoder:
         sum_k ||A_k||_2 < pi (arXiv:0810.5488, arXiv:2608.29314)
       - Singularity-free Loewner / Daleckii-Krein sinc Frechet analytical gradient
         L_{jk} = exp(-i*(lam_j+lam_k)/2) * sinc((lam_j-lam_k)/(2*pi))
-      - Morphological character-trigram fallback for true unseen-word OOD
+      - Morphological character n-gram fallback for true unseen-word OOD
       - BCH word-order sensitivity & Quantum Polysemy Luders order-effect witness
         (arXiv:2504.00040, arXiv:2504.13824, arXiv:2604.08604)
     """
@@ -424,6 +515,7 @@ class MultiscaleMagnusSU4Encoder:
         magnus_gamma: float,
         seed: int | None = None,
         *,
+        settings: MagnusSettings,
         max_memory_mb: float | None = None,
     ) -> None:
         self._budget = budget_bytes(max_memory_mb)
@@ -443,11 +535,11 @@ class MultiscaleMagnusSU4Encoder:
         self.basis = hermitian_basis(d, normalized=False)
         self.n_gen = len(self.basis)
         self.rng = np.random.default_rng(seed)
-        # Learnable word generators + morphological subword trigram generators
-        self.theta_word = 0.06 * self.rng.normal(size=(n_word_buckets, self.n_gen))
-        self.theta_sub = 0.06 * self.rng.normal(size=(n_subword_buckets, self.n_gen))
-        self.alpha_word = 0.15
-        self.beta_sub = 0.85
+        self.settings = settings
+        self.theta_word = settings.init_scale * self.rng.normal(size=(n_word_buckets, self.n_gen))
+        self.theta_sub = settings.init_scale * self.rng.normal(size=(n_subword_buckets, self.n_gen))
+        self.alpha_word = settings.word_fraction
+        self.beta_sub = 1.0 - settings.word_fraction
         self.seen_words: set = set()
         self.seen_subs: set[str] = set()
 
@@ -455,23 +547,25 @@ class MultiscaleMagnusSU4Encoder:
         h = hashlib.sha256(key.encode("utf-8")).digest()
         return int.from_bytes(h[:4], "little") % mod
 
-    @staticmethod
-    def _trigrams(word: str) -> list[str]:
+    def _subwords(self, word: str) -> list[str]:
         padded = f"<{word}>"
-        return [padded[i : i + 3] for i in range(max(len(padded) - 2, 1))]
+        width = min(self.settings.subword_width, len(padded))
+        return [padded[i : i + width] for i in range(len(padded) - width + 1)]
 
     def _word_and_subwords(self, word: str) -> tuple[int, list[int]]:
         w = word.lower().strip()
         wb = self._hash_bucket("W:" + w, self.n_word_buckets)
-        grams = self._trigrams(w)
+        grams = self._subwords(w)
         # Check lexical support before hashing. A collision in a parameter
-        # bucket is not evidence that the trigram occurred during training.
+        # bucket is not evidence that the n-gram occurred during training.
         if self.seen_subs:
             grams = [g for g in grams if g in self.seen_subs]
         return wb, [self._hash_bucket("G:" + g, self.n_subword_buckets) for g in grams]
 
     def _generators(self, text: str):
-        words = text.lower().split() or ["_empty_"]
+        words = text.lower().split()
+        if not words:
+            raise ValueError("Supply nonempty text.")
         require_bytes(
             128 * (self.n_word_buckets + self.n_subword_buckets) * self.n_gen
             + 128 * self.d**4
@@ -485,7 +579,7 @@ class MultiscaleMagnusSU4Encoder:
         generators = []
         for word, in_vocab, (wb, sbs) in zip(words, known, info, strict=True):
             # Preserve a lexical signal even for unseen words sharing every
-            # observed trigram. Only the learned coordinates receive gradients.
+            # observed n-gram. Only the learned coordinates receive gradients.
             lexical = self.theta_word[wb] if in_vocab else token_coordinates(word, self.n_gen)
             coords = self.alpha_word * lexical
             if sbs:
@@ -515,10 +609,10 @@ class MultiscaleMagnusSU4Encoder:
         spectral_budget = float(sum(np.linalg.norm(H, ord=2) for H in Hs))
         # Smooth radial scaling if budget approaches pi
         scale = 1.0
-        if spectral_budget > 2.8:
-            scale = 2.8 / spectral_budget
+        if spectral_budget > self.settings.spectral_limit:
+            scale = self.settings.spectral_limit / spectral_budget
             Hs = [scale * H for H in Hs]
-            spectral_budget = 2.8
+            spectral_budget = self.settings.spectral_limit
 
         T = len(Hs)
         Omega = np.zeros((self.d, self.d), dtype=np.complex128)
@@ -549,8 +643,8 @@ class MultiscaleMagnusSU4Encoder:
         token_info, is_in_vocab_list, raw_Hs = self._generators(text)
 
         raw_budget = float(sum(np.linalg.norm(H, ord=2) for H in raw_Hs))
-        clipped = raw_budget > 2.8
-        scale = (2.8 / raw_budget) if clipped else 1.0
+        clipped = raw_budget > self.settings.spectral_limit
+        scale = (self.settings.spectral_limit / raw_budget) if clipped else 1.0
         Hs = [scale * H for H in raw_Hs] if clipped else raw_Hs
 
         _, _, _, _, evals, evecs, _ = self._evolve(token_info, raw_Hs)
@@ -577,7 +671,7 @@ class MultiscaleMagnusSU4Encoder:
         G_Hs = [_herm(G_Omega + 0.5j * self.gamma * _comm(R[k] - S[k], G_Omega)) for k in range(T)]
 
         if clipped:
-            # H_k = (2.8 / raw_budget) * raw_Hs[k], raw_budget = sum_j ||raw_Hs[j]||_2
+            # Differentiate the shared spectral rescaling across all token generators.
             dot_sum = float(sum(np.real(np.trace(G_Hs[j] @ Hs[j])) for j in range(T)))
             coeff = -dot_sum / raw_budget
             G_raw_Hs: list[np.ndarray] = []
@@ -608,53 +702,33 @@ class MultiscaleMagnusSU4Encoder:
                     grad_sub[sb] += sub_scale * g_coords
         return grad_word, grad_sub
 
-    def polysemy_and_bch_witness(self, text: str) -> dict[str, float]:
+    def polysemy_and_bch_witness(
+        self, text: str, *, context: LudersProbe | None = None
+    ) -> dict[str, float]:
         """Certifies (a) BCH commutator word-order sensitivity and (b) Quantum
         Polysemy non-commuting Luders instrument order-effect witness & entropy drop.
         """
         # (a) BCH swap discrepancy vs commutator norm
         if len(text.split()) < 2:
             raise ValueError("The commutator probe requires at least two words.")
-        _, _, Hs_a, _, _, _, budget = self.encode_unitary_with_cache(text)
+        unitary, _, Hs_a, _, _, _, budget = self.encode_unitary_with_cache(text)
         A = -1j * Hs_a[0]
         B = -1j * Hs_a[1]
         bch_swap_diff = float(np.linalg.norm(expm(B) @ expm(A) - expm(A) @ expm(B), ord="fro"))
         bch_comm_norm = float(np.linalg.norm(_comm(A, B), ord="fro"))
 
-        # (b) Polysemous mixed state rho_bank = 0.5 |river><river| + 0.5 |finance><finance|
-        #     with non-commuting context projectors P_x (financial) and Q_y (geographical-tilted)
-        diagonal = np.full(self.d, 0.1 / max(1, self.d - 2), dtype=np.float64)
-        diagonal[:2] = 0.5 if self.d == 2 else 0.45
-        rho_poly = np.diag(diagonal).astype(np.complex128)
-        v_x = np.zeros(self.d, dtype=np.complex128)
-        v_x[0] = 1
-        P_x = np.outer(v_x, v_x.conj())
-        v_y = np.zeros(self.d, dtype=np.complex128)
-        v_y[:2] = np.cos(0.65), np.sin(0.65)
-        Q_y = np.outer(v_y, v_y.conj())
-
-        p_xy = float(np.real(np.trace(Q_y @ P_x @ rho_poly @ P_x @ Q_y)))
-        p_yx = float(np.real(np.trace(P_x @ Q_y @ rho_poly @ Q_y @ P_x)))
-        luders_order_witness = abs(p_xy - p_yx)
-
-        # Also test coherent superposition polysemy state |psi> = (|0> + |1>)/sqrt(2)
-        psi_coh = np.zeros(self.d, dtype=np.complex128)
-        psi_coh[:2] = 1 / np.sqrt(2.0)
-        rho_coh = np.outer(psi_coh, psi_coh.conj())
-        p_xy_c = float(np.real(np.trace(Q_y @ P_x @ rho_coh @ P_x @ Q_y)))
-        p_yx_c = float(np.real(np.trace(P_x @ Q_y @ rho_coh @ Q_y @ P_x)))
-        luders_coh_witness = abs(p_xy_c - p_yx_c)
-
-        # Disambiguation entropy drop under context projector P_x
-        prob_x = float(np.real(np.trace(P_x @ rho_poly)))
-        rho_post = (P_x @ rho_poly @ P_x) / max(prob_x, 1e-12)
-        entropy_drop = _von_neumann_entropy(rho_poly) - _von_neumann_entropy(rho_post)
+        if context is None:
+            # Prepare the mixture from the two token evolutions and the complete input.
+            x, y = expm(A)[:, 0], expm(B)[:, 0]
+            ensemble = np.stack((x, y, unitary[:, 0]), axis=1)
+            context = LudersProbe(ensemble @ ensemble.conj().T / ensemble.shape[1], x, y)
+        order_witness, entropy_drop = context.measure(self.d)
 
         return {
             "magnus_spectral_budget": budget,
             "bch_swap_diff": bch_swap_diff,
             "bch_comm_norm": bch_comm_norm,
-            "luders_order_witness": max(luders_order_witness, luders_coh_witness),
+            "luders_order_witness": order_witness,
             "polysemy_entropy_drop_bits": entropy_drop,
         }
 
@@ -869,18 +943,25 @@ class FullSLDQFIMContinualLearner:
     def compute_cl_metrics(R: np.ndarray, b_init: np.ndarray) -> dict[str, float]:
         K = R.shape[0]
         acc = float(np.mean(R[-1, :]))
+        if K == 1:
+            return {"ACC": acc, "BWT": 0.0, "FWT": 0.0, "Forgetting": 0.0}
         bwt = float(np.mean(R[-1, :-1] - np.diag(R)[:-1]))
         fwt = float(np.mean([R[j - 1, j] - b_init[j] for j in range(1, K)]))
         forgetting = float(np.mean([np.max(R[j : K - 1, j]) - R[-1, j] for j in range(K - 1)]))
         return {"ACC": acc, "BWT": bwt, "FWT": fwt, "Forgetting": forgetting}
 
     def run_continual_benchmark(
-        self, tasks: Sequence[Sequence[tuple[np.ndarray, int]]], *, task_steps: Sequence[int]
+        self,
+        tasks: Sequence[Sequence[tuple[np.ndarray, int]]],
+        *,
+        task_steps: Sequence[int],
+        schedule: FisherSchedule,
+        effects: Sequence[np.ndarray] | None = None,
     ) -> dict[str, dict[str, float]]:
-        """Compare updates on user-supplied binary tasks with a shared projective readout."""
+        """Use a shared POVM, deriving a projective partition for contiguous class indices."""
         count = len(tasks)
-        if count < 2 or count != len(task_steps):
-            raise ValueError("Supply at least two tasks and one step count per task.")
+        if not count or count != len(task_steps):
+            raise ValueError("Supply tasks and one step count per task.")
         require_bytes(
             8 * (count**2 + (count + 24) * self.P**2) + 16 * sum(map(len, tasks)) * self.d**2,
             self._budget,
@@ -888,6 +969,7 @@ class FullSLDQFIMContinualLearner:
         )
         task_steps = tuple(integer(t, "task_steps", 1) for t in task_steps)
         checked = []
+        labels = set()
         for task in tasks:
             if not len(task):
                 raise ValueError("A task cannot be empty.")
@@ -895,20 +977,50 @@ class FullSLDQFIMContinualLearner:
             for matrix, label in task:
                 rho = np.asarray(matrix, dtype=np.complex128)
                 if (
-                    integer(label, "label") > 1
-                    or rho.shape != (self.d, self.d)
+                    rho.shape != (self.d, self.d)
                     or not np.isfinite(rho).all()
                     or not np.allclose(rho, rho.conj().T, atol=1e-10, rtol=0)
                     or abs(np.trace(rho) - 1) > 1e-10
                     or np.linalg.eigvalsh(rho)[0] < -1e-10
                 ):
-                    raise ValueError("Each row needs a normalized density matrix and binary label.")
+                    raise ValueError("Each row needs a normalized density matrix.")
+                label = integer(label, "label")
+                labels.add(label)
                 rows.append((rho, label))
             checked.append(rows)
         tasks = checked
-        top = np.diag((np.arange(self.d) < self.d // 2).astype(np.complex128))
-        readout = (top, np.eye(self.d) - top)
-        theta0 = 0.25 * self.rng.normal(size=self.P)
+        n_outcomes = len(effects) if effects is not None else len(labels)
+        if max(labels) >= n_outcomes:
+            raise ValueError(
+                "Use contiguous indices starting at zero or provide a POVM covering every label."
+            )
+        if effects is None and n_outcomes > self.d:
+            raise ValueError("Supply a POVM for more outcomes than the Hilbert dimension.")
+        require_bytes(
+            16 * (n_outcomes + 8) * self.d**2
+            + 8 * (count**2 + (count + 24) * self.P**2)
+            + 16 * sum(map(len, tasks)) * self.d**2,
+            self._budget,
+            "Continual readout",
+        )
+        if effects is None:
+            boundaries = np.arange(n_outcomes + 1) * self.d // n_outcomes
+            readout = np.zeros((n_outcomes, self.d, self.d), dtype=np.complex128)
+            indices = np.arange(self.d)
+            readout[np.searchsorted(boundaries[1:], indices, side="right"), indices, indices] = 1
+        else:
+            readout = np.asarray(effects, dtype=np.complex128)
+            if (
+                readout.shape != (n_outcomes, self.d, self.d)
+                or not np.isfinite(readout).all()
+                or not np.allclose(readout, readout.conj().swapaxes(-1, -2), atol=1e-10, rtol=0)
+                or not np.allclose(readout.sum(axis=0), np.eye(self.d), atol=1e-10, rtol=0)
+                or any(np.linalg.eigvalsh(effect)[0] < -1e-10 for effect in readout)
+            ):
+                raise ValueError(
+                    "POVM effects must be positive semidefinite and sum to the identity."
+                )
+        theta0 = schedule.init_scale * self.rng.normal(size=self.P)
         b_init = np.array([self._eval_task(theta0, tasks[j], readout) for j in range(count)])
 
         def _run_method(method: str) -> dict[str, float]:
@@ -923,19 +1035,27 @@ class FullSLDQFIMContinualLearner:
                 for _ in range(steps):
                     _, g_k = self._loss_and_grad(theta, tasks[k], readout)
                     if method == "naive" or k == 0:
-                        theta = theta - 0.28 * g_k
+                        theta = theta - schedule.rate * g_k
                     elif method == "diag_qewc":
                         g_reg = sum(
                             np.diag(F_j) * (theta - th_j)
                             for th_j, F_j in zip(prior_thetas, prior_qfims, strict=False)
                         )
-                        theta = theta - 0.14 * np.clip(g_k + 2.2 * g_reg, -3.0, 3.0)
+                        theta = theta - schedule.regularized_rate * np.clip(
+                            g_k + schedule.diagonal_penalty * g_reg,
+                            -schedule.gradient_bound,
+                            schedule.gradient_bound,
+                        )
                     elif method == "full_qewc":
                         g_reg = sum(
                             F_j @ (theta - th_j)
                             for th_j, F_j in zip(prior_thetas, prior_qfims, strict=False)
                         )
-                        theta = theta - 0.14 * np.clip(g_k + 2.8 * g_reg, -3.0, 3.0)
+                        theta = theta - schedule.regularized_rate * np.clip(
+                            g_k + schedule.full_penalty * g_reg,
+                            -schedule.gradient_bound,
+                            schedule.gradient_bound,
+                        )
                     else:
                         # Hybrid Null-Space Projected Riemannian QNG + Full-SLD-QFIM QEWC
                         F_cur = self.full_sld_qfim(theta, tasks[k])
@@ -944,22 +1064,26 @@ class FullSLDQFIMContinualLearner:
                             F_j @ (theta - th_j)
                             for th_j, F_j in zip(prior_thetas, prior_qfims, strict=False)
                         )
-                        g_qewc = g_k + 2.0 * g_reg
+                        g_qewc = g_k + schedule.natural_penalty * g_reg
                         sigmas, V = eigh(Omega_prev)
-                        null_mask = sigmas <= 0.28
+                        null_mask = sigmas <= schedule.null_threshold
                         V_null = V[:, null_mask]
                         if V_null.shape[1] > 0:
                             P_null = V_null @ V_null.T
                             P_prot = I_P - P_null
                             G_hyb = (
                                 P_null @ F_cur @ P_null
-                                + P_prot @ (F_cur + 8.0 * Omega_prev) @ P_prot
-                                + 0.06 * I_P
+                                + P_prot @ (F_cur + schedule.protected_weight * Omega_prev) @ P_prot
+                                + schedule.damping * I_P
                             )
                         else:
-                            G_hyb = F_cur + 4.0 * Omega_prev + 0.06 * I_P
+                            G_hyb = (
+                                F_cur + schedule.full_weight * Omega_prev + schedule.damping * I_P
+                            )
                         step_vec = solve(G_hyb, g_qewc, assume_a="pos")
-                        theta = theta - 0.24 * np.clip(step_vec, -1.5, 1.5)
+                        theta = theta - schedule.natural_rate * np.clip(
+                            step_vec, -schedule.step_bound, schedule.step_bound
+                        )
 
                 prior_thetas.append(theta.copy())
                 prior_qfims.append(self.full_sld_qfim(theta, tasks[k]))
@@ -1407,6 +1531,7 @@ class QuantumSingularityAutonomous:
         n_word_buckets: int,
         n_subword_buckets: int,
         magnus_gamma: float,
+        settings: MagnusSettings,
         basin_dim: int,
         gamma: float,
         seed: int,
@@ -1460,6 +1585,7 @@ class QuantumSingularityAutonomous:
             n_word_buckets=n_word_buckets,
             n_subword_buckets=n_subword_buckets,
             magnus_gamma=magnus_gamma,
+            settings=settings,
             max_memory_mb=max_memory_mb,
         )
         self.qam = UnconditionalMultiBasinQAM(
@@ -1604,6 +1730,7 @@ class QuantumSingularityAutonomous:
         lr_gqsp: float,
         lr_povm: float,
         lie_decay: float,
+        moment_decay: tuple[float, float],
     ) -> float:
         rates = np.array([lr_enc, lr_gqsp, lr_povm, lie_decay], dtype=float)
         if not np.isfinite(rates).all() or np.min(rates) < 0:
@@ -1624,13 +1751,16 @@ class QuantumSingularityAutonomous:
         v_gq = 0.0
         m_T = np.zeros_like(self.T_povm)
         v_T = 0.0
-        b1, b2, eps = 0.85, 0.99, 1e-8
+        b1, b2 = map(real, moment_decay)
+        if not 0 <= b1 < 1 or not 0 <= b2 < 1:
+            raise ValueError("Moment decay must be in [0,1).")
+        eps = np.sqrt(np.finfo(float).eps)
         N = max(len(dataset), 1)
         for text, _ in dataset:
             for w in text.lower().split():
                 if w:
                     self.encoder.seen_words.add(w.strip())
-                    self.encoder.seen_subs.update(self.encoder._trigrams(w))
+                    self.encoder.seen_subs.update(self.encoder._subwords(w))
 
         for ep in range(1, epochs + 1):
             g_w_acc = np.zeros_like(self.encoder.theta_word)
@@ -1706,6 +1836,11 @@ class QuantumSingularityAutonomous:
         relations: RelationStudyData,
         *,
         commutator_probe: str,
+        context: LudersProbe | None = None,
+        continual_effects: Sequence[np.ndarray] | None = None,
+        schedule: FisherSchedule,
+        order_threshold: float,
+        dual_iterations: int,
         recovery_probes: Sequence[np.ndarray],
         continual_tasks: Sequence[Sequence[tuple[np.ndarray, int]]],
         task_steps: Sequence[int],
@@ -1722,6 +1857,7 @@ class QuantumSingularityAutonomous:
         lr_gqsp: float,
         lr_povm: float,
         lie_decay: float,
+        moment_decay: tuple[float, float],
         epochs: int,
         ssl_steps: int,
         ssl_rate: float,
@@ -1766,7 +1902,7 @@ class QuantumSingularityAutonomous:
         kl_fixed = BiconvexStiefelBlindQEC.knill_laflamme_residual(self.V0_fixed, self.E_noise_list)
         kl_opt = BiconvexStiefelBlindQEC.knill_laflamme_residual(self.V0_opt, self.E_noise_list)
         dual_bounds = BiconvexStiefelBlindQEC.dual_uhlmann_super_petz_bounds(
-            self.V0_fixed, self.E_noise_list, n_iters=60
+            self.V0_fixed, self.E_noise_list, n_iters=integer(dual_iterations, "dual_iterations", 1)
         )
 
         test_states = (np.outer(v, v.conj()) for v in probes)
@@ -1817,6 +1953,7 @@ class QuantumSingularityAutonomous:
             lr_gqsp=lr_gqsp,
             lr_povm=lr_povm,
             lie_decay=lie_decay,
+            moment_decay=moment_decay,
         )
         ood_acc = sum(
             int(np.argmax(self.forward_single_state(t)[1]) == y) for t, y in ood_data
@@ -1828,12 +1965,16 @@ class QuantumSingularityAutonomous:
             _trace_distance(self.forward_single_state(s1)[0], self.forward_single_state(s2)[0])
             for s1, s2 in order_pairs
         ]
-        order_acc = float(np.mean([d > 0.05 for d in order_dists]))
+        if not 0 <= real(order_threshold) <= 1:
+            raise ValueError("Use a trace distance threshold in [0,1].")
+        order_acc = float(np.mean([d > order_threshold for d in order_dists]))
         min_order_dist = float(min(order_dists))
-        poly_bch = self.encoder.polysemy_and_bch_witness(commutator_probe)
+        poly_bch = self.encoder.polysemy_and_bch_witness(commutator_probe, context=context)
 
         # Component 3: Continual learning on the supplied task stream
-        qcl_res = self.qcl_engine.run_continual_benchmark(continual_tasks, task_steps=task_steps)
+        qcl_res = self.qcl_engine.run_continual_benchmark(
+            continual_tasks, task_steps=task_steps, schedule=schedule, effects=continual_effects
+        )
 
         # Component 4: Associative memory, contrastive training and Holevo information
         qam_cptp_err, qam_fp_err = self.qam.verify_cptp_and_fixed_points()

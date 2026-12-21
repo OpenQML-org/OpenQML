@@ -884,7 +884,7 @@ def optimize_cardinality_portfolio(
     cov: np.ndarray | Sequence[Sequence[float]] | None = None,
     prices: np.ndarray | Sequence[Sequence[float]] | None = None,
     cardinality: int | None = None,
-    risk_aversion: float = 1.0,
+    risk_aversion: float,
     max_weight: float = 1.0,
     min_weight: float = 0.0,
     method: Literal["auto", "warm_start_cvar", "rqaoa"] = "auto",
@@ -1736,12 +1736,12 @@ def fast_qaoa_ising_value_and_grad(
 
 def optimize_qaoa_ising_lbfgs(
     cost_diag: np.ndarray,
-    p_layers: int = 4,
+    p_layers: int,
     *,
     init_gammas: Sequence[float] | np.ndarray | None = None,
     init_betas: Sequence[float] | np.ndarray | None = None,
     init_state: np.ndarray | None = None,
-    maxiter: int = 80,
+    maxiter: int,
 ) -> dict[str, Any]:
     """
     Minimize p-layer QAOA Ising energy using L-BFGS-B with exact C99 reverse-mode adjoint gradients.
@@ -1806,10 +1806,10 @@ class QuantumBifurcationQUBOSolver:
     def __init__(
         self,
         *,
-        n_trajectories: int = 32,
-        n_steps: int = 120,
-        dt: float = 0.5,
-        a0: float = 1.0,
+        n_trajectories: int,
+        n_steps: int,
+        dt: float,
+        a0: float,
         seed: int | None = None,
     ) -> None:
         seed = resolve_seed(seed)

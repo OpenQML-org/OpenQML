@@ -251,9 +251,9 @@ def build_lognormal_circuit(
     rate: float,
     sigma: float,
     *,
-    num_qubits: int = 5,
-    dividend_yield: float = 0.0,
-    z_max: float = 4.0,
+    num_qubits: int,
+    dividend_yield: float,
+    z_max: float,
 ) -> tuple[Circuit, np.ndarray, np.ndarray, np.ndarray]:
     """Build a pure native ``{RY, CX}`` Grover-Rudolph circuit for risk-neutral log-normal S_T.
 
@@ -287,11 +287,11 @@ class QuantumGreeksEstimator:
     def __init__(
         self,
         *,
-        num_qubits: int = 6,
-        z_max: float = 4.0,
-        epsilon: float = 0.008,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 64,
+        num_qubits: int,
+        z_max: float,
+        epsilon: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
@@ -465,11 +465,11 @@ class QuantumBasketPricer:
     def __init__(
         self,
         *,
-        qubits_per_asset: int = 3,
-        z_max: float = 3.5,
-        epsilon: float = 0.01,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 64,
+        qubits_per_asset: int,
+        z_max: float,
+        epsilon: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         if isinstance(qubits_per_asset, (bool, np.bool_)) or not isinstance(
@@ -668,11 +668,11 @@ class QuantumBarrierPricer:
     def __init__(
         self,
         *,
-        qubits_per_step: int = 3,
-        z_max: float = 3.5,
-        epsilon: float = 0.012,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 64,
+        qubits_per_step: int,
+        z_max: float,
+        epsilon: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         if isinstance(qubits_per_step, (bool, np.bool_)) or not isinstance(
@@ -832,11 +832,11 @@ class QuantumAsianPricer:
     def __init__(
         self,
         *,
-        qubits_per_step: int = 3,
-        z_max: float = 3.5,
-        epsilon: float = 0.012,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 64,
+        qubits_per_step: int,
+        z_max: float,
+        epsilon: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         if isinstance(qubits_per_step, (bool, np.bool_)) or not isinstance(
@@ -979,12 +979,12 @@ class QuantumJumpDiffusionPricer:
     def __init__(
         self,
         *,
-        num_qubits: int = 6,
-        z_max: float = 4.5,
-        max_jumps: int = 16,
-        epsilon: float = 0.008,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 64,
+        num_qubits: int,
+        z_max: float,
+        max_jumps: int,
+        epsilon: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
@@ -1200,11 +1200,11 @@ class QuantumLookbackPricer:
     def __init__(
         self,
         *,
-        qubits_per_step: int = 3,
-        z_max: float = 3.5,
-        epsilon: float = 0.01,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 64,
+        qubits_per_step: int,
+        z_max: float,
+        epsilon: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         if isinstance(qubits_per_step, (bool, np.bool_)) or not isinstance(
@@ -1377,11 +1377,11 @@ class QuantumRainbowPricer:
     def __init__(
         self,
         *,
-        qubits_per_asset: int = 3,
-        z_max: float = 3.5,
-        epsilon: float = 0.01,
-        confidence_alpha: float = 0.05,
-        shots_per_round: int = 64,
+        qubits_per_asset: int,
+        z_max: float,
+        epsilon: float,
+        confidence_alpha: float,
+        shots_per_round: int,
         seed: int | None = None,
     ) -> None:
         if isinstance(qubits_per_asset, (bool, np.bool_)) or not isinstance(

@@ -93,7 +93,7 @@ class QuantumConceptualBlender:
         psi_a: np.ndarray,
         psi_b: np.ndarray,
         *,
-        tau: float = 1.0,
+        tau: float,
         chsh_ops: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> ConceptualBlendResult:
         ka, kb = _normalize_ket(psi_a), _normalize_ket(psi_b)
@@ -244,7 +244,7 @@ class NonCommutingScopeParser:
         sent_ket: np.ndarray,
         ctx_proj: np.ndarray,
         *,
-        control_amplitudes: tuple[complex, complex] = (1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0)),
+        control_amplitudes: tuple[complex, complex],
     ) -> ScopeParseResult:
         psi0 = _normalize_ket(sent_ket)
         alpha = _normalize_ket(np.array(control_amplitudes, dtype=np.complex128))

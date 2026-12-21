@@ -147,6 +147,9 @@ class SovereignQuantumContinuum:
         omega: PureQuantumOmegaOrganism,
         gqsp: QuantumSingularValueHolonomyEngine,
         kerr_cat: BosonicKerrCatReservoirEngine,
+        alpha_low: float,
+        alpha_high: float,
+        prior_mix: float,
         floquet: FloquetHoneycombDynamicalQECEngine,
     ) -> None:
         if gqsp.basis.shape[1] != 4:
@@ -154,6 +157,10 @@ class SovereignQuantumContinuum:
         self.omega = omega
         self.gqsp_engine = gqsp
         self.kerr_cat_engine = kerr_cat
+        if not 0 < prior_mix <= 1:
+            raise ValueError("prior_mix must be in (0, 1].")
+        self.prior_mix = prior_mix
+        self.alpha_low, self.alpha_high = alpha_low, alpha_high
         self.floquet_qec_engine = floquet
 
     @staticmethod
@@ -231,10 +238,7 @@ class SovereignQuantumContinuum:
         rho_noisy = _apply_kraus(rho_sw, kraus_ops)
         f_noisy = uhlmann_fidelity(rho_sw, rho_noisy)
 
-        # Regularized Barnum-Knill switch-subspace prior:
-        # Weight the switch subspace projector Pi_sw with exact branch spectrum so the
-        # reference prior is full-rank (lam = 0.15) and physically aligned with the code manifold
-        lam_reg = 0.15
+        lam_reg = self.prior_mix
         sigma_prior = (1.0 - lam_reg) * rho_sw + lam_reg * (np.eye(4, dtype=np.complex128) / 4.0)
 
         rho_rec = _exact_petz_recovery(rho_noisy, sigma_prior, kraus_ops)
@@ -285,7 +289,7 @@ class SovereignQuantumContinuum:
         phases = tuple(map(float, np.resize(stim_arr, 4)))
         omega_rep = self.omega.synthesize_one_shot(semantic_phases=phases)
         gqsp_rep = self.gqsp_engine.evaluate(stimulus)
-        kerr_rep = self.kerr_cat_engine.evaluate(stimulus)
+        kerr_rep = self.kerr_cat_engine.evaluate(stimulus, self.alpha_low, self.alpha_high)
         floquet_rep = self.floquet_qec_engine.evaluate(stimulus)
 
         coupling, rho_rec = self._run_deep_state_coupling(

@@ -160,14 +160,14 @@ class QuantumBoltzmannMachine:
     def __init__(
         self,
         n_visible: int,
-        n_hidden: int = 0,
+        n_hidden: int,
         *,
-        beta: float = 1.0,
+        beta: float,
         observables: Sequence[PauliTerm | tuple[str, float]] | None = None,
-        transverse_field: float = 0.5,
+        transverse_field: float,
         seed: int | None = None,
-        qite_steps: int = 20,
-        qite_samples: int = 64,
+        qite_steps: int,
+        qite_samples: int,
     ) -> None:
         if (
             isinstance(n_visible, (bool, np.bool_))
@@ -708,9 +708,9 @@ class QuantumBoltzmannMachine:
         self,
         data_binary: np.ndarray,
         *,
-        epochs: int = 40,
-        lr: float = 0.1,
-        l2_reg: float = 1e-4,
+        epochs: int,
+        lr: float,
+        l2_reg: float,
     ) -> QBMTrainingResult:
         """Train QBM via exact Duhamel quantum cross-entropy gradient (Amin et al., 2018)."""
         if (

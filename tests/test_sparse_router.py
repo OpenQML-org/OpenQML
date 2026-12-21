@@ -81,7 +81,7 @@ def test_sparse_effects_and_noisy_trajectories_keep_original_coordinates():
     assert reset.value == 1.0
     assert reset.diagnostics["simulated_qubits"] == 3
     noise = NoiseModel(default_1q=(ChannelSpec(ChannelKind.DEPOLARIZING_1Q, 0.2),))
-    config = RouterConfig(trajectory_samples=64)
+    config = RouterConfig(trajectory_samples=64, trajectory_seed=0)
     report = auto_simulate(c, z, noise_model=noise, config=config)
     dense = auto_simulate(c, PauliString("IIZ"), noise_model=noise, config=config)
     assert report.engine_used is EngineKind.QUANTUM_TRAJECTORY

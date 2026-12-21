@@ -29,6 +29,7 @@ def test_qbm_fit_large_n_64_visible_no_overflow_or_oom() -> None:
         seed=7,
         qite_steps=6,
         qite_samples=16,
+        transverse_field=0.5,
     )
     data = np.zeros((4, 64), dtype=np.int64)
     res = qbm.fit(data, epochs=1, lr=0.05, l2_reg=1e-4)
@@ -50,6 +51,7 @@ def test_qbm_fit_large_n_64_visible_with_hidden_units() -> None:
         seed=11,
         qite_steps=4,
         qite_samples=12,
+        transverse_field=0.5,
     )
     data = rng.integers(0, 2, size=(6, 64), dtype=np.int64)
     res = qbm.fit(data, epochs=2, lr=0.05, l2_reg=1e-4)

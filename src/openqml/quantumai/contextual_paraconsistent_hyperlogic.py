@@ -250,7 +250,7 @@ class KCBSParaconsistentHyperReasoner:
         rho: np.ndarray,
         belief_a: str,
         belief_not_a: str,
-        mixing_weight: float = 0.5,
+        mixing_weight: float,
     ) -> np.ndarray:
         """Encode contradictory beliefs across incompatible contexts without perturbing H_iso."""
         rho_h = _herm(rho)

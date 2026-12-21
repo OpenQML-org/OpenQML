@@ -276,7 +276,7 @@ def test_ctqw_multihop_norm_preservation_and_qudit_slot_decoder() -> None:
     assert np.isclose(np.sum(res.answer_scores), 1.0, atol=1e-10)
 
     dec = QuditEntangledSlotDecoder(num_slots=3, qudit_dim=4, seed=5)
-    dres = dec.decode(entangle_strength=0.75)
+    dres = dec.decode(entangle_strength=0.75, prompt_conditioning=None)
     assert dres.vocab_capacity == 64
     assert 0 <= dres.token_index < 64
     for probs, pur in zip(dres.slot_probs, dres.slot_purities, strict=False):
@@ -474,11 +474,9 @@ def test_feedback_qrc_and_td_qelm_closed_form() -> None:
 
 def test_hybrid_dvcv_bosonic_encoder_and_gkp():
     enc = qai.HybridDVCVSemanticEncoder(n_fock=20)
-    res_std = enc.encode_text_phase_space(
-        "量子全息", kerr_strength=0.4, jc_coupling=0.2, use_gkp_base=False
-    )
+    res_std = enc.encode_text_phase_space("量子全息", kerr_strength=0.4, jc_coupling=0.2, gkp=None)
     res_gkp = enc.encode_text_phase_space(
-        "Quantum", kerr_strength=0.4, jc_coupling=0.2, use_gkp_base=True
+        "Quantum", kerr_strength=0.4, jc_coupling=0.2, gkp=(0.42, 3)
     )
 
     assert np.isclose(np.linalg.norm(res_std.state), 1.0, atol=1e-10)
@@ -864,7 +862,12 @@ def test_quantum_memristor_hysteresis_and_sqs_spiking_neuron() -> None:
     """Photonic quantum memristor exhibits pinched hysteresis; SQS neuron outputs spikes and valid
     density matrix.
     """
-    hyst = qai.simulate_memristor_hysteresis(omega=1.0, steps_per_cycle=240, n_cycles=3)
+    hyst = qai.simulate_memristor_hysteresis(
+        cell=qai.QuantumMemristorCell(0.5, 0.15, 0.1, 0.85, (0.05, 0.95)),
+        omega=1.0,
+        steps_per_cycle=240,
+        n_cycles=3,
+    )
     assert hyst.hysteresis_area > 1e-3
     assert hyst.origin_pinch_error < 1e-2
 
@@ -975,8 +978,12 @@ def test_process_tensor_comb_and_kerr_cat_noise_bias() -> None:
     assert kc.fidelity_even_cat > 1.0 - 1e-9
     assert kc.fidelity_odd_cat > 1.0 - 1e-9
 
-    b1 = qai.kerr_cat_liouvillian_rates(n_fock=22, kerr_k=1.0, alpha=1.3, kappa1=0.02, kappa2=0.2)
-    b2 = qai.kerr_cat_liouvillian_rates(n_fock=22, kerr_k=1.0, alpha=1.8, kappa1=0.02, kappa2=0.2)
+    b1 = qai.kerr_cat_liouvillian_rates(
+        n_fock=22, kerr_k=1.0, alpha=1.3, kappa1=0.02, kappa2=0.2, n_th=0.05
+    )
+    b2 = qai.kerr_cat_liouvillian_rates(
+        n_fock=22, kerr_k=1.0, alpha=1.8, kappa1=0.02, kappa2=0.2, n_th=0.05
+    )
     assert b2.noise_bias > b1.noise_bias * 2.0
     assert b2.gamma_x < b1.gamma_x
 
@@ -1069,7 +1076,14 @@ def test_cross_domain_alignment_and_few_shot_pgm_transfer() -> None:
     y_test = np.array([i % c_num for i in range(40)])
 
     U_hat, rep_u = qai.fit_unitary_domain_adapter(
-        src_ens, tgt_ens, src_protos=src_protos, tgt_protos=tgt_protos, steps=80
+        src_ens,
+        tgt_ens,
+        src_protos=src_protos,
+        tgt_protos=tgt_protos,
+        steps=80,
+        lam_mmd=0.3,
+        gamma=1.5,
+        lr=0.3,
     )
     assert rep_u.manifold_constraint_err < 1e-12
     assert rep_u.bw_reduction_ratio > 0.85
@@ -1093,7 +1107,7 @@ def test_cross_domain_alignment_and_few_shot_pgm_transfer() -> None:
     psi_a = np.array([1.0, 0.0], dtype=np.complex128)
     psi_b = np.array([np.cos(0.4), np.sin(0.4)], dtype=np.complex128)
     ra, rb = np.outer(psi_a, psi_a.conj()), np.outer(psi_b, psi_b.conj())
-    _, p_hel = qai.helstrom_optimal_povm(ra, rb)
+    _, p_hel = qai.helstrom_optimal_povm(ra, rb, pi0=0.5, pi1=0.5)
     pgm2 = qai.pretty_good_measurement_povm([ra, rb])
     p_pgm = 0.5 * float(np.real(np.trace(pgm2[0] @ ra) + np.trace(pgm2[1] @ rb)))
     assert p_hel**2 - 1e-9 <= p_pgm <= p_hel + 1e-9
@@ -1320,7 +1334,9 @@ def test_unified_fused_quantum_brain_end_to_end_and_ablation() -> None:
     brain_full = qai.UnifiedFusedQuantumBrain(dim=d, n_classes=c_num)
     brain_full.class_prototypes = [qai.QuantumStatePacket(rho=rs, dirty=True) for rs in src_protos]
     brain_full._rebuild_pgm()
-    bw_drop = brain_full.fit_domain_adapter(src_ens, tgt_ens, src_protos, tgt_protos, steps=60)
+    bw_drop = brain_full.fit_domain_adapter(
+        src_ens, tgt_ens, src_protos, tgt_protos, steps=60, lam_mmd=0.3, gamma=1.5, lr=0.3
+    )
     assert bw_drop > 0.85
 
     v0, v1 = eye[0], eye[1]
@@ -1333,7 +1349,9 @@ def test_unified_fused_quantum_brain_end_to_end_and_ablation() -> None:
 
     preds_full = []
     for rho_t in tgt_ens[:16]:
-        res = brain_full.infer_packet(qai.QuantumStatePacket(rho=rho_t, dirty=True))
+        res = brain_full.infer_packet(
+            qai.QuantumStatePacket(rho=rho_t, dirty=True), geodesic_t=0.25
+        )
         preds_full.append(res.predicted_class)
         assert res.trace_error < 1e-11
         assert res.hermiticity_error < 1e-11
@@ -1345,7 +1363,9 @@ def test_unified_fused_quantum_brain_end_to_end_and_ablation() -> None:
     brain_abl1.class_prototypes = [qai.QuantumStatePacket(rho=rs, dirty=True) for rs in src_protos]
     brain_abl1._rebuild_pgm()
     preds_abl1 = [
-        brain_abl1.infer_packet(qai.QuantumStatePacket(rho=rho_t, dirty=True)).predicted_class
+        brain_abl1.infer_packet(
+            qai.QuantumStatePacket(rho=rho_t, dirty=True), geodesic_t=0.25
+        ).predicted_class
         for rho_t in tgt_ens[:16]
     ]
     acc_abl1 = float(np.mean(np.array(preds_abl1) == y_test[:16]))
@@ -1411,7 +1431,11 @@ def test_pragmatic_blending_and_noncommuting_scope() -> None:
     )
     p_b = v_b @ v_b.conj().T
     parser = qai.NonCommutingScopeParser(p_a, p_b)
-    s_res = parser.parse(np.array([1.0, 1.0, 0.5, 0.0]), p_a)
+    s_res = parser.parse(
+        np.array([1.0, 1.0, 0.5, 0.0]),
+        p_a,
+        control_amplitudes=(1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0)),
+    )
     assert s_res.commutator_norm > 0.5
     assert abs(s_res.prob_order_ab + s_res.prob_order_ba - 1.0) < 1e-12
 
@@ -1819,6 +1843,10 @@ def test_genesis_autopoietic_supermap_core() -> None:
     """
     core = qai.GenesisAutopoieticCore(
         qai.SupermapConfig(
+            crystal_time=0.7,
+            dilation_eps=0.001,
+            coupling=0.1,
+            dt=0.1,
             d_in=3,
             d_out=3,
             d_mem=2,
@@ -1881,7 +1909,7 @@ def test_adiabatic_agp_counterdiabatic_and_instanton_tunneling() -> None:
     assert cd.cd_diabatic_suppression_db > 50.0
     assert np.isclose(float(np.sum(cd.ground_born_probs)), 1.0, atol=1e-12)
 
-    inst = engine.simulate_instanton_tunneling()
+    inst = engine.simulate_instanton_tunneling(v0=5.5, well_a=1.25, mass=1.0, n_grid=256, x_max=4.0)
     assert inst.classically_forbidden_energy is True
     assert inst.initial_left_prob > 0.99
     assert inst.peak_right_prob_at_half_period > 0.99
@@ -1893,7 +1921,7 @@ def test_quantum_zeno_gate_free_steering_and_aze_escape() -> None:
     from openqml.quantumai import QuantumZenoSteeringEngine
 
     engine = QuantumZenoSteeringEngine()
-    rep = engine.run_full_zeno_steering()
+    rep = engine.run_full_zeno_steering(_zeno_study())
     assert rep.qze_unmeasured_survival < 1e-6
     assert rep.qze_measured_survival > 0.96
     assert rep.qze_asymptotic_formula_error < 1e-3
@@ -1939,9 +1967,31 @@ def test_entanglement_swapping_chsh_tsirelson_and_werner_closure() -> None:
     assert np.isclose(float(np.sum(rep.nonlocal_born_probs)), 1.0, atol=1e-12)
 
 
+def _zeno_study():
+    return qai.ZenoStudy(
+        1,
+        np.pi / 2,
+        80,
+        1.2,
+        200,
+        0.62 * np.pi,
+        0.85,
+        120,
+        40,
+        2.6,
+        0.85,
+        0.28,
+        tuple(np.linspace(0.35, 2.2, 24)),
+    )
+
+
 def _genesis():
     core = qai.GenesisAutopoieticCore(
         qai.SupermapConfig(
+            crystal_time=0.7,
+            dilation_eps=0.001,
+            coupling=0.1,
+            dt=0.1,
             d_in=3,
             d_out=3,
             d_mem=2,
@@ -1956,6 +2006,15 @@ def _genesis():
     )
     return qai.PureQuantumGenesisBrain(
         mbqc_qubits=5,
+        zeno=_zeno_study(),
+        total_time=0.25,
+        n_steps=600,
+        v0=5.5,
+        well_a=1.25,
+        mass=1.0,
+        n_grid=256,
+        x_max=4.0,
+        omega=250,
         core=core,
         phase_rates=(1, -0.5, 0.25, -0.75, 0),
         repeater_hops=3,
@@ -1966,6 +2025,13 @@ def _genesis():
 def _singular():
     return qai.PureQuantumSingularityOrganism(
         genesis=_genesis(),
+        theta_a=0.78,
+        theta_b=1.05,
+        j_coupling=1.0,
+        beta=2.0,
+        t0=4.0,
+        t1=4.0,
+        g_shock=-2.5,
         phase_rates=(1, -0.5, 0.35, -0.85, 0.6, -0.25, 0),
         n_majoranas=8,
         lattice_size=6,
@@ -2000,6 +2066,10 @@ def _transcendent():
 def _omega():
     return qai.PureQuantumOmegaOrganism(
         battery_qubits=4,
+        omega=1.0,
+        g=1.0,
+        hopping_t=1.0,
+        pairing_delta=1.0,
         scar_chain_length=10,
         kitaev_sites=12,
         metrology_spins=12,
@@ -2040,7 +2110,7 @@ def test_indefinite_causal_order_ocb_and_switch_witness() -> None:
     """Verify exact OCB violation p_succ=(2+sqrt(2))/4 > 0.75 and certified Switch witness < 0."""
     from openqml.quantumai import IndefiniteCausalGravityEngine
 
-    rep = IndefiniteCausalGravityEngine().run_acausal_cognition()
+    rep = IndefiniteCausalGravityEngine().run_acausal_cognition(theta_a=0.78, theta_b=1.05)
     assert rep.ocb_min_eigenvalue >= -1e-12
     assert np.isclose(rep.ocb_trace, 4.0, atol=1e-12)
     assert rep.ocb_validity_error < 1e-12
@@ -2059,7 +2129,9 @@ def test_syk4_scrambling_and_traversable_wormhole_teleportation() -> None:
     """
     from openqml.quantumai import TraversableWormholeSYKEngine
 
-    rep = TraversableWormholeSYKEngine(n_majoranas=8, seed=42).run_wormhole_teleportation()
+    rep = TraversableWormholeSYKEngine(
+        n_majoranas=8, seed=42, j_coupling=1.0
+    ).run_wormhole_teleportation(beta=2.0, t0=4.0, t1=4.0, g_shock=-2.5)
     assert rep.clifford_algebra_error < 1e-12
     assert rep.tfd_boost_invariance_error < 1e-12
     assert np.isclose(rep.otoc_initial, 1.0, atol=1e-12)
@@ -2285,7 +2357,9 @@ def test_quantum_battery_superabsorption_and_ergotropy() -> None:
     """
     from openqml.quantumai import QuantumBatterySuperabsorptionEngine
 
-    rep = QuantumBatterySuperabsorptionEngine(n_qubits=4).run_supercharging_cycle(theta_act=0.1)
+    rep = QuantumBatterySuperabsorptionEngine(n_qubits=4, omega=1.0, g=1.0).run_supercharging_cycle(
+        theta_act=0.1
+    )
     assert np.isclose(rep.norm_par, rep.norm_lmg, atol=1e-12)
     assert np.isclose(rep.norm_par, rep.norm_ghz, atol=1e-12)
     assert rep.lmg_power_ratio > 1.3
@@ -2319,9 +2393,9 @@ def test_kitaev_majorana_zero_modes_and_ising_braiding() -> None:
     """
     from openqml.quantumai import MajoranaZeroModeBraidingEngine
 
-    rep = MajoranaZeroModeBraidingEngine(n_sites=12).run_majorana_braiding_audit(
-        mu_topo=0.2, mu_trivial=3.0
-    )
+    rep = MajoranaZeroModeBraidingEngine(
+        n_sites=12, hopping_t=1.0, pairing_delta=1.0
+    ).run_majorana_braiding_audit(mu_topo=0.2, mu_trivial=3.0)
     assert rep.topo_zero_energy < 1e-4
     assert rep.topo_edge_weight_2site > 0.99
     assert rep.trivial_min_energy > 0.9
@@ -2415,7 +2489,9 @@ def test_kerr_cat_bosonic_exponential_noise_bias() -> None:
     from openqml.quantumai import BosonicKerrCatReservoirEngine
 
     stim = [0.72, -0.45, 0.88, 0.31]
-    rep = BosonicKerrCatReservoirEngine(n_fock=30, kerr=1.0).evaluate(stim)
+    rep = BosonicKerrCatReservoirEngine(n_fock=30, kerr=1.0).evaluate(
+        stim, alpha_low=1.0, alpha_high=2.0
+    )
     assert rep.splitting_suppression_ratio > 80.0
     assert rep.excited_state_gap > 10.0
     assert rep.noise_bias_high > 1e7
@@ -2485,9 +2561,9 @@ def test_sovereign_quantum_continuum_34_pillar_deep_coupling() -> None:
     from openqml.quantumai import SovereignQuantumContinuum
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
-    rep = SovereignQuantumContinuum(omega=_omega(), **_continuum_inputs()).deliberate(
-        stim, initial_state=np.eye(4)[-1]
-    )
+    rep = SovereignQuantumContinuum(
+        omega=_omega(), alpha_low=1.0, alpha_high=2.0, prior_mix=0.15, **_continuum_inputs()
+    ).deliberate(stim, initial_state=np.eye(4)[-1])
     assert rep.pillar_count == 34
     assert rep.physical_invariants_passed is True
     dc = rep.deep_coupling
@@ -2511,7 +2587,7 @@ def test_hyper_coupled_8_stage_state_to_state_continuum() -> None:
     rep = HyperCoupledQuantumContinuum(
         alpha=2.0,
         drive_strength=0.05,
-        battery=qai.QuantumBatterySuperabsorptionEngine(n_qubits=4),
+        battery=qai.QuantumBatterySuperabsorptionEngine(n_qubits=4, omega=1.0, g=1.0),
         chaos=qai.QuantumChaosKrylovEngine(spin_j=120, ising_sites=6),
         scar=qai.QuantumScarMemoryEngine(chain_length=10),
         metrology=qai.QuantumMetrologyHeisenbergEngine(n_spins=12),
@@ -2560,7 +2636,9 @@ def test_sovereign_pure_quantum_intelligence() -> None:
     settings = optical_inputs(optical_code(), 42)
     settings["gqsp_angles"] = np.zeros((1, 2))
     optical = qai.UnbrokenBlindPetzOpticalChannel(**settings)
-    rep = PureQuantumIntelligence(optical).run_autonomous_intelligence_suite(
+    rep = PureQuantumIntelligence(
+        optical, init_scale=0.95, gamma_nc=0.85, max_token_norm=1.8
+    ).run_autonomous_intelligence_suite(
         classification(),
         noise_operators=[noise],
         memory_steps=90,
@@ -2603,7 +2681,9 @@ def test_apex_autonomous_coevolving_intelligence() -> None:
     from openqml.quantumai.quantum_apex_autonomous import SuperPetzCoTrainableOpticalPipeline
 
     optical = SuperPetzCoTrainableOpticalPipeline(**optical_inputs(optical_code(), 42))
-    rep = ApexAutonomousQuantumIntelligence(optical, cooling()).run_apex_suite(
+    rep = ApexAutonomousQuantumIntelligence(
+        optical, cooling(), init_scale=0.95, gamma_nc=0.85, max_token_norm=1.8
+    ).run_apex_suite(
         classification(),
         epochs=50,
         lr_token=0.64,

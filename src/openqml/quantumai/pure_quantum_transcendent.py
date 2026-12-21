@@ -143,7 +143,13 @@ class PureQuantumTranscendentOrganism:
             dtype=np.float64,
         )
         p_tele = np.array(
-            [tele_rep.mp_mean_win_prob, tele_rep.ghz_mean_win_prob, 0.5, 0.5], dtype=np.float64
+            [
+                tele_rep.mp_mean_win_prob,
+                tele_rep.ghz_mean_win_prob,
+                1 - tele_rep.mp_mean_win_prob,
+                1 - tele_rep.ghz_mean_win_prob,
+            ],
+            dtype=np.float64,
         )
         p_tele /= np.sum(p_tele)
         p_gkp = np.array(

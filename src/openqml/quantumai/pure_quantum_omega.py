@@ -89,6 +89,10 @@ class PureQuantumOmegaOrganism:
         self,
         *,
         battery_qubits: int,
+        omega: float,
+        g: float,
+        hopping_t: float,
+        pairing_delta: float,
         scar_chain_length: int,
         kitaev_sites: int,
         metrology_spins: int,
@@ -110,9 +114,13 @@ class PureQuantumOmegaOrganism:
         self.seed, self.theta_act, self.t_max, self.n_steps = seed, theta_act, t_max, n_steps
         self.mu_topo, self.mu_trivial = mu_topo, mu_trivial
         self.phi_true, self.dephasing_gamma, self.gamma = phi_true, dephasing_gamma, gamma
-        self.battery_engine = QuantumBatterySuperabsorptionEngine(n_qubits=battery_qubits)
+        self.battery_engine = QuantumBatterySuperabsorptionEngine(
+            n_qubits=battery_qubits, omega=omega, g=g
+        )
         self.scar_engine = QuantumScarMemoryEngine(chain_length=scar_chain_length)
-        self.majorana_engine = MajoranaZeroModeBraidingEngine(n_sites=kitaev_sites)
+        self.majorana_engine = MajoranaZeroModeBraidingEngine(
+            n_sites=kitaev_sites, hopping_t=hopping_t, pairing_delta=pairing_delta
+        )
         self.metrology_engine = QuantumMetrologyHeisenbergEngine(n_spins=metrology_spins)
         self.chaos_engine = QuantumChaosKrylovEngine(spin_j=kicked_top_j, ising_sites=ising_sites)
         self.petz_engine = PetzBayesianRetrodictionEngine()
@@ -172,7 +180,7 @@ class PureQuantumOmegaOrganism:
                 petz_rep.born_probs[0],
                 petz_rep.born_probs[1],
                 petz_rep.petz_recovered_fidelity,
-                max(0.0, petz_rep.fidelity_gain * 10.0),
+                max(0.0, petz_rep.fidelity_gain),
             ],
             dtype=np.float64,
         )

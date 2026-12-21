@@ -88,8 +88,8 @@ class AdiabaticInstantonReasoningEngine:
         self,
         h_init: np.ndarray,
         h_prob: np.ndarray,
-        total_time: float = 0.25,
-        n_steps: int = 600,
+        total_time: float,
+        n_steps: int,
     ) -> CounterdiabaticReport:
         """Compare bare evolution and counterdiabatic driving for supplied Hamiltonians."""
         h_init = np.asarray(h_init, dtype=np.complex128)
@@ -162,11 +162,11 @@ class AdiabaticInstantonReasoningEngine:
 
     def simulate_instanton_tunneling(
         self,
-        v0: float = 5.5,
-        well_a: float = 1.25,
-        mass: float = 1.0,
-        n_grid: int = 256,
-        x_max: float = 4.0,
+        v0: float,
+        well_a: float,
+        mass: float,
+        n_grid: int,
+        x_max: float,
     ) -> InstantonTunnelingReport:
         """Exact spectral-FFT double-well instanton tunneling across V(x) = V0 (x^2 - a^2)^2 / a^4.
 

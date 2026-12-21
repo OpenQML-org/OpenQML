@@ -1762,6 +1762,7 @@ def _lightsabre_route_dag(
     decay_delta: float = 0.001,
     seed: int | None = None,
     max_swaps: int | None = None,
+    place_by_degree: bool = False,
 ) -> tuple[Circuit | None, dict[int, int], dict[int, int], int]:
     """Incremental front-layer & extended-set LightSABRE router on a prebuilt flat-array DAG.
 
@@ -1787,7 +1788,19 @@ def _lightsabre_route_dag(
         else tuple(range(n_phys))
     )
 
-    if seed is None or seed == 0:
+    if place_by_degree and dag.has_2q:
+        # Match the most connected logical wires to the most connected physical sites.
+        degree = [0] * n_log
+        for kind, i, j in zip(dag.op_kind, dag.op_q0, dag.op_q1, strict=True):
+            if kind == 1:
+                degree[i] += 1
+                degree[j] += 1
+        logical = sorted(range(n_log), key=degree.__getitem__, reverse=True)
+        physical = sorted(usable_pool, key=lambda q: len(adj_sets[q]), reverse=True)
+        l2p = [0] * n_log
+        for i, j in zip(logical, physical[:n_log], strict=True):
+            l2p[i] = j
+    elif seed is None or seed == 0:
         l2p = list(usable_pool[:n_log])
     else:
         rng = np.random.default_rng(seed)
@@ -2302,7 +2315,8 @@ def transpile(
                 dag,
                 circuit,
                 target,
-                seed=None if seed is None and t == 0 else resolve_seed(seed) + t,
+                seed=None if seed is None and t < 2 else resolve_seed(seed) + t,
+                place_by_degree=seed is None and t == 1,
                 max_swaps=best_swaps if best_routed is not None else None,
             )
         except ValidationError as exc:

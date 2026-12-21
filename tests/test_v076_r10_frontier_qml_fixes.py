@@ -127,7 +127,7 @@ def test_fidelity_kernel_optimize_alignment_rejects_mps() -> None:
     X = np.array([[0.1, 0.2], [0.3, -0.4], [-0.5, 0.6], [0.7, -0.8]])
     y = np.array([1.0, 1.0, -1.0, -1.0])
     with pytest.raises(ValidationError, match="backend='dense'"):
-        fqk_mps.optimize_alignment(X, y, steps=2)
+        fqk_mps.optimize_alignment(X, y, steps=2, lr=0.08)
 
 
 # ---------------------------------------------------------------------------
@@ -258,11 +258,11 @@ class TestGenerativeFixes:
         bool_x = np.array([[True, False, True], [False, True, False]])
         float_x = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
         with pytest.raises(ValidationError):
-            mps.fit(bool_x, epochs=1)
+            mps.fit(bool_x, epochs=1, lr=0.08)
         with pytest.raises(ValidationError):
-            mps.fit(float_x, epochs=1)
+            mps.fit(float_x, epochs=1, lr=0.08)
         # Integer 0/1 still succeeds
-        res = mps.fit(np.array([[1, 0, 1], [0, 1, 0]], dtype=np.int64), epochs=1)
+        res = mps.fit(np.array([[1, 0, 1], [0, 1, 0]], dtype=np.int64), epochs=1, lr=0.08)
         assert np.isfinite(res.final_nll)
 
 

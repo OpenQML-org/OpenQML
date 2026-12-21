@@ -163,9 +163,7 @@ def _ref_fit_exact(
             grad_w += l2_reg * w
 
         total_norm = float(
-            np.sqrt(
-                np.sum(grad_b**2) + np.sum(grad_J**2) + np.sum(grad_g**2) + np.sum(grad_w**2)
-            )
+            np.sqrt(np.sum(grad_b**2) + np.sum(grad_J**2) + np.sum(grad_g**2) + np.sum(grad_w**2))
         )
         scale = min(1.0, 5.0 / max(total_norm, 1e-12))
         b -= lr * scale * grad_b
@@ -181,9 +179,7 @@ def _ref_fit_exact(
     log_Z = -beta * e_min + log_sum
     rho_diag = np.sum((np.abs(eigvecs) ** 2) * weights[None, :], axis=1)
     probs = (
-        rho_diag
-        if qbm.n_hidden == 0
-        else rho_diag.reshape(n_vis_states, n_hid_states).sum(axis=1)
+        rho_diag if qbm.n_hidden == 0 else rho_diag.reshape(n_vis_states, n_hid_states).sum(axis=1)
     )
     probs = np.maximum(probs, 0.0)
     probs = probs / float(np.sum(probs))
@@ -205,7 +201,7 @@ import openqml
 import openqml.qml
 import openqml.qml.ebm as ebm
 
-qbm = ebm.QuantumBoltzmannMachine(3, 1, seed=0)
+qbm = ebm.QuantumBoltzmannMachine(3, 1, seed=0, beta=1., transverse_field=.5, qite_steps=20, qite_samples=64)
 qbm.build_hamiltonian()
 qbm.exact_gibbs_state()
 qbm.free_energy(np.array([[0, 1, 0], [1, 1, 1]]))
@@ -260,6 +256,8 @@ def test_hamiltonian_gibbs_and_free_energy_equivalence(
         observables=observables,
         transverse_field=transverse_field,
         seed=123,
+        qite_steps=20,
+        qite_samples=64,
     )
     H_got = qbm.build_hamiltonian()
     H_ref = _ref_build_hamiltonian(qbm)
@@ -297,7 +295,9 @@ def test_hamiltonian_gibbs_and_free_energy_equivalence(
 
 def test_high_beta_logsumexp_stability() -> None:
     """Verify exact_gibbs_state and free_energy remain finite at stiff high beta."""
-    qbm = QuantumBoltzmannMachine(4, 1, beta=60.0, transverse_field=0.4, seed=9)
+    qbm = QuantumBoltzmannMachine(
+        4, 1, beta=60.0, transverse_field=0.4, seed=9, qite_steps=20, qite_samples=64
+    )
     eigvals, eigvecs, weights, log_Z = qbm.exact_gibbs_state()
     assert np.all(np.isfinite(eigvals))
     assert np.all(np.isfinite(weights))
@@ -333,6 +333,8 @@ def test_exact_duhamel_fit_equivalence(
         observables=observables,
         transverse_field=transverse_field,
         seed=42,
+        qite_steps=20,
+        qite_samples=64,
     )
     ref_losses, ref_params, ref_probs, ref_fe = _ref_fit_exact(
         qbm, data, epochs=6, lr=0.08, l2_reg=1e-3
@@ -352,9 +354,25 @@ def test_large_n_gibbs_exact_rng_equivalence_and_bipartite_stats() -> None:
     block-Gibbs matches exact conditional hidden expectations."""
     # General dense-J unclamped + diagonal custom Pauli
     obs = [PauliTerm("ZZ" + "I" * 10, 0.2), PauliTerm("I" * 9 + "ZZZ", -0.15)]
-    qbm = QuantumBoltzmannMachine(8, 4, beta=1.2, observables=obs, transverse_field=0.3, seed=55)
+    qbm = QuantumBoltzmannMachine(
+        8,
+        4,
+        beta=1.2,
+        observables=obs,
+        transverse_field=0.3,
+        seed=55,
+        qite_steps=20,
+        qite_samples=64,
+    )
     qbm_ref = QuantumBoltzmannMachine(
-        8, 4, beta=1.2, observables=obs, transverse_field=0.3, seed=55
+        8,
+        4,
+        beta=1.2,
+        observables=obs,
+        transverse_field=0.3,
+        seed=55,
+        qite_steps=20,
+        qite_samples=64,
     )
 
     got = qbm._sample_gibbs_spins(32, n_sweeps=5)
@@ -383,7 +401,9 @@ def test_large_n_gibbs_exact_rng_equivalence_and_bipartite_stats() -> None:
     np.testing.assert_array_equal(got, s)
 
     # Bipartite RBM clamped hidden conditional expectation check
-    rbm = QuantumBoltzmannMachine(10, 6, beta=1.5, transverse_field=0.0, seed=101)
+    rbm = QuantumBoltzmannMachine(
+        10, 6, beta=1.5, transverse_field=0.0, seed=101, qite_steps=20, qite_samples=64
+    )
     rbm.J[:10, :10] = 0.0
     rbm.J[10:, 10:] = 0.0
     v_fixed = np.tile(np.array([1.0, -1.0] * 5), (4000, 1))
@@ -426,7 +446,9 @@ def test_perf_ebm_hot_paths_fast() -> None:
 
     # 1. n=10 init + build_hamiltonian (previously >1 GB and several seconds)
     t0 = time.perf_counter()
-    qbm10 = QuantumBoltzmannMachine(8, 2, transverse_field=0.0, seed=42)
+    qbm10 = QuantumBoltzmannMachine(
+        8, 2, transverse_field=0.0, seed=42, beta=1.0, qite_steps=20, qite_samples=64
+    )
     fe10 = qbm10.free_energy(rng.integers(0, 2, size=(32, 8)))
     t_diag10 = time.perf_counter() - t0
     assert np.all(np.isfinite(fe10))
@@ -434,15 +456,26 @@ def test_perf_ebm_hot_paths_fast() -> None:
 
     # 2. n=6 exact Duhamel training (5 epochs)
     data6 = rng.integers(0, 2, size=(32, 4))
-    qbm6 = QuantumBoltzmannMachine(4, 2, seed=7, observables=[("ZZIIII", 0.15), ("IIXYII", -0.05)])
+    qbm6 = QuantumBoltzmannMachine(
+        4,
+        2,
+        seed=7,
+        observables=[("ZZIIII", 0.15), ("IIXYII", -0.05)],
+        beta=1.0,
+        transverse_field=0.5,
+        qite_steps=20,
+        qite_samples=64,
+    )
     t0 = time.perf_counter()
-    res6 = qbm6.fit(data6, epochs=5, lr=0.05)
+    res6 = qbm6.fit(data6, epochs=5, lr=0.05, l2_reg=0.0001)
     t_fit6 = time.perf_counter() - t0
     assert len(res6.loss_history) == 5
     assert t_fit6 < 2.0
 
     # 3. Large-n bipartite RBM sampling (n=64, 256 samples, 20 sweeps)
-    rbm64 = QuantumBoltzmannMachine(48, 16, seed=11, qite_steps=20, qite_samples=256)
+    rbm64 = QuantumBoltzmannMachine(
+        48, 16, seed=11, qite_steps=20, qite_samples=256, beta=1.0, transverse_field=0.5
+    )
     rbm64.J[:48, :48] = 0.0
     rbm64.J[48:, 48:] = 0.0
     t0 = time.perf_counter()

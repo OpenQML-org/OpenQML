@@ -103,7 +103,7 @@ class HolonomicWilczekZeeMemory:
     def compute_wilson_loop(
         self,
         loop_fn: Callable[[float], tuple[float, float, float]],
-        n_steps: int = 400,
+        n_steps: int,
     ) -> np.ndarray:
         """Compute path-ordered Wilson loop U_hol = P exp(i oint A_mu d lambda^mu)."""
         u_hol = np.eye(2, dtype=np.complex128)
@@ -129,9 +129,9 @@ class HolonomicWilczekZeeMemory:
         self,
         loop_fn: Callable[[float], tuple[float, float, float]],
         warp_fn: Callable[[float], float],
-        omega: float = 120.0,
-        total_time: float = 1.0,
-        n_steps: int = 500,
+        omega: float,
+        total_time: float,
+        n_steps: int,
     ) -> tuple[np.ndarray, float]:
         """Evolve the full 4-level tripod Schrödinger equation along warped schedule u =
         warp_fn(t/T).
@@ -158,7 +158,7 @@ class HolonomicWilczekZeeMemory:
         leakage = float(1.0 - 0.5 * np.real(np.trace(u_dark.conj().T @ u_dark)))
         return u_dark, max(0.0, leakage)
 
-    def run_holonomic_memory_verification(self, omega: float = 250.0) -> HolonomicMemoryReport:
+    def run_holonomic_memory_verification(self, omega: float) -> HolonomicMemoryReport:
         """Verify zero dark energy, Wilczek-Zee Wilson loop, timing-jitter invariance, and
         non-Abelian group.
         """

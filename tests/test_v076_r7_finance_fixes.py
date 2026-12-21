@@ -166,7 +166,9 @@ def test_fix3_factor_cvar_allocator_achieves_lp_optimum() -> None:
     idio = rng.normal(0.0, 0.004, size=(T, N))
     R = factors @ loadings.T + idio + np.array([0.0004, 0.0005, 0.0010, 0.0007, 0.0003])
 
-    alloc = QuantumFactorCVaRAllocator(alpha=0.95, return_weight=0.5, max_weight=0.6, seed=42)
+    alloc = QuantumFactorCVaRAllocator(
+        alpha=0.95, return_weight=0.5, max_weight=0.6, seed=42, num_qubits=5, epsilon=0.02
+    )
     res = alloc.allocate(R)
     obj = res.empirical_cvar - 0.5 * res.expected_return
     eq_w = np.full(N, 1.0 / N)
@@ -189,7 +191,9 @@ def test_fix3_factor_cvar_allocator_subgradient_fallback_converges() -> None:
     R[:, 1] *= 0.30
     R[:, 2] *= 2.0
 
-    alloc = QuantumFactorCVaRAllocator(alpha=0.95, return_weight=0.2, max_weight=0.5, seed=7)
+    alloc = QuantumFactorCVaRAllocator(
+        alpha=0.95, return_weight=0.2, max_weight=0.5, seed=7, num_qubits=5, epsilon=0.02
+    )
     res_lp = alloc.allocate(R)
     obj_lp = res_lp.empirical_cvar - 0.2 * res_lp.expected_return
 
@@ -221,7 +225,14 @@ def test_fix3_factor_cvar_allocator_subgradient_fallback_converges() -> None:
 def test_fix4_barrier_already_knocked_out_at_t0(
     barrier_type: str, spot: float, barrier: float
 ) -> None:
-    pricer = QuantumBarrierPricer(qubits_per_step=3, epsilon=0.02, seed=42)
+    pricer = QuantumBarrierPricer(
+        qubits_per_step=3,
+        epsilon=0.02,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+        shots_per_round=64,
+    )
     res = pricer.price(
         spot=spot,
         strike=100.0,
@@ -246,7 +257,14 @@ def test_fix4_barrier_already_knocked_out_at_t0(
 def test_fix4_barrier_already_knocked_in_at_t0(
     barrier_type: str, spot: float, barrier: float
 ) -> None:
-    pricer = QuantumBarrierPricer(qubits_per_step=3, epsilon=0.02, seed=42)
+    pricer = QuantumBarrierPricer(
+        qubits_per_step=3,
+        epsilon=0.02,
+        seed=42,
+        z_max=3.5,
+        confidence_alpha=0.05,
+        shots_per_round=64,
+    )
     res = pricer.price(
         spot=spot,
         strike=100.0,

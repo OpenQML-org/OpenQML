@@ -21,6 +21,7 @@ from scipy.optimize import minimize
 from ..errors import NumericalError, ValidationError
 from ..ir.core import integer
 from ..sim._mps import mps_inner_product
+from ._channel_backend import PathObjective, resolve_device
 from ._state_channel import basis_output, check_channel, coherent_output, polar_channel
 from ._state_transfer import frame_block, sequence_loss, split_register
 from ._state_workspace import budget_bytes, require_bytes, state_bytes, state_factorization
@@ -73,6 +74,7 @@ class QuantumTransducerTrainReport:
     converged: bool
     weight_norm_error: float
     extra_steps: int
+    backend: str
 
 
 def _symbols(strings: Sequence[str], existing: tuple[str, ...]) -> tuple[str, ...]:
@@ -148,7 +150,7 @@ def _orbits(shape, config):
     return first, inv.ravel(), np.sqrt(multiplicity)
 
 
-def _optimize(state, pairs, iterations, tolerance, orbits, joint, channel):
+def _optimize(state, pairs, iterations, tolerance, orbits, joint, channel, cuda_paths):
     """Differentiate exact whole-string log likelihood on the complex unit sphere."""
     history = []
     current = 0.0
@@ -175,9 +177,16 @@ def _optimize(state, pairs, iterations, tolerance, orbits, joint, channel):
         if channel:
             w, pullback = polar_channel(w)
         g = np.zeros_like(w)
-        current = math.fsum(
-            sequence_loss(w, x, y, g, joint=joint, channel=channel) for x, y in pairs
-        ) / len(pairs)
+        if cuda_paths is None:
+            current = math.fsum(
+                sequence_loss(w, x, y, g, joint=joint, channel=channel) for x, y in pairs
+            ) / len(pairs)
+        else:
+            d = w.shape[-1]
+            factor = math.sqrt(len(w) * d)
+            matrices = w.reshape(-1, d, d) * factor
+            current = cuda_paths.evaluate(matrices, g.reshape(-1, d, d)) / len(pairs)
+            g *= factor
         if channel:
             g = pullback(g)
         if not history:
@@ -307,6 +316,7 @@ class QuantumStateTransducer:
         iterations: int,
         tolerance: float = 1e-9,
         joint: bool = False,
+        backend: str = "auto",
     ) -> QuantumTransducerTrainReport:
         """Fit whole strings. With joint=True include projection success in the likelihood."""
         if type(joint) is not bool:
@@ -380,12 +390,31 @@ class QuantumStateTransducer:
                 old = self._state
                 initial[: old.shape[0], : old.shape[1]] = old
                 initial /= np.linalg.norm(initial)
+        if not channel and backend not in ("auto", "cpu"):
+            raise ValidationError("CUDA transfer training requires trace_preserving=True.")
+        device = resolve_device(backend) if channel else None
+        cuda_paths = None
+        if device is not None:
+            paths = [x * shape[1] + y for x, y in pairs]
+            cuda_paths = PathObjective(paths, device, self._budget, d, shape[0] * shape[1])
         trained, losses, nit, converged = _optimize(
-            initial, pairs, iterations, tolerance, _orbits(shape, self.config), joint, channel
+            initial,
+            pairs,
+            iterations,
+            tolerance,
+            _orbits(shape, self.config),
+            joint,
+            channel,
+            cuda_paths,
         )
         self._install(trained, source, dest, extra)
         return QuantumTransducerTrainReport(
-            losses, nit, bool(converged), abs(float(np.linalg.norm(trained)) - 1), extra
+            losses,
+            nit,
+            bool(converged),
+            abs(float(np.linalg.norm(trained)) - 1),
+            extra,
+            "cuda" if device is not None else "cpu",
         )
 
     def _encode(self, text):

@@ -32,7 +32,7 @@ from .primitives import (
 def small_angle_init(
     shape: tuple[int, ...],
     *,
-    std: float = 0.05,
+    std: float,
     seed: int | None = None,
 ) -> np.ndarray:
     """Initialize PQC angles in a small Gaussian neighborhood around zero."""

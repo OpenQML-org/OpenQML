@@ -44,11 +44,38 @@ class ZenoSteeringReport:
     final_born_probs: np.ndarray
 
 
+@dataclass(frozen=True)
+class ZenoStudy:
+    """Measurement times, steering angles, and system-bath parameters."""
+
+    omega: float
+    duration: float
+    measurements: int
+    subspace_time: float
+    subspace_measurements: int
+    target_theta: float
+    target_phi: float
+    steps: int
+    n_bath: int
+    detuning: float
+    gamma: float
+    coupling_g: float
+    intervals: tuple[float, ...]
+
+    def __post_init__(self):
+        from ..ir.core import integer
+
+        for v in (self.measurements, self.subspace_measurements, self.steps, self.n_bath):
+            integer(v, "study count", 1)
+        if not len(self.intervals) or not all(np.isfinite(t) and t > 0 for t in self.intervals):
+            raise ValueError("Supply positive measurement intervals.")
+
+
 class QuantumZenoSteeringEngine:
     """Pure measurement-backaction cognitive control engine (QZE + QZS + Geodesic + AZE)."""
 
     def verify_qze_freezing(
-        self, omega: float = 1.0, total_time: float = np.pi / 2.0, n_meas: int = 80
+        self, omega: float, total_time: float, n_meas: int
     ) -> tuple[float, float, float]:
         """Verify QZE survival freezing on H = omega * sigma_x starting in |0>."""
         sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
@@ -73,7 +100,7 @@ class QuantumZenoSteeringEngine:
         asymp_err = float(abs(p_zeno - p_asymp))
         return p_free, p_zeno, asymp_err
 
-    def verify_zeno_subspace(self, total_time: float = 1.2, n_meas: int = 200) -> float:
+    def verify_zeno_subspace(self, total_time: float, n_meas: int) -> float:
         """Verify V_N(t) = (P e^{-i H t/N} P)^N -> P e^{-i (P H P) t} P on a 3-level system."""
         h = np.array(
             [
@@ -93,9 +120,9 @@ class QuantumZenoSteeringEngine:
 
     def gate_free_geodesic_steer(
         self,
-        target_theta: float = np.pi / 2.0,
-        target_phi: float = 0.75,
-        n_steps: int = 120,
+        target_theta: float,
+        target_phi: float,
+        n_steps: int,
     ) -> tuple[float, float, np.ndarray]:
         """Steer |0> -> cos(theta/2)|0> + e^{i phi} sin(theta/2)|1> using ZERO unitary gates.
 
@@ -132,10 +159,11 @@ class QuantumZenoSteeringEngine:
 
     def verify_anti_zeno_escape(
         self,
-        n_bath: int = 40,
-        detuning: float = 2.6,
-        gamma: float = 0.85,
-        coupling_g: float = 0.28,
+        n_bath: int,
+        detuning: float,
+        gamma: float,
+        coupling_g: float,
+        intervals: tuple[float, ...],
     ) -> tuple[float, float, float]:
         """Star-bath model with detuned Lorentzian spectral density showing AZE acceleration.
 
@@ -170,7 +198,7 @@ class QuantumZenoSteeringEngine:
         psi0 = np.zeros(dim, dtype=np.complex128)
         psi0[0] = 1.0
         best_rate = 0.0
-        for tau in np.linspace(0.35, 2.2, 24):
+        for tau in intervals:
             u_tau = expm(-1.0j * h_star * float(tau))
             p_surv = float(np.abs(u_tau[0, 0]) ** 2)
             if 1e-12 < p_surv < 1.0:
@@ -181,17 +209,19 @@ class QuantumZenoSteeringEngine:
         ratio = float(best_rate / max(r_fgr, 1e-12))
         return r_fgr, best_rate, ratio
 
-    def run_full_zeno_steering(
-        self, target_theta: float = 0.62 * np.pi, target_phi: float = 0.85
-    ) -> ZenoSteeringReport:
+    def run_full_zeno_steering(self, study: ZenoStudy) -> ZenoSteeringReport:
         """Execute all four pure measurement-backaction steering pillars."""
-        p_free, p_zeno, asymp_err = self.verify_qze_freezing()
-        qzs_err = self.verify_zeno_subspace()
-        n_steps = 120
-        steer_surv, steer_fid, born_probs = self.gate_free_geodesic_steer(
-            target_theta=target_theta, target_phi=target_phi, n_steps=n_steps
+        p_free, p_zeno, asymp_err = self.verify_qze_freezing(
+            study.omega, study.duration, study.measurements
         )
-        r_fgr, r_aze, ratio = self.verify_anti_zeno_escape()
+        qzs_err = self.verify_zeno_subspace(study.subspace_time, study.subspace_measurements)
+        n_steps = study.steps
+        steer_surv, steer_fid, born_probs = self.gate_free_geodesic_steer(
+            target_theta=study.target_theta, target_phi=study.target_phi, n_steps=n_steps
+        )
+        r_fgr, r_aze, ratio = self.verify_anti_zeno_escape(
+            study.n_bath, study.detuning, study.gamma, study.coupling_g, study.intervals
+        )
 
         return ZenoSteeringReport(
             qze_unmeasured_survival=p_free,

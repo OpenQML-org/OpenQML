@@ -245,6 +245,7 @@ def test_svi_calibrate_and_verify_per_maturity_validation(
             market_vols_by_maturity=vols,
             mc_paths=200,
             mc_steps=10,
+            rate=0.0,
         )
 
 

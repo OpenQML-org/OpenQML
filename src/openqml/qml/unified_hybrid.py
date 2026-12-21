@@ -976,10 +976,10 @@ class UniversalHybridQuantumAI:
         X: np.ndarray,
         y: np.ndarray,
         *,
-        epochs: int = 25,
-        lr: float = 0.03,
+        epochs: int,
+        lr: float,
         batch_size: int | None = None,
-        l2_reg: float = 1e-4,
+        l2_reg: float,
         seed: int | None = None,
     ) -> list[float]:
         """Train classical, gating, and quantum parameters end-to-end with adjoint VJP + Adam."""

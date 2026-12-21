@@ -39,7 +39,7 @@ def test_qsvt_apply_hermitian_part_consistency() -> None:
 
     qsvt = QuantumSingularValueTransformation(degree=6)
     phases, max_err = qsvt.synthesize_phases(
-        target_fn, domain=(-0.85, 0.85), steps=250, restarts=2, seed=42
+        target_fn, domain=(-0.85, 0.85), steps=250, restarts=2, seed=42, num_points=41, lr=0.06
     )
     assert max_err < 5e-3
 
@@ -312,11 +312,11 @@ def test_vqls_init_domain_validation() -> None:
 
     for bad_steps in (0, -3, True, 2.5):
         with pytest.raises(ValidationError):
-            VariationalQuantumLinearSolver(qc, steps=bad_steps)
+            VariationalQuantumLinearSolver(qc, steps=bad_steps, lr=0.08)
 
     for bad_lr in (0.0, -0.1, float("nan"), float("inf"), True):
         with pytest.raises(ValidationError):
-            VariationalQuantumLinearSolver(qc, lr=bad_lr)
+            VariationalQuantumLinearSolver(qc, lr=bad_lr, steps=80)
 
     solver = VariationalQuantumLinearSolver(qc, steps=10, lr=0.05)
     assert solver.steps == 10

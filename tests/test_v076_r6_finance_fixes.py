@@ -234,7 +234,9 @@ def test_d3_ou_mle_stationary_accuracy_preserved():
 def test_d4_factor_cvar_infeasible_max_weight_raises():
     """Verify allocate raises ValidationError when N * max_weight < 1."""
     R = np.random.default_rng(0).normal(0.001, 0.01, size=(50, 3))
-    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.25, seed=42, return_weight=0.5)
+    alloc = QuantumFactorCVaRAllocator(
+        alpha=0.95, max_weight=0.25, seed=42, return_weight=0.5, num_qubits=5, epsilon=0.02
+    )
     with pytest.raises(ValidationError, match="Infeasible max_weight"):
         alloc.allocate(R, max_iter=20)
 
@@ -245,7 +247,9 @@ def test_d4_factor_cvar_exact_on_tied_at_var_distribution():
     R = np.zeros((100, 3), dtype=np.float64)
     R[0, :] = -1.0
 
-    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.6, seed=42, return_weight=0.5)
+    alloc = QuantumFactorCVaRAllocator(
+        alpha=0.95, max_weight=0.6, seed=42, return_weight=0.5, num_qubits=5, epsilon=0.02
+    )
     res = alloc.allocate(R, max_iter=60)
     assert res.empirical_var == pytest.approx(0.0, abs=1e-12)
     assert res.empirical_cvar == pytest.approx(0.20, rel=1e-12, abs=1e-12)
@@ -261,7 +265,9 @@ def test_d4_factor_cvar_asymmetric_tied_assets_euler_identity():
     R[0, :] = [-0.5, -1.5]
     R[1, :] = [-0.2, -0.8]
 
-    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.8, seed=42, return_weight=0.5)
+    alloc = QuantumFactorCVaRAllocator(
+        alpha=0.95, max_weight=0.8, seed=42, return_weight=0.5, num_qubits=5, epsilon=0.02
+    )
     res = alloc.allocate(R, max_iter=100)
     port_losses = -(R @ res.weights)
     expected_cvar = res.empirical_var + float(

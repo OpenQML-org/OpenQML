@@ -99,14 +99,21 @@ def test_discretized_normal_grid_exact_parity_and_cache_isolation() -> None:
 def test_lognormal_and_correlated_circuits_exact_probabilities() -> None:
     """Native {RY, CX} state preparation circuits match analytical target distributions."""
     circ, s_grid, probs, z_grid = qg.build_lognormal_circuit(
-        100.0, 1.0, 0.05, 0.2, num_qubits=5, z_max=4.0
+        100.0, 1.0, 0.05, 0.2, num_qubits=5, z_max=4.0, dividend_yield=0.0
     )
     sv = np.asarray(statevector(circ), dtype=np.complex128)
     born = np.abs(sv) ** 2
     np.testing.assert_allclose(born, probs, rtol=1e-11, atol=1e-11)
     assert s_grid.shape == z_grid.shape == (32,)
 
-    bp = qg.QuantumBasketPricer(qubits_per_asset=3, z_max=3.5, seed=42)
+    bp = qg.QuantumBasketPricer(
+        qubits_per_asset=3,
+        z_max=3.5,
+        seed=42,
+        epsilon=0.01,
+        confidence_alpha=0.05,
+        shots_per_round=64,
+    )
     corr_circ, z1, z2 = bp.build_correlated_circuit(0.6)
     sv_corr = np.asarray(statevector(corr_circ), dtype=np.complex128)
     born_corr = np.abs(sv_corr) ** 2
@@ -128,8 +135,12 @@ def test_quantum_greeks_estimator_accuracy_and_determinism(option_type: str) -> 
         option_type=option_type,
         dividend_yield=0.01,
     )
-    est1 = qg.QuantumGreeksEstimator(num_qubits=7, epsilon=0.006, shots_per_round=64, seed=123)
-    est2 = qg.QuantumGreeksEstimator(num_qubits=7, epsilon=0.006, shots_per_round=64, seed=123)
+    est1 = qg.QuantumGreeksEstimator(
+        num_qubits=7, epsilon=0.006, shots_per_round=64, seed=123, z_max=4.0, confidence_alpha=0.05
+    )
+    est2 = qg.QuantumGreeksEstimator(
+        num_qubits=7, epsilon=0.006, shots_per_round=64, seed=123, z_max=4.0, confidence_alpha=0.05
+    )
     r1 = est1.estimate(spec)
     r2 = est2.estimate(spec)
     assert r1 == r2

@@ -118,7 +118,9 @@ class TestMatrixFreeQAOA:
     @pytest.mark.parametrize("n,p", [(1, 1), (4, 2), (8, 3), (10, 2)])
     def test_statevector_matches_ir_simulator(self, n: int, p: int) -> None:
         inst = _make_random_qubo(n, seed=200 + n * 10 + p)
-        solver = QuantumNeuralCOSolver(n_layers=p, seed=42)
+        solver = QuantumNeuralCOSolver(
+            n_layers=p, seed=42, hidden_dim=32, cvar_alpha=0.25, lr=0.01, grad_clip=5.0
+        )
         circuit, active_names, _, scale = solver._build_qaoa_circuit(inst)
         gamma, beta = solver.predict_angles(inst)
 
@@ -140,7 +142,9 @@ class TestMatrixFreeQAOA:
 
     def test_zero_and_pi_angles(self) -> None:
         inst = _make_sparse_maxcut(5, seed=3)
-        solver = QuantumNeuralCOSolver(n_layers=2, seed=1)
+        solver = QuantumNeuralCOSolver(
+            n_layers=2, seed=1, hidden_dim=32, cvar_alpha=0.25, lr=0.01, grad_clip=5.0
+        )
         circuit, active_names, _, scale = solver._build_qaoa_circuit(inst)
         _, _, const = inst.to_ising()
         phase_diag = (inst.all_energies() - const) / scale
@@ -164,7 +168,9 @@ class TestMatrixFreeQAOA:
     @pytest.mark.parametrize("n,p,alpha", [(4, 2, 1.0), (4, 2, 0.25), (8, 3, 1.0), (8, 2, 0.3)])
     def test_adjoint_gradients_match_reference_vjp(self, n: int, p: int, alpha: float) -> None:
         inst = _make_random_qubo(n, seed=300 + n)
-        solver = QuantumNeuralCOSolver(n_layers=p, seed=42)
+        solver = QuantumNeuralCOSolver(
+            n_layers=p, seed=42, hidden_dim=32, cvar_alpha=0.25, lr=0.01, grad_clip=5.0
+        )
         circuit, active_names, hamiltonian, _ = solver._build_qaoa_circuit(inst)
         gamma, beta = solver.predict_angles(inst)
 
@@ -211,7 +217,9 @@ class TestMatrixFreeQAOA:
 
     def test_adjoint_gradients_match_finite_difference(self) -> None:
         inst = _make_sparse_maxcut(6, seed=11)
-        solver = QuantumNeuralCOSolver(n_layers=2, seed=7)
+        solver = QuantumNeuralCOSolver(
+            n_layers=2, seed=7, hidden_dim=32, cvar_alpha=0.25, lr=0.01, grad_clip=5.0
+        )
         energies, phase_diag, order, e_sorted, _, _, _ = solver._get_instance_data(inst)
         gamma = np.array([0.42, 0.71], dtype=np.float64)
         beta = np.array([-0.33, -0.19], dtype=np.float64)
@@ -237,7 +245,9 @@ class TestMatrixFreeQAOA:
 
     def test_end_to_end_fit_amortized_and_solve(self) -> None:
         insts = [_make_sparse_maxcut(6, seed=50 + k) for k in range(4)]
-        solver = QuantumNeuralCOSolver(n_layers=2, seed=42, lr=0.05)
+        solver = QuantumNeuralCOSolver(
+            n_layers=2, seed=42, lr=0.05, hidden_dim=32, cvar_alpha=0.25, grad_clip=5.0
+        )
         report = solver.fit_amortized(insts, epochs=15, cvar_alpha=0.25)
 
         assert len(report.loss_history) == 15
@@ -304,7 +314,9 @@ class TestDifferentiableQUBOLayerEquivalence:
         Q = np.diag([1.0, 2.0, 1.5, 0.5])
         c_p = rng.normal(0.0, 1.0, size=4)
         c_t = rng.normal(0.0, 1.0, size=4)
-        layer = DifferentiableQUBOLayer(Q=Q, temperature=0.5, method="perturbed", n_samples=128, seed=9)
+        layer = DifferentiableQUBOLayer(
+            Q=Q, temperature=0.5, method="perturbed", n_samples=128, seed=9
+        )
         rep = layer.forward(c_p)
         d_reg, s_reg, g_reg = layer.regret(c_p, c_t)
 
@@ -331,7 +343,9 @@ class TestPerformanceBenchmarks:
         assert energies.shape == (1 << n,)
         assert t_diag < 0.5
 
-        solver = QuantumNeuralCOSolver(n_layers=2, seed=42)
+        solver = QuantumNeuralCOSolver(
+            n_layers=2, seed=42, hidden_dim=32, cvar_alpha=0.25, lr=0.01, grad_clip=5.0
+        )
         t1 = time.perf_counter()
         rep = solver.solve(inst, n_shots=256, seed=7)
         t_solve = time.perf_counter() - t1

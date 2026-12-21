@@ -432,6 +432,8 @@ class TestDefect8BenchmarksNumpyIntegers:
             mps_max_bond_dim=np.int32(8),
             include_noisy=False,
             seed=np.int64(42),
+            pauli_truncation=0.0001,
+            max_memory_mb=2048.0,
         )
         assert len(suite.results) > 0
         assert all(r.status == "ok" for r in suite.results)
@@ -461,4 +463,14 @@ class TestDefect8BenchmarksNumpyIntegers:
         }
         base.update(kwargs)
         with pytest.raises(ValidationError):
-            run_simulator_benchmark(**base)
+            run_simulator_benchmark(
+                **(
+                    dict(
+                        n_trajectories=10,
+                        mps_max_bond_dim=3,
+                        pauli_truncation=0.0001,
+                        max_memory_mb=64,
+                    )
+                    | base
+                )
+            )

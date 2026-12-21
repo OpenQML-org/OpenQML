@@ -545,8 +545,8 @@ class EffectiveDimensionReport:
 def quantum_effective_dimension(
     circuit: Circuit,
     *,
-    dataset_sizes: tuple[int, ...] | list[int] = (100, 1000, 10000),
-    num_samples: int = 16,
+    dataset_sizes: tuple[int, ...] | list[int],
+    num_samples: int,
     gamma: float = 1.0,
     seed: int | None = None,
     backend: str = "dense",

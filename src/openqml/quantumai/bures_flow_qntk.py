@@ -154,7 +154,7 @@ def quantum_diffusion_forward_lindblad(
     rho0: np.ndarray,
     t: float,
     *,
-    gamma: float = 1.0,
+    gamma: float,
 ) -> QuantumDiffusionResult:
     """Exact forward quantum Fokker-Planck depolarization under local single-qubit weak Pauli
     measurements.

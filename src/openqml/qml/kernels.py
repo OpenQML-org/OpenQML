@@ -487,8 +487,8 @@ class ProjectedQuantumKernel:
         y: np.ndarray,
         *,
         init_weights: Sequence[float] | None = None,
-        steps: int = 30,
-        lr: float = 0.1,
+        steps: int,
+        lr: float,
         train_bandwidth: bool = True,
         train_gamma: bool = True,
     ) -> QKTAOptimizationResult:
@@ -858,8 +858,8 @@ class FidelityQuantumKernel:
         targets: np.ndarray,
         *,
         init_weights: Sequence[float] | np.ndarray | None = None,
-        steps: int = 20,
-        lr: float = 0.08,
+        steps: int,
+        lr: float,
     ) -> QKTAOptimizationResult:
         """Trainable quantum fidelity kernel via exact analytic QKTA gradients (zero finite-diff).
 

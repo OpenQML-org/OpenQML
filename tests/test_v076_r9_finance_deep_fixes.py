@@ -72,7 +72,9 @@ def test_fix1_quantum_greeks_gamma_matches_black_scholes(
     q: float,
     option_type: str,
 ) -> None:
-    est = QuantumGreeksEstimator(num_qubits=6, epsilon=0.008, seed=42)
+    est = QuantumGreeksEstimator(
+        num_qubits=6, epsilon=0.008, seed=42, z_max=4.0, confidence_alpha=0.05, shots_per_round=64
+    )
     spec = QuantumOptionSpec(
         spot=s0,
         strike=k,
@@ -93,7 +95,9 @@ def test_fix1_quantum_greeks_gamma_matches_black_scholes(
 
 
 def test_fix1_quantum_greeks_put_call_gamma_parity_and_digital() -> None:
-    est = QuantumGreeksEstimator(num_qubits=6, epsilon=0.008, seed=7)
+    est = QuantumGreeksEstimator(
+        num_qubits=6, epsilon=0.008, seed=7, z_max=4.0, confidence_alpha=0.05, shots_per_round=64
+    )
     call_spec = QuantumOptionSpec(
         spot=100.0,
         strike=100.0,
@@ -433,7 +437,9 @@ def test_fix6_weighted_cvar_tail_weights_small_scale_exact(losses: np.ndarray) -
 
 
 def test_fix7_portfolio_cvar_decomposer_rejects_asymmetric_and_indefinite_cov() -> None:
-    decomp = QuantumPortfolioCVaRDecomposer(num_qubits=5, epsilon=0.01, seed=42)
+    decomp = QuantumPortfolioCVaRDecomposer(
+        num_qubits=5, epsilon=0.01, seed=42, alpha=0.95, confidence_alpha=0.05, shots_per_round=128
+    )
     w = np.array([0.8, 0.2])
     mu = np.array([0.08, 0.05])
 
@@ -633,10 +639,26 @@ def test_portfolio_cvar_decomposer_init_validation_and_extreme_tail_grid() -> No
         {"alpha": "abc"},
     ):
         with pytest.raises(ValidationError):
-            QuantumPortfolioCVaRDecomposer(**kwargs)  # type: ignore[arg-type]
+            QuantumPortfolioCVaRDecomposer(
+                **(
+                    dict(
+                        num_qubits=6,
+                        epsilon=0.008,
+                        alpha=0.95,
+                        confidence_alpha=0.05,
+                        shots_per_round=128,
+                    )
+                    | kwargs
+                )
+            )  # type: ignore[arg-type]
 
     cov = np.array([[0.04, 0.01], [0.01, 0.09]])
     res = QuantumPortfolioCVaRDecomposer(
-        num_qubits=6, alpha=0.999999, epsilon=0.01, seed=42
+        num_qubits=6,
+        alpha=0.999999,
+        epsilon=0.01,
+        seed=42,
+        confidence_alpha=0.05,
+        shots_per_round=128,
     ).decompose(np.array([0.5, 0.5]), np.array([0.05, 0.08]), cov)
     assert res.cvar > res.var

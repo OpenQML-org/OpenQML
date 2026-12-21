@@ -232,9 +232,7 @@ class IndefiniteCausalGravityEngine:
         )
         return witness_val, min_dual_eig, subspace_err
 
-    def run_acausal_cognition(
-        self, theta_a: float = 0.78, theta_b: float = 1.05
-    ) -> IndefiniteCausalReport:
+    def run_acausal_cognition(self, theta_a: float, theta_b: float) -> IndefiniteCausalReport:
         """Verify OCB violation, Switch witness, and 4D acausal hypothesis interference."""
         w_ocb = self.build_ocb_process_matrix()
         ocb_min_eig = float(np.linalg.eigvalsh(w_ocb).min())

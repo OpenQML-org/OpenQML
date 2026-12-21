@@ -34,9 +34,9 @@ class NonCommutativeQuantumTextEncoder:
     def __init__(
         self,
         dim: int,
-        init_scale: float = 0.95,
-        gamma_nc: float = 0.85,
-        max_token_norm: float = 1.80,
+        init_scale: float,
+        gamma_nc: float,
+        max_token_norm: float,
         *,
         max_memory_mb: float | None = None,
     ) -> None:
@@ -422,11 +422,23 @@ class PureQuantumIntelligence:
     """Fit a text encoder and associative memory in the supplied logical space."""
 
     def __init__(
-        self, optical: UnbrokenBlindPetzOpticalChannel, *, kraus_rank: int | None = None
+        self,
+        optical: UnbrokenBlindPetzOpticalChannel,
+        *,
+        init_scale: float,
+        gamma_nc: float,
+        max_token_norm: float,
+        kraus_rank: int | None = None,
     ) -> None:
         dim = optical.d_code
         limit = optical.max_memory_mb
-        self.encoder = NonCommutativeQuantumTextEncoder(dim=dim, max_memory_mb=limit)
+        self.encoder = NonCommutativeQuantumTextEncoder(
+            init_scale=init_scale,
+            gamma_nc=gamma_nc,
+            max_token_norm=max_token_norm,
+            dim=dim,
+            max_memory_mb=limit,
+        )
         self.hamiltonian_learner = RiemannianSemanticHamiltonianLearner(dim, max_memory_mb=limit)
         self.qam_channel = StiefelCPTPMemoryChannel(dim, kraus_rank, max_memory_mb=limit)
         self.optical_channel = optical

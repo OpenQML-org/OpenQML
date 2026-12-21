@@ -111,7 +111,7 @@ class HybridDVCVSemanticEncoder:
         diag = np.exp(-0.5j * chi_t * n_vals * (n_vals - 1.0))
         return np.kron(self.I_q, np.diag(diag))
 
-    def prepare_gkp_zero(self, delta: float = 0.42, s_max: int = 3) -> np.ndarray:
+    def prepare_gkp_zero(self, delta: float, s_max: int) -> np.ndarray:
         """Prepare finite-energy approximate bosonic |0_GKP> grid state."""
         vac = np.zeros(self.n_fock, dtype=np.complex128)
         vac[0] = 1.0
@@ -135,7 +135,7 @@ class HybridDVCVSemanticEncoder:
         *,
         kerr_strength: float,
         jc_coupling: float,
-        use_gkp_base: bool = False,
+        gkp: tuple[float, int] | None = None,
     ) -> DVCVEncodingResult:
         """Encode arbitrary Unicode characters into a single entangled qubit-oscillator state.
 
@@ -147,8 +147,8 @@ class HybridDVCVSemanticEncoder:
             raise ValueError("text must be non-empty.")
 
         q0 = np.array([1.0, 0.0], dtype=np.complex128)
-        if use_gkp_base:
-            b0 = self.prepare_gkp_zero()
+        if gkp is not None:
+            b0 = self.prepare_gkp_zero(*gkp)
         else:
             b0 = np.zeros(self.n_fock, dtype=np.complex128)
             b0[0] = 1.0

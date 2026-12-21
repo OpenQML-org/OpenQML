@@ -46,6 +46,23 @@ python -m openqml doctor --table
 
 Each training example below accepts your observations and training settings. A training call returns a report. Keep the model instance for prediction and checkpoints. The angular input map requires retraining older prototype and joint-sequence weights. Existing transducer checkpoints use a separate input map.
 
+#### Train on your own data
+
+Use `QuantumChannelLearner` when the answer depends on the whole input. It accepts text or real vectors, learns from your targets, and saves two normalized state tensors. Use `task="classification"` for a class measurement or `task="sequence"` for a joint string measurement. Install `openqml[gpu]` to enable the CUDA transfer kernels.
+
+```python
+from openqml import QuantumChannelLearner
+
+
+def train_channel(path, inputs, target, query, weights, *, task, dim, iterations, backend="auto"):
+    model = QuantumChannelLearner(dim, task=task, backend=backend)
+    report = model.fit_records(path, features=inputs, target=target, iterations=iterations)
+    saved = model.save_quantum_weights(weights)
+    return report, saved, model.predict(query)
+```
+
+Pass your field names and a CSV, JSONL or NPZ file. For arrays already in memory, call `model.fit(inputs, targets, iterations=iterations)`. See [the data and command-line guide](docs/quantum-ai.md#train-on-your-own-data) for input formats, checkpoint loading and hardware selection.
+
 #### State-weight prototype learning
 
 `NativeQuantumStateAI` encodes text or numeric vectors into normalized `n`-qubit Matrix Product States (MPS) and stores all trainable weights directly as normalized MPS quantum states. Inference runs in a single interference pass with Born-rule readout, and training updates states on the MPS / Fubini-Study manifold with no hard qubit cap.

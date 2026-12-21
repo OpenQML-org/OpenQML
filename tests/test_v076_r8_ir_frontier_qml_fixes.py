@@ -188,20 +188,53 @@ class TestQUBOApproximationRatioMonotonicity:
 # 5 & 6. reservoir.py: constant-input memory capacity & strict input dimension validation
 class TestQuantumReservoirFixes:
     def test_memory_capacity_zero_on_constant_input(self) -> None:
-        qrc = QuantumReservoirComputer(n_qubits=3, input_qubits=1, seed=0)
+        qrc = QuantumReservoirComputer(
+            n_qubits=3,
+            input_qubits=1,
+            seed=0,
+            coupling_strength=1.0,
+            transverse_field=0.8,
+            dt=0.5,
+            leak_rate=0.3,
+            ridge_alpha=0.001,
+            trotter_steps=4,
+            max_bond_dimension=64,
+        )
         const_series = np.full(80, 0.75, dtype=np.float64)
         qrc.fit(const_series, washout=10)
         res = qrc.predict_autoregressive(const_series[-10:], horizon=5)
         assert res.effective_memory_capacity == 0.0
 
     def test_mismatched_input_dimensions_raise_validation_error(self) -> None:
-        qrc1 = QuantumReservoirComputer(n_qubits=3, input_qubits=1, seed=0)
+        qrc1 = QuantumReservoirComputer(
+            n_qubits=3,
+            input_qubits=1,
+            seed=0,
+            coupling_strength=1.0,
+            transverse_field=0.8,
+            dt=0.5,
+            leak_rate=0.3,
+            ridge_alpha=0.001,
+            trotter_steps=4,
+            max_bond_dimension=64,
+        )
         with pytest.raises(ValidationError):
             qrc1.fit(np.ones((30, 3), dtype=np.float64), washout=5)
         with pytest.raises(ValidationError):
             qrc1._encode_angles(np.array([0.1, 0.2]))
 
-        qrc2 = QuantumReservoirComputer(n_qubits=3, input_qubits=2, seed=0)
+        qrc2 = QuantumReservoirComputer(
+            n_qubits=3,
+            input_qubits=2,
+            seed=0,
+            coupling_strength=1.0,
+            transverse_field=0.8,
+            dt=0.5,
+            leak_rate=0.3,
+            ridge_alpha=0.001,
+            trotter_steps=4,
+            max_bond_dimension=64,
+        )
         with pytest.raises(ValidationError):
             qrc2.fit(np.linspace(0.0, 1.0, 30), washout=5)
         with pytest.raises(ValidationError):

@@ -624,3 +624,62 @@ def test_offline_cuda_codegen(precision):
         ),
         {**{n: "*" + precision for n in ("left", "right", "output")}, "count": "i32"},
     )
+
+
+@pytest.mark.parametrize("d", [3, 17])
+def test_quantum_channel_indexed_forward_pullback_and_measurement(d):
+    _, device = _runtime()
+    import numpy as np
+
+    from openqml.quantumai._channel_backend import PathObjective
+    from openqml.quantumai._state_channel import polar_channel
+    from openqml.quantumai._transfer_triton import TransferBatch, born, evolve
+
+    rng = np.random.default_rng(23)
+    raw = rng.normal(size=(2, 3, d, d)) + 1j * rng.normal(size=(2, 3, d, d))
+    w = polar_channel(raw)[0].reshape(-1, d, d) * np.sqrt(2 * d)
+    paths = [np.array([1, 3, 1, 1]), np.array([1, 3, 0, 3]), np.array([4, 5])]
+    g = np.zeros_like(w)
+    ref = np.zeros_like(w)
+    objective = TransferBatch(paths, device)
+    actual = objective.evaluate(w, g)
+    expected = PathObjective(paths, None, 2**20, d, len(w)).evaluate(w, ref)
+    np.testing.assert_allclose(actual, expected, rtol=1e-10)
+    np.testing.assert_allclose(g, ref, atol=1e-10)
+    mem = evolve(w, paths[0], device=device)
+    expected = np.linalg.multi_dot([np.eye(d)[0], *w[paths[0]]])
+    np.testing.assert_allclose(mem, expected, atol=1e-12)
+    np.testing.assert_allclose(
+        born(w[:3], mem, device=device), np.sum(abs(mem @ w[:3]) ** 2, axis=1), atol=1e-12
+    )
+
+
+def test_offline_quantum_channel_kernels():
+    pytest.importorskip("torch")
+    pytest.importorskip("triton", minversion="3.4")
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("Requires JIT frontend")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile
+
+    from openqml.quantumai._transfer_triton import _accumulate, _product
+
+    for fn, constants in [
+        (_product, {"REVERSE": False, "BLOCK": 16}),
+        (_product, {"REVERSE": True, "BLOCK": 256}),
+        (_accumulate, {"BLOCK": 128}),
+    ]:
+        sig = {
+            name: (
+                "constexpr"
+                if name in constants
+                else "i32"
+                if name == "D"
+                else "*i64"
+                if name == "Index"
+                else "*fp64"
+            )
+            for name in fn.arg_names
+        }
+        comp = compile(ASTSource(fn, sig, constants), target=GPUTarget("cuda", 80, 32))
+        assert comp.asm["cubin"]

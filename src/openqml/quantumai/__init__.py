@@ -6,6 +6,8 @@ import importlib
 from typing import Any
 
 _EXPORTS: dict[str, str] = {
+    "QuantumChannelLearner": "channel_learner",
+    "ChannelFitReport": "channel_learner",
     "QuantumChannelReadout": "channel_readout",
     "QuantumStateClassifier": "_classifier",
     "hardware_efficient_layer_spec": "_layers",
@@ -470,6 +472,7 @@ _EXPORTS: dict[str, str] = {
     "wootters_concurrence": "entanglement_swapping_web",
     "YangBaxterSemanticParser": "topological_semantic_braiding",
     "z2_gauss_law_operators": "scar_dtc_equivariant",
+    "ZenoStudy": "quantum_zeno_steering",
     "ZenoSteeringReport": "quantum_zeno_steering",
     "zero_state": "primitives",
     "zne_extrapolate": "shadows_mitigation",
@@ -477,6 +480,9 @@ _EXPORTS: dict[str, str] = {
     "BiconvexStiefelBlindQEC": "quantum_singularity_autonomous",
     "EntangledSURelationalReasoner": "quantum_singularity_autonomous",
     "ExactAnalyticGQSPBlock": "quantum_singularity_autonomous",
+    "LudersProbe": "quantum_singularity_autonomous",
+    "FisherSchedule": "quantum_singularity_autonomous",
+    "MagnusSettings": "quantum_singularity_autonomous",
     "FullSLDQFIMContinualLearner": "quantum_singularity_autonomous",
     "MultiscaleMagnusSU4Encoder": "quantum_singularity_autonomous",
     "QuantumSelfSupervisedCuriosityEngine": "quantum_singularity_autonomous",

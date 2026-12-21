@@ -554,9 +554,9 @@ class SVILocalVolatilityEngine:
         strikes_by_maturity: Sequence[Sequence[float]],
         market_vols_by_maturity: Sequence[Sequence[float]],
         *,
-        rate: float = 0.0,
-        mc_paths: int = 8000,
-        mc_steps: int = 40,
+        rate: float,
+        mc_paths: int,
+        mc_steps: int,
         seed: int | None = None,
     ) -> SSVICalibrationResult:
         """

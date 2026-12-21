@@ -9,6 +9,7 @@ from openqml.quantumai import (
     FullQuantumAIConfig,
     FullSLDQFIMContinualLearner,
     MagnusLieTextEncoder,
+    MagnusSettings,
     NonCommutativeQuantumTextEncoder,
     QuantumEntangledDAM,
     QuotientQNGRiemannianLearner,
@@ -16,6 +17,7 @@ from openqml.quantumai import (
 )
 from openqml.quantumai.full_quantumai import _diagonal_gibbs
 from openqml.sim._mps import mps_inner_product
+from tests._study_inputs import fisher_schedule
 
 
 def test_full_model_register_units_and_vectors_are_budgeted():
@@ -89,7 +91,9 @@ def test_diagonal_gibbs_matches_dense_orthonormal_memory():
     ],
 )
 def test_lie_text_and_training_in_arbitrary_dimension(dim, encoder_cls, learner_cls, train_method):
-    encoder = encoder_cls(dim=dim, max_memory_mb=64)
+    encoder = encoder_cls(
+        dim=dim, max_memory_mb=64, init_scale=0.95, gamma_nc=0.85, max_token_norm=1.8
+    )
     learner = learner_cls(n_classes=3, dim=dim, max_memory_mb=64)
     assert encoder.generators.shape == (dim**2 - 1, dim, dim)
     np.testing.assert_allclose(
@@ -107,7 +111,7 @@ def test_lie_text_and_training_in_arbitrary_dimension(dim, encoder_cls, learner_
     np.testing.assert_allclose(learner.u_sem.conj().T @ learner.u_sem, np.eye(dim), atol=1e-10)
     np.testing.assert_allclose(np.linalg.norm(encoder.encode_state("new text")), 1)
     if isinstance(learner, QuotientQNGRiemannianLearner):
-        metric = learner.compute_mixed_sld_qfim(encoder, corpus)
+        metric = learner.compute_mixed_sld_qfim(encoder, corpus, depol_p=0.08)
         assert metric.shape == (dim**2 - 1, dim**2 - 1)
         assert np.linalg.eigvalsh(metric)[0] > -1e-9
 
@@ -121,7 +125,9 @@ def test_variable_dimension_full_sld_qfim_and_budget():
     np.testing.assert_allclose(metric, metric.T, atol=1e-12)
     assert np.linalg.eigvalsh(metric)[0] > -1e-9
     with pytest.raises(ResourceError):
-        NonCommutativeQuantumTextEncoder(dim=1024, max_memory_mb=64)
+        NonCommutativeQuantumTextEncoder(
+            dim=1024, max_memory_mb=64, init_scale=0.95, gamma_nc=0.85, max_token_norm=1.8
+        )
 
 
 def test_general_mps_defaults_to_memory_not_fixed_rank_or_width():
@@ -167,7 +173,13 @@ def test_multiscale_encoder_dimension_and_unseen_subword_state():
     from openqml.quantumai import MultiscaleMagnusSU4Encoder
 
     encoder = MultiscaleMagnusSU4Encoder(
-        d=8, n_word_buckets=17, n_subword_buckets=11, magnus_gamma=0.65, seed=9, max_memory_mb=64
+        d=8,
+        n_word_buckets=17,
+        n_subword_buckets=11,
+        settings=MagnusSettings(0.06, 0.15, 3, 2.8),
+        magnus_gamma=0.65,
+        seed=9,
+        max_memory_mb=64,
     )
     assert encoder.n_gen == 63
     encoder.seen_subs = {-1}
@@ -234,7 +246,7 @@ def test_independent_logical_and_optical_widths(dim):
     options = optical_inputs(code, dim)
     rho = np.eye(dim) / dim
     blind = qai.UnbrokenBlindPetzOpticalChannel(**options)
-    model = qai.PureQuantumIntelligence(blind)
+    model = qai.PureQuantumIntelligence(blind, init_scale=0.95, gamma_nc=0.85, max_token_norm=1.8)
     assert model.encoder.dim == model.hamiltonian_learner.n_classes == dim
     trained = qai.SuperPetzCoTrainableOpticalPipeline(**options)
     cooling = qai.LindbladDissipativeCoolingQAM(
@@ -244,7 +256,9 @@ def test_independent_logical_and_optical_widths(dim):
         frequency_window=(-1, 0),
         beta=3,
     )
-    upgraded = qai.ApexAutonomousQuantumIntelligence(trained, cooling)
+    upgraded = qai.ApexAutonomousQuantumIntelligence(
+        trained, cooling, init_scale=0.95, gamma_nc=0.85, max_token_norm=1.8
+    )
     assert upgraded.encoder.dim == upgraded.learner.n_classes == dim
     for channel in (blind, trained):
         out, *_, probs = channel.propagate_and_measure(rho)
@@ -344,6 +358,7 @@ def test_code_signal_and_output_dimensions_are_independent(dim):
         quadrature_nodes=12,
         n_word_buckets=13,
         n_subword_buckets=17,
+        settings=MagnusSettings(0.06, 0.15, 3, 2.8),
         magnus_gamma=0.5,
         basin_dim=1,
         gamma=0.3,
@@ -354,7 +369,14 @@ def test_code_signal_and_output_dimensions_are_independent(dim):
     assert model.qec_optimizer.recovery_rank == 2
     assert max(model.verify_analytic_gradients("test input")) < 1e-7
     sample = [(str(k), k) for k in range(labels)]
-    training = dict(epochs=1, lr_enc=0.12, lr_gqsp=0.04, lr_povm=0.14, lie_decay=0.008)
+    training = dict(
+        moment_decay=(0.85, 0.99),
+        epochs=1,
+        lr_enc=0.12,
+        lr_gqsp=0.04,
+        lr_povm=0.14,
+        lie_decay=0.008,
+    )
     model.train_product_manifold_riemannian_adam(sample, **training)
     np.testing.assert_equal(model.gqsp.angles.shape, angles.shape)
     assert np.linalg.norm(angles - model.gqsp.angles) > 1e-8
@@ -380,13 +402,13 @@ def test_user_continual_tasks_and_angle_validation():
     basis = np.eye(3)
     states = [np.outer(v, v) for v in basis]
     tasks = [[(states[i], 0), (states[(i + 1) % 3], 1)] for i in range(2)]
-    metrics = learner.run_continual_benchmark(tasks, task_steps=[1, 2])
+    metrics = learner.run_continual_benchmark(tasks, schedule=fisher_schedule(), task_steps=[1, 2])
     assert all(np.isfinite(list(m.values())).all() for m in metrics.values())
     with pytest.raises(ValueError, match="step count"):
-        learner.run_continual_benchmark(tasks, task_steps=[1])
+        learner.run_continual_benchmark(tasks, schedule=fisher_schedule(), task_steps=[1])
     tasks[0][0] = (np.eye(3), 0)
     with pytest.raises(ValueError, match="normalized"):
-        learner.run_continual_benchmark(tasks, task_steps=[1, 1])
+        learner.run_continual_benchmark(tasks, schedule=fisher_schedule(), task_steps=[1, 1])
 
 
 def test_recovery_adjoint_matches_explicit_nonunital_channel():
@@ -409,6 +431,7 @@ def test_recovery_adjoint_matches_explicit_nonunital_channel():
         quadrature_nodes=12,
         n_word_buckets=9,
         n_subword_buckets=7,
+        settings=MagnusSettings(0.06, 0.15, 3, 2.8),
         magnus_gamma=0.4,
         basin_dim=1,
         gamma=0.1,

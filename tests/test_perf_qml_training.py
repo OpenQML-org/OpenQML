@@ -161,7 +161,9 @@ def test_qnspsa_exact_metric_and_fast_fallback_parity():
     res_ref = opt_ref.minimize(init, steps=4)
     np.testing.assert_allclose(res_fast.parameters, res_ref.parameters, atol=1e-10, rtol=0.0)
     np.testing.assert_allclose(res_fast.loss_history, res_ref.loss_history, atol=1e-10, rtol=0.0)
-    np.testing.assert_allclose(res_fast.metric_estimate, res_ref.metric_estimate, atol=1e-10, rtol=0.0)
+    np.testing.assert_allclose(
+        res_fast.metric_estimate, res_ref.metric_estimate, atol=1e-10, rtol=0.0
+    )
     assert res_fast.total_energy_evals == res_ref.total_energy_evals
     assert res_fast.total_fidelity_evals == res_ref.total_fidelity_evals
 
@@ -195,9 +197,7 @@ def test_vqd_batched_step_matches_unbatched_reference():
     res_fast_1 = VariationalQuantumDeflation(circuit, ham, num_states=2, seed=11).run(
         steps=1, lr=0.08, restarts=1
     )
-    res_ref_1 = _UnbatchedVQD(circuit, ham, num_states=2, seed=11).run(
-        steps=1, lr=0.08, restarts=1
-    )
+    res_ref_1 = _UnbatchedVQD(circuit, ham, num_states=2, seed=11).run(steps=1, lr=0.08, restarts=1)
     np.testing.assert_allclose(res_fast_1.eigenvalues, res_ref_1.eigenvalues, atol=1e-10, rtol=0.0)
     for p_fast, p_ref in zip(res_fast_1.parameters_list, res_ref_1.parameters_list):
         np.testing.assert_allclose(p_fast, p_ref, atol=1e-10, rtol=0.0)
@@ -205,9 +205,7 @@ def test_vqd_batched_step_matches_unbatched_reference():
     res_fast = VariationalQuantumDeflation(circuit, ham, num_states=2, seed=11).run(
         steps=10, lr=0.08, restarts=1
     )
-    res_ref = _UnbatchedVQD(circuit, ham, num_states=2, seed=11).run(
-        steps=10, lr=0.08, restarts=1
-    )
+    res_ref = _UnbatchedVQD(circuit, ham, num_states=2, seed=11).run(steps=10, lr=0.08, restarts=1)
     np.testing.assert_allclose(res_fast.eigenvalues, res_ref.eigenvalues, atol=1e-8, rtol=0.0)
     for p_fast, p_ref in zip(res_fast.parameters_list, res_ref.parameters_list):
         np.testing.assert_allclose(p_fast, p_ref, atol=1e-7, rtol=0.0)
@@ -331,7 +329,15 @@ def test_qhl_exact_commutator_recovery():
 
 def test_qsvt_iqpe_and_kfac_exact_equivalence():
     qsvt = QuantumSingularValueTransformation(degree=5)
-    phases, max_err = qsvt.synthesize_phases(lambda x: 0.5 * x**3, steps=120, restarts=2, seed=23)
+    phases, max_err = qsvt.synthesize_phases(
+        lambda x: 0.5 * x**3,
+        steps=120,
+        restarts=2,
+        seed=23,
+        domain=(-0.9, 0.9),
+        num_points=41,
+        lr=0.06,
+    )
     assert max_err < 1e-2
     res_qsvt = qsvt.apply(0.4 * np.eye(8), np.ones(8) / math.sqrt(8), phases)
     expected = 0.5 * (0.4**3) * (np.ones(8) / math.sqrt(8))

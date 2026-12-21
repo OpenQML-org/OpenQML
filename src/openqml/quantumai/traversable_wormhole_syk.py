@@ -62,7 +62,7 @@ class TraversableWormholeReport:
 class TraversableWormholeSYKEngine:
     """Exact N-Majorana SYK_4 + matrix-free Gao-Jafferis-Wall traversable wormhole engine."""
 
-    def __init__(self, n_majoranas: int, j_coupling: float = 1.0, seed: int | None = None) -> None:
+    def __init__(self, n_majoranas: int, j_coupling: float, seed: int | None = None) -> None:
         seed = resolve_seed(seed)
         if n_majoranas < 6 or n_majoranas % 2 != 0:
             raise ValueError("n_majoranas must be an even integer >= 6.")
@@ -121,10 +121,10 @@ class TraversableWormholeSYKEngine:
 
     def run_wormhole_teleportation(
         self,
-        beta: float = 2.0,
-        t0: float = 4.0,
-        t1: float = 4.0,
-        g_shock: float = -2.5,
+        beta: float,
+        t0: float,
+        t1: float,
+        g_shock: float,
     ) -> TraversableWormholeReport:
         """Execute OTOC scrambling + exact Gao-Jafferis-Wall wormhole teleportation vs g=0."""
         cliff_err = self.verify_clifford_algebra()

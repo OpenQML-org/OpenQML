@@ -33,7 +33,7 @@ from .holonomic_wilczek_zee_memory import (
     HolonomicWilczekZeeMemory,
 )
 from .mbqc_cluster_cognition import MBQCClusterCognitionEngine, MBQCInferenceReport
-from .quantum_zeno_steering import QuantumZenoSteeringEngine, ZenoSteeringReport
+from .quantum_zeno_steering import QuantumZenoSteeringEngine, ZenoSteeringReport, ZenoStudy
 
 
 @dataclass
@@ -69,10 +69,23 @@ class PureQuantumGenesisBrain:
         core: GenesisAutopoieticCore,
         *,
         phase_rates: Sequence[float],
+        zeno: ZenoStudy,
+        total_time: float,
+        n_steps: int,
+        v0: float,
+        well_a: float,
+        mass: float,
+        n_grid: int,
+        x_max: float,
+        omega: float,
         repeater_hops: int,
         per_hop_p: float,
     ) -> None:
         self.phase_rates = tuple(phase_rates)
+        self.zeno = zeno
+        self._drive = (total_time, n_steps)
+        self._well = (v0, well_a, mass, n_grid, x_max)
+        self.omega = omega
         self.repeater_hops = repeater_hops
         self.per_hop_p = per_hop_p
         self.mbqc_engine = MBQCClusterCognitionEngine(n_qubits=mbqc_qubits)
@@ -106,11 +119,11 @@ class PureQuantumGenesisBrain:
         y0, y1 = axes(*phases[2:])
         eye = np.eye(2)
         cd_rep = self.adiabatic_engine.solve_counterdiabatic_shortcut(
-            np.kron(x0, eye) + np.kron(eye, y0), np.kron(x1, eye) + np.kron(eye, y1)
+            np.kron(x0, eye) + np.kron(eye, y0), np.kron(x1, eye) + np.kron(eye, y1), *self._drive
         )
-        inst_rep = self.adiabatic_engine.simulate_instanton_tunneling()
-        zeno_rep = self.zeno_engine.run_full_zeno_steering()
-        hol_rep = self.holonomic_memory.run_holonomic_memory_verification()
+        inst_rep = self.adiabatic_engine.simulate_instanton_tunneling(*self._well)
+        zeno_rep = self.zeno_engine.run_full_zeno_steering(self.zeno)
+        hol_rep = self.holonomic_memory.run_holonomic_memory_verification(omega=self.omega)
         swap_rep = self.swapping_web.run_swapping_web(
             n_hops=self.repeater_hops, per_hop_p=self.per_hop_p
         )

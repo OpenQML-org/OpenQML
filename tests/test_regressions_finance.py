@@ -23,26 +23,44 @@ from openqml.finance.quantum_risk import (
 
 
 def test_cvar_decomposer_num_qubits_upper_bound() -> None:
-    decomp = QuantumPortfolioCVaRDecomposer(num_qubits=12)
+    decomp = QuantumPortfolioCVaRDecomposer(
+        num_qubits=12, epsilon=0.008, alpha=0.95, confidence_alpha=0.05, shots_per_round=128
+    )
     assert decomp.num_qubits == 12
 
     for bad_nq in (-1, 0, 1):
         with pytest.raises(ValidationError):
-            QuantumPortfolioCVaRDecomposer(num_qubits=bad_nq)
+            QuantumPortfolioCVaRDecomposer(
+                num_qubits=bad_nq,
+                epsilon=0.008,
+                alpha=0.95,
+                confidence_alpha=0.05,
+                shots_per_round=128,
+            )
     for high_nq in (13, 16, 20):
-        hi_decomp = QuantumPortfolioCVaRDecomposer(num_qubits=high_nq)
+        hi_decomp = QuantumPortfolioCVaRDecomposer(
+            num_qubits=high_nq,
+            epsilon=0.008,
+            alpha=0.95,
+            confidence_alpha=0.05,
+            shots_per_round=128,
+        )
         assert hi_decomp.num_qubits == high_nq
 
 
 def test_factor_cvar_allocator_num_qubits_upper_bound() -> None:
-    alloc = QuantumFactorCVaRAllocator(num_qubits=12, alpha=0.95, return_weight=0.5, max_weight=0.5)
+    alloc = QuantumFactorCVaRAllocator(
+        num_qubits=12, alpha=0.95, return_weight=0.5, max_weight=0.5, epsilon=0.02
+    )
     assert alloc.num_qubits == 12
 
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(num_qubits=0, alpha=0.95, return_weight=0.5, max_weight=0.5)
+        QuantumFactorCVaRAllocator(
+            num_qubits=0, alpha=0.95, return_weight=0.5, max_weight=0.5, epsilon=0.02
+        )
     for high_nq in (13, 16, 20):
         hi_alloc = QuantumFactorCVaRAllocator(
-            num_qubits=high_nq, alpha=0.95, return_weight=0.5, max_weight=0.5
+            num_qubits=high_nq, alpha=0.95, return_weight=0.5, max_weight=0.5, epsilon=0.02
         )
         assert hi_alloc.num_qubits == high_nq
 

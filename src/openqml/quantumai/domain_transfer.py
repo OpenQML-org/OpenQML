@@ -58,7 +58,7 @@ def bures_wasserstein_sq(rho: np.ndarray, sigma: np.ndarray) -> float:
     return float(max(0.0, np.real(np.trace(r) + np.trace(s) - 2.0 * fid_sqrt)))
 
 
-def quantum_mmd_sq(ens_a: np.ndarray, ens_b: np.ndarray, *, gamma: float = 1.5) -> float:
+def quantum_mmd_sq(ens_a: np.ndarray, ens_b: np.ndarray, *, gamma: float) -> float:
     """Squared Quantum Maximum Mean Discrepancy with RBF Hilbert-Schmidt kernel."""
     A = np.asarray(ens_a, dtype=np.complex128).reshape(len(ens_a), -1)
     B = np.asarray(ens_b, dtype=np.complex128).reshape(len(ens_b), -1)
@@ -89,10 +89,10 @@ def fit_unitary_domain_adapter(
     *,
     src_protos: list[np.ndarray] | None = None,
     tgt_protos: list[np.ndarray] | None = None,
-    lam_mmd: float = 0.3,
-    gamma: float = 1.5,
-    lr: float = 0.3,
-    steps: int = 100,
+    lam_mmd: float,
+    gamma: float,
+    lr: float,
+    steps: int,
 ) -> tuple[np.ndarray, DomainAlignmentResult]:
     """Fit a unitary U in U(d) via Procrustes warm-start + vectorized Cayley-Stiefel descent."""
     src_arr = np.asarray(src_ens, dtype=np.complex128)
@@ -246,8 +246,8 @@ def helstrom_optimal_povm(
     rho0: np.ndarray,
     rho1: np.ndarray,
     *,
-    pi0: float = 0.5,
-    pi1: float = 0.5,
+    pi0: float,
+    pi1: float,
 ) -> tuple[list[np.ndarray], float]:
     """Binary Helstrom optimal POVM and exact maximum discrimination probability."""
     delta = pi1 * np.asarray(rho1, dtype=np.complex128) - pi0 * np.asarray(

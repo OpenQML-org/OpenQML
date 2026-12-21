@@ -1081,8 +1081,8 @@ class QuantumThermalizer:
         init_circuit_params=None,
         init_latent_logits=None,
         *,
-        steps: int = 40,
-        lr: float = 0.25,
+        steps: int,
+        lr: float,
         seed: int | None = None,
     ) -> QuantumThermalizerResult:
         """Minimize Helmholtz free energy via Adam to prepare the Gibbs state exp(-beta H)/Z."""
@@ -1354,9 +1354,9 @@ class VariationalQuantumDeflation:
     def run(
         self,
         *,
-        steps: int = 160,
-        lr: float = 0.08,
-        restarts: int = 2,
+        steps: int,
+        lr: float,
+        restarts: int,
     ) -> VQDResult:
         """Sequentially find the lowest ``num_states`` eigenstates via deflated VQE."""
         import numpy as np
@@ -1817,11 +1817,11 @@ class QuantumSingularValueTransformation:
         self,
         target_fn,
         *,
-        domain: tuple[float, float] = (-0.9, 0.9),
-        num_points: int = 41,
-        steps: int = 350,
-        lr: float = 0.06,
-        restarts: int = 3,
+        domain: tuple[float, float],
+        num_points: int,
+        steps: int,
+        lr: float,
+        restarts: int,
         seed: int | None = None,
     ) -> tuple[tuple[float, ...], float]:
         """Synthesize QSP/QSVT phase angles Phi so Re(P(x)) approximates target_fn(x)."""
@@ -2047,8 +2047,8 @@ class VariationalQuantumLinearSolver:
         ansatz: "Circuit",
         *,
         cost_type: str = "local",
-        steps: int = 80,
-        lr: float = 0.08,
+        steps: int,
+        lr: float,
         use_bfgs_polish: bool = True,
         seed: int | None = None,
     ) -> None:

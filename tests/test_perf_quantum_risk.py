@@ -193,7 +193,9 @@ def test_tail_risk_estimator_exact_circuit_iqae_parity() -> None:
         probs = rng.random(num_bins)
         probs /= np.sum(probs)
 
-        est = qr.QuantumTailRiskEstimator(epsilon=0.015, shots_per_round=64, seed=42)
+        est = qr.QuantumTailRiskEstimator(
+            epsilon=0.015, shots_per_round=64, seed=42, confidence_alpha=0.05
+        )
         res = est.estimate(losses, probs, alpha=alpha)
 
         # Reference using explicit circuit construction + statevector IQAE
@@ -274,7 +276,9 @@ def test_tail_risk_estimate_many_matches_single_calls() -> None:
     probs /= np.sum(probs)
     alphas = (0.90, 0.95, 0.99, 0.995)
 
-    est = qr.QuantumTailRiskEstimator(epsilon=0.01, seed=17)
+    est = qr.QuantumTailRiskEstimator(
+        epsilon=0.01, seed=17, confidence_alpha=0.05, shots_per_round=32
+    )
     batch = est.estimate_many(losses, probs, alphas=alphas)
     singles = [est.estimate(losses, probs, alpha=a) for a in alphas]
 
@@ -304,7 +308,9 @@ def test_norm_inv_and_portfolio_cvar_decomposer() -> None:
     mu = rng.normal(0.06, 0.02, size=n)
     w = np.full(n, 1.0 / n)
 
-    decomp = qr.QuantumPortfolioCVaRDecomposer(num_qubits=8, epsilon=0.008, seed=42)
+    decomp = qr.QuantumPortfolioCVaRDecomposer(
+        num_qubits=8, epsilon=0.008, seed=42, alpha=0.95, confidence_alpha=0.05, shots_per_round=128
+    )
     res = decomp.decompose(w, mu, cov, alpha=0.95)
     assert res.euler_allocation_error < 1e-12
     assert abs(float(np.sum(res.component_cvar)) - res.cvar) < 1e-12

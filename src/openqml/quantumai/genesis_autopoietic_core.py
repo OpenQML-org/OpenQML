@@ -49,6 +49,10 @@ class SupermapConfig:
     gamma_ergotropy: float
     lambda_dla: float
     lambda_entropy: float
+    crystal_time: float
+    dilation_eps: float
+    coupling: float
+    dt: float
     max_dla_dim: int | None = None
     rank_tol: float = 1e-7
 
@@ -299,7 +303,7 @@ class GenesisPillarOperators:
         return _herm(np.outer(out, out.conj()))
 
     @staticmethod
-    def time_crystal_pre_kraus(d_in: int, d_mem: int, tau: float = 0.7) -> list[np.ndarray]:
+    def time_crystal_pre_kraus(d_in: int, d_mem: int, tau: float) -> list[np.ndarray]:
         """Floquet period-doubled pre-channel isometry P: B1 -> A1 x M (P^dag P = I)."""
         # Embed input into |0>_M and apply coherent Ising-kick entangler across A1 x M
         embed = np.kron(np.eye(d_in, dtype=np.complex128), np.eye(d_mem, 1, dtype=np.complex128))
@@ -323,9 +327,7 @@ class GenesisPillarOperators:
         return v
 
     @staticmethod
-    def ep3_cptp_dilation(
-        eps: float = 1e-3, coupling: float = 0.2, dt: float = 0.25
-    ) -> list[np.ndarray]:
+    def ep3_cptp_dilation(eps: float, coupling: float, dt: float) -> list[np.ndarray]:
         """CPTP Stinespring dilation of an EP3-steered 3-level evolution."""
         h_ep = np.array(
             [[0.0, coupling, 0.0], [0.0, 0.0, coupling], [eps, 0.0, 0.0]], dtype=np.complex128
@@ -406,7 +408,9 @@ class GenesisAutopoieticCore:
         theta0 = self._rng.uniform(-0.3, 0.3, size=len(gens))
         self.pool = LieGeneratorPool(gens, theta0)
         self.supermap = ChoiSupermap(
-            pre_kraus=GenesisPillarOperators.time_crystal_pre_kraus(config.d_in, config.d_mem),
+            pre_kraus=GenesisPillarOperators.time_crystal_pre_kraus(
+                config.d_in, config.d_mem, config.crystal_time
+            ),
             post_kraus=GenesisPillarOperators.darwinism_post_kraus(config.d_out, config.d_mem),
             d_in=config.d_in,
             d_out=config.d_out,
@@ -418,7 +422,9 @@ class GenesisAutopoieticCore:
     def _compile_for_theta(self, theta: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
         tmp = LieGeneratorPool(self.pool.generators, theta)
         u_dla = tmp.unitary()
-        ep_kraus = GenesisPillarOperators.ep3_cptp_dilation(eps=1e-3, coupling=0.1, dt=0.1)
+        ep_kraus = GenesisPillarOperators.ep3_cptp_dilation(
+            eps=self.config.dilation_eps, coupling=self.config.coupling, dt=self.config.dt
+        )
         ch_kraus = [k @ u_dla for k in ep_kraus]
         ev_kraus, j_mat = self.supermap.apply_stinespring(ch_kraus)
         return ev_kraus, j_mat / float(self.config.d_in)
