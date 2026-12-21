@@ -57,7 +57,7 @@ def main() -> None:
     # 4. Bounded nonlinear alpha factor signal
     factors = rng.normal(0.0, 0.8, size=(90, 4))
     fwd_returns = 0.01 * np.tanh(factors[:, 0] * factors[:, 1]) + rng.normal(0.0, 0.002, size=90)
-    alpha = QuantAlphaSignal(capacity="small", epochs=20, lr=0.08, seed=42)
+    alpha = QuantAlphaSignal(circuit_shape=(4, 1), epochs=20, lr=0.08, seed=42)
     alpha.fit(factors[:65], fwd_returns[:65])
     oos_signals = alpha.predict(factors[65:])
     oos_ic = alpha.information_coefficient(factors[65:], fwd_returns[65:])

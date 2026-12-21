@@ -1,21 +1,74 @@
 # Quantum AI research
 
-We are designing a native quantum AI model distinct from the Transformer
-and autoregressive architectures of conventional AI. The direction explores
-how information can be encoded in quantum states, transformed by quantum
-channels and read through measurement, rather than relying on conventional
-attention or token-by-token generation.
-
-The current implementation is a collection of research components and
-simulation studies, not a finished general-purpose quantum language model.
-HQ-QID combines channel recovery, continual learning, few-shot
-transfer and associative memory. The individual `openqml.quantum_ai`
-interfaces also support character-state encoding, quantum-state
-classification, and measurement. Selected numerical operations can run on
-OpenQML's native CPU or optional CUDA kernels, and components with circuit
-exports can be used directly in its common execution and conversion layer.
+OpenQML simulates quantum states for supervised learning. Choose a shared
+state for transformations across positions, a joint register for whole
+sequences, or a set of prototypes for classification. Training starts with
+caller-supplied examples. The package ships without a language corpus,
+answers or trained checkpoints.
 
 [Python API](api.md#quantum-ai-research-apis)
+
+## Shared state transducer
+
+`QuantumStateTransducer` uses one normalized complex state $W_{x,y,l,r}$
+at each position. A Unicode symbol indexes a computational basis state.
+The sparse encoding contracts that basis vector directly with $W$.
+`condition_state` also accepts a normalized, possibly entangled input MPS.
+Neither path uses attention or feeds measured output back into the model.
+
+For input $x$, let $A_i(y) = W_{x_i,y,:,:}$. Joining adjacent virtual
+registers with normalized Bell bras and projecting the ends onto zero gives
+
+$$
+a_x(y)=D^{-(L-1)/2} e_0^T A_1(y_1)\cdots A_L(y_L)e_0,
+\qquad P(y\mid x)=\frac{|a_x(y)|^2}{\sum_{z\text{ valid}} |a_x(z)|^2}.
+$$
+
+A blank code marks the start of padding. The model derives the alphabet
+and the largest necessary output extension from the training pairs.
+It can measure longer strings with the same state. A new input character
+requires further training or inclusion in an explicit symmetry group.
+A target longer than the query plus the learned extension has zero probability.
+
+```python
+from openqml import QuantumStateTransducer, QuantumTransducerConfig
+
+
+def train_and_measure(inputs, targets, query, bond_dim, iterations, path):
+    model = QuantumStateTransducer(QuantumTransducerConfig(bond_dim=bond_dim))
+    report = model.fit(inputs, targets, iterations=iterations)
+    checkpoint = model.save_quantum_weights(path)
+    restored = QuantumStateTransducer.load_quantum_weights(checkpoint)
+    return restored.generate(query), report.loss_history
+```
+
+The [command-line example](../examples/state_transducer.py) reads UTF-8
+JSON Lines. Each record needs string fields `input` and `target`.
+Supply the training file, bond dimension and optimization budget.
+
+```bash
+python examples/state_transducer.py train "$DATA" state.npz --bond-dim "$D" --iterations "$STEPS"
+python examples/state_transducer.py measure state.npz "$QUERY"
+```
+
+The loss is the mean negative log probability of complete target strings.
+Left and right density contractions sum over valid sequences without
+listing them. SciPy L-BFGS uses the analytic gradient through the normalized
+state. The checkpoint stores amplitudes, symbol encodings and configuration.
+`weight_state` returns a detached qubit MPS. `fidelity` evaluates an exact
+string probability and `sample` draws independent measurements. The reported
+projection probability can be very small even for a confident conditional
+prediction. These are simulated measurements.
+
+With `exchangeable_symbols`, the caller declares a group of interchangeable
+characters. Simultaneous relabeling of input, output and virtual registers
+ties equivalent amplitudes during training. This is an explicit symmetry
+assumption. It supplies no mapping between strings. For $K$ declared
+characters and $s$ symbol slots the effective bond is
+$D=\text{bond\_dim}(K+1)^s$. Without the group $D=\text{bond\_dim}$.
+Local storage scales as input alphabet size times output alphabet size
+times $D^2$, including each blank. Increasing the number of slots can
+quickly exhaust the memory budget.
 
 ## Trainable quantum-state sequence model
 
@@ -47,31 +100,20 @@ from openqml import (
     QuantumStateSequenceAI,
 )
 
-model = QuantumStateSequenceAI(
-    QuantumSequenceConfig(
-        input=NativeQuantumAIConfig(
-            num_qubits=128,
-            max_memory_mb=256,
-            max_bond_dim=None,
-        ),
-        output_qubits=73,
+
+def train_joint(inputs, targets, input_width, memory_mb, epochs, rate):
+    config = QuantumSequenceConfig(
+        input=NativeQuantumAIConfig(num_qubits=input_width, max_memory_mb=memory_mb)
     )
-)
-report = model.fit(
-    ["quantum entanglement", "portfolio risk"],
-    ["quantum", "finance"],
-    epochs=12,
-    learning_rate=0.5,
-)
-answer = model.generate("quantum entanglement", seed=7)
-conditional = model.condition("quantum entanglement")
-print(answer, conditional.log_success_probability)
-print(report.loss_history)
-model.save_quantum_weights("joint-state.npz")
+    model = QuantumStateSequenceAI(config)
+    report = model.fit(inputs, targets, epochs=epochs, learning_rate=rate)
+    return model, report
 ```
 
 The output register uses nine bits per UTF-8 byte and one termination
-bit, so configure its width for the desired answer length. Invalid
+bit. Omitting `output_qubits` lets it grow with the longest training target.
+The model appends zero-state sites to preserve the old output frames.
+An explicit width remains fixed. Invalid
 measured frames raise a validation error. The model does not yet provide
 general reasoning, unconstrained text generation, or a physically
 prepared QPU state. Very low projection success probabilities also
@@ -100,15 +142,13 @@ Gibbs operator directly, without constructing an identity or Gram matrix.
 The standalone Magnus and Riemannian semantic learners accept a configurable
 Hilbert dimension; their dense Lie basis and QFIM remain memory-intensive.
 
-The earlier `NativeQuantumStateAI` API provides a separate supervised
-prototype model with normalized fidelity scores and label-associated
-responses. It now supports streamed text, bounded training caches,
-stable logarithmic overlaps, and pickle-free checkpoints. It does not
-produce novel answer text. Older object-metadata checkpoints can be
-loaded with `trusted_legacy=True` only when their origin is trusted.
-An explicitly configured token limit now raises an error rather than
-silently dropping the suffix; the improved Unicode encoder may change
-predictions from older checkpoints.
+`NativeQuantumStateAI` fits normalized class prototypes and returns labels
+and overlap scores. Its checkpoints contain no response field. An older
+checkpoint's response metadata is ignored. `FullQuantumAI.ask` retrieves the
+highest-ranked document from data supplied to `ingest`. It rejects an empty
+collection. Supply `gqsvt_coeffs` explicitly to enable spectral filtering.
+The default scoring path uses complex MPS overlaps. `observable_fraction`
+can mix in correlations of Pauli measurements.
 
 Related methods: Stoudenmire and Schwab,
 [Supervised Learning with Tensor Networks](https://arxiv.org/abs/1605.05775)
@@ -193,7 +233,7 @@ python -m pip install -U openqml
 Use `python -m openqml doctor --check-imports --report` to check the
 installation. The
 [HQ-QID example script](../examples/demo_quantum_omega_closedloop.py) can be
-run from the root of a source checkout.
+run from the root of a source checkout with a JSON file and `--seed`.
 
 ## Classify your own data
 
@@ -239,20 +279,25 @@ specified seed. The combined run returns an `OmegaClosedLoopReport`. Call
 | Associative memory and subword readout (`qam_oov`) | Apply a fixed Kraus channel before reading out noisy states. The subword encoder multiplies SU(4) transformations in character-group order, and compares held-out word variants with class prototypes by Bures–Wasserstein distance. | `qam_denoised_fid` and `qam_denoised_acc` for the readout study. `subword_oov_acc` measures held-out words, and `subword_order_dist` measures the Frobenius distance between two orderings. |
 
 ```python
-from openqml.quantum_ai import QuantumOmegaClosedLoop
+from openqml.quantum_ai import QuantumOmegaClosedLoop, TextStudyData
 
-engine = QuantumOmegaClosedLoop()
-report = engine.run_full_closedloop_benchmark(seed=21)
-print(engine.backend)
-print(report.bosonic_kl_after, report.bosonic_cptp_err)
-print(report.su8_hybrid_qfish_acc, report.su8_hybrid_qfish_bwt)
-print(report.ssl_ood_pretrained_acc, report.active_final_acc)
-print(report.qam_denoised_fid, report.subword_order_dist)
+
+def evaluate(training, evaluation, order_pairs, seed):
+    data = TextStudyData(training, evaluation, order_pairs)
+    return QuantumOmegaClosedLoop().run_full_closedloop_benchmark(data, seed=seed)
 ```
+
+The JSON file for `examples/demo_quantum_omega_closedloop.py` uses
+`training` and `evaluation` arrays of text and integer-label pairs, plus
+`order_pairs` containing two strings each. Labels start at zero.
+The four-class optical studies also require `entailment_triples`.
+The singularity experiment takes a separate `RelationStudyData` object
+with positive and negative training edges, evaluation paths and analogies.
+The number of entities and relations follows the supplied graph.
 
 Use `report.to_dict()` for JSON output. To fit your own data with the same
 backend, create the classifier with `engine.ssl_active.classifier(circuit, wires=(1,))`.
-The studies use generated samples and do not modify your fitted classifier.
+The numerical studies generate states from the seed. The text study uses your data.
 
 Accuracy fields are fractions. Backward transfer is the mean change in
 earlier-task accuracy between learning each task and finishing the sequence.

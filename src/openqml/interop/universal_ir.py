@@ -20,6 +20,7 @@ import numpy as np
 from ..errors import (
     ConversionError,
     MissingDependencyError,
+    ResourceError,
     ValidationError,
     _require_mapping,
 )
@@ -305,10 +306,49 @@ def _is_unitary_circuit(circuit: Circuit) -> bool:
     return True
 
 
-def _process_fidelity(u_ref: np.ndarray, u_cmp: np.ndarray) -> float:
-    d = u_ref.shape[0]
-    overlap = abs(np.trace(u_ref.conj().T @ u_cmp)) / float(d)
-    return float(min(1.0, overlap * overlap))
+def _circuit_process_fidelity(left: Circuit, right: Circuit) -> float:
+    """Multiply squared normalized traces on joint connected components."""
+    from ..compute.kernel import check_qubit_memory_budget, get_compute_kernel
+    from ..ir._structure import connected_components, remap_circuit
+    from .tensor_equiv import _circuit_unitary_tensor, _ops_structurally_equal
+
+    if left.num_qubits != right.num_qubits:
+        return 0.0
+    if left is right:
+        return 1.0
+    groups = connected_components((left, right))
+    owner = {q: i for i, group in enumerate(groups) for kind, q in group if kind == 0}
+
+    def partition(circuit):
+        parts = [[] for _ in groups]
+        for op in circuit.operations:
+            if op.name != "barrier" and op.qubits:
+                parts[owner[op.qubits[0]]].append(op)
+        return parts
+
+    result = 1.0
+    budget = get_compute_kernel().policy.max_memory_mb or 256
+    for group, a, b in zip(groups, partition(left), partition(right), strict=True):
+        if len(a) == len(b) and all(
+            _ops_structurally_equal(x, y, tol=0.0) for x, y in zip(a, b, strict=True)
+        ):
+            continue
+        wires = {q: i for i, (kind, q) in enumerate(group) if kind == 0}
+        check_qubit_memory_budget(
+            len(wires),
+            exponent_scale=2,
+            copies=6,
+            max_memory_mb=budget,
+            label="Roundtrip process fidelity",
+        )
+        # Identity factors on idle wires and global phases cancel in |Tr|².
+        ua = _circuit_unitary_tensor(remap_circuit(left, wires, {}, operations=a, keep_phase=False))
+        ub = _circuit_unitary_tensor(
+            remap_circuit(right, wires, {}, operations=b, keep_phase=False)
+        )
+        result *= min(1.0, float(abs(np.vdot(ua, ub)) / ua.shape[0]) ** 2)
+        del ua, ub
+    return result
 
 
 def _append_1q_zyz(ops: list[Operation], q: int, mat: np.ndarray, *, atol: float) -> float:
@@ -1920,32 +1960,12 @@ class UniversalConverter:
         else:
             rt_circuit, _, _ = self.to_ir(output, source=target_dialect)
 
-        if (
-            _is_unitary_circuit(source_ir)
-            and _is_unitary_circuit(rt_circuit)
-            and source_ir.num_qubits == rt_circuit.num_qubits
-            and source_ir.num_qubits <= 8
-        ):
-            from .tensor_equiv import _circuit_unitary_tensor
-
-            u_src = _circuit_unitary_tensor(source_ir)
-            u_rt = _circuit_unitary_tensor(rt_circuit)
-            f_pro = _process_fidelity(u_src, u_rt)
-            return True, f_pro, bool(f_pro > self.fidelity_threshold)
-
-        if (
-            _is_unitary_circuit(source_ir)
-            and _is_unitary_circuit(rt_circuit)
-            and source_ir.num_qubits == rt_circuit.num_qubits
-            and source_ir.num_qubits <= 16
-        ):
-            from ..sim.dense import statevector
-
-            sv_src = np.asarray(statevector(source_ir), dtype=np.complex128)
-            sv_rt = np.asarray(statevector(rt_circuit), dtype=np.complex128)
-            overlap = abs(complex(np.vdot(sv_src, sv_rt)))
-            fid = min(1.0, float(overlap * overlap))
-            return True, fid, bool(fid > self.fidelity_threshold)
+        if _is_unitary_circuit(source_ir) and _is_unitary_circuit(rt_circuit):
+            try:
+                fidelity = _circuit_process_fidelity(source_ir, rt_circuit)
+            except ResourceError:
+                return False, None, None
+            return True, fidelity, fidelity >= self.fidelity_threshold
 
         if not source_ir.has_runtime_control and not rt_circuit.has_runtime_control:
             from ..sim.dense import execute

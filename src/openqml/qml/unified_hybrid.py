@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 
+from .._shape import circuit_dimensions
 from ..autodiff.adjoint import AdjointPlan
 from ..errors import MissingDependencyError, ValidationError
 from ..ir.core import Circuit, Parameter
@@ -738,7 +739,7 @@ class UniversalHybridConfig:
     """Configuration for general-purpose Quantum-Classical Hybrid AI models.
 
     Modern AI engineers can omit `num_qubits` and `quantum_layers` and simply specify
-    `in_features`, `out_features`, `task`, and `capacity` ("compact", "balanced", "expressive").
+    `in_features`, `out_features`, `task`, and optional circuit dimensions.
     """
 
     in_features: int
@@ -746,7 +747,6 @@ class UniversalHybridConfig:
     num_qubits: int | None = None
     quantum_layers: int | None = None
     task: str = "regression"
-    capacity: str = "balanced"
     use_residual: bool = True
     include_entangling_obs: bool = True
     max_memory_mb: float = 256.0
@@ -765,11 +765,6 @@ class UniversalHybridConfig:
             or self.out_features < 1
         ):
             raise ValidationError("out_features must be a positive integer.")
-        if self.capacity not in ("compact", "balanced", "expressive"):
-            raise ValidationError(
-                f"Unsupported capacity {self.capacity!r}; expected "
-                "'compact', 'balanced', or 'expressive'."
-            )
         if self.task not in ("regression", "classification", "embedding"):
             raise ValidationError(
                 f"Unsupported task {self.task!r}; expected "
@@ -777,10 +772,8 @@ class UniversalHybridConfig:
             )
         if self.task == "classification" and self.out_features < 2:
             raise ValidationError("classification task requires out_features >= 2.")
-        cap_defaults = {"compact": (4, 1), "balanced": (4, 2), "expressive": (6, 2)}
-        def_q, def_l = cap_defaults[self.capacity]
         if self.num_qubits is None:
-            auto_q = max(2, min(def_q, max(self.in_features, self.out_features)))
+            auto_q, _ = circuit_dimensions(self.in_features)
             object.__setattr__(self, "num_qubits", auto_q)
         elif (
             isinstance(self.num_qubits, bool)
@@ -789,7 +782,9 @@ class UniversalHybridConfig:
         ):
             raise ValidationError("num_qubits must be a positive integer.")
         if self.quantum_layers is None:
-            object.__setattr__(self, "quantum_layers", def_l)
+            object.__setattr__(
+                self, "quantum_layers", max(1, (int(self.num_qubits) - 1).bit_length())
+            )
         elif (
             isinstance(self.quantum_layers, bool)
             or not isinstance(self.quantum_layers, int)
@@ -865,7 +860,8 @@ class UniversalHybridQuantumAI:
         out_features: int,
         *,
         task: str = "classification",
-        capacity: str = "balanced",
+        num_qubits: int | None = None,
+        quantum_layers: int | None = None,
         seed: int = 42,
     ) -> UniversalHybridQuantumAI:
         """Create a ready-to-train hybrid model without exposing any quantum parameters."""
@@ -874,7 +870,8 @@ class UniversalHybridQuantumAI:
                 in_features=in_features,
                 out_features=out_features,
                 task=task,
-                capacity=capacity,
+                num_qubits=num_qubits,
+                quantum_layers=quantum_layers,
                 seed=seed,
             )
         )

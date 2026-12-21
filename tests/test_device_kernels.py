@@ -5,6 +5,7 @@ import os
 import pytest
 
 from tests._comparison import tensors_close
+from tests._study_inputs import closedloop
 
 
 def _runtime():
@@ -417,8 +418,10 @@ def test_quantum_ai_closed_loop_on_physical_cuda():
     engine = QuantumOmegaClosedLoop(backend="cuda")
     assert engine.backend == "cuda"
     assert engine.petz_kl._kernels.eye(2).device.index == torch.cuda.current_device()
-    expected = QuantumOmegaClosedLoop(backend="numpy").run_full_closedloop_benchmark()
-    actual = engine.run_full_closedloop_benchmark()
+    expected = QuantumOmegaClosedLoop(backend="numpy").run_full_closedloop_benchmark(
+        closedloop(), seed=21
+    )
+    actual = engine.run_full_closedloop_benchmark(closedloop(), seed=21)
     np.testing.assert_allclose(astuple(actual), astuple(expected), atol=2e-6, rtol=0.0)
     assert actual.bosonic_cptp_err < 1e-12
     assert actual.bosonic_stiefel_err < 1e-12

@@ -1619,10 +1619,12 @@ class BuresWassersteinOTLayer:
         *,
         max_iter: int = 40,
         tol: float = 1e-10,
+        preserve_trace: bool = False,
     ) -> np.ndarray:
-        """
-        Compute the exact Bures-Wasserstein Fréchet barycenter via Alvarez-Esteban fixed-point
-        iteration.
+        """Compute the Bures-Wasserstein barycenter of positive operators.
+
+        With preserve_trace=True, constrain its trace to the weighted input
+        trace. Use this option to obtain a density matrix from density matrices.
         """
         ops = []
         expected_dim = None
@@ -1666,6 +1668,7 @@ class BuresWassersteinOTLayer:
             w = w / total_w
 
         bary = sum(float(wk) * ok for wk, ok in zip(w, ops, strict=True))
+        target_trace = float(np.trace(bary).real)
         for _ in range(int(max_iter)):
             b_sqrt, b_inv_sqrt = self._spd_sqrt_and_invsqrt(bary, eps=self.reg_eps)
             acc = np.zeros_like(bary)
@@ -1675,12 +1678,10 @@ class BuresWassersteinOTLayer:
                 acc += float(wk) * inner_sqrt
             b_next = b_inv_sqrt @ (acc @ acc) @ b_inv_sqrt
             b_next = 0.5 * (b_next + b_next.conj().T)
-            target_tr = sum(
-                float(wk) * float(np.real(np.trace(ok))) for wk, ok in zip(w, ops, strict=True)
-            )
-            cur_tr = float(np.real(np.trace(b_next)))
-            if cur_tr > 1e-15 and target_tr > 0.0:
-                b_next = b_next * (target_tr / cur_tr)
+            if preserve_trace:
+                tr = float(np.trace(b_next).real)
+                if tr > 0:
+                    b_next *= target_trace / tr
             diff = float(np.linalg.norm(b_next - bary, ord="fro"))
             bary = b_next
             if diff <= tol:

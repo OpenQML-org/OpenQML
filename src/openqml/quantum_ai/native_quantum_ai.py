@@ -169,7 +169,7 @@ def _mps_center_entropy_bits(sites: list[np.ndarray]) -> float:
 class NativeQuantumAIConfig:
     """Configuration for the trainable Native Quantum-State-Weight AI model."""
 
-    num_qubits: int = 16
+    num_qubits: int
     max_bond_dim: int | None = None
     svd_tolerance: float = 1e-10
     born_order: int = 2
@@ -201,7 +201,6 @@ class QuantumWeightState:
 
     label: str
     sites: list[np.ndarray]
-    response: str | None = None
 
     @property
     def num_qubits(self) -> int:
@@ -220,7 +219,6 @@ class NativeQuantumPrediction:
     """Result of normalized quantum-state overlap scoring."""
 
     predicted_label: str
-    response: str | None
     probabilities: dict[str, float]
     fidelities: dict[str, float]
     amplitudes: dict[str, complex]
@@ -257,8 +255,8 @@ class NativeQuantumStateAI:
         normalizes their fidelity scores without an autoregressive decoder.
     """
 
-    def __init__(self, config: NativeQuantumAIConfig | None = None) -> None:
-        self.config: NativeQuantumAIConfig = config or NativeQuantumAIConfig()
+    def __init__(self, config: NativeQuantumAIConfig) -> None:
+        self.config: NativeQuantumAIConfig = config
         self._weights: list[QuantumWeightState] = []
         self._label_to_idx: dict[str, int] = {}
         self._cached_bytes = 0
@@ -442,7 +440,6 @@ class NativeQuantumStateAI:
         ent = _mps_center_entropy_bits(psi) if compute_entropy else 0.0
         return NativeQuantumPrediction(
             predicted_label=best_w.label,
-            response=best_w.response,
             probabilities={w.label: probs[i] for i, w in enumerate(self._weights)},
             fidelities={w.label: fids[i] for i, w in enumerate(self._weights)},
             amplitudes={w.label: amps[i] for i, w in enumerate(self._weights)},
@@ -462,12 +459,9 @@ class NativeQuantumStateAI:
         self,
         label: str,
         init_psi: list[np.ndarray],
-        response: str | None = None,
     ) -> int:
         if label in self._label_to_idx:
             idx = self._label_to_idx[label]
-            if response is not None:
-                self._weights[idx].response = response
             return idx
         require_bytes(
             self._resident_bytes() + 2 * state_bytes(init_psi),
@@ -480,7 +474,6 @@ class NativeQuantumStateAI:
             QuantumWeightState(
                 label=label,
                 sites=[s.copy() for s in init_psi],
-                response=response,
             )
         )
         return idx
@@ -565,12 +558,11 @@ class NativeQuantumStateAI:
         *,
         learning_rate: float = 0.25,
         repulsion_scale: float = 0.5,
-        response: str | None = None,
     ) -> tuple[float, bool, float]:
         """Execute one online quantum-state weight update on the MPS manifold."""
         self._validate_optimizer(learning_rate, repulsion_scale)
         psi = self.encode_input(user_input)
-        tgt_idx = self._ensure_weight_state(str(label), psi, response=response)
+        tgt_idx = self._ensure_weight_state(str(label), psi)
         return self._update_encoded(psi, tgt_idx, learning_rate, repulsion_scale)
 
     def fit(
@@ -578,19 +570,17 @@ class NativeQuantumStateAI:
         inputs: Sequence[str | Sequence[float] | np.ndarray],
         labels: Sequence[str],
         *,
-        responses: dict[str, str] | None = None,
         epochs: int = 8,
         learning_rate: float = 0.30,
         repulsion_scale: float = 0.60,
         lr_decay: float = 0.90,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> NativeQuantumTrainReport:
         """Train normalized MPS quantum weight states directly from raw inputs & labels."""
         if len(inputs) == 0 or len(inputs) != len(labels):
             raise ValidationError("inputs and labels must be non-empty and have equal length.")
         integer(epochs, "epochs", 1)
         self._validate_optimizer(learning_rate, repulsion_scale, lr_decay)
-        resp_map = responses or {}
         str_labels = [str(lb) for lb in labels]
         rng = np.random.default_rng(seed)
         n_samples = len(inputs)
@@ -603,7 +593,7 @@ class NativeQuantumStateAI:
         try:
             for i, (x, label) in enumerate(zip(inputs, str_labels, strict=True)):
                 psi = self.encode_input(x)
-                self._ensure_weight_state(label, psi, response=resp_map.get(label))
+                self._ensure_weight_state(label, psi)
                 size = state_bytes(psi)
                 if self._cached_bytes + size <= self._budget // 8:
                     cache[i] = psi
@@ -730,10 +720,7 @@ class NativeQuantumStateAI:
         meta = {
             "format": 2,
             "config": asdict(self.config),
-            "weights": [
-                {"label": w.label, "response": w.response, "num_sites": len(w.sites)}
-                for w in self._weights
-            ],
+            "weights": [{"label": w.label, "num_sites": len(w.sites)} for w in self._weights],
         }
         arrays: dict[str, np.ndarray] = {"__meta__": np.array(json.dumps(meta))}
         for wi, w in enumerate(self._weights):
@@ -786,7 +773,7 @@ class NativeQuantumStateAI:
                     "Quantum checkpoint",
                 )
                 model._label_to_idx[label] = len(model._weights)
-                model._weights.append(QuantumWeightState(label, sites, info.get("response")))
+                model._weights.append(QuantumWeightState(label, sites))
         model.verify_quantum_weights()
         return model
 

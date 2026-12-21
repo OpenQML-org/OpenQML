@@ -132,7 +132,12 @@ def test_fix2_transpile_result_exposes_initial_layout_and_exact_fidelity() -> No
 
     # With swaps on a line topology and non-zero seed
     c_swaps = Circuit(4).h(0).cx(0, 3).cx(1, 2).cx(0, 2)
-    res_line = transpile(c_swaps, BackendTarget.line(4), optimization_level=2, seed=7)
+    res_line = transpile(
+        c_swaps,
+        BackendTarget.line(4, basis_gates={"rz", "sx", "x", "cz"}),
+        optimization_level=2,
+        seed=7,
+    )
     assert len(res_line.initial_layout) == 4
     assert set(res_line.initial_layout.values()) == {0, 1, 2, 3}
     assert set(res_line.final_layout.values()) == {0, 1, 2, 3}
@@ -266,7 +271,7 @@ def test_fix6_transpile_3q_custom_unitary() -> None:
     rng = np.random.default_rng(5)
     u3 = unitary_group.rvs(8, random_state=rng)
     c_u3 = Circuit(3).unitary(u3, 0, 1, 2)
-    target = BackendTarget.line(3)
+    target = BackendTarget.line(3, basis_gates={"rz", "sx", "x", "cz"})
     res = transpile(c_u3, target, optimization_level=2, seed=42)
 
     edges = {tuple(sorted(e)) for e in target.coupling_edges}

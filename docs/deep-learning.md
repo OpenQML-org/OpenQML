@@ -43,19 +43,12 @@ in control. More specific formulas and supported shapes are given in
 
 ## Neural network layers
 
-### Capacity presets
+### Choose circuit dimensions
 
-Set `capacity` to `"small"`, `"medium"`, or `"expressive"`. The preset sets the
-internal dimension and the number of mixing blocks.
-
-| Capacity | Internal dimension (`latent_dim`) | Mixing blocks | Typical use |
-| --- | --- | --- | --- |
-| `"small"` | 4 | 1 | Low-latency inference, fast prototyping |
-| `"medium"` | 6 | 2 | Default for tabular and MLP blocks |
-| `"expressive"` | 8 | 3 | Higher-order nonlinear interactions |
-
-Call `suggest_config(in_features, out_features, latency_budget_ms=10.0)` for a
-preset based on feature dimensions and an estimated latency budget.
+Pass `circuit_shape=(width, depth)` or omit it to infer dimensions from the
+input. `suggest_config(in_features, out_features)` uses the bit length of
+the feature count for width and a binary reduction depth, at least one.
+Measure execution time on your own device.
 
 ### `QuantumLinear` and `QuantumResidualBlock`
 
@@ -70,12 +63,12 @@ import torch
 import torch.nn as nn
 from openqml import QuantumLinear, QuantumResidualBlock, suggest_config
 
-cfg = suggest_config(in_features=16, out_features=16, latency_budget_ms=8.0)
+cfg = suggest_config(in_features=16, out_features=16)
 
 net = nn.Sequential(
     nn.Linear(16, 16),
-    QuantumResidualBlock(16, capacity=cfg.capacity, seed=42).to_torch(),
-    QuantumLinear(16, 4, capacity="small", residual=False, seed=42).to_torch(),
+    QuantumResidualBlock(16, circuit_shape=cfg.circuit_shape, seed=42).to_torch(),
+    QuantumLinear(16, 4, circuit_shape=(4, 1), residual=False, seed=42).to_torch(),
 )
 
 x = torch.randn(16, 16)
@@ -96,7 +89,7 @@ import torch.nn as nn
 from openqml import embed_quantum_layer
 
 mlp = nn.Sequential(nn.Linear(12, 8), nn.GELU(), nn.Linear(8, 2))
-embed_quantum_layer(mlp, capacity="medium", residual=True, seed=7)
+embed_quantum_layer(mlp, circuit_shape=(6, 2), residual=True, seed=7)
 
 optimizer = torch.optim.AdamW(mlp.parameters(), lr=1e-2)
 ```
@@ -109,12 +102,12 @@ import jax.numpy as jnp
 from openqml import QuantumLinear, QuantumResidualBlock
 
 # Functional JAX: (params, apply_fn) compatible with jax.grad and optax
-params, apply_fn = QuantumLinear(8, 4, capacity="small", seed=0).as_jax()
+params, apply_fn = QuantumLinear(8, 4, circuit_shape=(4, 1), seed=0).as_jax()
 loss_fn = lambda p, x: jnp.mean(apply_fn(p, x) ** 2)
 grads = jax.grad(loss_fn)(params, jnp.ones((4, 8)))
 
 # Flax Linen module
-flax_block = QuantumResidualBlock(8, capacity="small", seed=0).as_flax()
+flax_block = QuantumResidualBlock(8, circuit_shape=(4, 1), seed=0).as_flax()
 variables = flax_block.init(jax.random.PRNGKey(0), jnp.ones((4, 8)))
 out = flax_block.apply(variables, jnp.ones((4, 8)))
 ```

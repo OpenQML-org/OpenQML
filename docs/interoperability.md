@@ -491,3 +491,28 @@ without runtime writes to classical bits.
 Unsupported callbacks, host-language expressions, and control constructs
 raise `ConversionError` or `ValidationError`. Check the diagnostic to find
 the operation and target constraint involved.
+
+
+## Specifying the target
+
+Pass the native gate set explicitly to `BackendTarget.line(n, basis_gates=gates)`,
+`BackendTarget.grid(rows, cols, basis_gates=gates)` or
+`bridge.transpile_for_target(gates)`. For a custom layout, construct
+`BackendTarget(name, num_qubits, coupling_edges, basis_gates)`.
+The symbolic bridge needs `rz` and either `sx` or both `rx` and `ry`.
+Two-qubit circuits also need `cx` or `cz`.
+Pass `basis_gates=gates` to `transpile_and_verify_across_frameworks`.
+For `transpile_to_basis`, `canonicalize_circuit` and
+`verify_cross_framework_roundtrip`, supply an explicit `basis` sequence.
+Bind symbolic parameters with `circuit.bind(values)` before verifying a roundtrip.
+
+Process fidelity factors across the connected components of both circuits
+together. Identical components and idle wires require no dense matrices.
+If a component exceeds the memory budget, canonicalization still produces
+a circuit and leaves `process_fidelity` unset. Explicit verification raises
+`ResourceError` in that case.
+
+Construct `BivariateBicycleCode(ell, m, a_terms, b_terms)` with explicit
+polynomial terms. Pass measured resource assumptions to
+`estimate_eftqc_resources` as an `EarlyFTQCProfile`. No device model or
+error rate is selected by name.

@@ -298,12 +298,14 @@ def test_qasm_roundtrip_wraps_unexpected_errors_as_conversion_error() -> None:
     c = Circuit(1).h(0)
     with patch("openqml.interop.conversion.convert", side_effect=RuntimeError("export boom")):
         with pytest.raises(ConversionError) as exc_info:
-            qr.canonicalize_circuit(c)
+            qr.canonicalize_circuit(c, basis=("rz", "sx", "x", "cx"))
         assert exc_info.value.diagnostics[0].code == "CANONICAL_QASM3_EXPORT_ERROR"
 
     with patch.object(qr.UniversalConverter, "from_ir", side_effect=RuntimeError("rt boom")):
         with pytest.raises(ConversionError) as exc_info:
-            qr.verify_cross_framework_roundtrip(c, dialects=("qiskit",))
+            qr.verify_cross_framework_roundtrip(
+                c, basis=("rz", "sx", "x", "cx"), dialects=("qiskit",)
+            )
         assert exc_info.value.diagnostics[0].code == "ROUNDTRIP_CONVERSION_ERROR"
 
 

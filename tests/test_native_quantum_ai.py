@@ -15,41 +15,21 @@ def test_native_quantum_ai_text_training_and_quantum_weight_norms(tmp_path):
     cfg = NativeQuantumAIConfig(num_qubits=12, max_bond_dim=12, born_order=2)
     model = NativeQuantumStateAI(cfg)
 
-    train_texts = [
-        "量子纠缠与贝尔态非局域干涉",
-        "量子门线路与希尔伯特空间演化",
-        "matrix product state quantum entanglement circuit",
-        "期权定价蒙特卡洛风险价值与波动率曲面",
-        "投资组合风险预算与夏普比率优化",
-        "black scholes option delta gamma hedging portfolio",
-        "神经形态脉冲网络与生物突触可塑性",
-        "膜电位动力学与脑启发认知推理",
-        "spiking neural plasticity cognitive architecture",
-    ]
-    train_labels = [
-        "quantum_physics",
-        "quantum_physics",
-        "quantum_physics",
-        "quant_finance",
-        "quant_finance",
-        "quant_finance",
-        "neuro_ai",
-        "neuro_ai",
-        "neuro_ai",
-    ]
-    responses = {
-        "quantum_physics": "量子物理与量子线路演化域",
-        "quant_finance": "量化金融定价与风控域",
-        "neuro_ai": "类脑与神经动力学域",
-    }
+    chars = [chr(0x4E00 + i) for i in range(3)]
 
+    def phrase(c, suffix):
+        return " ".join((c, format(ord(c), "x"), c, c, suffix))
+
+    train_texts = [phrase(c, str(i)) for c in chars for i in range(3)]
+    train_labels = [x[0] for x in train_texts]
+    query = phrase(chars[0], str(len(train_texts)))
     report = model.fit(
         train_texts,
         train_labels,
-        responses=responses,
         epochs=6,
         learning_rate=0.35,
         repulsion_scale=0.65,
+        seed=100,
     )
     assert report.num_weight_states == 3
     assert report.max_weight_norm_error < 1e-8
@@ -62,13 +42,13 @@ def test_native_quantum_ai_text_training_and_quantum_weight_norms(tmp_path):
     assert check["max_norm_error"] < 1e-8
 
     # Verify one-shot non-autoregressive inference & circuit export
-    pred = model.ask("量子纠缠与量子线路干涉")
-    assert pred.predicted_label == "quantum_physics"
-    assert pred.response == "量子物理与量子线路演化域"
-    assert pred.probabilities["quantum_physics"] > 0.5
+    pred = model.ask(query)
+    assert pred.predicted_label == chars[0]
+    assert not hasattr(pred, "response")
+    assert pred.probabilities[chars[0]] > 0.5
     assert pred.input_entanglement_bits >= 0.0
 
-    circ = model.to_circuit("量子纠缠")
+    circ = model.to_circuit(query)
     assert circ.num_qubits == 12
     assert len(circ.operations) > 0
 
@@ -77,15 +57,15 @@ def test_native_quantum_ai_text_training_and_quantum_weight_norms(tmp_path):
     assert fmat.shape == (3, 3)
     assert np.allclose(np.diag(fmat), 1.0)
     entropies = model.weight_entanglement_entropies()
-    assert set(entropies.keys()) == {"quantum_physics", "quant_finance", "neuro_ai"}
+    assert set(entropies.keys()) == set(chars)
 
     # Verify save/load of exact MPS quantum weights
     ckpt = model.save_quantum_weights(tmp_path / "native_qai_weights.npz")
     loaded = NativeQuantumStateAI.load_quantum_weights(ckpt)
-    pred_loaded = loaded.ask("量子纠缠与量子线路干涉")
+    pred_loaded = loaded.ask(query)
     assert pred_loaded.predicted_label == pred.predicted_label
-    f_new = pred_loaded.fidelities["quantum_physics"]
-    f_old = pred.fidelities["quantum_physics"]
+    f_new = pred_loaded.fidelities[chars[0]]
+    f_old = pred.fidelities[chars[0]]
     assert abs(f_new - f_old) < 1e-12
 
 
@@ -100,14 +80,14 @@ def test_native_quantum_ai_vector_training_and_online_step():
     model = NativeQuantumStateAI(
         NativeQuantumAIConfig(num_qubits=10, max_bond_dim=10, born_order=2)
     )
-    report = model.fit(X, y, epochs=5, learning_rate=0.35)
+    report = model.fit(X, y, epochs=5, learning_rate=0.35, seed=7)
     assert report.accuracy_history[-1] >= 0.9
     metrics = model.evaluate(X, y)
     assert metrics["accuracy"] >= 0.9
     assert model.verify_quantum_weights()["max_norm_error"] < 1e-8
 
     # Online continual learning step
-    loss, _, fid = model.train_step(np.zeros(8), "cluster_zero", response="origin")
+    loss, _, fid = model.train_step(np.zeros(8), "cluster_zero")
     assert np.isfinite(loss)
     assert 0.0 <= fid <= 1.0
     assert "cluster_zero" in model.labels
@@ -118,17 +98,12 @@ def test_native_quantum_ai_high_qubit_100q_end_to_end():
     model = NativeQuantumStateAI(
         NativeQuantumAIConfig(num_qubits=100, max_bond_dim=8, born_order=2)
     )
-    texts = [
-        "quantum entanglement bell state interference",
-        "quantum circuit hilbert space unitary",
-        "portfolio volatility option hedging risk",
-        "financial derivative pricing variance swap",
-    ]
-    labels = ["quantum", "quantum", "finance", "finance"]
-    report = model.fit(texts, labels, epochs=3, learning_rate=0.35)
+    texts = [" ".join([chr(65 + i)] * 4 + [str(k)]) for i in range(2) for k in range(2)]
+    labels = [x[0] for x in texts]
+    report = model.fit(texts, labels, epochs=3, learning_rate=0.35, seed=10)
     assert report.num_qubits == 100
     assert report.max_weight_norm_error < 1e-8
     assert report.accuracy_history[-1] == 1.0
-    pred = model.predict("quantum entanglement interference")
-    assert pred.predicted_label == "quantum"
+    pred = model.predict(texts[0].rsplit(" ", 1)[0])
+    assert pred.predicted_label == labels[0]
     assert pred.num_qubits == 100

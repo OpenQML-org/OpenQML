@@ -222,7 +222,7 @@ class CharacterQuantumEncoder:
         self,
         vocab: CharacterQuantumVocabulary,
         config: QuantumEncodingConfig,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
         self.vocab = vocab
         self.config = config
@@ -232,39 +232,19 @@ class CharacterQuantumEncoder:
             mode=config.positional_mode,
             rope_base=config.rope_base,
         )
-        # Trainable per-character quantum circuit angles: (V, L, q, 3)
-        # Deterministic phase-spread initialization + small noise so distinct characters
-        # are immediately distinguishable in Hilbert space without random Haar collapse.
-        self._init_parameters()
+        self.params = self._initialize(vocab.size)
 
-    def _init_parameters(self) -> None:
-        v_size = self.vocab.size
-        layers = self.config.encoding_layers
-        q = self.config.num_qubits
-        self.params = np.zeros((v_size, layers, q, 3), dtype=np.float64)
-        for token_id in range(v_size):
-            # Golden-ratio quasi-random phase spread across characters
-            base = (token_id + 1) * 0.61803398875
-            for layer in range(layers):
-                for wire in range(q):
-                    angle_seed = base * (wire + 1) + 0.37 * layer
-                    self.params[token_id, layer, wire, 0] = np.pi * np.sin(angle_seed)
-                    self.params[token_id, layer, wire, 1] = 0.8 * np.pi * np.cos(1.3 * angle_seed)
-                    self.params[token_id, layer, wire, 2] = 0.5 * np.pi * np.sin(2.1 * angle_seed)
-        self.params += self.rng.normal(0.0, 0.05, size=self.params.shape)
+    def _initialize(self, count: int) -> np.ndarray:
+        layers, width = self.config.encoding_layers, self.config.num_qubits
+        return self.rng.normal(
+            0.0, np.pi / np.sqrt(max(1, layers * width)), size=(count, layers, width, 3)
+        )
 
     def ensure_vocab_capacity(self) -> None:
-        """Grow parameter table dynamically if new characters were added to the vocabulary."""
-        current = self.params.shape[0]
-        target = self.vocab.size
-        if target <= current:
-            return
-        extra = self.rng.normal(
-            0.0,
-            0.35,
-            size=(target - current, self.config.encoding_layers, self.config.num_qubits, 3),
-        )
-        self.params = np.concatenate([self.params, extra], axis=0)
+        """Append new rows without disturbing any existing trainable parameters."""
+        extra = self.vocab.size - self.params.shape[0]
+        if extra > 0:
+            self.params = np.concatenate((self.params, self._initialize(extra)), axis=0)
 
     def token_unitary(self, token_id: int) -> np.ndarray:
         """Return the exact 2^q x 2^q unitary U_{c} for a character."""

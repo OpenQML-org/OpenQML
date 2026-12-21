@@ -61,6 +61,7 @@ from ._lie_basis import (
     token_coordinates,
 )
 from ._state_workspace import budget_bytes
+from .study_data import TextStudyData
 
 
 def _dag(mat: np.ndarray) -> np.ndarray:
@@ -352,7 +353,7 @@ class StiefelCPTPMemoryChannel:
         k_init = np.zeros((kraus_rank * dim, dim), dtype=np.complex128)
         k_init[:dim, :] = np.eye(dim, dtype=np.complex128)
         for m in range(1, kraus_rank):
-            k_init[m * dim : (m + 1) * dim, :] = 0.08 * np.roll(
+            k_init[m * dim : (m + 1) * dim, :] = (dim * kraus_rank) ** -0.5 * np.roll(
                 np.eye(dim, dtype=np.complex128), m, axis=1
             )
         q, _ = np.linalg.qr(k_init)
@@ -581,64 +582,6 @@ class SovereignIntelligenceReport:
 class PureQuantumIntelligence:
     """HQ-QID Autonomous Pure-Quantum Language Intelligence Organism."""
 
-    DOMAINS: tuple[str, ...] = ("quantum_physics", "finance_market", "bio_medicine", "causal_logic")
-
-    TRAIN_CORPUS: tuple[tuple[str, int], ...] = (
-        ("量子纠缠与希尔伯特空间幺正演化", 0),
-        ("马约拉纳零模非阿贝尔拓扑编织", 0),
-        ("玻色子猫态流形指数级噪声偏置", 0),
-        ("quantum entanglement unitary hilbert space", 0),
-        ("floquet honeycomb stabilizer syndrome code", 0),
-        ("heisenberg spin squeezing quantum metrology", 0),
-        ("债券收益率曲线倒挂与流动性紧缩", 1),
-        ("股票估值折现现金流与资产配置", 1),
-        ("央行利率决议影响外汇与大宗商品", 1),
-        ("equity valuation cash flow portfolio risk", 1),
-        ("bond yield curve liquidity credit spread", 1),
-        ("central bank interest rate market capital", 1),
-        ("临床免疫疗法激活肿瘤微环境细胞", 2),
-        ("基因编辑蛋白折叠与靶向药物代谢", 2),
-        ("神经突触递质调控心血管炎症反应", 2),
-        ("clinical immunotherapy tumor cell antibody", 2),
-        ("protein folding gene editing drug metabolism", 2),
-        ("cardiovascular inflammation neural synapse therapy", 2),
-        ("反事实干预证明因果图传递蕴含", 3),
-        ("若前提成立则逻辑推理必然导出结论", 3),
-        ("充要条件矛盾律与公理体系演绎", 3),
-        ("counterfactual intervention causal graph entailment", 3),
-        ("if premise holds then logical deduction follows", 3),
-        ("contradiction axiom proof transitive inference", 3),
-    )
-
-    UNSEEN_TEST_CORPUS: tuple[tuple[str, int], ...] = (
-        ("量子拓扑编织与希尔伯特幺正态", 0),
-        ("quantum hilbert stabilizer unitary entanglement", 0),
-        ("股票现金流估值与债券收益率风险", 1),
-        ("bond liquidity portfolio yield market risk", 1),
-        ("基因靶向药物与免疫细胞炎症疗法", 2),
-        ("protein antibody clinical tumor drug therapy", 2),
-        ("前提成立与反事实因果演绎结论", 3),
-        ("causal premise logical deduction counterfactual proof", 3),
-    )
-
-    ORDER_MINIMAL_PAIRS: tuple[tuple[str, str], ...] = (
-        ("猫追狗", "狗追猫"),
-        ("量子改变世界", "世界改变量子"),
-        ("cat chases dog", "dog chases cat"),
-        ("alice teaches bob", "bob teaches alice"),
-    )
-
-    ENTAILMENT_TRIPLES: tuple[tuple[str, str, str], ...] = (
-        (
-            "马约拉纳零模拓扑编织保持量子纠缠",
-            "希尔伯特空间幺正态稳定",
-            "债券收益率倒挂导致流动性紧缩",
-        ),
-        ("央行上调利率并收紧市场流动性", "股票现金流估值承压", "免疫细胞激活肿瘤靶向抗体"),
-        ("基因编辑修复蛋白折叠异常", "临床靶向药物改善细胞炎症", "反事实因果图演绎公理矛盾"),
-        ("前提成立且因果链传递有效", "逻辑演绎必然导出结论", "玻色子猫态流形抑制量子噪声"),
-    )
-
     def __init__(self) -> None:
         self.encoder = NonCommutativeQuantumTextEncoder(
             dim=4, init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80
@@ -663,33 +606,59 @@ class PureQuantumIntelligence:
         pred_cls = int(np.argmax(probs_with_null[:4]))
         return rho_out, pred_cls, f_noisy, f_rec, probs_with_null
 
-    def run_autonomous_intelligence_suite(self) -> SovereignIntelligenceReport:
+    def run_autonomous_intelligence_suite(
+        self,
+        data: TextStudyData,
+        *,
+        noise_operators: Sequence[np.ndarray],
+        epochs: int,
+        lr_token: float,
+        lr_sem: float,
+        lie_decay: float,
+    ) -> SovereignIntelligenceReport:
         """Train Magnus SU(4) token Hamiltonians + H_sem + Stiefel QAM autonomously and evaluate 4
         real tasks.
         """
-        # 1. Autonomous Lie-Algebra Magnus Training on Real Chinese/English Corpus
+        data.check_classes(4, entailment=True)
+        operators = np.asarray(noise_operators, dtype=np.complex128)
+        if (
+            operators.ndim != 3
+            or operators.shape[1:] != (4, 4)
+            or not np.isfinite(operators).all()
+            or not np.allclose(
+                (operators.conj().transpose(0, 2, 1) @ operators).sum(axis=0),
+                np.eye(4),
+                rtol=0,
+                atol=1e-10,
+            )
+        ):
+            raise ValueError("Supply trace-preserving Kraus operators on the four-class register.")
+
+        def corrupt(rho):
+            return (operators @ rho @ operators.conj().transpose(0, 2, 1)).sum(axis=0)
+
         init_risk, final_risk = self.hamiltonian_learner.train_joint_lie_manifold(
             self.encoder,
-            self.TRAIN_CORPUS,
-            epochs=50,
-            lr_token=0.65,
-            lr_sem=0.45,
-            lie_decay=0.90,
+            data.training,
+            epochs=epochs,
+            lr_token=lr_token,
+            lr_sem=lr_sem,
+            lie_decay=lie_decay,
         )
 
         train_hits = 0
-        for txt, lbl in self.TRAIN_CORPUS:
+        for txt, lbl in data.training:
             _, pred, _, _, _ = self._propagate_text_unbroken(txt)
             if pred == lbl:
                 train_hits += 1
-        train_acc = train_hits / len(self.TRAIN_CORPUS)
+        train_acc = train_hits / len(data.training)
 
         test_hits = 0
         noisy_fids: list[float] = []
         rec_fids: list[float] = []
-        sample_probs: tuple[float, ...] = (0.25, 0.25, 0.25, 0.25, 0.0)
+        sample_probs: tuple[float, ...]
         sample_pred = 0
-        for idx, (txt, lbl) in enumerate(self.UNSEEN_TEST_CORPUS):
+        for idx, (txt, lbl) in enumerate(data.evaluation):
             _, pred, f_n, f_r, probs = self._propagate_text_unbroken(txt)
             noisy_fids.append(f_n)
             rec_fids.append(f_r)
@@ -698,12 +667,12 @@ class PureQuantumIntelligence:
             if idx == 0:
                 sample_probs = probs
                 sample_pred = pred
-        unseen_acc = test_hits / len(self.UNSEEN_TEST_CORPUS)
+        unseen_acc = test_hits / len(data.evaluation)
 
         # 2. Task 2: Non-Commutative Word-Order Discrimination (Zero Positional Encoding)
         order_dists: list[float] = []
         order_hits = 0
-        for s_ab, s_ba in self.ORDER_MINIMAL_PAIRS:
+        for s_ab, s_ba in data.order_pairs:
             rho_ab = self.encoder.encode_density(s_ab)
             rho_ba = self.encoder.encode_density(s_ba)
             dist = float(np.linalg.norm(rho_ab - rho_ba, ord="fro"))
@@ -711,20 +680,20 @@ class PureQuantumIntelligence:
             if dist > 0.20:
                 order_hits += 1
         order_min_dist = min(order_dists)
-        order_acc = order_hits / len(self.ORDER_MINIMAL_PAIRS)
+        order_acc = order_hits / len(data.order_pairs)
 
         # 3. Task 3: Stiefel-Manifold QAM trained on TRAIN noisy states, evaluated on UNSEEN noisy
         # queries
         patterns = [self.hamiltonian_learner.povms[c] for c in range(4)]
         train_noisy_probes: list[np.ndarray] = []
         train_probe_targets: list[np.ndarray] = []
-        for txt, lbl in self.TRAIN_CORPUS:
+        for txt, lbl in data.training:
             rho_q = (
                 self.hamiltonian_learner.u_sem
                 @ self.encoder.encode_density(txt)
                 @ _dag(self.hamiltonian_learner.u_sem)
             )
-            rho_corrupt = 0.55 * rho_q + 0.45 * (np.eye(4, dtype=np.complex128) / 4.0)
+            rho_corrupt = corrupt(rho_q)
             train_noisy_probes.append(rho_corrupt)
             train_probe_targets.append(patterns[lbl])
 
@@ -737,26 +706,26 @@ class PureQuantumIntelligence:
         qam_hits = 0
         f_before_list: list[float] = []
         f_after_list: list[float] = []
-        for txt, lbl in self.UNSEEN_TEST_CORPUS:
+        for txt, lbl in data.evaluation:
             rho_q = (
                 self.hamiltonian_learner.u_sem
                 @ self.encoder.encode_density(txt)
                 @ _dag(self.hamiltonian_learner.u_sem)
             )
-            rho_corrupt = 0.55 * rho_q + 0.45 * (np.eye(4, dtype=np.complex128) / 4.0)
+            rho_corrupt = corrupt(rho_q)
             f_before_list.append(_uhlmann_fidelity(rho_corrupt, patterns[lbl]))
             recalled = self.qam_channel.apply(rho_corrupt)
             f_after_list.append(_uhlmann_fidelity(recalled, patterns[lbl]))
             _, _, _, qam_probs = self.optical_channel.propagate_and_measure(recalled)
             if int(np.argmax(qam_probs[:4])) == lbl:
                 qam_hits += 1
-        qam_acc = qam_hits / len(self.UNSEEN_TEST_CORPUS)
+        qam_acc = qam_hits / len(data.evaluation)
 
         # 4. Task 4: Compositional Relational Entailment (Unseen Premise -> Entailed vs
         # Contradiction in 24D Optical Space)
         entail_margins: list[float] = []
         entail_hits = 0
-        for prem_txt, ent_txt, con_txt in self.ENTAILMENT_TRIPLES:
+        for prem_txt, ent_txt, con_txt in data.entailment_triples:
             rho_p, _, _, _, _ = self._propagate_text_unbroken(prem_txt)
             rho_e, _, _, _, _ = self._propagate_text_unbroken(ent_txt)
             rho_c, _, _, _, _ = self._propagate_text_unbroken(con_txt)
@@ -766,7 +735,7 @@ class PureQuantumIntelligence:
             entail_margins.append(margin)
             if margin > 0.15:
                 entail_hits += 1
-        entail_acc = entail_hits / len(self.ENTAILMENT_TRIPLES)
+        entail_acc = entail_hits / len(data.entailment_triples)
         entail_min_margin = min(entail_margins)
 
         mean_f_noisy = float(np.mean(noisy_fids))
@@ -806,8 +775,8 @@ class PureQuantumIntelligence:
             stiefel_qam_final_loss=qam_final_loss,
             train_accuracy=train_acc,
             unseen_test_accuracy=unseen_acc,
-            unseen_test_count=len(self.UNSEEN_TEST_CORPUS),
-            order_pairs_tested=len(self.ORDER_MINIMAL_PAIRS),
+            unseen_test_count=len(data.evaluation),
+            order_pairs_tested=len(data.order_pairs),
             order_min_frobenius_distance=order_min_dist,
             order_discrimination_accuracy=order_acc,
             qam_recall_accuracy=qam_acc,
@@ -818,8 +787,8 @@ class PureQuantumIntelligence:
             blind_petz_mean_fidelity_noisy=mean_f_noisy,
             blind_petz_mean_fidelity_recovered=mean_f_rec,
             blind_petz_mean_fidelity_gain=mean_f_gain,
-            sample_query=self.UNSEEN_TEST_CORPUS[0][0],
-            sample_predicted_domain=self.DOMAINS[sample_pred],
+            sample_query=data.evaluation[0][0],
+            sample_predicted_domain=data.domain_names[sample_pred],
             sample_born_probs_with_null=sample_probs,
             sample_born_sum=born_sum,
             all_invariants_passed=all_ok,

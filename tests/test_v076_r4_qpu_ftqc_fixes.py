@@ -217,13 +217,16 @@ def test_lattice_surgery_symbolic_rotation_under_negative_sign() -> None:
 
 
 def test_qasm_roundtrip_fidelity_threshold_one_inclusive() -> None:
-    rep_empty = qasm_roundtrip.verify_cross_framework_roundtrip(Circuit(1), fidelity_threshold=1.0)
+    rep_empty = qasm_roundtrip.verify_cross_framework_roundtrip(
+        Circuit(1), basis=("rz", "sx", "x", "cx"), fidelity_threshold=1.0
+    )
     assert rep_empty.process_fidelity == 1.0
     assert rep_empty.is_equivalent is True
 
     native_cx = CircuitBuilder(2).x(0).cx(0, 1).build()
     rep_cx = qasm_roundtrip.verify_cross_framework_roundtrip(
         native_cx,
+        basis=("rz", "sx", "x", "cx"),
         dialects=("openqml",),
         fidelity_threshold=1.0,
     )

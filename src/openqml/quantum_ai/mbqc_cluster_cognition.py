@@ -263,13 +263,10 @@ class MBQCClusterCognitionEngine:
         """Encode semantic phase angles directly into a 1D MBQC cluster and collapse."""
         phases = [float(p) for p in semantic_phases]
         needed = self.n_qubits - 1
-        if len(phases) < needed:
-            phases = phases + [0.37 * (i + 1) for i in range(needed - len(phases))]
-        else:
-            phases = phases[:needed]
-        # Prepare a non-trivial input semantic superposition |psi_in>
-        theta0 = 0.65 * np.pi / 2.0
-        phi0 = 0.42
+        if not phases or not np.isfinite(phases).all():
+            raise ValueError("Supply finite measurement phases.")
+        theta0, phi0 = phases[0], phases[-1]
+        phases = np.resize(phases, needed).tolist()
         psi_in = np.array(
             [np.cos(theta0), np.exp(1.0j * phi0) * np.sin(theta0)],
             dtype=np.complex128,

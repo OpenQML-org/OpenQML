@@ -20,6 +20,7 @@ from ..ir.parameters import real
 from ._classifier import QuantumStateClassifier
 from ._native_dense import DenseQuantumKernels, adjoint, trace
 from ._native_dense import hermitian as _hermitianize
+from .study_data import TextStudyData
 
 
 class _ClosedLoopStudy:
@@ -1037,7 +1038,7 @@ class ClosedLoopQAMDenoisedPipeline(_ClosedLoopStudy):
                 psi = k.matmul(gates[:, step], psi)
         return k.matmul(psi, adjoint(psi))
 
-    def run(self, seed: int = 21) -> dict[str, float]:
+    def run(self, data: TextStudyData, *, seed: int) -> dict[str, float]:
         rng = np.random.default_rng(seed)
 
         k = self._kernels
@@ -1072,44 +1073,15 @@ class ClosedLoopQAMDenoisedPipeline(_ClosedLoopStudy):
         qam_acc, qam_fid = readout(denoised, np.stack(qam_noise))
 
         # --- Part 4B: Subword SU(4) Magnus OOV Morphological Generalization ---
-        train_corpus = {
-            0: ["quantum", "photon", "qubit"],
-            1: ["finance", "market", "ledger"],
-            2: ["biology", "genome", "protein"],
-            3: ["orbital", "nebula", "cosmos"],
-        }
-        oov_test = [
-            ("quantums", 0),
-            ("photonic", 0),
-            ("qubits", 0),
-            ("photons", 0),
-            ("financial", 1),
-            ("markets", 1),
-            ("ledgers", 1),
-            ("marketing", 1),
-            ("biological", 2),
-            ("genomic", 2),
-            ("proteins", 2),
-            ("genomes", 2),
-            ("orbitals", 3),
-            ("nebular", 3),
-            ("cosmic", 3),
-            ("orbiting", 3),
-        ]
-
-        training = [word for words in train_corpus.values() for word in words]
-        queries, expected_labels = zip(*oov_test, strict=True)
+        training, labels = zip(*data.training, strict=True)
+        queries, expected_labels = zip(*data.evaluation, strict=True)
         prototypes = self._encode_subwords(training)
         rho_test = self._encode_subwords(queries)
         distances = k.host(k.bures_distances(rho_test, prototypes))
-        class_centers = np.split(
-            distances, np.cumsum([len(words) for words in train_corpus.values()])[:-1], axis=1
-        )
-        pred = np.stack([d.min(axis=1) for d in class_centers], axis=1).argmin(axis=1)
+        pred = np.asarray(labels)[distances.argmin(axis=1)]
         oov_acc = float(np.mean(pred == expected_labels))
-
-        rho_ab, rho_ba = self._encode_subwords(["quantum finance", "finance quantum"])
-        order_dist = float(k.xp.linalg.norm(rho_ab - rho_ba))
+        pairs = self._encode_subwords([t for pair in data.order_pairs for t in pair])
+        order_dist = float(k.xp.linalg.norm(pairs[::2] - pairs[1::2], axis=(-2, -1)).mean())
 
         return {
             "qam_cptp_err": qam_cptp_err,
@@ -1198,9 +1170,11 @@ class QuantumOmegaClosedLoop:
         """The selected execution backend."""
         return self.petz_kl.backend
 
-    def run_full_closedloop_benchmark(self, seed: int = 21) -> OmegaClosedLoopReport:
+    def run_full_closedloop_benchmark(
+        self, data: TextStudyData, *, seed: int
+    ) -> OmegaClosedLoopReport:
         p1 = self.petz_kl.run(seed=seed)
         p2 = self.qcl_su8.run(seed=seed)
         p3 = self.ssl_active.run(seed=seed)
-        p4 = self.qam_oov.run(seed=seed)
+        p4 = self.qam_oov.run(data, seed=seed)
         return OmegaClosedLoopReport(**p1, **p2, **p3, **p4)

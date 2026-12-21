@@ -32,6 +32,7 @@ from openqml.quantum_ai import (
     robust_classical_shadows_mom,
     zne_extrapolate,
 )
+from tests._study_inputs import classification, closedloop, singularity
 
 
 @pytest.mark.parametrize("num_qubits", [1, 3])
@@ -294,9 +295,10 @@ def test_sld_qfim_bures_natural_grad_and_lie_algebraic_flow() -> None:
     assert flow.compression_ratio == 0.5
 
 
-def test_early_ftqc_pauli_frame_and_2026_profiles() -> None:
+def test_early_ftqc_pauli_frame_and_resource_inputs() -> None:
     """Verify symplectic Pauli-frame Clifford conjugation rules and magic sparsity penalty."""
     from openqml.quantum_ai import (
+        EarlyFTQCProfile,
         PauliFrameTracker,
         estimate_eftqc_resources,
         magic_sparsity_penalty,
@@ -315,11 +317,11 @@ def test_early_ftqc_pauli_frame_and_2026_profiles() -> None:
         logical_qubits=8,
         clifford_gates=32,
         rz_angles=np.array([0.0, np.pi / 2, 0.35, 1.1]),
-        profile_key="helios_color_d7",
+        profile=EarlyFTQCProfile("fixture", "custom", 3, 11, 0.001, 1.0, False),
     )
     assert est.non_clifford_rz_gates == 2
     assert est.expected_rus_injections == 4.0
-    assert est.physical_qubits == 8 * 73
+    assert est.physical_qubits == 8 * 11
 
 
 # ============================================================================
@@ -765,7 +767,9 @@ def test_ibm_gross_bb_code_and_relay_bp_osd0_decoding() -> None:
     """IBM [[144,12,12]] Gross BB code satisfies CSS commutativity and decodes multi-qubit
     errors.
     """
-    spec = qai.build_bivariate_bicycle_code()
+    spec = qai.build_bivariate_bicycle_code(
+        12, 6, ((3, 0), (0, 1), (0, 2)), ((0, 3), (1, 0), (2, 0))
+    )
     assert spec.n_physical == 144
     assert spec.k_logical == 12
     assert spec.check_weight == 6
@@ -1396,7 +1400,9 @@ def test_loopy_qbp_hyperbolic_mera_and_quantum_do_calculus() -> None:
     )
     assert qbp.max_marginal_trace_error < 1e-2
 
-    mera = qai.HolographicHyperbolicMERA().evaluate_hierarchy()
+    mera = qai.HolographicHyperbolicMERA(
+        swaps=(0.22, 0.18), isometries=((0.72, 0.68), (0.75, 0.70), (0.78, 0.73))
+    ).evaluate_hierarchy(np.array([1.0, 1j]))
     assert mera.isometry_error < 1e-13
     assert abs(mera.bulk_recovery_fidelity - 1.0) < 1e-12
     qmi = mera.mean_qmi_by_geodesic_dist
@@ -1760,7 +1766,14 @@ def test_adiabatic_agp_counterdiabatic_and_instanton_tunneling() -> None:
     from openqml.quantum_ai import AdiabaticInstantonReasoningEngine
 
     engine = AdiabaticInstantonReasoningEngine()
-    cd = engine.solve_counterdiabatic_shortcut(total_time=0.25, n_steps=600)
+    z = np.diag([1.0, -1.0])
+    x = np.fliplr(np.eye(2))
+    cd = engine.solve_counterdiabatic_shortcut(
+        np.kron(z, np.eye(2)) + np.kron(np.eye(2), z),
+        np.kron(x, np.eye(2)) + np.kron(np.eye(2), x),
+        total_time=0.25,
+        n_steps=600,
+    )
     assert cd.cd_ground_fidelity > 0.999999
     assert cd.cd_ground_fidelity > cd.bare_ground_fidelity + 0.5
     assert cd.cd_diabatic_suppression_db > 50.0
@@ -1831,7 +1844,7 @@ def test_pure_quantum_genesis_brain_unified_invariants() -> None:
     from openqml.quantum_ai import PureQuantumGenesisBrain
 
     brain = PureQuantumGenesisBrain(mbqc_qubits=5)
-    rep = brain.think_one_shot()
+    rep = brain.think_one_shot(np.arange(4) / 4)
     assert rep.all_invariants_passed is True
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
     assert all(rep.pure_quantum_invariants_passed.values())
@@ -1951,7 +1964,7 @@ def test_pure_quantum_singularity_19_pillar_organism() -> None:
     """
     from openqml.quantum_ai import PureQuantumSingularityOrganism
 
-    rep = PureQuantumSingularityOrganism().synthesize_one_shot()
+    rep = PureQuantumSingularityOrganism().synthesize_one_shot(np.arange(4) / 4)
     assert rep.all_invariants_passed is True
     assert all(rep.invariants_passed.values())
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
@@ -1963,7 +1976,7 @@ def test_qutrit_wigner_negativity_and_mana() -> None:
     """
     from openqml.quantum_ai import MagicWignerCognitionEngine
 
-    rep = MagicWignerCognitionEngine().cognitive_interference_collapse()
+    rep = MagicWignerCognitionEngine().cognitive_interference_collapse(np.arange(4) / 4, seed=42)
     assert rep.frame_trace_err < 1e-12
     assert rep.frame_ortho_err < 1e-12
     assert rep.frame_completeness_err < 1e-12
@@ -2079,7 +2092,7 @@ def test_pure_quantum_transcendent_25_pillar_organism() -> None:
     """
     from openqml.quantum_ai import PureQuantumTranscendentOrganism
 
-    rep = PureQuantumTranscendentOrganism().synthesize_one_shot()
+    rep = PureQuantumTranscendentOrganism().synthesize_one_shot(np.arange(4) / 4)
     assert rep.all_invariants_passed is True
     assert all(rep.invariants_passed.values())
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
@@ -2189,7 +2202,7 @@ def test_pure_quantum_omega_31_pillar_organism() -> None:
     """Verify unified 31-component HQ-QID PureQuantumOmegaOrganism passes all invariants."""
     from openqml.quantum_ai import PureQuantumOmegaOrganism
 
-    rep = PureQuantumOmegaOrganism().synthesize_one_shot()
+    rep = PureQuantumOmegaOrganism().synthesize_one_shot(np.arange(4) / 4)
     assert rep.all_invariants_passed is True
     assert all(rep.invariants_passed.values())
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
@@ -2257,7 +2270,7 @@ def test_sovereign_quantum_continuum_34_pillar_deep_coupling() -> None:
     from openqml.quantum_ai import SovereignQuantumContinuum
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
-    rep = SovereignQuantumContinuum().deliberate(stim)
+    rep = SovereignQuantumContinuum().deliberate(stim, initial_state=np.eye(4)[-1])
     assert rep.pillar_count == 34
     assert rep.physical_invariants_passed is True
     dc = rep.deep_coupling
@@ -2302,9 +2315,20 @@ def test_sovereign_pure_quantum_intelligence() -> None:
     """Verify HQ-QID autonomous Lie/Stiefel learning, unbroken blind Petz, pure POVM & 4 real
     tasks.
     """
+    from scipy.linalg import expm
+
     from openqml.quantum_ai import PureQuantumIntelligence
 
-    rep = PureQuantumIntelligence().run_autonomous_intelligence_suite()
+    shift = np.roll(np.eye(4), 1, axis=0)
+    noise = expm(0.25 * (shift - shift.T))
+    rep = PureQuantumIntelligence().run_autonomous_intelligence_suite(
+        classification(),
+        noise_operators=[noise],
+        epochs=50,
+        lr_token=0.65,
+        lr_sem=0.45,
+        lie_decay=0.90,
+    )
     assert rep.all_invariants_passed is True
     # 1. Exact Hilbert-space invariants
     assert rep.total_stinespring_isometry_err < 1e-12
@@ -2334,8 +2358,19 @@ def test_apex_autonomous_coevolving_intelligence() -> None:
     Sasaki logic.
     """
     from openqml.quantum_ai import ApexAutonomousQuantumIntelligence
+    from openqml.quantum_ai.quantum_apex_autonomous import SuperPetzCoTrainableOpticalPipeline
 
-    rep = ApexAutonomousQuantumIntelligence().run_apex_suite()
+    optical = SuperPetzCoTrainableOpticalPipeline(
+        n_fock=12,
+        alpha=1.5,
+        kappa_dt=0.06,
+        p_phi=0.05,
+        gqsp_angles=np.random.default_rng(42).normal(scale=0.3, size=(3, 2)),
+        initial_phase=0.0,
+    )
+    rep = ApexAutonomousQuantumIntelligence(optical).run_apex_suite(
+        classification(), epochs=50, lr_token=0.64, lr_sem=0.48, lie_decay=0.90
+    )
     assert rep.all_invariants_passed is True
     assert rep.total_stinespring_isometry_err < 1e-12
     assert rep.super_petz_tp_err < 1e-12
@@ -2365,7 +2400,11 @@ def test_singularity_autonomous_intelligence() -> None:
     """
     from openqml.quantum_ai import QuantumSingularityAutonomous
 
-    rep = QuantumSingularityAutonomous().run_full_singularity_benchmark()
+    data, relations = singularity()
+    probe = " ".join(data.order_pairs[0][0].split()[::4])
+    rep = QuantumSingularityAutonomous().run_full_singularity_benchmark(
+        data, relations, commutator_probe=probe, epochs=75, relation_steps=360, relation_lr=0.38
+    )
     # Manifold & exact analytical gradient invariants
     assert rep.biconvex_code_isometry_err < 1e-12
     assert rep.biconvex_recovery_tp_err < 1e-12
@@ -2422,7 +2461,7 @@ def test_singularity_autonomous_intelligence() -> None:
 def test_omega_closedloop_intelligence():
     from openqml.quantum_ai import QuantumOmegaClosedLoop
 
-    rep = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(seed=21)
+    rep = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(closedloop(), seed=21)
     metrics = json.loads(json.dumps(rep.to_dict(), allow_nan=False))
     assert metrics["ssl_ood_pretrained_acc"] == rep.ssl_ood_pretrained_acc
 
@@ -2470,8 +2509,10 @@ def test_native_cpu_matches_numpy():
         study.backend == "cpu"
         for study in (native.petz_kl, native.qcl_su8, native.ssl_active, native.qam_oov)
     )
-    expected = qai.QuantumOmegaClosedLoop(backend="numpy").run_full_closedloop_benchmark()
-    actual = native.run_full_closedloop_benchmark()
+    expected = qai.QuantumOmegaClosedLoop(backend="numpy").run_full_closedloop_benchmark(
+        closedloop(), seed=21
+    )
+    actual = native.run_full_closedloop_benchmark(closedloop(), seed=21)
     np.testing.assert_allclose(astuple(actual), astuple(expected), atol=2e-8, rtol=0.0)
 
 

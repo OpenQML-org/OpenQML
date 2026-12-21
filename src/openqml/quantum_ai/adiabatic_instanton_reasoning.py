@@ -86,30 +86,34 @@ class AdiabaticInstantonReasoningEngine:
 
     def solve_counterdiabatic_shortcut(
         self,
-        h_init: np.ndarray | None = None,
-        h_prob: np.ndarray | None = None,
+        h_init: np.ndarray,
+        h_prob: np.ndarray,
         total_time: float = 0.25,
         n_steps: int = 600,
     ) -> CounterdiabaticReport:
-        """Compare bare H_0(s) vs. exact counterdiabatic H_CD(t) = H_0(s) + s_dot A_s.
-
-        Default benchmark: a tight avoided-crossing reasoning landscape (gap = 0.08)
-        traversed rapidly (T = 0.25) so bare adiabatic evolution fails dramatically
-        (Landau-Zener diabatic transition), whereas exact AGP counterdiabatic driving
-        tracks the instantaneous ground state with fidelity ~ 1.0000000000.
-        """
-        if h_init is None or h_prob is None:
-            # 2-qubit (4D) frustrated Ising reasoning Hamiltonian with a sharp avoided crossing
-            sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
-            sz = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
-            i2 = np.eye(2, dtype=np.complex128)
-            # Transverse mixer with small tunnel coupling
-            h_init = -0.15 * (np.kron(sx, i2) + np.kron(i2, sx)) - 1.8 * np.kron(sz, i2)
-            # Problem Hamiltonian with flipped ground state
-            h_prob = 2.2 * np.kron(sz, i2) - 0.9 * np.kron(i2, sz) + 0.6 * np.kron(sz, sz)
-        else:
-            h_init = np.asarray(h_init, dtype=np.complex128)
-            h_prob = np.asarray(h_prob, dtype=np.complex128)
+        """Compare bare evolution and counterdiabatic driving for supplied Hamiltonians."""
+        h_init = np.asarray(h_init, dtype=np.complex128)
+        h_prob = np.asarray(h_prob, dtype=np.complex128)
+        if (
+            h_init.ndim != 2
+            or h_init.shape[0] < 2
+            or h_init.shape[0] != h_init.shape[1]
+            or h_prob.shape != h_init.shape
+        ):
+            raise ValueError("Hamiltonians must be square with the same dimension of at least two.")
+        if any(
+            not np.isfinite(h).all() or not np.allclose(h, h.conj().T, atol=1e-12, rtol=0)
+            for h in (h_init, h_prob)
+        ):
+            raise ValueError("Hamiltonians must be finite and Hermitian.")
+        if (
+            not np.isfinite(total_time)
+            or total_time <= 0
+            or isinstance(n_steps, bool)
+            or not isinstance(n_steps, (int, np.integer))
+            or n_steps < 1
+        ):
+            raise ValueError("Supply a positive time and a positive integer step count.")
 
         dh_ds = h_prob - h_init
         _, evecs_0 = np.linalg.eigh(h_init)

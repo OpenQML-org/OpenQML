@@ -20,7 +20,7 @@ class CharacterQuantumState:
     char: str
     token_id: int
     position: int
-    num_qubits: int = 3
+    num_qubits: int
     statevector: np.ndarray | None = None
     density_matrix: np.ndarray | None = None
     bloch_vectors: object = ()
@@ -30,7 +30,7 @@ class CharacterQuantumState:
 class QuantumEncodingConfig:
     """Configuration for pure-quantum character-to-statevector encoding."""
 
-    num_qubits: int = 3
+    num_qubits: int
     encoding_mode: str = "unitary"
     positional_mode: str = "qrope"
     encoding_layers: int = 2
@@ -42,10 +42,11 @@ class QuantumEncodingConfig:
 class DirectCollapseConfig:
     """Configuration for one-shot quantum interference direct collapse (non-autoregressive)."""
 
-    answer_qubits: int = 4
-    slot_qubits: int = 2
-    interference_rounds: int = 3
-    init_scale: float = 0.08
+    answer_qubits: int
+    slot_qubits: int
+    interference_rounds: int
+    init_scale: float | None = None
+    max_memory_mb: float | None = None
 
 
 @dataclass
@@ -57,6 +58,7 @@ class BornDecoderConfig:
     top_k: int = 0
     top_p: float = 1.0
     epsilon: float = 1e-12
+    max_memory_mb: float | None = None
 
 
 @dataclass

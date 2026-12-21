@@ -8,8 +8,7 @@ Implements:
 - Low-rank su(d) Lie-Algebra Unitary Adapter U' = U_0 exp(K) (arXiv:2509.06100;
   arXiv:2612.10917) preserving exact unitarity with zero-init and O(2dr) parameters.
 - Early-FTQC Pauli-frame symplectic tracker + Native-Rz(theta) Repeat-Until-Success (RUS)
-  magic budget & 2026 logical hardware profiles (Google Willow d=7, Quantinuum Helios d=7,
-  IBM Nighthawk r2, QuEra neutral-atom d=5; arXiv:2503.20963, arXiv:2611.13301).
+  magic budget with a caller-supplied hardware profile.
 """
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ class SLDGeometryResult:
 
 @dataclass(frozen=True, slots=True)
 class EarlyFTQCProfile:
-    """Calibrated 2026 Early-FTQC hardware profile."""
+    """Caller-supplied physical and logical resource assumptions."""
 
     name: str
     code_family: str
@@ -41,45 +40,18 @@ class EarlyFTQCProfile:
     cycle_time_us: float
     all_to_all_shuttling: bool
 
-
-EFTQC_HARDWARE_PROFILES_2026: dict[str, EarlyFTQCProfile] = {
-    "willow_d7": EarlyFTQCProfile(
-        name="Google Willow (d=7 surface code)",
-        code_family="surface",
-        distance=7,
-        physical_per_logical=101,
-        logical_error_per_cycle=1.43e-3,
-        cycle_time_us=1.1,
-        all_to_all_shuttling=False,
-    ),
-    "helios_color_d7": EarlyFTQCProfile(
-        name="Quantinuum Helios (d=7 color code)",
-        code_family="color_code",
-        distance=7,
-        physical_per_logical=73,
-        logical_error_per_cycle=5.0e-6,
-        cycle_time_us=120.0,
-        all_to_all_shuttling=True,
-    ),
-    "nighthawk_r2": EarlyFTQCProfile(
-        name="IBM Nighthawk r2 (120Q square-lattice)",
-        code_family="qldpc_bicycle",
-        distance=5,
-        physical_per_logical=24,
-        logical_error_per_cycle=3.27e-3,
-        cycle_time_us=1.5,
-        all_to_all_shuttling=False,
-    ),
-    "quera_neutral_d5": EarlyFTQCProfile(
-        name="QuEra Neutral-Atom FTQC (d=5 surface code)",
-        code_family="surface_erasure",
-        distance=5,
-        physical_per_logical=49,
-        logical_error_per_cycle=6.2e-3,
-        cycle_time_us=250.0,
-        all_to_all_shuttling=True,
-    ),
-}
+    def __post_init__(self) -> None:
+        if any(
+            isinstance(x, bool) or not isinstance(x, (int, np.integer)) or x < 1
+            for x in (self.distance, self.physical_per_logical)
+        ):
+            raise ValueError("distance and physical_per_logical must be positive integers.")
+        if (
+            not 0 <= self.logical_error_per_cycle <= 1
+            or not np.isfinite(self.cycle_time_us)
+            or self.cycle_time_us <= 0
+        ):
+            raise ValueError("Invalid error probability or cycle time.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,15 +205,15 @@ def estimate_eftqc_resources(
     logical_qubits: int,
     clifford_gates: int,
     rz_angles: np.ndarray,
-    profile_key: str = "helios_color_d7",
+    profile: EarlyFTQCProfile,
     clifford_tol: float = 1e-2,
 ) -> EFTQCResourceEstimate:
     """Estimate Early-FTQC logical resources using native Rz(theta) RUS injection
     (arXiv:2503.20963).
     """
-    if profile_key not in EFTQC_HARDWARE_PROFILES_2026:
-        raise ValueError(f"Unknown EFTQC profile '{profile_key}'.")
-    prof = EFTQC_HARDWARE_PROFILES_2026[profile_key]
+    if not isinstance(profile, EarlyFTQCProfile):
+        raise ValueError("Supply an EarlyFTQCProfile.")
+    prof = profile
     angles = np.asarray(rz_angles, dtype=np.float64).reshape(-1)
     # Count non-Clifford rotations where sin^2(2*theta) > tol
     non_clifford_mask = np.sin(2.0 * angles) ** 2 > clifford_tol

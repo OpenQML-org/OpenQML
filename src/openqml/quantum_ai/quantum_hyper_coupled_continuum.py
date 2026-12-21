@@ -222,8 +222,6 @@ class HyperCoupledQuantumContinuum:
     def _partial_trace_qubit_b(rho_4x4: np.ndarray) -> np.ndarray:
         """Exact partial trace Tr_B(rho_AB) mapping D(C^4) -> D(C^2)."""
         r = rho_4x4.reshape(2, 2, 2, 2)
-        rho_a = np.einsum("ijik->jk", r)
-        # Wait: indices (a, b, a', b') -> trace over b == b': sum_b r[a, b, a', b]
         rho_a = np.einsum("abcb->ac", r)
         return 0.5 * (rho_a + rho_a.conj().T)
 
@@ -251,8 +249,8 @@ class HyperCoupledQuantumContinuum:
     def run_continuum(self, stimulus: Sequence[float]) -> HyperCoupledContinuumReport:
         """Execute the full 8-stage live state-to-state hyper-coupled quantum continuum."""
         vec = np.asarray(stimulus, dtype=np.float64).ravel()
-        if vec.size == 0:
-            vec = np.array([0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77], dtype=np.float64)
+        if vec.size == 0 or not np.isfinite(vec).all():
+            raise ValueError("Supply a nonempty finite stimulus.")
 
         # =====================================================================
         # STAGE 1: Quantum Battery Ergotropy -> GQSP 8D Spectral Filter -> V_{8->4} Isometry
@@ -269,12 +267,11 @@ class HyperCoupledQuantumContinuum:
         low_mask = evals_8 < 0.0
         high_mask = ~low_mask
 
-        # Ergotropy-gated 8D input state with equal 50/50 low/high eigen-weights
-        # and excited-weighted high-signal amplitudes so downstream states are dynamically rich
-        high_weights = np.array([0.16, 0.42, 0.48, 0.75], dtype=np.complex128)
+        # Resolve spectral weights from the supplied signal.
+        high_weights = evals_8[high_mask].astype(np.complex128)
         high_weights /= np.linalg.norm(high_weights)
-        high_phases = np.exp(1j * erg_phase * np.tanh(np.resize(vec, 4)))
-        low_weights = np.full(4, 0.5, dtype=np.complex128)
+        high_phases = np.exp(1j * erg_phase * np.tanh(np.resize(vec, high_weights.size)))
+        low_weights = np.ones(np.count_nonzero(low_mask)) / np.sqrt(np.count_nonzero(low_mask))
 
         coeffs_in = np.zeros(8, dtype=np.complex128)
         coeffs_in[low_mask] = low_weights / np.sqrt(2.0)

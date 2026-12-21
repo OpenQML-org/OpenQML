@@ -58,8 +58,9 @@ from scipy.special import factorial
 # Pure-Quantum Linear-Algebra & Information Primitives
 # ---------------------------------------------------------------------------
 from ..ir.core import integer
-from ._lie_basis import hermitian_basis, lie_workspace
+from ._lie_basis import hermitian_basis, lie_workspace, token_coordinates
 from ._state_workspace import budget_bytes, require_bytes
+from .study_data import RelationStudyData, TextStudyData
 
 
 def _herm(M: np.ndarray) -> np.ndarray:
@@ -479,25 +480,52 @@ class MultiscaleMagnusSU4Encoder:
         self.alpha_word = 0.15
         self.beta_sub = 0.85
         self.seen_words: set = set()
-        self.seen_subs: set = set()
+        self.seen_subs: set[str] = set()
 
     def _hash_bucket(self, key: str, mod: int) -> int:
         h = hashlib.sha256(key.encode("utf-8")).digest()
         return int.from_bytes(h[:4], "little") % mod
 
+    @staticmethod
+    def _trigrams(word: str) -> list[str]:
+        padded = f"<{word}>"
+        return [padded[i : i + 3] for i in range(max(len(padded) - 2, 1))]
+
     def _word_and_subwords(self, word: str) -> tuple[int, list[int]]:
         w = word.lower().strip()
         wb = self._hash_bucket("W:" + w, self.n_word_buckets)
-        padded = f"<{w}>"
-        grams = [padded[i : i + 3] for i in range(max(len(padded) - 2, 1))]
-        sbs = [self._hash_bucket("G:" + g, self.n_subword_buckets) for g in grams]
-        return wb, sbs
+        grams = self._trigrams(w)
+        # Check lexical support before hashing. A collision in a parameter
+        # bucket is not evidence that the trigram occurred during training.
+        if self.seen_subs:
+            grams = [g for g in grams if g in self.seen_subs]
+        return wb, [self._hash_bucket("G:" + g, self.n_subword_buckets) for g in grams]
+
+    def _generators(self, text: str):
+        words = text.lower().split() or ["_empty_"]
+        require_bytes(
+            128 * (self.n_word_buckets + self.n_subword_buckets) * self.n_gen
+            + 128 * self.d**4
+            + 256 * self.d**2 * len(words)
+            + 256 * len(text),
+            self._budget,
+            "Magnus text workspace",
+        )
+        info = [self._word_and_subwords(w) for w in words]
+        known = [not self.seen_words or w in self.seen_words for w in words]
+        generators = []
+        for word, in_vocab, (wb, sbs) in zip(words, known, info, strict=True):
+            # Preserve a lexical signal even for unseen words sharing every
+            # observed trigram. Only the learned coordinates receive gradients.
+            lexical = self.theta_word[wb] if in_vocab else token_coordinates(word, self.n_gen)
+            coords = self.alpha_word * lexical
+            if sbs:
+                coords += self.beta_sub * np.mean(self.theta_sub[sbs], axis=0)
+            generators.append(self._coords_to_herm(coords))
+        return info, known, generators
 
     def _coords_to_herm(self, coords: np.ndarray) -> np.ndarray:
-        H = np.zeros((self.d, self.d), dtype=np.complex128)
-        for a in range(self.n_gen):
-            H += coords[a] * self.basis[a]
-        return _herm(H)
+        return np.einsum("a,aij->ij", coords, self.basis)
 
     def encode_unitary_with_cache(
         self, text: str
@@ -510,25 +538,10 @@ class MultiscaleMagnusSU4Encoder:
         np.ndarray,
         float,
     ]:
-        words = [w for w in text.lower().split() if w] or ["_empty_"]
-        token_info = [self._word_and_subwords(w) for w in words]
-        Hs: list[np.ndarray] = []
-        for w_raw, (wb, sbs) in zip(words, token_info, strict=False):
-            active_sbs = [sb for sb in sbs if (not self.seen_subs) or (sb in self.seen_subs)]
-            # An unseen token with no observed trigrams still has its
-            # initialized subword state, rather than the zero Hamiltonian.
-            active_sbs = active_sbs or sbs
-            if active_sbs:
-                sub_mean = np.mean([self.theta_sub[sb] for sb in active_sbs], axis=0)
-            else:
-                sub_mean = np.zeros(self.n_gen, dtype=np.float64)
-            if (not self.seen_words) or (w_raw in self.seen_words):
-                coords = self.alpha_word * self.theta_word[wb] + self.beta_sub * sub_mean
-            else:
-                # True zero-shot OOV morphological Magnus generator (alpha_w=0, beta_w=1)
-                coords = sub_mean
-            Hs.append(self._coords_to_herm(coords))
+        token_info, _, Hs = self._generators(text)
+        return self._evolve(token_info, Hs)
 
+    def _evolve(self, token_info, Hs):
         # Blanes-Casas convergence budget sum_k ||H_k||_2
         spectral_budget = float(sum(np.linalg.norm(H, ord=2) for H in Hs))
         # Smooth radial scaling if budget approaches pi
@@ -564,33 +577,14 @@ class MultiscaleMagnusSU4Encoder:
         """Exact singularity-free Daleckii-Krein / Loewner sinc Frechet analytical
         gradient wrt both word generators and morphological subword generators.
         """
-        words = [w for w in text.lower().split() if w] or ["_empty_"]
-        token_info = [self._word_and_subwords(w) for w in words]
-        raw_Hs: list[np.ndarray] = []
-        active_sbs_list: list[list[int]] = []
-        is_in_vocab_list: list[bool] = []
-        for w_raw, (wb, sbs) in zip(words, token_info, strict=False):
-            active_sbs = [sb for sb in sbs if (not self.seen_subs) or (sb in self.seen_subs)]
-            active_sbs = active_sbs or sbs
-            active_sbs_list.append(active_sbs)
-            if active_sbs:
-                sub_mean = np.mean([self.theta_sub[sb] for sb in active_sbs], axis=0)
-            else:
-                sub_mean = np.zeros(self.n_gen, dtype=np.float64)
-            in_vocab = (not self.seen_words) or (w_raw in self.seen_words)
-            is_in_vocab_list.append(in_vocab)
-            if in_vocab:
-                coords = self.alpha_word * self.theta_word[wb] + self.beta_sub * sub_mean
-            else:
-                coords = sub_mean
-            raw_Hs.append(self._coords_to_herm(coords))
+        token_info, is_in_vocab_list, raw_Hs = self._generators(text)
 
         raw_budget = float(sum(np.linalg.norm(H, ord=2) for H in raw_Hs))
         clipped = raw_budget > 2.8
         scale = (2.8 / raw_budget) if clipped else 1.0
         Hs = [scale * H for H in raw_Hs] if clipped else raw_Hs
 
-        _, _, _, _, evals, evecs, _ = self.encode_unitary_with_cache(text)
+        _, _, _, _, evals, evecs, _ = self._evolve(token_info, raw_Hs)
         # Singularity-free Loewner matrix:
         # L[a, b] = exp(-i*(w_a+w_b)/2) * sinc((w_a - w_b)/(2*pi))
         lam_sum = evals[:, None] + evals[None, :]
@@ -634,30 +628,25 @@ class MultiscaleMagnusSU4Encoder:
 
         grad_word = np.zeros_like(self.theta_word)
         grad_sub = np.zeros_like(self.theta_sub)
-        for k, (wb, _) in enumerate(token_info):
+        for k, (wb, active_sbs) in enumerate(token_info):
             G_Hk = G_raw_Hs[k]
-            g_coords = np.array(
-                [float(np.real(np.trace(G_Hk @ self.basis[a]))) for a in range(self.n_gen)]
-            )
-            in_vocab = is_in_vocab_list[k]
-            active_sbs = active_sbs_list[k]
-            if in_vocab:
+            g_coords = np.einsum("ij,aji->a", G_Hk, self.basis).real
+            if is_in_vocab_list[k]:
                 grad_word[wb] += self.alpha_word * g_coords
-                sub_weight = self.beta_sub
-            else:
-                sub_weight = 1.0
             if active_sbs:
-                sub_scale = sub_weight / len(active_sbs)
+                sub_scale = self.beta_sub / len(active_sbs)
                 for sb in active_sbs:
                     grad_sub[sb] += sub_scale * g_coords
         return grad_word, grad_sub
 
-    def polysemy_and_bch_witness(self) -> dict[str, float]:
+    def polysemy_and_bch_witness(self, text: str) -> dict[str, float]:
         """Certifies (a) BCH commutator word-order sensitivity and (b) Quantum
         Polysemy non-commuting Luders instrument order-effect witness & entropy drop.
         """
         # (a) BCH swap discrepancy vs commutator norm
-        _, _, Hs_a, _, _, _, budget = self.encode_unitary_with_cache("quantum photon")
+        if len(text.split()) < 2:
+            raise ValueError("The commutator probe requires at least two words.")
+        _, _, Hs_a, _, _, _, budget = self.encode_unitary_with_cache(text)
         A = -1j * Hs_a[0]
         B = -1j * Hs_a[1]
         bch_swap_diff = float(np.linalg.norm(expm(B) @ expm(A) - expm(A) @ expm(B), ord="fro"))
@@ -1449,9 +1438,7 @@ class QuantumSingularityAutonomous:
         self.qam = UnconditionalMultiBasinQAM(n_patterns=n_classes, basin_dim=3, gamma=0.88)
         self.ssl_engine = QuantumSelfSupervisedCuriosityEngine(d=self.d_logical, seed=seed + 23)
         self.qcl_engine = FullSLDQFIMContinualLearner(d=self.d_logical, seed=seed + 29)
-        self.relational_reasoner = EntangledSURelationalReasoner(
-            n_entities=8, n_relations=3, d=8, seed=seed + 31
-        )
+        self._relation_seed = seed + 31
 
     def _build_initial_code_isometry(self) -> np.ndarray:
         v_fock = np.zeros((self.fock_dim, 1), dtype=np.complex128)
@@ -1526,9 +1513,7 @@ class QuantumSingularityAutonomous:
         probs = np.array([float(np.real(np.trace(Ek @ rho_rec))) for Ek in self._povm_effects()])
         return rho_rec, probs
 
-    def verify_analytic_gradients(
-        self, text: str = "quantum photon entanglement"
-    ) -> tuple[float, float]:
+    def verify_analytic_gradients(self, text: str) -> tuple[float, float]:
         U_sig = self.encoder.encode_unitary(text)
         psi0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
         E0 = self._povm_effects()[0]
@@ -1598,8 +1583,7 @@ class QuantumSingularityAutonomous:
             for w in text.lower().split():
                 if w:
                     self.encoder.seen_words.add(w.strip())
-                    _, sbs = self.encoder._word_and_subwords(w)
-                    self.encoder.seen_subs.update(sbs)
+                    self.encoder.seen_subs.update(self.encoder._trigrams(w))
 
         for ep in range(1, epochs + 1):
             g_w_acc = np.zeros_like(self.encoder.theta_word)
@@ -1667,7 +1651,32 @@ class QuantumSingularityAutonomous:
 
         return sum(int(np.argmax(self.forward_single_state(t)[1]) == y) for t, y in dataset) / N
 
-    def run_full_singularity_benchmark(self) -> SingularityAutonomousReport:
+    def run_full_singularity_benchmark(
+        self,
+        data: TextStudyData,
+        relations: RelationStudyData,
+        *,
+        commutator_probe: str,
+        epochs: int,
+        relation_steps: int,
+        relation_lr: float,
+    ) -> SingularityAutonomousReport:
+        data.check_classes(self.n_classes)
+        if len(commutator_probe.split()) != 2:
+            raise ValueError("Supply a two-word commutator probe.")
+        groups: list[list[str]] = [[] for _ in range(self.n_classes)]
+        for text, label in data.training:
+            groups[label].append(text)
+        if len(groups) < 3 or any(len(group) < 2 for group in groups):
+            raise ValueError(
+                "The contrastive study requires at least three classes with two examples each."
+            )
+        probe = next((text for text, _ in data.training if len(text.split()) > 1), None)
+        if probe is None:
+            raise ValueError("The commutator study requires a multi-word training example.")
+        reasoner = EntangledSURelationalReasoner(
+            *relations.dimensions, d=8, seed=self._relation_seed
+        )
         iso_err, tp_err = BiconvexStiefelBlindQEC.verify_constraints(self.V0_opt, self.R_biconvex)
         _, rot_tp_err = BiconvexStiefelBlindQEC.verify_constraints(self.V0_fixed, self.R_rot_petz)
 
@@ -1724,56 +1733,23 @@ class QuantumSingularityAutonomous:
         blind_biconvex = float(np.mean(f_biconvex))
 
         # Component 2: Analytical gradients + Multi-scale Magnus + OOD + BCH + Polysemy
-        gqsp_grad_err, magnus_grad_err = self.verify_analytic_gradients()
+        gqsp_grad_err, magnus_grad_err = self.verify_analytic_gradients(probe)
 
-        train_data = [
-            ("quantum photon entanglement", 0),
-            ("bosonic quantum qubit", 0),
-            ("hilbert photon interference", 0),
-            ("entanglement qubit hilbert", 0),
-            ("market equity portfolio", 1),
-            ("bond equity yield", 1),
-            ("portfolio yield risk", 1),
-            ("market bond risk", 1),
-            ("neural synapse cortex", 2),
-            ("protein synapse genome", 2),
-            ("cortex genome enzyme", 2),
-            ("neural protein enzyme", 2),
-            ("orbital planet nebula", 3),
-            ("galaxy nebula gravity", 3),
-            ("planet gravity pulsar", 3),
-            ("orbital galaxy pulsar", 3),
-        ]
-        # Completely unseen compositional OOD sentences + morphological OOV inflections!
-        ood_data = [
-            ("quantum hilbert qubits", 0),
-            ("photons bosonic entangled", 0),
-            ("markets bond portfolios", 1),
-            ("equities yielding risks", 1),
-            ("neurons synaptic proteins", 2),
-            ("genomes cortical enzymes", 2),
-            ("galaxies planetary orbits", 3),
-            ("pulsars gravitational nebulae", 3),
-        ]
-
-        train_acc = self.train_product_manifold_riemannian_adam(train_data, epochs=75)
+        train_data, ood_data = data.training, data.evaluation
+        train_acc = self.train_product_manifold_riemannian_adam(train_data, epochs=epochs)
         ood_acc = sum(
             int(np.argmax(self.forward_single_state(t)[1]) == y) for t, y in ood_data
         ) / len(ood_data)
         povm_err = float(np.linalg.norm(sum(self._povm_effects()) - np.eye(self.d_logical)))
 
-        order_pairs = [
-            ("quantum drives market", "market drives quantum"),
-            ("photon excites neuron", "neuron excites photon"),
-            ("gravity bends photon", "photon bends gravity"),
-        ]
+        order_pairs = data.order_pairs
         order_dists = [
             _trace_distance(self.forward_single_state(s1)[0], self.forward_single_state(s2)[0])
             for s1, s2 in order_pairs
         ]
         order_acc = float(np.mean([d > 0.05 for d in order_dists]))
         min_order_dist = float(min(order_dists))
-        poly_bch = self.encoder.polysemy_and_bch_witness()
+        poly_bch = self.encoder.polysemy_and_bch_witness(commutator_probe)
 
         # Component 3: 3-Task Full-SLD-QFIM Continual Learning Benchmark (T1 -> T2 -> T3)
         qcl_res = self.qcl_engine.run_3task_continual_benchmark()
@@ -1791,67 +1767,46 @@ class QuantumSingularityAutonomous:
         bos_b, bos_a, _ = UnconditionalMultiBasinQAM.bosonic_3lobe_lindblad_demo()
 
         ssl_anchors, ssl_pos, ssl_neg = [], [], []
-        for i in range(0, len(train_data), 2):
-            ssl_anchors.append(self.forward_single_state(train_data[i][0])[0])
-            ssl_pos.append(self.forward_single_state(train_data[i + 1][0])[0])
-            ssl_neg.append(self.forward_single_state(train_data[(i + 4) % len(train_data)][0])[0])
+        for label, group in enumerate(groups):
+            other = groups[(label + 1) % len(groups)]
+            for i in range(0, len(group), 2):
+                ssl_anchors.append(self.forward_single_state(group[i])[0])
+                ssl_pos.append(self.forward_single_state(group[(i + 1) % len(group)])[0])
+                ssl_neg.append(self.forward_single_state(other[i % len(other)])[0])
         ssl_b, ssl_a, ssl_gain = self.ssl_engine.contrastive_pretrain_su(
             ssl_anchors, ssl_pos, ssl_neg, steps=55, lr=0.6
         )
 
         mem_protos = [
-            self.forward_single_state(train_data[0][0])[0],
-            self.forward_single_state(train_data[4][0])[0],
+            self.forward_single_state(groups[0][0])[0],
+            self.forward_single_state(groups[1][0])[0],
         ]
-        cand_redundant = self.forward_single_state(train_data[1][0])[0]
-        cand_novel = self.forward_single_state(train_data[12][0])[0]
+        cand_redundant = self.forward_single_state(groups[0][1])[0]
+        cand_novel = self.forward_single_state(groups[-1][0])[0]
         best_c_idx, h_scores, _ = QuantumSelfSupervisedCuriosityEngine.select_curious_query(
             [cand_redundant, cand_novel], mem_protos
         )
 
         # Component 5: Learned 3-Qubit Entangling SU(8) Relational Reasoner (ZERO np.roll!)
-        triples_pos = [
-            (0, 0, 1),
-            (1, 1, 2),
-            (0, 2, 4),
-            (4, 0, 5),
-            (5, 1, 6),
-            (1, 2, 5),
-            (2, 2, 6),
-            (3, 0, 7),
-            (7, 1, 3),
-        ]
-        triples_neg = [
-            (0, 0, 2),
-            (0, 0, 5),
-            (1, 1, 4),
-            (4, 0, 1),
-            (5, 1, 2),
-            (0, 2, 6),
-            (1, 2, 4),
-            (3, 0, 1),
-        ]
-        su8_init, su8_final = self.relational_reasoner.fit_riemannian(
-            triples_pos, triples_neg, steps=360, lr_u=0.38, lr_e=0.38
+        triples_pos, triples_neg = relations.positive, relations.negative
+        su8_init, su8_final = reasoner.fit_riemannian(
+            triples_pos, triples_neg, steps=relation_steps, lr_u=relation_lr, lr_e=relation_lr
         )
-        su8_unit_err = float(
-            max(np.linalg.norm(U.conj().T @ U - np.eye(8)) for U in self.relational_reasoner.U)
-        )
-        zero_shot_2hop_queries = [(0, [0, 1], 2), (4, [0, 1], 6), (0, [2, 0], 5), (0, [0, 2], 5)]
+        su8_unit_err = float(max(np.linalg.norm(U.conj().T @ U - np.eye(8)) for U in reasoner.U))
+        zero_shot_2hop_queries = relations.multihop
         z2_acc = sum(
-            int(self.relational_reasoner.zero_shot_multihop(h, ch)[0] == tgt)
+            int(reasoner.zero_shot_multihop(h, ch)[0] == tgt)
             for h, ch, tgt in zero_shot_2hop_queries
         ) / len(zero_shot_2hop_queries)
-        analogy_queries = [(0, 1, 4, 5), (1, 2, 5, 6), (0, 4, 1, 5), (0, 4, 2, 6)]
+        analogy_queries = relations.analogies
         an_acc = sum(
-            int(self.relational_reasoner.zero_shot_analogy(a, b, c)[0] == d)
-            for a, b, c, d in analogy_queries
+            int(reasoner.zero_shot_analogy(a, b, c)[0] == d) for a, b, c, d in analogy_queries
         ) / len(analogy_queries)
         ent_cert = EntangledSURelationalReasoner.certify_tripartite_entanglement_witness()
 
-        r_q0, _ = self.forward_single_state(train_data[0][0])
-        r_q1, _ = self.forward_single_state(train_data[1][0])
-        r_f0, _ = self.forward_single_state(train_data[4][0])
+        r_q0, _ = self.forward_single_state(groups[0][0])
+        r_q1, _ = self.forward_single_state(groups[0][1])
+        r_f0, _ = self.forward_single_state(groups[1][0])
         sasaki_asym = abs(
             EntangledSURelationalReasoner.sasaki_hook_degree(r_q0, r_f0)
             - EntangledSURelationalReasoner.sasaki_hook_degree(r_f0, r_q0)

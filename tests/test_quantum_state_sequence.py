@@ -27,7 +27,7 @@ def test_full_sequence_training_and_pickle_free_checkpoint(tmp_path):
         )
     )
     inputs = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]
-    targets = ["量子", "physics"]
+    targets = [chr(base) * k for base, k in ((0x4E00, 2), (65, 7))]
     report = model.fit(inputs, targets, epochs=12, learning_rate=0.5)
     assert report.loss_history[-1] < 1e-5
     assert report.weight_norm_error < 1e-9
@@ -39,7 +39,7 @@ def test_full_sequence_training_and_pickle_free_checkpoint(tmp_path):
     path = model.save_quantum_weights(tmp_path / "model")
     with np.load(path, allow_pickle=False) as checkpoint:
         metadata = str(checkpoint["__meta__"])
-        assert "physics" not in metadata and "量子" not in metadata
+        assert all(target not in metadata for target in targets)
         assert checkpoint["s0"].dtype == np.complex128
     loaded = oq.QuantumStateSequenceAI.load_quantum_weights(path, max_memory_mb=32)
     for x, y in zip(inputs, targets, strict=True):
@@ -53,16 +53,15 @@ def test_quantum_state_registers_no_fixed_width_limit(width):
     model = oq.QuantumStateSequenceAI(oq.QuantumSequenceConfig(cfg, 37))
     # A single qubit can represent a valid state but not arbitrarily many
     # distinguishable text encodings. Test width and training independently.
-    x = ["entanglement"] if width == 1 else ["entanglement", "portfolio"]
-    y = ["yes"] if width == 1 else ["yes", "no"]
-    report = model.fit(x, y, epochs=12, learning_rate=0.5)
+    x = [chr(65 + i) * (i + 4) for i in range(min(width, 2))]
+    y = [str(sum(map(ord, text))) for text in x]
+    report = model.fit(x, y, epochs=12, learning_rate=0.5, seed=25)
     assert report.num_qubits == width + 37
     assert report.weight_norm_error < 1e-8
-    assert len(model.output_state("entanglement")) == 37
-    assert model.fidelity("entanglement", "yes") > 0.8
-    if width > 1:
-        assert model.fidelity("portfolio", "no") > 0.8
-    conditional = model.condition("entanglement")
+    assert len(model.output_state(x[0])) == 37
+    for query, target in zip(x, y, strict=True):
+        assert model.fidelity(query, target) > 0.8
+    conditional = model.condition(x[0])
     assert 0 < conditional.success_probability <= 1.0
 
 

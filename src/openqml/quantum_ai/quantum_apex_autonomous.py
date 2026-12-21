@@ -51,6 +51,7 @@ from ._lie_basis import (
     token_coordinates,
 )
 from ._state_workspace import budget_bytes
+from .study_data import TextStudyData
 
 
 def _dag(mat: np.ndarray) -> np.ndarray:
@@ -415,7 +416,14 @@ class SuperPetzCoTrainableOpticalPipeline:
     """
 
     def __init__(
-        self, n_fock: int = 12, alpha: float = 1.5, kappa_dt: float = 0.06, p_phi: float = 0.05
+        self,
+        *,
+        n_fock: int,
+        alpha: float,
+        kappa_dt: float,
+        p_phi: float,
+        gqsp_angles: Sequence[tuple[float, float]],
+        initial_phase: float,
     ) -> None:
         if not isinstance(n_fock, int) or n_fock < 4:
             raise ValueError(
@@ -465,9 +473,17 @@ class SuperPetzCoTrainableOpticalPipeline:
             self.p1, np.eye(n_fock, dtype=np.complex128)
         )
 
-        self.gqsp_thetas = np.array([0.40, -0.30, 0.20], dtype=np.float64)
-        self.gqsp_phis = np.array([0.10, 0.50, -0.20], dtype=np.float64)
-        self.gqsp_lam0 = 0.30
+        angles = np.asarray(gqsp_angles, dtype=np.float64)
+        if (
+            angles.ndim != 2
+            or angles.shape[1] != 2
+            or not len(angles)
+            or not np.isfinite(angles).all()
+            or not np.isfinite(initial_phase)
+        ):
+            raise ValueError("GQSP requires finite theta/phi pairs and a finite initial phase.")
+        self.gqsp_thetas, self.gqsp_phis = angles.T.copy()
+        self.gqsp_lam0 = float(initial_phase)
         self.w_gqsp = self._build_gqsp_unitary()
         self.f_ops = [self.w_gqsp @ s for s in self.s_ops]
 
@@ -836,70 +852,10 @@ class ApexAutonomousReport:
 class ApexAutonomousQuantumIntelligence:
     """HQ-QID Apex Co-Evolving Pure-Quantum Intelligence Organism."""
 
-    DOMAINS: tuple[str, ...] = ("quantum_physics", "finance_market", "bio_medicine", "causal_logic")
-
-    TRAIN_CORPUS: tuple[tuple[str, int], ...] = (
-        ("量子纠缠与希尔伯特空间幺正演化", 0),
-        ("马约拉纳零模非阿贝尔拓扑编织", 0),
-        ("玻色子猫态流形指数级噪声偏置", 0),
-        ("quantum entanglement unitary hilbert space", 0),
-        ("floquet honeycomb stabilizer syndrome code", 0),
-        ("heisenberg spin squeezing quantum metrology", 0),
-        ("债券收益率曲线倒挂与流动性紧缩", 1),
-        ("股票估值折现现金流与资产配置", 1),
-        ("央行利率决议影响外汇与大宗商品", 1),
-        ("equity valuation cash flow portfolio risk", 1),
-        ("bond yield curve liquidity credit spread", 1),
-        ("central bank interest rate market capital", 1),
-        ("临床免疫疗法激活肿瘤微环境细胞", 2),
-        ("基因编辑蛋白折叠与靶向药物代谢", 2),
-        ("神经突触递质调控心血管炎症反应", 2),
-        ("clinical immunotherapy tumor cell antibody", 2),
-        ("protein folding gene editing drug metabolism", 2),
-        ("cardiovascular inflammation neural synapse therapy", 2),
-        ("反事实干预证明因果图传递蕴含", 3),
-        ("若前提成立则逻辑推理必然导出结论", 3),
-        ("充要条件矛盾律与公理体系演绎", 3),
-        ("counterfactual intervention causal graph entailment", 3),
-        ("if premise holds then logical deduction follows", 3),
-        ("contradiction axiom proof transitive inference", 3),
-    )
-
-    UNSEEN_TEST_CORPUS: tuple[tuple[str, int], ...] = (
-        ("量子拓扑编织与希尔伯特幺正态", 0),
-        ("quantum hilbert stabilizer unitary entanglement", 0),
-        ("股票现金流估值与债券收益率风险", 1),
-        ("bond liquidity portfolio yield market risk", 1),
-        ("基因靶向药物与免疫细胞炎症疗法", 2),
-        ("protein antibody clinical tumor drug therapy", 2),
-        ("前提成立与反事实因果演绎结论", 3),
-        ("causal premise logical deduction counterfactual proof", 3),
-    )
-
-    ORDER_MINIMAL_PAIRS: tuple[tuple[str, str], ...] = (
-        ("猫追狗", "狗追猫"),
-        ("量子改变世界", "世界改变量子"),
-        ("cat chases dog", "dog chases cat"),
-        ("alice teaches bob", "bob teaches alice"),
-    )
-
-    ENTAILMENT_TRIPLES: tuple[tuple[str, str, str], ...] = (
-        (
-            "马约拉纳零模拓扑编织保持量子纠缠",
-            "希尔伯特空间幺正态稳定",
-            "债券收益率倒挂导致流动性紧缩",
-        ),
-        ("央行上调利率并收紧市场流动性", "股票现金流估值承压", "免疫细胞激活肿瘤靶向抗体"),
-        ("基因编辑修复蛋白折叠异常", "临床靶向药物改善细胞炎症", "反事实因果图演绎公理矛盾"),
-        ("前提成立且因果链传递有效", "逻辑演绎必然导出结论", "玻色子猫态流形抑制量子噪声"),
-    )
-
-    def __init__(self) -> None:
-        self.encoder = MagnusLieTextEncoder(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
+    def __init__(self, optical: SuperPetzCoTrainableOpticalPipeline) -> None:
+        self.encoder = MagnusLieTextEncoder()
         self.learner = QuotientQNGRiemannianLearner(n_classes=4)
-        self.optical = SuperPetzCoTrainableOpticalPipeline(
-            n_fock=12, alpha=1.5, kappa_dt=0.06, p_phi=0.05
-        )
+        self.optical = optical
         self.lindblad_qam = LindbladDissipativeCoolingQAM(dim=4, tau=2.6, cooling_rounds=6)
 
     def _propagate_unbroken(
@@ -910,12 +866,14 @@ class ApexAutonomousQuantumIntelligence:
         rho_out, f_n, f_petz, f_super, probs = self.optical.propagate_and_measure(rho_sem)
         return rho_out, int(np.argmax(probs[:4])), f_n, f_petz, f_super, probs
 
-    def _run_qewc_continual_ablation(self) -> tuple[float, float, float, float]:
+    def _run_qewc_continual_ablation(
+        self, data: TextStudyData
+    ) -> tuple[float, float, float, float]:
         """Live continual-learning benchmark: Phase A (domains 0,1) -> Phase B (domains 2,3) with
         vs without QEWC.
         """
-        phase_a = [item for item in self.TRAIN_CORPUS if item[1] in (0, 1)]
-        phase_b = [item for item in self.TRAIN_CORPUS if item[1] in (2, 3)]
+        phase_a = [item for item in data.training if item[1] in (0, 1)]
+        phase_b = [item for item in data.training if item[1] in (2, 3)]
 
         def _acc(
             lrn: QuotientQNGRiemannianLearner,
@@ -931,7 +889,7 @@ class ApexAutonomousQuantumIntelligence:
             return hits / max(len(data), 1)
 
         # 1. QEWC Agent (Mixed-State SLD QFIM Natural-Gradient consolidation, arXiv:2607.16030)
-        enc_q = MagnusLieTextEncoder(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
+        enc_q = MagnusLieTextEncoder()
         lrn_q = QuotientQNGRiemannianLearner(n_classes=4)
         lrn_q.train_riemannian_cg_quotient_qng(
             enc_q, phase_a, epochs=30, lr_token=0.58, lr_sem=0.48
@@ -957,7 +915,7 @@ class ApexAutonomousQuantumIntelligence:
         acc_b_after_qewc = _acc(lrn_q, enc_q, phase_b)
 
         # 2. Naive Sequential Agent (zero QEWC consolidation)
-        enc_n = MagnusLieTextEncoder(init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80)
+        enc_n = MagnusLieTextEncoder()
         lrn_n = QuotientQNGRiemannianLearner(n_classes=4)
         lrn_n.train_riemannian_cg_quotient_qng(
             enc_n, phase_a, epochs=30, lr_token=0.58, lr_sem=0.48
@@ -969,30 +927,38 @@ class ApexAutonomousQuantumIntelligence:
 
         return acc_a_before, acc_a_after_qewc, acc_b_after_qewc, acc_a_after_naive
 
-    def run_apex_suite(self) -> ApexAutonomousReport:
+    def run_apex_suite(
+        self, data: TextStudyData, *, epochs: int, lr_token: float, lr_sem: float, lie_decay: float
+    ) -> ApexAutonomousReport:
         """Run full co-evolving autonomous learning + 6-axis verification suite."""
+        data.check_classes(4, entailment=True)
         qng_init, qng_final = self.learner.train_riemannian_cg_quotient_qng(
-            self.encoder, self.TRAIN_CORPUS, epochs=50, lr_token=0.64, lr_sem=0.48, lie_decay=0.90
+            self.encoder,
+            data.training,
+            epochs=epochs,
+            lr_token=lr_token,
+            lr_sem=lr_sem,
+            lie_decay=lie_decay,
         )
 
         train_4d = [
             (self.learner.u_sem @ self.encoder.encode_density(txt) @ _dag(self.learner.u_sem), lbl)
-            for txt, lbl in self.TRAIN_CORPUS
+            for txt, lbl in data.training
         ]
         opt_init, opt_final = self.optical.co_train_gqsp_and_stiefel_povm(
             train_4d, steps=16, lr_gqsp=0.08, lr_povm=0.25
         )
 
-        train_acc = sum(self._propagate_unbroken(t)[1] == y for t, y in self.TRAIN_CORPUS) / len(
-            self.TRAIN_CORPUS
+        train_acc = sum(self._propagate_unbroken(t)[1] == y for t, y in data.training) / len(
+            data.training
         )
         test_hits = 0
         f_noisy_list: list[float] = []
         f_petz_list: list[float] = []
         f_super_list: list[float] = []
-        sample_probs: tuple[float, ...] = (0.25, 0.25, 0.25, 0.25, 0.0)
+        sample_probs: tuple[float, ...]
         sample_pred = 0
-        for idx, (txt, lbl) in enumerate(self.UNSEEN_TEST_CORPUS):
+        for idx, (txt, lbl) in enumerate(data.evaluation):
             _, pred, fn, fp, fs, probs = self._propagate_unbroken(txt)
             f_noisy_list.append(fn)
             f_petz_list.append(fp)
@@ -1002,7 +968,7 @@ class ApexAutonomousQuantumIntelligence:
             if idx == 0:
                 sample_probs = probs
                 sample_pred = pred
-        unseen_acc = test_hits / len(self.UNSEEN_TEST_CORPUS)
+        unseen_acc = test_hits / len(data.evaluation)
 
         order_dists = [
             float(
@@ -1010,7 +976,7 @@ class ApexAutonomousQuantumIntelligence:
                     self.encoder.encode_density(a) - self.encoder.encode_density(b), ord="fro"
                 )
             )
-            for a, b in self.ORDER_MINIMAL_PAIRS
+            for a, b in data.order_pairs
         ]
         order_acc = sum(d > 0.20 for d in order_dists) / len(order_dists)
         order_min_dist = min(order_dists)
@@ -1019,7 +985,7 @@ class ApexAutonomousQuantumIntelligence:
         qam_before: list[float] = []
         qam_after: list[float] = []
         max_lindblad_err = 0.0
-        for txt, lbl in self.UNSEEN_TEST_CORPUS:
+        for txt, lbl in data.evaluation:
             rho_q = self.learner.u_sem @ self.encoder.encode_density(txt) @ _dag(self.learner.u_sem)
             rho_corrupt = 0.55 * rho_q + 0.45 * (np.eye(4, dtype=np.complex128) / 4.0)
             _, _, _, _, noisy_probs = self.optical.propagate_and_measure(rho_corrupt)
@@ -1032,13 +998,13 @@ class ApexAutonomousQuantumIntelligence:
             _, _, _, _, cooled_probs = self.optical.propagate_and_measure(rho_cooled)
             if int(np.argmax(cooled_probs[:4])) == lbl:
                 qam_hits += 1
-        qam_acc = qam_hits / len(self.UNSEEN_TEST_CORPUS)
+        qam_acc = qam_hits / len(data.evaluation)
         qam_f_before = float(np.mean(qam_before))
         qam_f_after = float(np.mean(qam_after))
         qam_f_gain = qam_f_after - qam_f_before
 
         entail_margins: list[float] = []
-        for prem, ent, con in self.ENTAILMENT_TRIPLES:
+        for prem, ent, con in data.entailment_triples:
             rp = self._propagate_unbroken(prem)[0]
             re = self._propagate_unbroken(ent)[0]
             rc = self._propagate_unbroken(con)[0]
@@ -1046,7 +1012,7 @@ class ApexAutonomousQuantumIntelligence:
         entail_acc = sum(m > 0.15 for m in entail_margins) / len(entail_margins)
         entail_min_margin = min(entail_margins)
 
-        qewc_a_pre, qewc_a_post, qewc_b_post, naive_a_post = self._run_qewc_continual_ablation()
+        qewc_a_pre, qewc_a_post, qewc_b_post, naive_a_post = self._run_qewc_continual_ablation(data)
         ortho_err, sasaki_asym, multihop_fid = (
             OrthomodularSasakiLogicEngine.verify_contextual_logic_and_multihop()
         )
@@ -1115,8 +1081,8 @@ class ApexAutonomousQuantumIntelligence:
             orthocomplement_err=ortho_err,
             sasaki_contextual_asymmetry=sasaki_asym,
             multihop_analogy_fidelity=multihop_fid,
-            sample_query=self.UNSEEN_TEST_CORPUS[0][0],
-            sample_predicted_domain=self.DOMAINS[sample_pred],
+            sample_query=data.evaluation[0][0],
+            sample_predicted_domain=data.domain_names[sample_pred],
             sample_born_probs_with_null=sample_probs,
             sample_born_sum=born_sum,
             all_invariants_passed=all_ok,

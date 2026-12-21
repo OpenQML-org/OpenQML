@@ -161,7 +161,7 @@ def test_multiscale_encoder_dimension_and_unseen_subword_state():
     assert u.shape == (8, 8)
     np.testing.assert_allclose(u.conj().T @ u, np.eye(8), atol=1e-12)
     assert not np.allclose(u, np.eye(8))
-    assert np.isfinite(encoder.polysemy_and_bch_witness()["magnus_spectral_budget"])
+    assert np.isfinite(encoder.polysemy_and_bch_witness("alpha beta")["magnus_spectral_budget"])
 
 
 def test_center_entropy_uses_only_entangled_component():
@@ -176,3 +176,32 @@ def test_center_entropy_uses_only_entangled_component():
     sites[19:21] = [ket, ket.copy()]
     sites[3:5] = [left, right]
     np.testing.assert_allclose(_mps_center_entropy_bits(sites), 0)
+
+
+def test_normalized_retrieval_keeps_relative_subnormal_overlaps():
+    from openqml.quantum_ai.full_quantum_ai import _normalized_overlaps
+
+    zero = np.array([1, 0], complex).reshape(1, 2, 1)
+    one = zero[:, ::-1, :].copy()
+    plus = (zero + one) / np.sqrt(2)
+    n = 3000
+    query = [zero] * n
+    a, b = [plus] * n, [plus] * (n - 2) + [zero, zero]
+    actual = _normalized_overlaps([a, b], query, 2)
+    np.testing.assert_allclose(actual, np.array([1, 2]) / np.sqrt(5), atol=1e-11)
+    with pytest.raises(ValueError, match="overlap"):
+        _normalized_overlaps([[one] * n], query, 1)
+
+
+@pytest.mark.parametrize("fraction", [None, 0.35, 1.0])
+def test_document_memory_requires_data_and_supports_unicode(fraction):
+    model = FullQuantumAI(FullQuantumAIConfig(num_qubits=5, observable_fraction=fraction))
+    docs = [chr(0x1F340 + i) for i in range(4)]
+    with pytest.raises(ValueError, match="ingest"):
+        model.ask(docs[0])
+    assert model.ingest(docs) == len(docs)
+    assert model._select_units(docs[0]) != model._select_units(docs[1])
+    response = model.ask(docs[1], multi_hop=True)
+    assert response.answer in docs
+    assert response.answer == response.supporting_facts[0]
+    np.testing.assert_allclose(response.born_probabilities.sum(), 1)

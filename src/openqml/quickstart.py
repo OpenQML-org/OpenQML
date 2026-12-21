@@ -18,10 +18,10 @@ from typing import Any, Literal
 
 import numpy as np
 
+from ._shape import CircuitShape, circuit_dimensions
 from .errors import MissingDependencyError, ValidationError
 from .qml import dropin as _dropin
 from .qml.dropin import (
-    CapacityLevel,
     HybridClassifier,
     HybridRegressor,
     auto_layer,
@@ -29,13 +29,6 @@ from .qml.dropin import (
 from .qml.unified_hybrid import UnifiedHybridLayer
 
 BenchmarkTask = Literal["classification", "regression", "portfolio"]
-
-_CAPACITY_SPECS: dict[str, tuple[int, int, float]] = {
-    "small": (4, 1, 1.2),
-    "medium": (6, 2, 4.5),
-    "large": (8, 3, 14.0),
-    "expressive": (8, 3, 14.0),
-}
 
 
 def _import_torch() -> Any:
@@ -48,14 +41,6 @@ def _import_torch() -> Any:
             "PyTorch is required for embed_quantum_layer / HybridLinear / HybridResidualBlock. "
             'Install with: python -m pip install "openqml[torch]".'
         ) from exc
-
-
-def _validate_capacity(capacity: str) -> tuple[int, int, float]:
-    if capacity not in _CAPACITY_SPECS:
-        raise ValidationError(
-            f"capacity must be one of ('small', 'medium', 'large', 'expressive'); got {capacity!r}."
-        )
-    return _CAPACITY_SPECS[capacity]
 
 
 def _validate_seed(seed: Any, *, allow_none: bool = True) -> int | None:
@@ -77,9 +62,7 @@ class AutoConfig:
 
     in_features: int
     out_features: int
-    capacity: CapacityLevel
-    latency_budget_ms: float
-    estimated_latency_ms: float
+    circuit_shape: CircuitShape
     n_qubits: int
     n_layers: int
     latent_dim: int
@@ -93,11 +76,9 @@ class AutoConfig:
 
     def summary(self) -> str:
         return (
-            f"AutoConfig(capacity={self.capacity!r}, "
+            f"AutoConfig(circuit_shape={self.circuit_shape!r}, "
             f"in={self.in_features} -> out={self.out_features}, "
             f"hidden_dim={self.latent_dim}, "
-            f"est_latency={self.estimated_latency_ms:.2f}ms / "
-            f"budget={self.latency_budget_ms:.2f}ms, "
             f"residual={self.residual_recommended})"
         )
 
@@ -112,9 +93,9 @@ def suggest_config(
     in_features: int,
     out_features: int,
     *,
-    latency_budget_ms: float = 10.0,
+    circuit_shape: CircuitShape | None = None,
 ) -> AutoConfig:
-    """Recommend hybrid layer capacity from classical dimensions and latency budget."""
+    """Resolve a circuit width and depth from input features or explicit dimensions."""
     if (
         isinstance(in_features, (bool, np.bool_))
         or not isinstance(in_features, (int, np.integer))
@@ -129,58 +110,18 @@ def suggest_config(
         raise ValidationError(f"out_features must be a positive integer; got {out_features!r}.")
     in_features = int(in_features)
     out_features = int(out_features)
-    if isinstance(latency_budget_ms, (bool, np.bool_)) or not isinstance(
-        latency_budget_ms, (int, float, np.integer, np.floating)
-    ):
-        raise ValidationError(
-            f"latency_budget_ms must be positive and finite; got {latency_budget_ms!r}."
-        )
-    budget = float(latency_budget_ms)
-    if not math.isfinite(budget) or budget <= 0.0:
-        raise ValidationError(
-            f"latency_budget_ms must be positive and finite; got {latency_budget_ms!r}."
-        )
-
-    proj_overhead_ms = 0.004 * (in_features + out_features)
-    chosen_cap: CapacityLevel = "small"
-    chosen_est = _CAPACITY_SPECS["small"][2] + proj_overhead_ms
-
-    for cap in ("expressive", "medium", "small"):
-        _, _, base_ms = _CAPACITY_SPECS[cap]
-        est = base_ms + proj_overhead_ms
-        if est <= budget or cap == "small":
-            chosen_cap = cap  # type: ignore[assignment]
-            chosen_est = est
-            break
-
-    n_qubits, n_layers, _ = _CAPACITY_SPECS[chosen_cap]
-    if chosen_cap == "small":
-        rationale = (
-            f"Tight latency budget ({budget:.1f} ms): selected 'small' capacity "
-            f"({n_qubits}-dim bottleneck, 1 block) for sub-few-ms inference."
-        )
-    elif chosen_cap == "medium":
-        rationale = (
-            f"Balanced latency budget ({budget:.1f} ms): selected 'medium' capacity "
-            f"({n_qubits}-dim bottleneck, 2 blocks) with residual skip for stable training."
-        )
-    else:
-        rationale = (
-            f"Generous latency budget ({budget:.1f} ms): selected 'expressive' capacity "
-            f"({n_qubits}-dim bottleneck, 3 blocks) for richer non-linear feature mixing."
-        )
-
+    width, depth = circuit_dimensions(in_features, circuit_shape)
     return AutoConfig(
         in_features=in_features,
         out_features=out_features,
-        capacity=chosen_cap,
-        latency_budget_ms=budget,
-        estimated_latency_ms=round(chosen_est, 3),
-        n_qubits=n_qubits,
-        n_layers=n_layers,
-        latent_dim=n_qubits,
-        residual_recommended=True,
-        rationale=rationale,
+        circuit_shape=(width, depth),
+        n_qubits=width,
+        n_layers=depth,
+        latent_dim=width,
+        residual_recommended=in_features == out_features,
+        rationale="Explicit circuit dimensions."
+        if circuit_shape is not None
+        else "Width indexes features and a reference state. Depth follows a binary reduction.",
     )
 
 
@@ -189,7 +130,7 @@ def _make_torch_dropin_module(
     out_features: int,
     *,
     hidden_dim: int | None = None,
-    capacity: CapacityLevel = "medium",
+    circuit_shape: CircuitShape | None = None,
     residual: bool = True,
     residual_scale: float = 0.2,
     bias: bool = True,
@@ -203,7 +144,6 @@ def _make_torch_dropin_module(
 ) -> Any:
     """Create a picklable `torch.nn.Module` by delegating directly to `openqml.qml.dropin`."""
     torch = _import_torch()
-    _validate_capacity(capacity)
     seed = _validate_seed(seed, allow_none=True)
     target_dtype = torch.float32 if dtype is None else dtype
 
@@ -212,7 +152,7 @@ def _make_torch_dropin_module(
             in_features,
             out_features,
             hidden_dim=hidden_dim,
-            capacity=capacity,
+            circuit_shape=circuit_shape,
             residual_scale=residual_scale,
             bias=bias,
             seed=seed,
@@ -227,7 +167,7 @@ def _make_torch_dropin_module(
         in_features,
         out_features,
         hidden_dim=hidden_dim,
-        capacity=capacity,
+        circuit_shape=circuit_shape,
         residual=residual,
         bias=bias,
         seed=seed,
@@ -249,7 +189,7 @@ def QuantumLinear(
     out_features: int,
     *,
     hidden_dim: int | None = None,
-    capacity: CapacityLevel = "medium",
+    circuit_shape: CircuitShape | None = None,
     residual: bool = False,
     bias: bool = True,
     seed: int | None = None,
@@ -263,7 +203,7 @@ def QuantumLinear(
         in_features,
         out_features,
         hidden_dim=hidden_dim,
-        capacity=capacity,
+        circuit_shape=circuit_shape,
         residual=residual,
         bias=bias,
         seed=seed,
@@ -279,7 +219,7 @@ def QuantumResidualBlock(
     out_features: int | None = None,
     *,
     hidden_dim: int | None = None,
-    capacity: CapacityLevel = "medium",
+    circuit_shape: CircuitShape | None = None,
     residual_scale: float = 0.2,
     bias: bool = True,
     seed: int | None = None,
@@ -294,7 +234,7 @@ def QuantumResidualBlock(
         in_features,
         out_dim,
         hidden_dim=hidden_dim,
-        capacity=capacity,
+        circuit_shape=circuit_shape,
         residual=True,
         residual_scale=residual_scale,
         bias=bias,
@@ -312,7 +252,7 @@ def HybridMLP(
     out_features: int,
     *,
     num_layers: int = 2,
-    capacity: CapacityLevel = "small",
+    circuit_shape: CircuitShape | None = None,
     residual: bool = True,
     bias: bool = True,
     dropout: float = 0.0,
@@ -328,7 +268,7 @@ def HybridMLP(
         hidden_dim,
         out_features,
         num_layers=num_layers,
-        capacity=capacity,
+        circuit_shape=circuit_shape,
         residual=residual,
         bias=bias,
         dropout=dropout,
@@ -349,7 +289,7 @@ def embed_quantum_layer(
     target_layer: str | Any | None = None,
     *,
     hidden_dim: int | None = None,
-    capacity: CapacityLevel = "medium",
+    circuit_shape: CircuitShape | None = None,
     residual: bool = True,
     seed: int | None = None,
     n_qubits: int | None = None,
@@ -362,7 +302,6 @@ def embed_quantum_layer(
     input and output dimensions identical.
     """
     torch = _import_torch()
-    _validate_capacity(capacity)
     seed = _validate_seed(seed, allow_none=True)
     if not isinstance(model, torch.nn.Module):
         raise ValidationError(f"Expected a torch.nn.Module; got {type(model).__name__}.")
@@ -372,7 +311,7 @@ def embed_quantum_layer(
             model.in_features,
             model.out_features,
             hidden_dim=hidden_dim,
-            capacity=capacity,
+            circuit_shape=circuit_shape,
             residual=residual,
             bias=(model.bias is not None),
             seed=seed,
@@ -470,7 +409,7 @@ def embed_quantum_layer(
         orig_linear.in_features,
         orig_linear.out_features,
         hidden_dim=hidden_dim,
-        capacity=capacity,
+        circuit_shape=circuit_shape,
         residual=residual,
         bias=(orig_linear.bias is not None),
         seed=seed,

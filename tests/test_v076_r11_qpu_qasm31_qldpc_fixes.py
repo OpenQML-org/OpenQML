@@ -88,7 +88,7 @@ def test_r11_scheduling_preserves_classical_condition_dependency_in_alap() -> No
 
 
 @pytest.mark.parametrize("dd_seq", ["cpmg", "xy4", "udd"])
-def test_r11_pipeline_decomposes_dd_pulses_into_ibm_heron_basis(dd_seq: str) -> None:
+def test_r11_pipeline_decomposes_dd_pulses_into_rz_sx_cz_basis(dd_seq: str) -> None:
     """Inserted DD pulses must be decomposed into target.basis_gates without cancelling DD."""
     # Build a circuit with a long idle window on q0 so DD definitely inserts pulses.
     c = Circuit(3).h(0).cx(0, 1)
@@ -96,7 +96,9 @@ def test_r11_pipeline_decomposes_dd_pulses_into_ibm_heron_basis(dd_seq: str) -> 
         c = c.cx(1, 2).rx(0.3 + 0.1 * k, 1).ry(0.5 + 0.1 * k, 2)
     c = c.cx(0, 1)
 
-    target = BackendTarget.ibm_heron(num_qubits=3)  # basis: {"cz", "rz", "sx", "x"}
+    target = BackendTarget.line(
+        3, basis_gates={"rz", "sx", "x", "cz"}
+    )  # basis: {"cz", "rz", "sx", "x"}
     pipe = CrossFrameworkPipeline(
         PipelineConfig(zx_optimize=False, target=target, dd_sequence=dd_seq, strict_certify=True)
     )

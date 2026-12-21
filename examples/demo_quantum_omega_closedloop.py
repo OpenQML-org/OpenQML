@@ -1,10 +1,21 @@
 """Print the four HQ-QID simulation reports."""
 
-from openqml.quantum_ai import QuantumOmegaClosedLoop
+import argparse
+import json
+from pathlib import Path
+
+from openqml.quantum_ai import QuantumOmegaClosedLoop, TextStudyData
 
 
 def main() -> None:
-    report = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(seed=21)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "data", type=Path, help="UTF-8 JSON with training, evaluation and order_pairs"
+    )
+    parser.add_argument("--seed", type=int, required=True)
+    args = parser.parse_args()
+    data = TextStudyData(**json.loads(args.data.read_text(encoding="utf-8")))
+    report = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(data, seed=args.seed)
 
     print("Channel recovery")
     print(

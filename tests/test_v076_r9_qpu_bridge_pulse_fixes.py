@@ -22,8 +22,10 @@ from openqml.sim.dense import expectation as exact_expectation
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("target", ["ibm_heron", "google_sycamore", "ionq_aria"])
-def test_bug1_transpile_for_target_returns_valid_qasm3_string(target: str) -> None:
+@pytest.mark.parametrize(
+    "target", [{"rz", "sx", "x", "cz"}, {"rx", "ry", "rz", "cz"}, {"rx", "ry", "rz", "cx"}]
+)
+def test_bug1_transpile_for_target_returns_valid_qasm3_string(target: set[str]) -> None:
     qasm3_mod = pytest.importorskip("qiskit.qasm3")
 
     theta = Parameter("theta")
@@ -57,7 +59,7 @@ def test_bug2_transpile_and_optimize_prune_canonical_id_gate() -> None:
     bridge = UniversalHybridBridge(c, PauliString("ZI"), backend="dense")
 
     # transpile_for_target must not fail on "id" and must drop it
-    for target in ("ibm_heron", "google_sycamore", "ionq_aria"):
+    for target in ({"rz", "sx", "x", "cz"}, {"rx", "ry", "rz", "cz"}, {"rx", "ry", "rz", "cx"}):
         tr = bridge.transpile_for_target(target, audit_params=[])
         assert tr["audit_passed"] is True
         assert "id" not in tr["used_gates"]

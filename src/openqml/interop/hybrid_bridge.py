@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any
@@ -2307,6 +2307,8 @@ class UniversalHybridBridge:
         Braunstein & Caves, PRL 1994) on ANY imported Qiskit/PennyLane/Cirq/OpenQASM/OpenQML
         circuit.
         """
+        from ..compute.kernel import check_qubit_memory_budget
+        from ..ir._structure import remap_circuit
         from ..sim.dense import statevector as _dense_sv
 
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
@@ -2343,49 +2345,61 @@ class UniversalHybridBridge:
             [float(columns[name][0]) for name in self.free_parameters], dtype=np.float64
         )
 
+        reference = self.circuit
+        active = reference.active_wires
+        if len(active) < reference.num_qubits:
+            reference = remap_circuit(reference, {q: i for i, q in enumerate(active)}, {})
+
         def _probs(th_vec):
             bind = {name: float(v) for name, v in zip(self.free_parameters, th_vec, strict=False)}
-            sv = np.asarray(_dense_sv(self.circuit.bind(bind)), dtype=np.complex128).reshape(-1)
+            sv = np.asarray(
+                _dense_sv(reference.bind(bind), max_memory_mb=self.max_memory_mb),
+                dtype=np.complex128,
+            ).reshape(-1)
             return sv.real * sv.real + sv.imag * sv.imag
 
         q_pos = q_evals[q_evals > float(rank_tol)]
         q_crb = float(np.sum(1.0 / q_pos)) if q_pos.size > 0 else float("inf")
 
-        skip_dense_cfim = self.backend == "mps" and self.circuit.num_qubits > 20
         cfim: np.ndarray | None = None
         dominates: bool | None = None
         c_crb: float | None = None
-        if not skip_dense_cfim:
-            try:
-                p0 = _probs(theta0)
-                eps = 1e-6
-                dp = np.empty((n_p, p0.shape[0]), dtype=np.float64)
-                for i in range(n_p):
-                    tp = theta0.copy()
-                    tp[i] += eps
-                    tm = theta0.copy()
-                    tm[i] -= eps
-                    dp[i] = (_probs(tp) - _probs(tm)) / (2.0 * eps)
+        try:
+            check_qubit_memory_budget(
+                reference.num_qubits,
+                copies=2 * n_p + 8,
+                max_memory_mb=self.max_memory_mb,
+                label="Classical Fisher probabilities and derivatives",
+            )
+            p0 = _probs(theta0)
+            eps = 1e-6
+            dp = np.empty((n_p, p0.shape[0]), dtype=np.float64)
+            for i in range(n_p):
+                tp = theta0.copy()
+                tp[i] += eps
+                tm = theta0.copy()
+                tm[i] -= eps
+                dp[i] = (_probs(tp) - _probs(tm)) / (2.0 * eps)
 
-                supp = p0 > 1e-12
-                if np.any(supp):
-                    scaled = dp[:, supp] / np.sqrt(p0[supp])[None, :]
-                    cfim = scaled @ scaled.T
-                    cfim = 0.5 * (cfim + cfim.T)
-                else:
-                    cfim = np.zeros((n_p, n_p), dtype=np.float64)
+            supp = p0 > 1e-12
+            if np.any(supp):
+                scaled = dp[:, supp] / np.sqrt(p0[supp])[None, :]
+                cfim = scaled @ scaled.T
+                cfim = 0.5 * (cfim + cfim.T)
+            else:
+                cfim = np.zeros((n_p, n_p), dtype=np.float64)
 
-                diff_evals = np.linalg.eigvalsh(qfim - cfim)
-                dominates = bool(float(np.min(diff_evals)) >= -1e-6)
-                c_evals = np.linalg.eigvalsh(cfim)
-                c_pos = c_evals[c_evals > float(rank_tol)]
-                c_crb = float(np.sum(1.0 / c_pos)) if c_pos.size > 0 else float("inf")
-            except ResourceError:
-                if self.backend != "mps":
-                    raise
-                cfim = None
-                dominates = None
-                c_crb = None
+            diff_evals = np.linalg.eigvalsh(qfim - cfim)
+            dominates = bool(float(np.min(diff_evals)) >= -1e-6)
+            c_evals = np.linalg.eigvalsh(cfim)
+            c_pos = c_evals[c_evals > float(rank_tol)]
+            c_crb = float(np.sum(1.0 / c_pos)) if c_pos.size > 0 else float("inf")
+        except ResourceError:
+            if self.backend != "mps":
+                raise
+            cfim = None
+            dominates = None
+            c_crb = None
 
         return {
             "qfim": qfim,
@@ -2970,32 +2984,24 @@ class UniversalHybridBridge:
 
     def transpile_for_target(
         self,
-        target: str = "ibm_heron",
+        basis_gates: Collection[str],
         *,
         audit_params: Sequence[float] | np.ndarray | Mapping[str, Any] | None = None,
         atol: float = 1e-10,
     ) -> dict[str, Any]:
-        """Compile any imported cross-framework circuit into hardware-native gate sets.
-
-        Supports symbolic parameterized circuits from Qiskit, PennyLane, Cirq,
-        OpenQASM 2.0/3.0, or OpenQML, decomposing all standard 1Q/2Q gates into
-        exact hardware-native bases while preserving symbolic parameter expressions:
-
-        - ``"ibm_heron"``: ``{"rz", "sx", "x", "cz"}``
-        - ``"google_sycamore"``: ``{"rx", "ry", "rz", "cz"}``
-        - ``"ionq_aria"``: ``{"rx", "ry", "rz", "cx"}``
-        """
+        """Lower symbolic circuits using the supplied single- and two-qubit gates."""
         from ..ir.core import Circuit
         from .conversion import convert as _convert_circuit
+        from .transpile import _checked_basis
 
-        target_norm = str(target).lower().strip()
-        basis_map = {
-            "ibm_heron": ("rz", "sx", "x", "cz"),
-            "google_sycamore": ("rx", "ry", "rz", "cz"),
-            "ionq_aria": ("rx", "ry", "rz", "cx"),
-        }
-        if target_norm not in basis_map:
-            raise ValidationError(f"Unknown target {target!r}; expected one of {tuple(basis_map)}.")
+        native_set = _checked_basis(basis_gates)
+        use_sx = "sx" in native_set
+        if "rz" not in native_set or not (use_sx or {"rx", "ry"} <= native_set):
+            raise ValidationError("Supply rz with sx or both rx and ry.")
+        if not native_set.intersection(("cx", "cz")) and any(
+            len(op.qubits) > 1 for op in self.circuit.operations
+        ):
+            raise ValidationError("Two-qubit operations require cx or cz.")
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("transpile_for_target requires a pure unitary circuit.")
 
@@ -3003,23 +3009,28 @@ class UniversalHybridBridge:
         pi_val = math.pi
 
         def _emit_h(circ: Circuit, q: int) -> Circuit:
-            if target_norm == "ibm_heron":
+            if use_sx:
                 return circ.rz(half_pi, q).sx(q).rz(half_pi, q)
             return circ.rz(pi_val, q).ry(half_pi, q)
 
         def _emit_cx(circ: Circuit, c_q: int, t_q: int) -> Circuit:
-            if target_norm == "ionq_aria":
+            if "cx" in native_set:
                 return circ.cx(c_q, t_q)
             circ = _emit_h(circ, t_q)
             circ = circ.cz(c_q, t_q)
             return _emit_h(circ, t_q)
 
         def _emit_cz(circ: Circuit, c_q: int, t_q: int) -> Circuit:
-            if target_norm in ("ibm_heron", "google_sycamore"):
+            if "cz" in native_set:
                 return circ.cz(c_q, t_q)
             circ = _emit_h(circ, t_q)
             circ = circ.cx(c_q, t_q)
             return _emit_h(circ, t_q)
+
+        def _emit_x(circ: Circuit, q: int) -> Circuit:
+            if "x" in native_set:
+                return circ.x(q)
+            return circ.sx(q).sx(q) if use_sx else circ.rx(pi_val, q)
 
         out = Circuit(self.circuit.num_qubits)
         for op in self.circuit.operations:
@@ -3032,7 +3043,7 @@ class UniversalHybridBridge:
             elif name == "rz":
                 out = out.rz(ps[0], qs[0])
             elif name == "rx":
-                if target_norm == "ibm_heron":
+                if use_sx:
                     out = (
                         out.rz(half_pi, qs[0])
                         .sx(qs[0])
@@ -3043,25 +3054,19 @@ class UniversalHybridBridge:
                 else:
                     out = out.rx(ps[0], qs[0])
             elif name == "ry":
-                if target_norm == "ibm_heron":
+                if use_sx:
                     out = out.sx(qs[0]).rz(ps[0] + pi_val, qs[0]).sx(qs[0]).rz(pi_val, qs[0])
                 else:
                     out = out.ry(ps[0], qs[0])
             elif name == "sx":
-                if target_norm == "ibm_heron":
+                if use_sx:
                     out = out.sx(qs[0])
                 else:
                     out = out.rx(half_pi, qs[0])
             elif name == "x":
-                if target_norm == "ibm_heron":
-                    out = out.x(qs[0])
-                else:
-                    out = out.rx(pi_val, qs[0])
+                out = _emit_x(out, qs[0])
             elif name == "y":
-                if target_norm == "ibm_heron":
-                    out = out.x(qs[0]).rz(pi_val, qs[0])
-                else:
-                    out = out.ry(pi_val, qs[0])
+                out = _emit_x(out, qs[0]).rz(pi_val, qs[0]) if use_sx else out.ry(pi_val, qs[0])
             elif name == "z":
                 out = out.rz(pi_val, qs[0])
             elif name == "s":
@@ -3088,12 +3093,12 @@ class UniversalHybridBridge:
                 out = _emit_cx(out, qs[0], qs[1])
             else:
                 raise ValidationError(
-                    f"Gate {op.name!r} is not supported by transpile_for_target({target_norm!r})."
+                    f"Gate {op.name!r} is not supported by transpile_for_target({native_set!r})."
                 )
 
-        native_set = set(basis_map[target_norm])
         used_gates = tuple(sorted({op.name.lower() for op in out.operations}))
-        assert set(used_gates).issubset(native_set)
+        if not native_set.issuperset(used_gates):
+            raise ValidationError("Decomposition used a gate outside the supplied basis.")
         two_q_count = sum(1 for op in out.operations if len(op.qubits) == 2)
 
         transpiled_bridge = UniversalHybridBridge(
@@ -3113,8 +3118,7 @@ class UniversalHybridBridge:
             audit_passed = bool(audit_max_err <= float(atol))
 
         return {
-            "target": target_norm,
-            "native_gate_set": basis_map[target_norm],
+            "native_gate_set": tuple(sorted(native_set)),
             "used_gates": used_gates,
             "original_gate_count": len(self.circuit.operations),
             "transpiled_gate_count": len(out.operations),
@@ -3825,7 +3829,7 @@ def verify_cross_framework_gradients(
 class CrossFrameworkTranspileReport:
     """Hardware-aware cross-framework transpilation & equivalence certification report."""
 
-    target_basis: str
+    basis_gates: frozenset[str]
     original_gate_count: int
     transpiled_gate_count: int
     original_two_qubit_count: int
@@ -3843,7 +3847,7 @@ def transpile_and_verify_across_frameworks(
     observable: PauliString | Hamiltonian,
     param_points: Sequence[Sequence[float]] | np.ndarray,
     *,
-    target_basis: str = "rz_sx_cx",
+    basis_gates: Collection[str],
     max_bond_dimension: int = 32,
     atol: float = 1e-6,
 ) -> CrossFrameworkTranspileReport:
@@ -3855,40 +3859,34 @@ def transpile_and_verify_across_frameworks(
     2. Available external frameworks (Qiskit, PennyLane, Cirq) via
     ``verify_cross_framework_equivalence``.
     """
-    from .transpile import BackendTarget, transpile
+    from .transpile import BackendTarget, _checked_basis, _lower_to_basis
 
     bridge_orig = UniversalHybridBridge(source_program, observable, backend="dense")
     circ_orig = bridge_orig.circuit
-    n_q = int(circ_orig.num_qubits)
-    all_edges = tuple((i, j) for i in range(n_q) for j in range(i + 1, n_q))
-    basis_map = {
-        "rz_sx_cx": BackendTarget(
-            name="rz_sx_cx",
-            num_qubits=n_q,
-            coupling_edges=all_edges,
-            basis_gates=frozenset({"rz", "sx", "x", "cx"}),
-        ),
-        "rx_ry_cz": BackendTarget(
-            name="rx_ry_cz",
-            num_qubits=n_q,
-            coupling_edges=all_edges,
-            basis_gates=frozenset({"rx", "ry", "rz", "cz"}),
-        ),
-    }
-    if target_basis not in basis_map:
-        raise ValidationError(
-            f"target_basis must be one of {tuple(basis_map.keys())}; got {target_basis!r}."
-        )
-    t_res = transpile(circ_orig, target=basis_map[target_basis])
-    circ_trans = t_res.circuit
+    # Basis changes preserve logical wires, so no routing graph is needed.
+    target = BackendTarget("logical", circ_orig.num_qubits, (), _checked_basis(basis_gates))
+    circ_trans = _lower_to_basis(circ_orig, target)
 
     pts = np.asarray(param_points, dtype=np.float64)
     if pts.ndim == 1:
         pts = pts.reshape(1, -1)
 
-    bridge_trans_dense = UniversalHybridBridge(circ_trans, observable, backend="dense")
+    if (
+        pts.ndim != 2
+        or not len(pts)
+        or pts.shape[1] != bridge_orig.num_parameters
+        or not np.isfinite(pts).all()
+    ):
+        raise ValidationError("Supply a nonempty matrix of finite parameter points.")
+    bridge_trans_dense = UniversalHybridBridge(
+        circ_trans, observable, parameters=bridge_orig.free_parameters, backend="dense"
+    )
     bridge_trans_mps = UniversalHybridBridge(
-        circ_trans, observable, backend="mps", max_bond_dimension=int(max_bond_dimension)
+        circ_trans,
+        observable,
+        parameters=bridge_orig.free_parameters,
+        backend="mps",
+        max_bond_dimension=max_bond_dimension,
     )
 
     max_fwd_err = 0.0
@@ -3931,7 +3929,7 @@ def transpile_and_verify_across_frameworks(
         and eq_rep.passed
     )
     return CrossFrameworkTranspileReport(
-        target_basis=target_basis,
+        basis_gates=target.basis_gates,
         original_gate_count=len(circ_orig.operations),
         transpiled_gate_count=len(circ_trans.operations),
         original_two_qubit_count=orig_2q,

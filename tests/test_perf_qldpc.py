@@ -10,9 +10,9 @@ import pytest
 
 from openqml.errors import ValidationError
 from openqml.interop.qldpc import (
+    BivariateBicycleCode,
     BPOSDDecoder,
     BPOSDResult,
-    BivariateBicycleCode,
     CSSCode,
     _gf2_invert,
     _gf2_matmul,
@@ -223,7 +223,9 @@ def test_gf2_invert_and_matmul_equivalence() -> None:
 
 
 def test_gf2_quotient_basis_properties() -> None:
-    gross = BivariateBicycleCode.gross_code()
+    gross = BivariateBicycleCode(
+        12, 6, ((3, 0), (0, 1), (0, 2)), ((0, 3), (1, 0), (2, 0)), distance=12
+    )
     ker_hz = _gf2_nullspace(gross.hz)
     qb = _gf2_quotient_basis(ker_hz, gross.hx)
     assert qb.shape == (12, 144)
@@ -236,10 +238,14 @@ def test_css_and_bb_code_parameters_and_logicals() -> None:
     steane = _steane_code()
     assert (steane.n, steane.k, steane.d) == (7, 1, 3)
 
-    bb72 = BivariateBicycleCode.code_72_12_6()
+    bb72 = BivariateBicycleCode(
+        6, 6, ((3, 0), (0, 1), (0, 2)), ((0, 3), (1, 0), (2, 0)), distance=6
+    )
     assert (bb72.n, bb72.k, bb72.d) == (72, 12, 6)
 
-    gross = BivariateBicycleCode.gross_code()
+    gross = BivariateBicycleCode(
+        12, 6, ((3, 0), (0, 1), (0, 2)), ((0, 3), (1, 0), (2, 0)), distance=12
+    )
     assert (gross.n, gross.k, gross.d) == (144, 12, 12)
 
     bb288 = BivariateBicycleCode(12, 12, [(3, 0), (0, 2), (0, 7)], [(0, 3), (1, 0), (2, 0)])
@@ -268,7 +274,9 @@ def test_css_and_bb_code_parameters_and_logicals() -> None:
 
 def test_syndrome_single_and_batch_equivalence() -> None:
     rng = np.random.default_rng(77)
-    gross = BivariateBicycleCode.gross_code()
+    gross = BivariateBicycleCode(
+        12, 6, ((3, 0), (0, 1), (0, 2)), ((0, 3), (1, 0), (2, 0)), distance=12
+    )
     ex = rng.integers(0, 2, size=(64, gross.n), dtype=np.uint8)
     ez = rng.integers(0, 2, size=(64, gross.n), dtype=np.uint8)
 
@@ -298,7 +306,9 @@ def test_bposd_regular_equivalence_and_batch_match(
     osd_method: str,
     osd_order: int,
 ) -> None:
-    gross = BivariateBicycleCode.gross_code()
+    gross = BivariateBicycleCode(
+        12, 6, ((3, 0), (0, 1), (0, 2)), ((0, 3), (1, 0), (2, 0)), distance=12
+    )
     dec = BPOSDDecoder(
         gross.hx,
         max_iter=40,
@@ -402,8 +412,12 @@ def test_bposd_irregular_matrix_with_deg0_and_deg1_equivalence(bp_method: str) -
 
 
 def test_syndrome_circuit_compilation() -> None:
-    bb72 = BivariateBicycleCode.code_72_12_6()
-    circ = compile_qldpc_syndrome_circuit(bb72, rounds=2, include_measurements=True, reset_ancillas=True)
+    bb72 = BivariateBicycleCode(
+        6, 6, ((3, 0), (0, 1), (0, 2)), ((0, 3), (1, 0), (2, 0)), distance=6
+    )
+    circ = compile_qldpc_syndrome_circuit(
+        bb72, rounds=2, include_measurements=True, reset_ancillas=True
+    )
     assert circ.num_qubits == bb72.n + bb72.m_x + bb72.m_z
     assert circ.num_clbits == 2 * (bb72.m_x + bb72.m_z)
     op_names = [op.name for op in circ.operations]

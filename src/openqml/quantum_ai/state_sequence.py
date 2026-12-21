@@ -34,11 +34,14 @@ from .native_quantum_ai import NativeQuantumAIConfig, NativeQuantumStateAI, Quan
 class QuantumSequenceConfig:
     """Independent input/output widths; optional bond truncation and memory policy."""
 
-    input: NativeQuantumAIConfig = NativeQuantumAIConfig()
-    output_qubits: int = 289
+    input: NativeQuantumAIConfig
+    output_qubits: int | None = None
 
     def __post_init__(self):
-        integer(self.output_qubits, "output_qubits", 1)
+        if self.output_qubits is not None:
+            object.__setattr__(
+                self, "output_qubits", integer(self.output_qubits, "output_qubits", 1)
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +64,12 @@ class QuantumSequenceTrainReport:
     num_qubits: int
     max_bond_dim: int
     weight_norm_error: float
+
+
+def _required_width(text: str) -> int:
+    if not isinstance(text, str):
+        raise ValidationError("Sequence targets must be text.")
+    return 9 * len(text.encode("utf-8")) + 1
 
 
 def _text_bits(text: str, width: int) -> list[int]:
@@ -152,15 +161,21 @@ def _sample_register(sites: list[np.ndarray], rng: np.random.Generator) -> list[
 class QuantumStateSequenceAI:
     """Train a normalized joint quantum state, then read an entire output register."""
 
-    def __init__(self, config: QuantumSequenceConfig | None = None):
-        self.config = config or QuantumSequenceConfig()
+    def __init__(self, config: QuantumSequenceConfig):
+        self.config = config
         self._encoder = NativeQuantumStateAI(self.config.input)
         self._budget = self._encoder._budget
         self._sites: list[np.ndarray] = []
+        self._output_qubits = self.config.output_qubits or 1
+
+    @property
+    def output_qubits(self) -> int:
+        """Resolved output width, including the termination bit."""
+        return self._output_qubits
 
     @property
     def num_qubits(self) -> int:
-        return self.config.input.num_qubits + self.config.output_qubits
+        return self.config.input.num_qubits + self._output_qubits
 
     @property
     def weight_state(self) -> QuantumWeightState:
@@ -212,14 +227,31 @@ class QuantumStateSequenceAI:
         avoid singular steps when the projection probability is very small.
         At zero overlap a target injection supplies a nonzero direction.
         """
+        required = _required_width(target)
+        if required <= self._output_qubits or self.config.output_qubits is not None:
+            return self._update(query, target, learning_rate)
+        require_bytes(
+            state_bytes(self._sites) + 768 * required, self._budget, "Output register growth"
+        )
+        previous, width = self._sites, self._output_qubits
+        try:
+            if previous:
+                self._sites = previous + _basis_state([0] * (required - width))
+            self._output_qubits = required
+            return self._update(query, target, learning_rate)
+        except Exception:
+            self._sites, self._output_qubits = previous, width
+            raise
+
+    def _update(self, query, target, learning_rate):
         if not math.isfinite(learning_rate) or not 0 < learning_rate <= 1:
             raise ValidationError("learning_rate must be in (0, 1].")
         require_bytes(
-            state_bytes(self._sites) + self.config.output_qubits * 384,
+            state_bytes(self._sites) + self._output_qubits * 384,
             self._budget,
             "Output register encoding",
         )
-        y = _basis_state(_text_bits(target, self.config.output_qubits))
+        y = _basis_state(_text_bits(target, self._output_qubits))
         x = self._encode(query)
         target_state = x + y
         resident = state_bytes(self._sites) + state_bytes(target_state)
@@ -273,14 +305,16 @@ class QuantumStateSequenceAI:
 
     def fidelity(self, query, target: str) -> float:
         """Conditional probability of observing the exact framed target."""
+        if not self._sites:
+            raise ValidationError("Train the joint quantum state first.")
+        if self.config.output_qubits is None and _required_width(target) > self._output_qubits:
+            return 0.0
         require_bytes(
-            state_bytes(self._sites) + self.config.output_qubits * 384,
+            state_bytes(self._sites) + self._output_qubits * 384,
             self._budget,
             "Target register encoding",
         )
-        y = _basis_state(_text_bits(target, self.config.output_qubits))
-        if not self._sites:
-            raise ValidationError("Train the joint quantum state first.")
+        y = _basis_state(_text_bits(target, self._output_qubits))
         projected, _ = self._project(self._encode(query))
         if not projected:
             return 0.0
@@ -294,11 +328,18 @@ class QuantumStateSequenceAI:
         *,
         epochs: int = 8,
         learning_rate: float = 0.3,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> QuantumSequenceTrainReport:
         integer(epochs, "epochs", 1)
         if len(inputs) == 0 or len(inputs) != len(targets):
             raise ValidationError("inputs and targets must be nonempty with equal length.")
+        width = max(map(_required_width, targets))
+        if self.config.output_qubits is not None and width > self._output_qubits:
+            raise ValidationError("Target text does not fit the selected output register.")
+        if width > self._output_qubits:
+            require_bytes(
+                state_bytes(self._sites) + 768 * width, self._budget, "Output register growth"
+            )
         rng = np.random.default_rng(seed)
         losses: list[float] = []
         for _ in range(epochs):
@@ -325,7 +366,7 @@ class QuantumStateSequenceAI:
         target = Path(path)
         if target.suffix != ".npz":
             target = Path(str(target) + ".npz")
-        meta = {"format": 1, "config": asdict(self.config)}
+        meta = {"format": 1, "config": asdict(self.config), "width": self._output_qubits}
         arrays = {f"s{i}": s for i, s in enumerate(self._sites)}
         np.savez(target, __meta__=np.array(json.dumps(meta)), **arrays)
         return target
@@ -354,6 +395,12 @@ class QuantumStateSequenceAI:
             model = cls(
                 QuantumSequenceConfig(NativeQuantumAIConfig(**cfg["input"]), cfg["output_qubits"])
             )
+            width = integer(meta.get("width", cfg["output_qubits"]), "output_qubits", 1)
+            if model.config.output_qubits is not None and model.output_qubits != width:
+                raise ValidationError("Inconsistent checkpoint output width.")
+            model._output_qubits = width
+            if len(data.files) != model.num_qubits + 1:
+                raise ValidationError("Checkpoint site count disagrees with register width.")
             require_bytes(
                 max(archive_bytes, model.num_qubits * 288), model._budget, "Joint checkpoint"
             )

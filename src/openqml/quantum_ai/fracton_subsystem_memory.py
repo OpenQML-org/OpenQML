@@ -154,7 +154,7 @@ class FractonSubsystemMemoryEngine:
 
         return h_x, h_z, eidx, cidx
 
-    def run_fracton_memory(self, axiom_bits: Sequence[int] = (1, 0, 1, 1)) -> FractonMemoryReport:
+    def run_fracton_memory(self, axiom_bits: Sequence[int]) -> FractonMemoryReport:
         """Verify GSD k = 6L - 3 for L=2,3,4, fracton immobility, planon hopping, and Born
         readout.
         """
@@ -198,9 +198,9 @@ class FractonSubsystemMemoryEngine:
         free_hops = int(np.count_nonzero(dip_w == 2))
 
         # Encode L-bit axiom into immobile fracton Z-membranes & query with mobile planon X-loops
-        ax = np.array([int(b) & 1 for b in list(axiom_bits)[:size_l]], dtype=np.uint8)
-        if ax.size < size_l:
-            ax = np.pad(ax, (0, size_l - ax.size))
+        if len(axiom_bits) != size_l or any(b not in (0, 1) for b in axiom_bits):
+            raise ValueError(f"Supply {size_l} binary values for this lattice.")
+        ax = np.asarray(axiom_bits, dtype=np.uint8)
 
         m_axiom = np.zeros(n_edges, dtype=np.uint8)
         for r in range(size_l):

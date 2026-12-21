@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..compute.kernel import check_qubit_memory_budget
+from ..ir.core import integer
+from ._state_workspace import budget_bytes, require_bytes
 from .config import BornDecoderConfig
 from .primitives import build_hardware_efficient_unitary, state_to_density
 
@@ -28,27 +31,51 @@ class BornRulePOVMDecoder:
         num_qubits: int,
         vocab_size: int,
         config: BornDecoderConfig,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
-        self.num_qubits = num_qubits
+        self.num_qubits = num_qubits = integer(num_qubits, "num_qubits", 1)
+        vocab_size = integer(vocab_size, "vocab_size", 1)
+        self._budget = budget_bytes(config.max_memory_mb)
+        check_qubit_memory_budget(
+            num_qubits,
+            exponent_scale=2,
+            copies=10,
+            max_memory_mb=config.max_memory_mb,
+            label="POVM workspace",
+        )
         self.dim = 1 << num_qubits
         self.vocab_size = vocab_size
         self.config = config
         self.rng = np.random.default_rng(seed)
 
+        self._admit(vocab_size)
         self.readout_params = self.rng.normal(
             0.0,
-            0.08,
+            1 / np.sqrt(num_qubits * max(1, config.readout_layers)),
             size=(config.readout_layers, num_qubits, 3),
         )
         # Complex frame vectors |u_v> in C^D stored as real + imag parts: (V, D, 2)
-        self.frame_vectors = self.rng.normal(0.0, 0.5, size=(vocab_size, self.dim, 2))
+        self.frame_vectors = self.rng.normal(
+            0.0, (2 * self.dim) ** -0.5, size=(vocab_size, self.dim, 2)
+        )
         self._delta = 1e-3
+
+    def _admit(self, vocab_size: int, *, explicit=False):
+        matrices = 10 + (vocab_size if explicit else 0)
+        require_bytes(
+            16 * (matrices * self.dim**2 + 4 * vocab_size * self.dim)
+            + 24 * self.num_qubits * self.config.readout_layers,
+            self._budget,
+            "POVM workspace",
+        )
 
     def ensure_vocab_capacity(self, vocab_size: int) -> None:
         if vocab_size <= self.vocab_size:
             return
-        extra = self.rng.normal(0.0, 0.5, size=(vocab_size - self.vocab_size, self.dim, 2))
+        self._admit(integer(vocab_size, "vocab_size", 1))
+        extra = self.rng.normal(
+            0.0, (2 * self.dim) ** -0.5, size=(vocab_size - self.vocab_size, self.dim, 2)
+        )
         self.frame_vectors = np.concatenate([self.frame_vectors, extra], axis=0)
         self.vocab_size = vocab_size
 
@@ -75,6 +102,7 @@ class BornRulePOVMDecoder:
 
     def povm_elements(self) -> list[np.ndarray]:
         """Explicitly construct all V POVM matrices {E_v} satisfying sum_v E_v = I."""
+        self._admit(self.vocab_size, explicit=True)
         frames = self._complex_frames()
         s_mat = self._inverse_sqrt_frame_operator(frames)
         s2 = s_mat @ s_mat

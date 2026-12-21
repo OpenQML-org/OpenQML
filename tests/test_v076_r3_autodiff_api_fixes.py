@@ -158,7 +158,7 @@ def test_quickstart_embed_quantum_layer_standalone_linear_with_self_target():
 
     lin = torch.nn.Linear(4, 4)
     lin.eval()
-    upgraded = embed_quantum_layer(lin, target_layer=lin, capacity="small", seed=0)
+    upgraded = embed_quantum_layer(lin, target_layer=lin, circuit_shape=(4, 1), seed=0)
     assert upgraded is not lin
     assert upgraded.training is False
 
@@ -170,4 +170,4 @@ def test_quickstart_embed_quantum_layer_standalone_linear_with_self_target():
     # Passing a different Linear instance as target_layer should still raise ValidationError
     other = torch.nn.Linear(4, 4)
     with pytest.raises(ValidationError):
-        embed_quantum_layer(lin, target_layer=other, capacity="small", seed=0)
+        embed_quantum_layer(lin, target_layer=other, circuit_shape=(4, 1), seed=0)

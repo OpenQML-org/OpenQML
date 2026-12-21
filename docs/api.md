@@ -16,14 +16,22 @@ installation and workflow examples, see [Getting started](TEN_MINUTE_GUIDE.md).
 
 | Symbol | Signature / Purpose |
 | --- | --- |
-| `QuantumLinear` / `HybridLinear` | `HybridLinear(in_features, out_features, *, hidden_dim=None, capacity="medium", residual=True, bias=True, seed=None)`: linear layer (`HybridLinear` aliases `QuantumLinear`) with `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
-| `QuantumResidualBlock` / `HybridResidualBlock` | `HybridResidualBlock(dim, *, hidden_dim=None, capacity="medium", residual_scale=0.2, seed=None)`: pre-LayerNorm residual block (`HybridResidualBlock` aliases `QuantumResidualBlock`) with `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
-| `HybridMLP` | `HybridMLP(in_features, hidden_dim, out_features, *, num_layers=2, capacity="small", residual=True, bias=True, dropout=0.0, seed=None)`: multi-layer hybrid network usable in NumPy or via `.to_torch()` |
-| `QuantumFeatureMap` | `QuantumFeatureMap(in_features, out_features=None, *, capacity="medium", seed=None)`: `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
-| `DropInConfig` | Frozen dataclass describing `(in_features, out_features, capacity, residual, bias)` |
+| `QuantumLinear` / `HybridLinear` | `HybridLinear(in_features, out_features, *, hidden_dim=None, circuit_shape=None, residual=True, bias=True, seed=None)`: linear layer (`HybridLinear` aliases `QuantumLinear`) with `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
+| `QuantumResidualBlock` / `HybridResidualBlock` | `HybridResidualBlock(dim, *, hidden_dim=None, circuit_shape=None, residual_scale=0.2, seed=None)`: pre-LayerNorm residual block (`HybridResidualBlock` aliases `QuantumResidualBlock`) with `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
+| `HybridMLP` | `HybridMLP(in_features, hidden_dim, out_features, *, num_layers=2, circuit_shape=None, residual=True, bias=True, dropout=0.0, seed=None)`: multi-layer hybrid network usable in NumPy or via `.to_torch()` |
+| `QuantumFeatureMap` | `QuantumFeatureMap(in_features, out_features=None, *, circuit_shape=None, seed=None)`: `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
+| `DropInConfig` | Frozen dataclass describing `(in_features, out_features, circuit_shape, residual, bias, hidden_dim)` |
 | `LayerSummary` | Layer summary returned by `.summary()` |
-| `suggest_config` | `suggest_config(in_features, out_features, *, latency_budget_ms=10.0) -> AutoConfig`: selects `"small"`, `"medium"`, or `"expressive"` capacity |
-| `embed_quantum_layer` | Replace an `nn.Linear` layer in a PyTorch model. Common options include `target_layer`, `capacity`, `residual`, and `seed`. |
+| `suggest_config` | `suggest_config(in_features, out_features, *, circuit_shape=None) -> AutoConfig` derives or validates circuit dimensions |
+| `embed_quantum_layer` | Replace an `nn.Linear` layer in a PyTorch model. Common options include `target_layer`, `circuit_shape`, `residual`, and `seed`. |
+
+When `circuit_shape` is omitted, the width is the number of bits needed to
+index the input features and one reference state. The depth follows a binary
+reduction of that width. Pass `(width, depth)` to override both values.
+
+`BuresWassersteinOTLayer.barycenter(operators)` minimizes the unconstrained
+Bures objective. For density operators, pass `preserve_trace=True` to retain
+the weighted input trace.
 
 ### Tabular Estimators
 
@@ -59,13 +67,14 @@ through `openqml.quantum_ai`.
 
 | Symbol | Input and result |
 | --- | --- |
-| `NativeQuantumAIConfig(num_qubits=16, max_bond_dim=None, max_memory_mb=None, factorization_device="cpu")` | Configure the shared MPS input encoder, optional rank cap and memory budget. |
-| `QuantumStateSequenceAI(config=QuantumSequenceConfig())` | Fit input/target text pairs with `.fit(inputs, targets)` or `.train_step(query, target)`. `.condition(query)` returns the normalized output MPS and log projection probability; `.generate(query, seed=...)` samples a whole output sequence. Save/load normalized joint-state checkpoints with `.save_quantum_weights(path)` and `.load_quantum_weights(path)`. |
-| `NativeQuantumStateAI(config=None)` | Fit normalized class-prototype quantum states with `.fit(inputs, labels)`, score with `.predict(input)`, and inspect or save the learned MPS tensors. |
+| `NativeQuantumAIConfig(num_qubits, max_bond_dim=None, max_memory_mb=None, factorization_device="cpu")` | Configure the shared MPS input encoder, optional rank cap and memory budget. |
+| `QuantumStateTransducer(QuantumTransducerConfig(bond_dim=...))` | Learn shared amplitudes with `.fit(inputs, targets)`. Use `.condition_state(sites)` for entangled inputs, `.generate(query)` for whole-register measurements and `.fidelity(query, target)` for exact probabilities. |
+| `QuantumStateSequenceAI(config)` | Fit input/target text pairs with `.fit(inputs, targets)` or `.train_step(query, target)`. `.condition(query)` returns the normalized output MPS and log projection probability; `.generate(query, seed=...)` samples a whole output sequence. Save/load normalized joint-state checkpoints with `.save_quantum_weights(path)` and `.load_quantum_weights(path)`. |
+| `NativeQuantumStateAI(config)` | Fit normalized class-prototype quantum states with `.fit(inputs, labels)`, score with `.predict(input)`, and inspect or save the learned MPS tensors. |
 | `QuantumStateClassifier(circuit=None, *, wires=None, backend="auto", max_memory_mb=256)` | Fit states or parameter rows with `.fit(X, y)`. Use `.predict(X)` for labels, `.score(X, y)` for accuracy and `.transform(X)` for squared Bures distances in `classes_` order. |
 | `hardware_efficient_layer_spec(num_qubits, layers=1, *, input_layers=0, observables=None, max_operations=100_000)` | Return a `LayerSpec` for the same angle order as `export_to_openqml_circuit`. The first `input_layers` take features and the rest take weights. |
-| `QuantumOmegaClosedLoop(backend="auto")` | `.backend` reports the selected execution path. `.run_full_closedloop_benchmark(seed=21)` returns an `OmegaClosedLoopReport` with recovery, continual-learning, transfer, and readout metrics. |
-| `AdaptiveMirroredPetzAndKLSeesaw`, `ZeroForgettingSU8ContinualEngine`, `ClosedLoopQuantumSSLAndActiveEngine`, `ClosedLoopQAMDenoisedPipeline` | Each accepts `backend=` and exposes `.run(seed=21)` for its individual study. The combined engine exposes them as `petz_kl`, `qcl_su8`, `ssl_active`, and `qam_oov`. |
+| `QuantumOmegaClosedLoop(backend="auto")` | `.backend` reports the selected execution path. `.run_full_closedloop_benchmark(data, seed=seed)` returns an `OmegaClosedLoopReport` with recovery, continual-learning, transfer, and readout metrics. |
+| `AdaptiveMirroredPetzAndKLSeesaw`, `ZeroForgettingSU8ContinualEngine`, `ClosedLoopQuantumSSLAndActiveEngine`, `ClosedLoopQAMDenoisedPipeline` | Each accepts `backend=`. The text pipeline requires `.run(data, seed=seed)`. The numerical studies take `.run(seed=seed)`. The combined engine exposes them as `petz_kl`, `qcl_su8`, `ssl_active`, and `qam_oov`. |
 | `CharacterQuantumEncoder` | Accepts a vocabulary, `QuantumEncodingConfig`, and optional seed. `.encode_text(text)` returns one `CharacterQuantumState` per encoded character. |
 | `BornRulePOVMDecoder` | Takes a qubit count, vocabulary size, and `BornDecoderConfig`. `.born_probabilities(state)` returns one probability per outcome. |
 | `export_to_openqml_circuit` | Accepts an array of shape `(layers, num_qubits, 3)` and a qubit count. Returns an `ir.Circuit` in OpenQML wire order. |

@@ -1,6 +1,9 @@
 """Lazy public APIs; implementation modules live in responsibility packages."""
 
 EXPORTS = {
+    "QuantumStateTransducer": (".quantum_ai", "QuantumStateTransducer"),
+    "QuantumTransducerConfig": (".quantum_ai", "QuantumTransducerConfig"),
+    "QuantumTransducerTrainReport": (".quantum_ai", "QuantumTransducerTrainReport"),
     "QuantumSequenceConfig": (".quantum_ai", "QuantumSequenceConfig"),
     "QuantumSequenceOutput": (".quantum_ai", "QuantumSequenceOutput"),
     "QuantumSequenceTrainReport": (".quantum_ai", "QuantumSequenceTrainReport"),

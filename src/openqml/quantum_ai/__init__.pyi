@@ -562,6 +562,11 @@ from .state_sequence import QuantumSequenceConfig as QuantumSequenceConfig
 from .state_sequence import QuantumSequenceOutput as QuantumSequenceOutput
 from .state_sequence import QuantumSequenceTrainReport as QuantumSequenceTrainReport
 from .state_sequence import QuantumStateSequenceAI as QuantumStateSequenceAI
+from .state_transducer import QuantumStateTransducer as QuantumStateTransducer
+from .state_transducer import QuantumTransducerConfig as QuantumTransducerConfig
+from .state_transducer import QuantumTransducerTrainReport as QuantumTransducerTrainReport
+from .study_data import RelationStudyData as RelationStudyData
+from .study_data import TextStudyData as TextStudyData
 from .topological_semantic_braiding import JONES_T as JONES_T
 from .topological_semantic_braiding import KAUFFMAN_A as KAUFFMAN_A
 from .topological_semantic_braiding import PHI as PHI

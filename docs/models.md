@@ -17,12 +17,12 @@ JAX or Flax.
 
 | Interface | Style | Key Methods |
 | --- | --- | --- |
-| `QuantumLinear` / `HybridLinear(in_features, out_features, capacity="medium", residual=True)` | Linear layer | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
-| `QuantumResidualBlock` / `HybridResidualBlock(dim, capacity="medium", residual_scale=0.2)` | Pre-LayerNorm residual block | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
-| `HybridMLP(in_features, hidden_dim, out_features, num_layers=2, capacity="small")` | Multi-layer hybrid MLP | `.forward(x)`, `__call__(x)`, `.to_torch()` |
-| `QuantumFeatureMap(in_features, out_features=None, capacity="medium")` | NumPy feature transformer | `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
-| `QuantumClassifier` / `HybridClassifier(in_features=None, n_classes=None, capacity="medium", epochs=30, lr=0.05)` | Tabular classifier | `.fit(X, y)`, `.predict(X)`, `.predict_proba(X)`, `.score(X, y)` |
-| `QuantumRegressor` / `HybridRegressor(in_features=None, out_features=1, capacity="medium", epochs=30, lr=0.05)` | Tabular regressor | `.fit(X, y)`, `.predict(X)`, `.score(X, y)` |
+| `QuantumLinear` / `HybridLinear(in_features, out_features, residual=True)` | Linear layer | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
+| `QuantumResidualBlock` / `HybridResidualBlock(dim, residual_scale=0.2)` | Pre-LayerNorm residual block | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
+| `HybridMLP(in_features, hidden_dim, out_features, num_layers=2, circuit_shape=None)` | Multi-layer hybrid MLP | `.forward(x)`, `__call__(x)`, `.to_torch()` |
+| `QuantumFeatureMap(in_features, out_features=None, circuit_shape=None)` | NumPy feature transformer | `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
+| `QuantumClassifier` / `HybridClassifier(in_features=None, n_classes=None, epochs=30, lr=0.05)` | Tabular classifier | `.fit(X, y)`, `.predict(X)`, `.predict_proba(X)`, `.score(X, y)` |
+| `QuantumRegressor` / `HybridRegressor(in_features=None, out_features=1, epochs=30, lr=0.05)` | Tabular regressor | `.fit(X, y)`, `.predict(X)`, `.score(X, y)` |
 | `create_model(architecture, **kwargs)` / `list_models()` | Model factory | List and create registered models by name. |
 | `Model(task="regression" \| "classification", ...)` | Array-based trainer | `.fit(x, y)`, `.predict(x)`, `.evaluate(x, y)`, `.save(path)`, and `Model.load(path)` |
 
@@ -37,11 +37,9 @@ X = rng.normal(size=(80, 4))
 y_cls = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
 y_reg = np.sin(X[:, 0]) + 0.5 * X[:, 1]
 
-clf = QuantumClassifier(in_features=4, n_classes=2, capacity="small", epochs=20, seed=42).fit(
-    X[:60], y_cls[:60]
-)
-reg = QuantumRegressor(in_features=4, capacity="small", epochs=20, seed=42).fit(X[:60], y_reg[:60])
-fmap = QuantumFeatureMap(in_features=4, out_features=6, capacity="small", seed=42)
+clf = QuantumClassifier(in_features=4, n_classes=2, epochs=20, seed=42).fit(X[:60], y_cls[:60])
+reg = QuantumRegressor(in_features=4, epochs=20, seed=42).fit(X[:60], y_reg[:60])
+fmap = QuantumFeatureMap(in_features=4, out_features=6, seed=42)
 K = fmap.fit(X[:20]).kernel_matrix(X[:20])
 
 print(

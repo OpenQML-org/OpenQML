@@ -206,7 +206,12 @@ class HyperbolicKnowledgeResult:
 class HolographicHyperbolicMERA:
     """3-layer binary MERA isometric hierarchy mapping 1 root concept to 8 leaf entities."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        swaps: tuple[float, float],
+        isometries: tuple[tuple[float, float], tuple[float, float], tuple[float, float]],
+    ) -> None:
         def _iso(a: float, b: float) -> np.ndarray:
             W = np.zeros((4, 2), dtype=np.complex128)
             W[0, 0], W[3, 0] = np.cos(a), np.sin(a)
@@ -216,16 +221,21 @@ class HolographicHyperbolicMERA:
         swap = np.array(
             [[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.complex128
         )
-        u1 = expm(-1j * 0.22 * swap)
-        u0 = expm(-1j * 0.18 * swap)
-        w2, w1, w0 = _iso(0.72, 0.68), _iso(0.75, 0.70), _iso(0.78, 0.73)
+        u1 = expm(-1j * swaps[0] * swap)
+        u0 = expm(-1j * swaps[1] * swap)
+        w2, w1, w0 = (_iso(*angles) for angles in isometries)
         v_step2 = _kron_list([_I2, u1, _I2]) @ np.kron(w1, w1) @ w2
         self.v_mera = _kron_list([_I2, u0, u0, u0, _I2]) @ _kron_list([w0, w0, w0, w0]) @ v_step2
 
-    def evaluate_hierarchy(self, psi_root: np.ndarray | None = None) -> HyperbolicKnowledgeResult:
+    def evaluate_hierarchy(self, psi_root: np.ndarray) -> HyperbolicKnowledgeResult:
         iso_err = float(np.linalg.norm(self.v_mera.conj().T @ self.v_mera - _I2, "fro"))
-        if psi_root is None:
-            psi_root = np.array([np.cos(0.4), np.exp(1j * 0.7) * np.sin(0.4)], dtype=np.complex128)
+        psi_root = np.asarray(psi_root, dtype=np.complex128)
+        if (
+            psi_root.shape != (2,)
+            or not np.isfinite(psi_root).all()
+            or not np.linalg.norm(psi_root)
+        ):
+            raise ValueError("Supply a nonzero, finite one-qubit root state.")
         psi_root = psi_root / np.linalg.norm(psi_root)
         psi_leaf = self.v_mera @ psi_root
         rho_leaf = np.outer(psi_leaf, psi_leaf.conj())

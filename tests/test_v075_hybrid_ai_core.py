@@ -2780,12 +2780,12 @@ cz q[1], q[2];
     p = np.array([0.62, -0.41], dtype=np.float64)
     g_orig = bridge.gradient(p)
 
-    for target, allowed in [
-        ("ibm_heron", {"rz", "sx", "x", "cz"}),
-        ("google_sycamore", {"rx", "ry", "rz", "cz"}),
-        ("ionq_aria", {"rx", "ry", "rz", "cx"}),
+    for allowed in [
+        {"rz", "sx", "x", "cz"},
+        {"rx", "ry", "rz", "cz"},
+        {"rx", "ry", "rz", "cx"},
     ]:
-        rep = bridge.transpile_for_target(target, audit_params=p)
+        rep = bridge.transpile_for_target(allowed, audit_params=p)
         assert rep["audit_passed"] is True
         assert rep["audit_max_abs_error"] < 1e-12
         assert set(rep["used_gates"]).issubset(allowed)
@@ -2850,7 +2850,7 @@ cz q[1], q[2];
     p = np.array([0.48, -0.37], dtype=np.float64)
     g_orig = bridge.gradient(p)
 
-    tr = bridge.transpile_for_target("ibm_heron", audit_params=p)
+    tr = bridge.transpile_for_target({"rz", "sx", "x", "cz"}, audit_params=p)
     assert tr["audit_passed"] is True
     opt = tr["transpiled_bridge"].optimize_circuit(audit_params=p)
     assert opt["audit_passed"] is True
@@ -4356,7 +4356,11 @@ cx q[1], q[2];
 """
     obs3 = Hamiltonian([PauliString("ZII", 0.7), PauliString("IZZ", -0.5)])
     rep = transpile_and_verify_across_frameworks(
-        qasm3, obs3, [[0.4, -0.6], [-0.3, 0.8]], target_basis="rz_sx_cx", max_bond_dimension=16
+        qasm3,
+        obs3,
+        [[0.4, -0.6], [-0.3, 0.8]],
+        basis_gates={"rz", "sx", "x", "cx"},
+        max_bond_dimension=16,
     )
     assert rep.passed
     assert rep.max_forward_abs_error < 1e-10

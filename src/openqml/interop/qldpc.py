@@ -805,8 +805,6 @@ class BivariateBicycleCode(CSSCode):
     representing ``x^i y^j``, and sets:
         ``H_X = [A | B]``, ``H_Z = [B^T | A^T]``.
 
-    Includes built-in presets for IBM's ``[[72, 12, 6]]`` code and
-    ``[[144, 12, 12]]`` Gross code (Bravyi et al., Nature 2024).
     """
 
     def __init__(
@@ -874,50 +872,6 @@ class BivariateBicycleCode(CSSCode):
     @property
     def b_matrix(self) -> np.ndarray:
         return self._b_matrix.copy()
-
-    @classmethod
-    def code_72_12_6(cls) -> BivariateBicycleCode:
-        """Construct the ``[[72, 12, 6]]`` Bivariate Bicycle code (``ell=6, m=6``)."""
-        return cls(
-            ell=6,
-            m=6,
-            a_terms=((3, 0), (0, 1), (0, 2)),
-            b_terms=((0, 3), (1, 0), (2, 0)),
-            distance=6,
-            name="BB[[72, 12, 6]]",
-        )
-
-    @classmethod
-    def gross_code(cls) -> BivariateBicycleCode:
-        """Construct the ``[[144, 12, 12]]`` Gross code (``ell=12, m=6``)."""
-        return cls(
-            ell=12,
-            m=6,
-            a_terms=((3, 0), (0, 1), (0, 2)),
-            b_terms=((0, 3), (1, 0), (2, 0)),
-            distance=12,
-            name="Gross[[144, 12, 12]]",
-        )
-
-    @classmethod
-    def code_144_12_12(cls) -> BivariateBicycleCode:
-        """Alias for ``BivariateBicycleCode.gross_code()`` (``[[144, 12, 12]]``)."""
-        return cls.gross_code()
-
-    @classmethod
-    def from_preset(cls, preset: str) -> BivariateBicycleCode:
-        """Create a built-in Bivariate Bicycle code by preset name."""
-        if not isinstance(preset, str):
-            raise ValidationError(f"preset must be a string; got {type(preset).__name__}.")
-        key = preset.strip().lower().replace("-", "_").replace(" ", "_")
-        if key in {"72_12_6", "bb_72_12_6", "[[72,12,6]]", "72"}:
-            return cls.code_72_12_6()
-        if key in {"144_12_12", "bb_144_12_12", "gross", "gross_code", "[[144,12,12]]", "144"}:
-            return cls.gross_code()
-        raise ValidationError(
-            f"Unknown Bivariate Bicycle preset {preset!r}. "
-            "Supported presets: '72_12_6', '144_12_12' / 'gross'."
-        )
 
 
 # BP+OSD Decoder (Min-Sum / Sum-Product BP + OSD-0 / OSD-CS)

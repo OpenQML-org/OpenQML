@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from ..autodiff.adjoint import adjoint_vjp
-from ..compute.kernel import get_compute_kernel
+from ..compute.kernel import check_qubit_memory_budget, get_compute_kernel
 from ..errors import OpenQMLError, ResourceError, ValidationError, conversion_error
 from ..ir.core import UNITARY_GATES, Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
@@ -2444,10 +2444,22 @@ class QuantumJITCompiler:
             )
 
             fidelity_verified = False
-            if verify_eq and (circuit.num_qubits <= 10 or len(circuit.active_wires) <= 10):
+            can_verify = verify_eq
+            if verify_eq:
+                budget = get_compute_kernel().policy.max_memory_mb or 256
+                try:
+                    check_qubit_memory_budget(
+                        max(1, len(circuit.active_wires)),
+                        copies=8,
+                        max_memory_mb=budget,
+                        label="JIT equivalence verification",
+                    )
+                except ResourceError:
+                    can_verify = False
+            if can_verify:
                 reference = circuit
                 wire_map = None
-                if circuit.num_qubits > 10:
+                if len(circuit.active_wires) < circuit.num_qubits:
                     from ..ir._structure import remap_circuit
 
                     wire_map = {q: i for i, q in enumerate(circuit.active_wires)}
@@ -2455,10 +2467,13 @@ class QuantumJITCompiler:
                 test_bindings: dict[str, float] | None = None
                 if circuit.parameters:
                     test_bindings = {
-                        name: 0.37 + 0.13 * idx for idx, name in enumerate(circuit.parameters)
+                        name: math.atan2(idx + 1, len(circuit.parameters))
+                        for idx, name in enumerate(circuit.parameters)
                     }
                 ref_state = np.asarray(
-                    _dense_statevector(reference, test_bindings, backend="numpy"),
+                    _dense_statevector(
+                        reference, test_bindings, backend="numpy", max_memory_mb=budget
+                    ),
                     dtype=np.complex128,
                 )
                 jit_state = plan._run_fused(test_bindings or {}, (), reference, wire_map)

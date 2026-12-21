@@ -72,19 +72,36 @@ class PureQuantumGenesisBrain:
 
     def think_one_shot(
         self,
-        semantic_phases: Sequence[float] = (0.41, 1.12, 0.73, 1.57),
+        semantic_phases: Sequence[float],
         n_repeater_hops: int = 3,
     ) -> PureQuantumGenesisReport:
         """Run the integrated study and collect the component results."""
+        if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
+            raise ValueError("Supply finite input phases.")
+        phases = np.resize(np.asarray(semantic_phases, dtype=float), 4)
         mbqc_rep = self.mbqc_engine.infer_from_semantic_phases(semantic_phases)
-        cd_rep = self.adiabatic_engine.solve_counterdiabatic_shortcut()
+
+        # Each pair of input phases sets orthogonal initial and final Bloch axes.
+        def axes(theta, phi):
+            from .primitives import X, Y, Z
+
+            radial = np.cos(phi) * X + np.sin(phi) * Y
+            return (
+                np.cos(theta) * Z + np.sin(theta) * radial,
+                np.cos(theta) * radial - np.sin(theta) * Z,
+            )
+
+        x0, x1 = axes(*phases[:2])
+        y0, y1 = axes(*phases[2:])
+        eye = np.eye(2)
+        cd_rep = self.adiabatic_engine.solve_counterdiabatic_shortcut(
+            np.kron(x0, eye) + np.kron(eye, y0), np.kron(x1, eye) + np.kron(eye, y1)
+        )
         inst_rep = self.adiabatic_engine.simulate_instanton_tunneling()
         zeno_rep = self.zeno_engine.run_full_zeno_steering()
         hol_rep = self.holonomic_memory.run_holonomic_memory_verification()
         swap_rep = self.swapping_web.run_swapping_web(n_hops=n_repeater_hops)
-        genesis_output = self.genesis_core.infer_one_shot(
-            np.asarray(semantic_phases[:2], dtype=np.float64)
-        )
+        genesis_output = self.genesis_core.infer_one_shot(phases[:2])
         genesis_born_sum = float(np.sum(np.asarray(genesis_output["born_probs"], dtype=np.float64)))
         genesis_kcbs = float(genesis_output["kcbs_witness"])
         genesis_ergotropy = float(genesis_output["ergotropy"])
@@ -97,15 +114,6 @@ class PureQuantumGenesisBrain:
         p_hol = np.pad(hol_rep.memory_born_probs, (0, 2))[:4]
         p_swap = swap_rep.nonlocal_born_probs[:4]
 
-        phases = np.array(
-            [
-                float(semantic_phases[0]) if len(semantic_phases) > 0 else 0.3,
-                float(semantic_phases[1]) if len(semantic_phases) > 1 else 0.7,
-                float(semantic_phases[2]) if len(semantic_phases) > 2 else 1.1,
-                float(semantic_phases[3]) if len(semantic_phases) > 3 else 1.5,
-            ],
-            dtype=np.float64,
-        )
         amp = (
             np.sqrt(np.maximum(p_mbqc, 0.0)) * np.exp(1.0j * phases)
             + np.sqrt(np.maximum(p_cd, 0.0)) * np.exp(-0.5j * phases)

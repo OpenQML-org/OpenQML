@@ -34,16 +34,19 @@ For SDK-specific installation commands, see
 
 ## Explore the quantum AI research APIs
 
-To classify your own data, pass labeled statevectors or density matrices to
+For string transformations, train `QuantumStateTransducer` on paired strings.
+For whole UTF-8 outputs from text or vectors, use `QuantumStateSequenceAI`.
+The [training guide](quantum-ai.md#shared-state-transducer) explains their
+state representations, measurement and checkpoint formats.
+
+To classify data, pass labeled statevectors or density matrices to
 `oq.QuantumStateClassifier().fit(X, y)`. With a parameterized circuit, each
-row of `X` supplies one set of angles. See [the worked example](quantum-ai.md#classify-your-own-data).
+row of `X` supplies one set of angles. See the [example](quantum-ai.md#classify-your-own-data).
 
 `QuantumOmegaClosedLoop()` selects C99 on a native CPU build and NumPy on a
-portable build. Its `backend` property tells you which it selected. Call
-`run_full_closedloop_benchmark(seed=21)` for one report, or run an individual
-study such as `engine.petz_kl.run(seed=21)` for channel recovery. From a source
-checkout, `python examples/demo_quantum_omega_closedloop.py` prints the report
-for all four studies. [HQ-QID and its report](quantum-ai.md#hq-qid-closed-loop-studies)
+portable build. To run all studies, provide a text study file and seed with
+`python examples/demo_quantum_omega_closedloop.py "$DATA" --seed "$SEED"`.
+The [study guide](quantum-ai.md#hq-qid-closed-loop-studies) describes the input.
 
 ## Use layers in PyTorch, JAX, Flax, or NumPy
 
@@ -63,8 +66,8 @@ from openqml import QuantumLinear, QuantumResidualBlock
 
 model = nn.Sequential(
     nn.Linear(16, 8),
-    QuantumResidualBlock(8, capacity="medium", seed=42).to_torch(),
-    QuantumLinear(8, 2, capacity="small", seed=42).to_torch(),
+    QuantumResidualBlock(8, circuit_shape=(6, 2), seed=42).to_torch(),
+    QuantumLinear(8, 2, circuit_shape=(4, 1), seed=42).to_torch(),
 )
 
 x = torch.randn(16, 16)
@@ -80,11 +83,11 @@ import jax.numpy as jnp
 from openqml import QuantumLinear, QuantumResidualBlock
 
 # Functional JAX (params, apply_fn)
-params, apply_fn = QuantumLinear(8, 4, capacity="small", seed=42).as_jax()
+params, apply_fn = QuantumLinear(8, 4, circuit_shape=(4, 1), seed=42).as_jax()
 y = apply_fn(params, jnp.ones((8, 8)))
 
 # Flax Linen module
-block = QuantumResidualBlock(8, capacity="small", seed=42).as_flax()
+block = QuantumResidualBlock(8, circuit_shape=(4, 1), seed=42).as_flax()
 variables = block.init(jax.random.PRNGKey(0), jnp.ones((4, 8)))
 out = block.apply(variables, jnp.ones((4, 8)))
 ```
@@ -92,12 +95,12 @@ out = block.apply(variables, jnp.ones((4, 8)))
 For PyTorch-only code, import the constructors from `openqml.quickstart` to
 get `torch.nn.Module` instances directly.
 
-### Choose a capacity preset
+### Choose circuit dimensions
 
-Use `capacity="small"`, `"medium"`, or `"expressive"` to set the size of the
-layer. If you have a latency target, `suggest_config(in_features=16,
-out_features=16, latency_budget_ms=8.0)` recommends a preset using a fixed
-cost estimate. Measure latency on your own device if it matters to your model.
+Pass `circuit_shape=(width, depth)` or omit it to infer dimensions from the
+input. `suggest_config(in_features, out_features)` uses the bit length of
+the feature count for width and a binary reduction depth, at least one.
+Measure execution time on your own device.
 
 ## Replace a linear layer in an existing PyTorch model
 
@@ -112,7 +115,7 @@ from openqml import embed_quantum_layer
 mlp = nn.Sequential(nn.Linear(12, 8), nn.ReLU(), nn.Linear(8, 4))
 
 # Targets the second-to-last nn.Linear by default (or pass target_layer="0")
-embed_quantum_layer(mlp, capacity="medium", residual=True, seed=42)
+embed_quantum_layer(mlp, circuit_shape=(6, 2), residual=True, seed=42)
 
 opt = torch.optim.Adam(mlp.parameters(), lr=1e-2)
 ```
@@ -134,15 +137,15 @@ y_cls = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
 y_reg = np.sin(X[:, 0]) + 0.3 * X[:, 1]
 X_train, X_test = X[:300], X[300:]
 
-clf = QuantumClassifier(capacity="small", epochs=60, seed=42)
+clf = QuantumClassifier(circuit_shape=(4, 1), epochs=60, seed=42)
 clf.fit(X_train, y_cls[:300])
 print("Classification accuracy:", clf.score(X_test, y_cls[300:]))
 
-reg = QuantumRegressor(capacity="small", epochs=60, seed=42)
+reg = QuantumRegressor(circuit_shape=(4, 1), epochs=60, seed=42)
 reg.fit(X_train, y_reg[:300])
 print("Regression R^2:", reg.score(X_test, y_reg[300:]))
 
-fmap = QuantumFeatureMap(out_features=6, capacity="small", seed=42)
+fmap = QuantumFeatureMap(out_features=6, circuit_shape=(4, 1), seed=42)
 Z_train = fmap.fit_transform(X_train)
 Z_test = fmap.transform(X_test)
 K = fmap.kernel_matrix(X_test, X_train)
@@ -183,7 +186,7 @@ print(f"95% VaR: {risk.var:.4f}, 95% CVaR: {risk.cvar:.4f}")
 # 3) Bounded nonlinear alpha signal in [-1, 1]
 factors = rng.normal(0.0, 0.8, size=(80, 4))
 fwd_ret = 0.01 * np.tanh(factors[:, 0] * factors[:, 1]) + rng.normal(0.0, 0.002, size=80)
-alpha = QuantAlphaSignal(capacity="small", epochs=20, lr=0.08, seed=42).fit(
+alpha = QuantAlphaSignal(circuit_shape=(4, 1), epochs=20, lr=0.08, seed=42).fit(
     factors[:60], fwd_ret[:60]
 )
 print(f"Out-of-sample IC: {alpha.information_coefficient(factors[60:], fwd_ret[60:]):.3f}")

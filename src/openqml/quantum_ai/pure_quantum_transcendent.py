@@ -81,18 +81,14 @@ class PureQuantumTranscendentOrganism:
         self.singularity_model = PureQuantumSingularityOrganism()
 
     def synthesize_one_shot(
-        self, semantic_phases: Sequence[float] = (0.41, 1.12, 0.73, 1.57)
+        self, semantic_phases: Sequence[float]
     ) -> PureQuantumTranscendentReport:
         """Execute all 25 pure-quantum pillars and fuse via amplitude interference + Born
         collapse.
         """
-        phases = np.array(
-            [
-                float(semantic_phases[i % len(semantic_phases)] if semantic_phases else 0.0)
-                for i in range(4)
-            ],
-            dtype=np.float64,
-        )
+        if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
+            raise ValueError("Supply finite input phases.")
+        phases = np.resize(np.asarray(semantic_phases, dtype=float), 4)
 
         magic_rep = self.magic_engine.cognitive_interference_collapse(stimulus=phases, seed=42)
         qrf_rep = self.qrf_engine.switch_frame_and_collapse(x_b0=2, seed=42)

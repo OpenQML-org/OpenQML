@@ -10,17 +10,17 @@ from typing import Any
 
 import numpy as np
 
-from ..errors import OpenQMLError, ValidationError, conversion_error
+from ..errors import OpenQMLError, ResourceError, ValidationError, conversion_error
 from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, UNITARY_GATES, Circuit, Operation
 from ..ir.parameters import Expression, expression
 from .qasm31 import zyz_decompose
 from .tensor_equiv import _circuit_unitary_tensor
-from .transpile import _emit_1q_ibm_heron
+from .transpile import _emit_1q_rz_sx
 from .universal_ir import (
     UniversalConverter,
+    _circuit_process_fidelity,
     _lower_operation,
     _normalize_dialect,
-    _process_fidelity,
 )
 
 _DYNAMIC_CONTROL_OPS = frozenset(LOOP_OPERATIONS) | frozenset(
@@ -28,12 +28,10 @@ _DYNAMIC_CONTROL_OPS = frozenset(LOOP_OPERATIONS) | frozenset(
 )
 _NON_UNITARY_OPS = frozenset(CHANNEL_GATES) | frozenset({"measure", "reset"})
 
-_HERON_BASIS_SET = frozenset({"rz", "sx", "x", "cx"})
+_RZ_SX_BASIS_SET = frozenset({"rz", "sx", "x", "cx"})
 _U3_BASIS_SET = frozenset({"u3", "cx"})
 _U_BASIS_SET = frozenset({"u", "cx"})
 _HST_BASIS_SET = frozenset({"h", "s", "t", "cx"})
-
-_MAX_ROUNDTRIP_UNITARY_QUBITS = 10
 
 _INTERMEDIATE_BASIS = frozenset(
     {
@@ -56,7 +54,7 @@ _INTERMEDIATE_BASIS = frozenset(
         "cx",
     }
 )
-_HERON_DIRECT = frozenset({"rz", "sx", "x"})
+_RZ_SX_DIRECT = frozenset({"rz", "sx", "x"})
 _HST_BASE = frozenset({"h", "s", "t"})
 _HST_CLIFFORD_DIRECT = frozenset({"h", "s", "t", "z", "sdg", "tdg", "x", "y", "sx", "sxdg"})
 
@@ -106,7 +104,7 @@ class CanonicalProgram:
     canonical_gate_count: int
     num_qubits: int
     depth: int
-    process_fidelity: float = 1.0
+    process_fidelity: float | None = None
 
 
 @dataclass(frozen=True)
@@ -157,7 +155,7 @@ def _normalize_basis(basis: Sequence[str]) -> tuple[str, ...]:
     if not cleaned or any(not g for g in cleaned):
         raise ValidationError("basis must be a non-empty sequence of valid gate names.")
     basis_set = frozenset(cleaned)
-    if basis_set == _HERON_BASIS_SET:
+    if basis_set == _RZ_SX_BASIS_SET:
         return ("rz", "sx", "x", "cx")
     if basis_set == _U3_BASIS_SET:
         return ("u3", "cx")
@@ -277,14 +275,14 @@ def _exact_unitary_phase_delta(
     return float(-np.angle(overlap))
 
 
-def _lower_1q_to_heron(op: Operation) -> tuple[list[Operation], Expression]:
+def _lower_1q_to_rz_sx(op: Operation) -> tuple[list[Operation], Expression]:
     """Exact decomposition of any 1Q gate into ('rz', 'sx', 'x') with global phase delta."""
     name = op.name
     q = op.qubits
     p = op.params
     if name == "id":
         return [], _EXPR_ZERO
-    if name in _HERON_DIRECT:
+    if name in _RZ_SX_DIRECT:
         if name == "rz":
             ph = _identity_angle_phase(p[0], period=_FOUR_PI)
             if ph is not None:
@@ -364,7 +362,7 @@ def _lower_1q_to_heron(op: Operation) -> tuple[list[Operation], Expression]:
                 ],
                 dtype=np.complex128,
             )
-            tmp = _emit_1q_ibm_heron(Circuit(1), 0, mat)
+            tmp = _emit_1q_rz_sx(Circuit(1), 0, mat)
             delta = _exact_unitary_phase_delta(mat, tmp.operations, (0,))
             return [Operation(sop.name, q, sop.params) for sop in tmp.operations], expression(delta)
         return (
@@ -379,7 +377,7 @@ def _lower_1q_to_heron(op: Operation) -> tuple[list[Operation], Expression]:
         )
     if name == "unitary" and op.matrix is not None:
         mat = np.asarray(op.matrix, dtype=np.complex128)
-        tmp = _emit_1q_ibm_heron(Circuit(1), 0, mat)
+        tmp = _emit_1q_rz_sx(Circuit(1), 0, mat)
         delta = _exact_unitary_phase_delta(mat, tmp.operations, (0,))
         return [Operation(sop.name, q, sop.params) for sop in tmp.operations], expression(delta)
     raise ValidationError(f"Cannot lower 1Q gate {name!r} into ('rz', 'sx', 'x', 'cx').")
@@ -610,12 +608,12 @@ def _transpile_to_basis_validated(
             lowered_ops.extend(l_ops)
 
     out_ops: list[Operation] = []
-    if basis_set == _HERON_BASIS_SET:
+    if basis_set == _RZ_SX_BASIS_SET:
         for op in lowered_ops:
             if op.name == "cx":
                 out_ops.append(op)
             else:
-                sub_ops, sub_phase = _lower_1q_to_heron(op)
+                sub_ops, sub_phase = _lower_1q_to_rz_sx(op)
                 out_ops.extend(sub_ops)
                 if sub_phase.parameters or abs(float(sub_phase.evaluate({}))) > 1e-15:
                     phase_delta = phase_delta + sub_phase
@@ -657,7 +655,7 @@ def _transpile_to_basis_validated(
 
 def transpile_to_basis(
     circuit: Circuit,
-    basis: Sequence[str] = ("rz", "sx", "x", "cx"),
+    basis: Sequence[str],
 ) -> Circuit:
     """Transpile a static unitary Circuit into a target native basis gate set.
 
@@ -675,7 +673,7 @@ def transpile_to_basis(
 def _canonicalize_circuit_impl(
     circuit: Circuit,
     norm_basis: tuple[str, ...],
-) -> tuple[CanonicalProgram, np.ndarray | None, np.ndarray | None]:
+) -> CanonicalProgram:
     canonical, orig_count = _transpile_to_basis_validated(circuit, norm_basis)
 
     from .conversion import convert
@@ -690,16 +688,15 @@ def _canonicalize_circuit_impl(
             f"Failed to export canonicalized circuit to OpenQASM 3.0: {exc}",
         ) from exc
 
-    fidelity = 1.0
-    u_ref: np.ndarray | None = None
-    u_can: np.ndarray | None = None
-    if not circuit.parameters and circuit.num_qubits <= 8:
-        u_ref = _circuit_unitary_tensor(circuit)
-        u_can = _circuit_unitary_tensor(canonical)
-        fidelity = _process_fidelity(u_ref, u_can)
+    fidelity = None
+    if not circuit.parameters:
+        try:
+            fidelity = _circuit_process_fidelity(circuit, canonical)
+        except ResourceError:
+            pass
 
     gate_counts, canon_count, depth = _circuit_metrics(canonical)
-    prog = CanonicalProgram(
+    return CanonicalProgram(
         circuit=canonical,
         qasm3=qasm3_text,
         basis_gates=norm_basis,
@@ -710,39 +707,30 @@ def _canonicalize_circuit_impl(
         depth=depth,
         process_fidelity=fidelity,
     )
-    return prog, u_ref, u_can
 
 
 def canonicalize_circuit(
     circuit: Circuit,
     *,
-    basis: Sequence[str] = ("rz", "sx", "x", "cx"),
+    basis: Sequence[str],
 ) -> CanonicalProgram:
     """Transpile a static unitary Circuit to a canonical basis and emit OpenQASM 3.0."""
     _validate_static_unitary_circuit(circuit, context="canonicalize_circuit")
     norm_basis = _normalize_basis(basis)
-    prog, _, _ = _canonicalize_circuit_impl(circuit, norm_basis)
-    return prog
+    return _canonicalize_circuit_impl(circuit, norm_basis)
 
 
 def verify_cross_framework_roundtrip(
     circuit: Circuit,
     *,
     dialects: Sequence[str] = ("openqml", "openqasm3", "qir", "json_ir"),
-    basis: Sequence[str] = ("rz", "sx", "x", "cx"),
+    basis: Sequence[str],
     fidelity_threshold: float | None = None,
 ) -> RoundtripEquivalenceReport:
     """Execute full-chain cross-dialect roundtrip and verify process fidelity."""
     _validate_static_unitary_circuit(circuit, context="verify_cross_framework_roundtrip")
-    from ..compute.kernel import check_qubit_memory_budget
-
-    check_qubit_memory_budget(
-        circuit.num_qubits,
-        exponent_scale=2,
-        itemsize=16,
-        copies=4,
-        label="Dense roundtrip unitary verification",
-    )
+    if circuit.parameters:
+        raise ValidationError("Bind all circuit parameters before roundtrip verification.")
     if fidelity_threshold is not None and (
         isinstance(fidelity_threshold, bool)
         or not isinstance(fidelity_threshold, (int, float))
@@ -769,22 +757,12 @@ def verify_cross_framework_roundtrip(
         effective_threshold = float(fidelity_threshold)
         dialect_threshold = effective_threshold
 
-    work = circuit
-    if work.parameters:
-        test_bindings: dict[str, float] = {
-            name: 0.37 + 0.13 * idx for idx, name in enumerate(work.parameters)
-        }
-        work = work.bind(test_bindings)
-
-    canonical, u_ref, u_can = _canonicalize_circuit_impl(work, norm_basis)
-    if u_ref is None:
-        u_ref = _circuit_unitary_tensor(work)
-    if u_can is None:
-        u_can = _circuit_unitary_tensor(canonical.circuit)
+    canonical = _canonicalize_circuit_impl(circuit, norm_basis)
+    if canonical.process_fidelity is None:
+        raise ResourceError("Roundtrip process fidelity exceeds the memory budget.")
 
     converter = UniversalConverter(atol=1e-12, fidelity_threshold=dialect_threshold)
     cur_ir = canonical.circuit
-    cur_u = u_can
     step_fidelities: dict[str, float] = {}
     min_fidelity = 1.0
     min_dialect_preservation = 1.0
@@ -804,20 +782,19 @@ def verify_cross_framework_roundtrip(
                 f"Cross-framework roundtrip failed at dialect {dialect!r}: {exc}",
             ) from exc
 
-        if reimported is cur_ir and cur_u is not None:
-            u_step = cur_u
-        else:
-            u_step = _circuit_unitary_tensor(reimported)
-        f_step = _process_fidelity(u_ref, u_step)
+        f_step = (
+            canonical.process_fidelity
+            if reimported is canonical.circuit
+            else _circuit_process_fidelity(circuit, reimported)
+        )
         step_fidelities[dialect] = f_step
         if f_step < min_fidelity:
             min_fidelity = f_step
         if is_approx_basis and fidelity_threshold is None:
-            f_pres = _process_fidelity(u_can, u_step)
+            f_pres = _circuit_process_fidelity(canonical.circuit, reimported)
             if f_pres < min_dialect_preservation:
                 min_dialect_preservation = f_pres
         cur_ir = reimported
-        cur_u = u_step
 
     is_equiv = bool(
         math.isfinite(min_fidelity)

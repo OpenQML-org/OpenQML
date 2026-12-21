@@ -707,4 +707,7 @@ from .quantum_ai import QuantumSequenceConfig as QuantumSequenceConfig
 from .quantum_ai import QuantumSequenceOutput as QuantumSequenceOutput
 from .quantum_ai import QuantumSequenceTrainReport as QuantumSequenceTrainReport
 from .quantum_ai import QuantumStateSequenceAI as QuantumStateSequenceAI
+from .quantum_ai import QuantumStateTransducer as QuantumStateTransducer
+from .quantum_ai import QuantumTransducerConfig as QuantumTransducerConfig
+from .quantum_ai import QuantumTransducerTrainReport as QuantumTransducerTrainReport
 from .quantum_ai import QuantumWeightState as QuantumWeightState

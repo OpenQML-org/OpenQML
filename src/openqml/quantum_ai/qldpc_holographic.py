@@ -1,7 +1,7 @@
 """qLDPC Bivariate Bicycle Codes & Holographic AdS/CFT HaPPY Bulk-Boundary Memory.
 
 Implements 2025-2026 high-rate fault-tolerant & holographic quantum memory architectures:
-1. Bivariate Bicycle (BB) qLDPC CSS Codes (IBM [[144,12,12]] gross code & general (l,m,A,B))
+1. Bivariate Bicycle (BB) qLDPC CSS Codes from explicit polynomials
    with Relay-BP disordered-memory message passing + OSD-0 fallback decoder
    (Yoder et al., Jun 2025, arXiv:2506.03094; Muller et al., Aug 2025, arXiv:2506.01779;
     Hillmann et al., Nat. Commun. 2025, arXiv:2406.18655).
@@ -104,15 +104,16 @@ def gf2_rank(M: np.ndarray) -> int:
 
 
 def build_bivariate_bicycle_code(
-    l: int = 12,  # noqa: E741
-    m: int = 6,
-    a_terms: Sequence[tuple[int, int]] = ((3, 0), (0, 1), (0, 2)),
-    b_terms: Sequence[tuple[int, int]] = ((0, 3), (1, 0), (2, 0)),
+    l: int,  # noqa: E741
+    m: int,
+    a_terms: Sequence[tuple[int, int]],
+    b_terms: Sequence[tuple[int, int]],
 ) -> BBCodeSpec:
-    """Construct Bivariate Bicycle qLDPC CSS code H_X = [A|B], H_Z = [B^T|A^T].
-
-    Default parameters construct IBM's [[144, 12, 12]] gross code (weight-6 checks).
-    """
+    """Construct a bivariate bicycle CSS code from two caller-supplied polynomials."""
+    if any(isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1 for n in (l, m)):
+        raise ValueError("Both polynomial periods must be positive integers.")
+    if not len(a_terms) or not len(b_terms):
+        raise ValueError("Both polynomials must have terms.")
     A = _poly_matrix(l, m, a_terms)
     B = _poly_matrix(l, m, b_terms)
     h_x = sparse.hstack([A, B], format="csr")

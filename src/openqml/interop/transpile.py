@@ -7,7 +7,7 @@ from __future__ import annotations
 import cmath
 import math
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, Literal
@@ -222,6 +222,17 @@ def _cached_weighted_distance(
     return dist, dist_rows
 
 
+def _checked_basis(gates: Collection[str]) -> frozenset[str]:
+    if (
+        isinstance(gates, (str, bytes))
+        or not isinstance(gates, Collection)
+        or not gates
+        or any(not isinstance(g, str) or not g.strip() for g in gates)
+    ):
+        raise ValidationError("basis_gates must contain explicit gate names.")
+    return frozenset(g.strip().lower() for g in gates)
+
+
 @dataclass(frozen=True)
 class BackendTarget:
     """Hardware topology and native gate basis specification."""
@@ -246,16 +257,20 @@ class BackendTarget:
                 raise ValidationError(f"Self-loop coupling edge ({u}, {v}) is not allowed.")
             edges_norm.append((u, v))
         object.__setattr__(self, "coupling_edges", tuple(edges_norm))
-        if not isinstance(self.basis_gates, frozenset):
-            object.__setattr__(self, "basis_gates", frozenset(self.basis_gates))
+        object.__setattr__(self, "basis_gates", _checked_basis(self.basis_gates))
 
     @classmethod
-    def line(cls, num_qubits: int, *, basis: str = "ibm_heron") -> BackendTarget:
+    def line(cls, num_qubits: int, *, basis_gates: Collection[str]) -> BackendTarget:
         edges = tuple((i, i + 1) for i in range(num_qubits - 1))
-        return cls._from_preset(f"line_{num_qubits}", num_qubits, edges, basis)
+        return cls(f"line_{num_qubits}", num_qubits, edges, _checked_basis(basis_gates))
 
     @classmethod
-    def grid(cls, rows: int, cols: int, *, basis: str = "google_willow") -> BackendTarget:
+    def grid(cls, rows: int, cols: int, *, basis_gates: Collection[str]) -> BackendTarget:
+        if any(
+            isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1
+            for n in (rows, cols)
+        ):
+            raise ValidationError("rows and cols must be positive integers.")
         edges = []
         for r in range(rows):
             for c in range(cols):
@@ -264,53 +279,7 @@ class BackendTarget:
                     edges.append((u, u + 1))
                 if r + 1 < rows:
                     edges.append((u, u + cols))
-        return cls._from_preset(f"grid_{rows}x{cols}", rows * cols, tuple(edges), basis)
-
-    @classmethod
-    def ibm_heron(
-        cls, num_qubits: int = 16, edges: Sequence[tuple[int, int]] | None = None
-    ) -> BackendTarget:
-        if edges is None:
-            edges = [(i, i + 1) for i in range(num_qubits - 1)]
-        return cls(
-            name="ibm_heron",
-            num_qubits=num_qubits,
-            coupling_edges=tuple((min(u, v), max(u, v)) for u, v in edges),
-            basis_gates=frozenset({"cz", "rz", "sx", "x"}),
-        )
-
-    @classmethod
-    def ionq_forte(cls, num_qubits: int = 12) -> BackendTarget:
-        edges = tuple((i, j) for i in range(num_qubits) for j in range(i + 1, num_qubits))
-        return cls(
-            name="ionq_forte",
-            num_qubits=num_qubits,
-            coupling_edges=edges,
-            basis_gates=frozenset({"rxx", "rz", "rx", "ry"}),
-        )
-
-    @classmethod
-    def google_willow(cls, rows: int = 3, cols: int = 4) -> BackendTarget:
-        return cls.grid(rows, cols, basis="google_willow")
-
-    @classmethod
-    def _from_preset(
-        cls, name: str, num_qubits: int, edges: tuple[tuple[int, int], ...], basis: str
-    ) -> BackendTarget:
-        if basis == "ibm_heron":
-            bg = frozenset({"cz", "rz", "sx", "x"})
-        elif basis == "google_willow":
-            bg = frozenset({"cz", "rz", "rx", "ry"})
-        elif basis == "ionq_forte":
-            bg = frozenset({"rxx", "rz", "rx", "ry"})
-        elif basis in ("cx", "default"):
-            bg = frozenset({"cx", "rz", "sx", "x"})
-        else:
-            raise ValidationError(
-                f"Unknown hardware basis preset {basis!r}; expected one of "
-                "'ibm_heron', 'google_willow', 'ionq_forte', or 'cx'."
-            )
-        return cls(name=name, num_qubits=num_qubits, coupling_edges=edges, basis_gates=bg)
+        return cls(f"grid_{rows}x{cols}", rows * cols, tuple(edges), _checked_basis(basis_gates))
 
     def _get_topology(self) -> _TopologyCache:
         return _cached_topology(self.num_qubits, self.coupling_edges)
@@ -552,7 +521,7 @@ def _wrap_angle_2pi(angle: float) -> tuple[float, float]:
     return angle - k * _TWO_PI, (_PI if (k & 1) else 0.0)
 
 
-def _append_1q_ibm_heron(
+def _append_1q_rz_sx(
     ops_out: list[Operation],
     q: int,
     u00: complex,
@@ -609,13 +578,13 @@ def _append_1q_ibm_heron(
     return alpha + _HALF_PI + wl + wt + wp
 
 
-def _emit_1q_ibm_heron(circuit: Circuit, q: int, U: np.ndarray, *, allow_x: bool = True) -> Circuit:
-    """Lower arbitrary 1Q unitary to {RZ, SX, X} (IBM Heron/Eagle native basis)."""
+def _emit_1q_rz_sx(circuit: Circuit, q: int, U: np.ndarray, *, allow_x: bool = True) -> Circuit:
+    """Lower arbitrary 1Q unitary to {RZ, SX, X}."""
     u = np.asarray(U, dtype=np.complex128)
     if u.shape != (2, 2) or not np.all(np.isfinite(u)):
         raise ValidationError("Single-qubit unitary must be a finite (2, 2) matrix.")
     ops: list[Operation] = []
-    phase = _append_1q_ibm_heron(
+    phase = _append_1q_rz_sx(
         ops,
         q,
         complex(u[0, 0]),
@@ -711,11 +680,11 @@ def _append_1q_native(
     u00, u01, u10, u11 = mat
     q_tup = (q,)
     if mode == "sx_rz_x":
-        return _append_1q_ibm_heron(
+        return _append_1q_rz_sx(
             ops_out, q, u00, u01, u10, u11, allow_x=True, sx_op=sx_op, x_op=x_op
         )
     if mode == "sx_rz":
-        return _append_1q_ibm_heron(
+        return _append_1q_rz_sx(
             ops_out, q, u00, u01, u10, u11, allow_x=False, sx_op=sx_op, x_op=x_op
         )
     if mode == "ry_rz":
@@ -2295,7 +2264,7 @@ def transpile(
     1. Ingest any supported framework program into OpenQML IR.
     2. Run ZX-calculus / phase-polynomial optimization (for optimization_level >= 1).
     3. Multi-trial LightSABRE SWAP routing onto target.coupling_edges.
-    4. Native gate basis lowering (IBM Heron, IonQ Forte, Google Willow).
+    4. Native gate basis lowering.
     5. Optional cross-framework export ('qiskit', 'pennylane', 'cirq', 'openqasm3', 'qir').
     """
     if isinstance(optimization_level, bool) or optimization_level not in (0, 1, 2, 3):

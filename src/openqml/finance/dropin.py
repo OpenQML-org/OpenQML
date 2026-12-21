@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from .._shape import CircuitShape, circuit_dimensions
 from ..errors import ValidationError
 from ..ir.core import Circuit, Parameter
 from ..ir.observables import PauliString
@@ -62,12 +63,6 @@ _PRIMES_QMC = (
 )
 
 _VALID_OPTIMIZER_MODES = ("auto", "cardinality", "born", "hybrid", "continuous")
-_CAPACITY_SPECS = {
-    "small": (2, 1),
-    "medium": (4, 2),
-    "large": (5, 2),
-}
-
 _HALF_PI = 0.5 * math.pi
 
 
@@ -1070,10 +1065,10 @@ class QuantPortfolioOptimizer:
 
 @lru_cache(maxsize=8)
 def _alpha_circuit_template(
-    capacity: str,
+    circuit_shape: CircuitShape,
 ) -> tuple[Circuit, tuple[Parameter, ...], tuple[Parameter, ...], tuple[PauliString, ...]]:
-    """Build and cache immutable alpha signal circuit template per capacity."""
-    n_q, depth = _CAPACITY_SPECS[capacity]
+    """Build and cache immutable alpha signal circuit template per circuit shape."""
+    n_q, depth = circuit_shape
     in_params = tuple(Parameter(f"in_{q}") for q in range(n_q))
     w_params_list: list[Parameter] = []
     c = Circuit(n_q)
@@ -1095,13 +1090,13 @@ def _alpha_circuit_template(
     return c, in_params, tuple(w_params_list), obs
 
 
-def _build_alpha_hybrid_layer(capacity: str, seed: int | None) -> UnifiedHybridLayer:
-    c, in_params, w_params, obs = _alpha_circuit_template(capacity)
+def _build_alpha_hybrid_layer(circuit_shape: CircuitShape, seed: int | None) -> UnifiedHybridLayer:
+    c, in_params, w_params, obs = _alpha_circuit_template(circuit_shape)
     return UnifiedHybridLayer(c, in_params, w_params, obs, seed=seed)
 
 
 def _reconstruct_torch_quant_alpha(
-    capacity: str,
+    circuit_shape: CircuitShape,
     seed: int | None,
     in_dim: int | None,
     dtype_name: str,
@@ -1113,7 +1108,7 @@ def _reconstruct_torch_quant_alpha(
     import torch
 
     dt = getattr(torch, dtype_name, torch.float32)
-    sig = QuantAlphaSignal(capacity=capacity, seed=seed)
+    sig = QuantAlphaSignal(circuit_shape=circuit_shape, seed=seed)
     if has_stats and "feat_mean" in state_dict_np and "feat_std" in state_dict_np:
         sig._feat_mean = state_dict_np["feat_mean"].copy()
         sig._feat_std = state_dict_np["feat_std"].copy()
@@ -1129,22 +1124,14 @@ class QuantAlphaSignal:
 
     def __init__(
         self,
-        lookback: int = 20,
-        capacity: str = "medium",
+        *,
+        circuit_shape: CircuitShape | None = None,
         epochs: int = 25,
         lr: float = 0.05,
         seed: int | None = None,
     ) -> None:
-        if (
-            isinstance(lookback, (bool, np.bool_))
-            or not isinstance(lookback, (int, np.integer))
-            or int(lookback) < 1
-        ):
-            raise ValidationError("lookback must be a positive integer.")
-        if not isinstance(capacity, str) or capacity not in _CAPACITY_SPECS:
-            raise ValidationError(
-                f"capacity must be one of {tuple(_CAPACITY_SPECS.keys())}; got {capacity!r}."
-            )
+        if circuit_shape is not None:
+            circuit_shape = circuit_dimensions(None, circuit_shape)
         if (
             isinstance(epochs, (bool, np.bool_))
             or not isinstance(epochs, (int, np.integer))
@@ -1155,15 +1142,14 @@ class QuantAlphaSignal:
         if lr_f <= 0.0:
             raise ValidationError("lr must be strictly positive and finite.")
 
-        self.lookback = int(lookback)
-        self.capacity = capacity
+        self.circuit_shape = circuit_shape
         self.epochs = int(epochs)
         self.lr = lr_f
         self.seed = _validate_seed(seed)
 
-        self._hybrid_layer = _build_alpha_hybrid_layer(capacity, self.seed)
-        self._n_q = self._hybrid_layer.num_inputs
-        self._q_weights = self._hybrid_layer.init_weights.copy()
+        self.resolved_shape_: CircuitShape | None = None
+        if circuit_shape is not None:
+            self._resolve_layer(None)
 
         self.n_features_: int | None = None
         self._feat_mean: np.ndarray | None = None
@@ -1174,9 +1160,17 @@ class QuantAlphaSignal:
         self._head_b: float = 0.0
         self._fitted = False
 
+    def _resolve_layer(self, features: int | None) -> None:
+        shape = circuit_dimensions(features, self.circuit_shape)
+        if self.resolved_shape_ != shape:
+            self._hybrid_layer = _build_alpha_hybrid_layer(shape, self.seed)
+            self._n_q = self._hybrid_layer.num_inputs
+            self._q_weights = self._hybrid_layer.init_weights.copy()
+            self.resolved_shape_ = shape
+
     def __repr__(self) -> str:
         return (
-            f"QuantAlphaSignal(lookback={self.lookback}, capacity={self.capacity!r}, "
+            f"QuantAlphaSignal(circuit_shape={self.circuit_shape!r}, "
             f"epochs={self.epochs}, lr={self.lr}, fitted={self._fitted})"
         )
 
@@ -1216,6 +1210,7 @@ class QuantAlphaSignal:
             raise ValidationError("forward_returns contains NaN or Inf values.")
 
         t_len, n_feat = x.shape
+        self._resolve_layer(n_feat)
         self.n_features_ = n_feat
         self._feat_mean = np.mean(x, axis=0)
         self._feat_std = np.maximum(
@@ -1349,10 +1344,13 @@ class QuantAlphaSignal:
         else:
             in_dim = self.n_features_
 
+        if self.n_features_ is not None and in_dim != self.n_features_:
+            raise ValidationError("n_features conflicts with the fitted signal.")
+        self._resolve_layer(in_dim)
         hybrid_layer = self._hybrid_layer
         init_qw = self._q_weights.copy()
         n_q = self._n_q
-        cap = self.capacity
+        cap = self.resolved_shape_
         seed_val = self.seed
 
         proj_w = self._proj_w
@@ -1365,7 +1363,7 @@ class QuantAlphaSignal:
         class _TorchQuantAlphaModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self._capacity = cap
+                self._circuit_shape = cap
                 self._seed = seed_val
                 self._in_dim = in_dim
                 if in_dim is None:
@@ -1408,7 +1406,7 @@ class QuantAlphaSignal:
                 return torch.tanh(self.readout(q_out.to(dtype=proj_dtype))).to(dtype=orig_dtype)
 
             def extra_repr(self) -> str:
-                return f"in_features={self._in_dim}, capacity={self._capacity!r}"
+                return f"in_features={self._in_dim}, circuit_shape={self._circuit_shape!r}"
 
             def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
                 resolved_in = self._in_dim
@@ -1426,7 +1424,7 @@ class QuantAlphaSignal:
                 return (
                     _reconstruct_torch_quant_alpha,
                     (
-                        self._capacity,
+                        self._circuit_shape,
                         self._seed,
                         resolved_in,
                         dt_name,

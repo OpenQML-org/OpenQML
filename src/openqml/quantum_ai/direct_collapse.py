@@ -1,22 +1,12 @@
-"""Non-Autoregressive Quantum-Interference Direct-Collapse Engine (HQ-QID).
-
-Replaces sequential autoregressive token-by-token decoding with a single-shot,
-quantum-native parallel collapse mechanism grounded in 2025-2026 SOTA literature:
-- Quantum Joint-Distribution Discrete Diffusion (QD3PM, Chen et al., arXiv:2505.05151):
-  entangles all answer slots simultaneously to eliminate classical dimensional
-  factorization error and collapse the entire answer in one shot.
-- Grover / QAOA Phase-Interference Amplitude Amplification & Gibbs Decoding
-  (QD-HDQI, arXiv:2610.03566, Oct 2026; Quantum Search Decoder, arXiv:1909.05023):
-  prepares an equal superposition over the answer Hilbert space, applies prompt-conditioned
-  phase-oracle + Grover/X-mixer interference layers to constructively amplify the
-  target answer while destructively cancelling wrong hypotheses, and collapses in
-  one global Born-rule measurement (zero autoregressive loop, zero classical softmax).
-"""
+"""Interference of prompt-conditioned phase oracles and register-wide mixers."""
 
 from __future__ import annotations
 
 import numpy as np
 
+from ..compute.kernel import check_qubit_memory_budget
+from ..ir.core import integer
+from ._state_workspace import budget_bytes, require_bytes
 from .config import DirectCollapseConfig
 from .primitives import (
     apply_rzz_to_state,
@@ -48,10 +38,32 @@ class QuantumInterferenceDirectSolver:
         self,
         prompt_qubits: int,
         config: DirectCollapseConfig,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
-        self.prompt_qubits = prompt_qubits
-        self.answer_qubits = config.answer_qubits
+        self.prompt_qubits = prompt_qubits = integer(prompt_qubits, "prompt_qubits", 1)
+        self.answer_qubits = integer(config.answer_qubits, "answer_qubits", 1)
+        if integer(config.slot_qubits, "slot_qubits", 1) > self.answer_qubits:
+            raise ValueError("A slot must fit in the answer register.")
+        rounds = integer(config.interference_rounds, "interference_rounds", 1)
+        self._budget = budget_bytes(config.max_memory_mb)
+        check_qubit_memory_budget(
+            self.answer_qubits,
+            copies=self.answer_qubits + 10,
+            max_memory_mb=config.max_memory_mb,
+            label="Answer register",
+        )
+        check_qubit_memory_budget(
+            prompt_qubits,
+            exponent_scale=2,
+            max_memory_mb=config.max_memory_mb,
+            label="Prompt density",
+        )
+        self._working = (
+            16 * (self.answer_qubits + 10) * (1 << self.answer_qubits)
+            + 32 * (1 << (2 * prompt_qubits))
+            + 16 * (self.answer_qubits * (1 + 3 * prompt_qubits) + rounds)
+        )
+        require_bytes(self._working, self._budget, "Interference workspace")
         self.answer_dim = 1 << self.answer_qubits
         self.config = config
         self.rng = np.random.default_rng(seed)
@@ -62,15 +74,18 @@ class QuantumInterferenceDirectSolver:
         # Trainable prompt-to-answer Hamiltonian phase map:
         # Maps prompt quantum observables to local Z fields & ZZ couplings on the answer register
         # (compact O(n_A * n_P) parameters -> zero barren plateau!)
+        scale = self.num_prompt_features**-0.5 if config.init_scale is None else config.init_scale
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError("init_scale must be positive and finite.")
         self.phase_map_z = self.rng.normal(
-            0.0, config.init_scale, size=(self.answer_qubits, self.num_prompt_features)
+            0.0, scale, size=(self.answer_qubits, self.num_prompt_features)
         )
         self.phase_map_zz = self.rng.normal(
-            0.0, config.init_scale, size=(self.answer_qubits, self.num_prompt_features)
+            0.0, scale, size=(self.answer_qubits, self.num_prompt_features)
         )
         # Trainable QAOA / Grover interference schedule (gamma_k, beta_k) for K rounds
-        self.gammas = np.full(config.interference_rounds, 0.45, dtype=np.float64)
-        self.betas = np.full(config.interference_rounds, 0.35, dtype=np.float64)
+        self.gammas = self.rng.normal(0, rounds**-0.5, size=rounds)
+        self.betas = self.rng.normal(0, rounds**-0.5, size=rounds)
 
         # Precompute computational basis parity tables for fast O(2^{n_A}) diagonal oracle
         indices = np.arange(self.answer_dim, dtype=np.int64)
@@ -94,6 +109,10 @@ class QuantumInterferenceDirectSolver:
         )
 
     def set_flat_params(self, vec: np.ndarray) -> None:
+        vec = np.asarray(vec, dtype=np.float64)
+        expected = 2 * (self.phase_map_z.size + self.gammas.size)
+        if vec.shape != (expected,) or not np.isfinite(vec).all():
+            raise ValueError("Invalid interference parameters.")
         offset = 0
 
         def take(shape: tuple[int, ...]) -> np.ndarray:
@@ -191,8 +210,14 @@ class QuantumInterferenceDirectSolver:
         entangled answer state |psi_ans>, so all M character positions collapse
         simultaneously in ONE shot while preserving cross-slot quantum correlations.
         """
+        num_slots = integer(num_slots, "num_slots", 1)
+        slot_q = self.config.slot_qubits
+        require_bytes(
+            self._working + num_slots * (256 + 16 * (1 << (2 * slot_q))),
+            self._budget,
+            "Slot densities",
+        )
         psi_t = np.asarray(psi_ans, dtype=np.complex128).reshape((2,) * self.answer_qubits)
-        slot_q = min(self.config.slot_qubits, self.answer_qubits)
         slots: list[np.ndarray] = []
         for s in range(num_slots):
             wires = sorted({(s + offset) % self.answer_qubits for offset in range(slot_q)})

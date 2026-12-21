@@ -199,6 +199,7 @@ class SovereignQuantumContinuum:
         stimulus: Sequence[float],
         omega_rep: PureQuantumOmegaReport,
         gqsp_rep: GQSPHolonomyReport,
+        initial_state: np.ndarray | None,
     ) -> tuple[DeepStateCouplingMetrics, np.ndarray]:
         """Execute the 4-stage closed-loop physical state/supermap coupling graph."""
         # --- STAGE 1: Battery Ergotropy -> Majorana Braiding -> Excited State Seed ---
@@ -208,19 +209,10 @@ class SovereignQuantumContinuum:
         u_braid = b12 @ b23
         braid_comm = float(np.linalg.norm(b12 @ b23 - b23 @ b12, ord="fro"))
 
-        # Populate excited computational basis states {|01>, |10>, |11>} so amplitude damping
-        # induces genuine physical decoherence that Petz recovery must actively reverse
         vec = np.asarray(stimulus, dtype=np.float64).ravel()
-        padded4 = np.resize(vec if vec.size > 0 else np.ones(4), 4)
-        psi_0 = np.array(
-            [
-                0.12 * np.exp(1j * 0.2 * np.tanh(padded4[0])),
-                0.42 * np.exp(1j * erg_gate * np.tanh(padded4[1])),
-                0.48 * np.exp(1j * 0.7 * np.tanh(padded4[2])),
-                0.76 * np.exp(-1j * 0.5 * np.tanh(padded4[3])),
-            ],
-            dtype=np.complex128,
-        )
+        phases = np.bincount(np.arange(vec.size) % 4, weights=np.tanh(vec), minlength=4)
+        amplitudes = np.ones(4) if initial_state is None else initial_state
+        psi_0 = amplitudes * np.exp(1j * erg_gate * phases)
         psi_0 /= np.linalg.norm(psi_0)
         psi_stage1 = u_braid @ psi_0
         stage1_norm = float(np.linalg.norm(psi_stage1))
@@ -296,20 +288,32 @@ class SovereignQuantumContinuum:
         )
         return metrics, rho_rec
 
-    def deliberate(self, stimulus: Sequence[float]) -> SovereignContinuumReport:
+    def deliberate(
+        self, stimulus: Sequence[float], *, initial_state: np.ndarray | None = None
+    ) -> SovereignContinuumReport:
         """Run all 34 pure-quantum pillars + 4-stage deep state-level coupling + unified Born
         collapse.
         """
         stim_arr = np.asarray(stimulus, dtype=np.float64).ravel()
-        phases = tuple(
-            float(x) for x in np.resize(stim_arr if stim_arr.size > 0 else np.ones(4), 4)
-        )
+        if initial_state is not None:
+            initial_state = np.asarray(initial_state, dtype=np.complex128)
+            if (
+                initial_state.shape != (4,)
+                or not np.isfinite(initial_state).all()
+                or not np.linalg.norm(initial_state)
+            ):
+                raise ValueError("Supply four finite amplitudes with nonzero norm.")
+        if not stim_arr.size or not np.isfinite(stim_arr).all():
+            raise ValueError("Supply a nonempty finite stimulus.")
+        phases = tuple(map(float, np.resize(stim_arr, 4)))
         omega_rep = self.omega.synthesize_one_shot(semantic_phases=phases)
         gqsp_rep = self.gqsp_engine.evaluate(stimulus)
         kerr_rep = self.kerr_cat_engine.evaluate(stimulus)
         floquet_rep = self.floquet_qec_engine.evaluate(stimulus)
 
-        coupling, rho_rec = self._run_deep_state_coupling(stimulus, omega_rep, gqsp_rep)
+        coupling, rho_rec = self._run_deep_state_coupling(
+            stimulus, omega_rep, gqsp_rep, initial_state
+        )
 
         diag_rec = np.maximum(np.real(np.diag(rho_rec)), 0.0)
         p_gqsp = np.asarray(gqsp_rep.born_probabilities, dtype=np.float64)

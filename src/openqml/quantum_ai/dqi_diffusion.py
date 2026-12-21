@@ -8,7 +8,7 @@ Implements:
    for single-shot constructive interference collapse onto optimal structured bitstrings.
 2. ``PetzRecoveryDiffusionChannel``: Exact Measurement-Based Quantum Diffusion reverse
    Fokker-Planck channel via the Petz recovery map (Liu, Zhuang, Hou, & You,
-   arXiv:2508.08799, v4 May 2026):
+   arXiv:2508.08799):
        R_{sigma, F_t}(X) = sigma^{1/2} F_t^dag( F_t(sigma)^{-1/2} X F_t(sigma)^{-1/2} ) sigma^{1/2}
 """
 
@@ -20,6 +20,7 @@ import math
 import numpy as np
 from scipy.linalg import eigh_tridiagonal
 
+from ..compute.kernel import check_qubit_memory_budget
 from .config import QuantumAIError
 
 
@@ -67,19 +68,32 @@ class DQIDirectCollapseSolver:
       3. H^{otimes n} Walsh-Hadamard constructive interference -> one-shot Born collapse.
     """
 
-    def __init__(self, parity_matrix: np.ndarray, target_vec: np.ndarray, ell: int = 2) -> None:
+    def __init__(
+        self,
+        parity_matrix: np.ndarray,
+        target_vec: np.ndarray,
+        ell: int,
+        *,
+        max_memory_mb: float | None = None,
+    ) -> None:
         self.parity_matrix = np.asarray(parity_matrix, dtype=np.uint8) & 1
         self.target_vec = np.asarray(target_vec, dtype=np.uint8) & 1
         if self.parity_matrix.ndim != 2:
             raise QuantumAIError("parity_matrix must be 2D (m, n).", code="INVALID_DQI_MATRIX")
         self.m, self.n = self.parity_matrix.shape
-        self.ell = min(ell, self.m)
+        if self.target_vec.shape != (self.m,):
+            raise QuantumAIError("One target is required per row.", code="INVALID_DQI_MATRIX")
+        self.max_memory_mb = max_memory_mb
+        self.ell = ell
         self.weights = optimal_dqi_jacobi_weights(self.m, self.ell, d=0.0)
 
     def prepare_interference_state(self) -> tuple[np.ndarray, float]:
         """Return (|P(f)> statevector of length 2^n, syndrome_collision_rate)."""
+        check_qubit_memory_budget(
+            self.n, copies=5, max_memory_mb=self.max_memory_mb, label="DQI state preparation"
+        )
         syndrome_amp = np.zeros(1 << self.n, dtype=np.complex128)
-        seen: set[int] = set()
+        seen = np.zeros(syndrome_amp.size, dtype=bool)
         collisions = 0
         total_terms = 0
         bit_weights = 1 << np.arange(self.n - 1, -1, -1, dtype=np.int64)
@@ -94,10 +108,10 @@ class DQIDirectCollapseSolver:
                 else:
                     syn_vec = np.bitwise_xor.reduce(self.parity_matrix[list(ones_idx)], axis=0)
                     syn_int = int(np.dot(syn_vec, bit_weights))
-                if syn_int in seen:
+                if seen[syn_int]:
                     collisions += 1
                 else:
-                    seen.add(syn_int)
+                    seen[syn_int] = True
                 syndrome_amp[syn_int] += norm_k * phase
 
         norm = float(np.linalg.norm(syndrome_amp))
@@ -108,8 +122,8 @@ class DQIDirectCollapseSolver:
 
     def sample_direct(
         self,
-        num_shots: int = 256,
-        seed: int = 42,
+        num_shots: int,
+        seed: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, float]:
         """Single-shot Born-rule collapse returning (bitstrings, satisfied_counts,
         mean_fraction).

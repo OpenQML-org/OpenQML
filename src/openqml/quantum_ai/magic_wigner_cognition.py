@@ -127,8 +127,8 @@ class MagicWignerCognitionEngine:
 
     def cognitive_interference_collapse(
         self,
-        stimulus: np.ndarray | None = None,
-        seed: int = 42,
+        stimulus: np.ndarray,
+        seed: int | None = None,
     ) -> MagicWignerResult:
         """Execute full Wigner-negative non-Clifford interference & Born collapse."""
         axioms = self.verify_frame_axioms()
@@ -156,13 +156,12 @@ class MagicWignerCognitionEngine:
         depol_vanish = bool(np.all(np.abs(depol_manas[15:]) < 1e-13))
 
         # Quasi-stochastic cognitive interference: input -> non-Clifford T3 -> Clifford F3
-        if stimulus is not None:
-            s_vec = np.asarray(stimulus, dtype=np.float64).ravel()
-            theta = float(np.sum(np.abs(s_vec))) * 0.15
-            u_stim = np.diag([1.0, np.exp(1j * theta), np.exp(-1j * theta)])
-            rho_in = u_stim @ rho_plus @ u_stim.conj().T
-        else:
-            rho_in = rho_plus
+        s_vec = np.asarray(stimulus, dtype=float).ravel()
+        if s_vec.size == 0 or not np.isfinite(s_vec).all():
+            raise ValueError("Supply a nonempty finite stimulus.")
+        theta = float(np.mean(np.abs(s_vec)))
+        u_stim = np.diag([1.0, np.exp(1j * theta), np.exp(-1j * theta)])
+        rho_in = u_stim @ rho_plus @ u_stim.conj().T
 
         s_t3 = self.phase_space_channel(self.T3)
         s_f3 = self.phase_space_channel(self.F3)

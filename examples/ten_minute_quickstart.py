@@ -20,12 +20,12 @@ def scenario_1_torch_sequential() -> None:
     import torch
     import torch.nn as nn
 
-    cfg = suggest_config(in_features=8, out_features=8, latency_budget_ms=6.0)
+    cfg = suggest_config(in_features=8, out_features=8)
     print(f"[Scenario 1] {cfg.summary()}")
 
     model = nn.Sequential(
         nn.Linear(8, 8),
-        QuantumResidualBlock(8, 8, capacity=cfg.capacity, seed=42),
+        QuantumResidualBlock(8, 8, circuit_shape=cfg.circuit_shape, seed=42),
         nn.Linear(8, 2),
     )
     x = torch.randn(4, 8)
@@ -53,7 +53,7 @@ def scenario_2_embed_quantum_layer() -> None:
             return self.head(h)
 
     torch.manual_seed(7)
-    model = embed_quantum_layer(ClassicalMLP(), capacity="small", residual=True, seed=7)
+    model = embed_quantum_layer(ClassicalMLP(), circuit_shape=(4, 1), residual=True, seed=7)
 
     x = torch.randn(16, 6)
     y = torch.sin(x[:, :1]) + 0.3 * x[:, 1:2]
@@ -79,7 +79,7 @@ def scenario_3_sklearn_classifier() -> None:
     perm = rng.permutation(100)
     x, y = x[perm], y[perm]
 
-    clf = openqml.QuantumClassifier(capacity="small", epochs=25, lr=0.08, seed=42)
+    clf = openqml.QuantumClassifier(circuit_shape=(4, 1), epochs=25, lr=0.08, seed=42)
     clf.fit(x[:70], y[:70])
     acc = clf.score(x[70:], y[70:])
     print(f"[Scenario 3] QuantumClassifier test accuracy: {acc:.3f}")
@@ -97,7 +97,7 @@ def scenario_4_quant_finance() -> None:
 
     factors = rng.normal(0.0, 0.8, size=(80, 4))
     fwd_ret = 0.01 * np.tanh(factors[:, 0] * factors[:, 1]) + rng.normal(0.0, 0.002, size=80)
-    alpha = openqml.QuantAlphaSignal(capacity="small", epochs=25, lr=0.08, seed=42).fit(
+    alpha = openqml.QuantAlphaSignal(circuit_shape=(4, 1), epochs=25, lr=0.08, seed=42).fit(
         factors[:60], fwd_ret[:60]
     )
     corr = alpha.information_coefficient(factors[60:], fwd_ret[60:])

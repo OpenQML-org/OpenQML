@@ -63,7 +63,9 @@ def _state_error_up_to_phase(s_ref: np.ndarray, s_got: np.ndarray) -> float:
     return float(np.linalg.norm(s_ref - s_got * np.conj(phase)))
 
 
-def _unpermute_statevector(sv_phys: np.ndarray, final_layout: dict[int, int], n_log: int) -> np.ndarray:
+def _unpermute_statevector(
+    sv_phys: np.ndarray, final_layout: dict[int, int], n_log: int
+) -> np.ndarray:
     n_phys = int(round(np.log2(len(sv_phys))))
     P = _permutation_matrix(final_layout, n_log, n_phys)
     return P.conj().T @ sv_phys
@@ -144,7 +146,7 @@ def test_lazy_imports_no_heavy_ml_backends() -> None:
 
 def test_cached_topology_distance_immutability_and_weights() -> None:
     """Cached distance_matrix and adjacency must be exact, immutable-safe, and noise-aware."""
-    grid = BackendTarget.grid(8, 8, basis="ibm_heron")
+    grid = BackendTarget.grid(8, 8, basis_gates={"rz", "sx", "x", "cz"})
     d1 = grid.distance_matrix()
     assert d1.shape == (64, 64)
     assert d1[0, 63] == 14.0
@@ -187,9 +189,9 @@ def test_cached_topology_distance_immutability_and_weights() -> None:
 @pytest.mark.parametrize(
     "basis_name,basis_gates",
     [
-        ("ibm_heron", frozenset({"cz", "rz", "sx", "x"})),
-        ("google_willow", frozenset({"cz", "rz", "rx", "ry"})),
-        ("ionq_forte", frozenset({"rxx", "rz", "rx", "ry"})),
+        ("rz_sx_cz", frozenset({"cz", "rz", "sx", "x"})),
+        ("rx_ry_cz", frozenset({"cz", "rz", "rx", "ry"})),
+        ("rx_ry_rxx", frozenset({"rxx", "rz", "rx", "ry"})),
         ("cx_sx_rz", frozenset({"cx", "rz", "sx", "x"})),
         ("rzz_sx_rz", frozenset({"rzz", "rz", "sx", "x"})),
         ("ecr_sx_rz", frozenset({"ecr", "rz", "sx", "x"})),
@@ -256,8 +258,8 @@ def test_statevector_equivalence_6q_grid_and_line() -> None:
     c = _make_random_circuit(6, 6, seed=77)
     sv_ref = np.asarray(statevector(c), dtype=np.complex128)
     for target in (
-        BackendTarget.grid(2, 3, basis="ibm_heron"),
-        BackendTarget.line(6, basis="google_willow"),
+        BackendTarget.grid(2, 3, basis_gates={"rz", "sx", "x", "cz"}),
+        BackendTarget.line(6, basis_gates={"rx", "ry", "rz", "cz"}),
     ):
         for opt in (0, 2):
             res = transpile(c, target, optimization_level=opt, routing_trials=4, seed=1)
@@ -285,7 +287,7 @@ def test_fusion_and_cancellation_reduces_gate_count_preserving_unitary() -> None
         .h(2)
         .h(2)
     )
-    target = BackendTarget.line(3, basis="ibm_heron")
+    target = BackendTarget.line(3, basis_gates={"rz", "sx", "x", "cz"})
     res0 = transpile(c, target, optimization_level=0, routing_trials=1, seed=0)
     res2 = transpile(c, target, optimization_level=2, routing_trials=1, seed=0)
     _assert_hardware_compliant(res2.circuit, target)
@@ -300,16 +302,8 @@ def test_symbolic_parameter_preservation_and_numerical_equivalence() -> None:
     """Symbolic parameters survive routing, lowering, and fusion with exact bound equivalence."""
     theta = Parameter("theta")
     phi = Parameter("phi")
-    c = (
-        Circuit(4)
-        .rx(theta, 0)
-        .ry(phi, 1)
-        .rzz(theta, 0, 3)
-        .crx(phi, 1, 2)
-        .rz(theta, 2)
-        .rz(phi, 2)
-    )
-    target = BackendTarget.line(4, basis="ibm_heron")
+    c = Circuit(4).rx(theta, 0).ry(phi, 1).rzz(theta, 0, 3).crx(phi, 1, 2).rz(theta, 2).rz(phi, 2)
+    target = BackendTarget.line(4, basis_gates={"rz", "sx", "x", "cz"})
     res = transpile(c, target, optimization_level=2, routing_trials=4, seed=0)
     _assert_hardware_compliant(res.circuit, target)
 
@@ -346,10 +340,10 @@ def test_kak_decompose_reconstruction_accuracy() -> None:
 @pytest.mark.parametrize(
     "n_qubits,n_layers,target_fn,opt_level,max_seconds",
     [
-        (16, 10, lambda: BackendTarget.grid(4, 4, basis="ibm_heron"), 2, 2.0),
-        (36, 10, lambda: BackendTarget.grid(6, 6, basis="google_willow"), 2, 3.0),
-        (64, 10, lambda: BackendTarget.grid(8, 8, basis="ibm_heron"), 2, 5.0),
-        (64, 8, lambda: BackendTarget.line(64, basis="ibm_heron"), 0, 5.0),
+        (16, 10, lambda: BackendTarget.grid(4, 4, basis_gates={"rz", "sx", "x", "cz"}), 2, 2.0),
+        (36, 10, lambda: BackendTarget.grid(6, 6, basis_gates={"rx", "ry", "rz", "cz"}), 2, 3.0),
+        (64, 10, lambda: BackendTarget.grid(8, 8, basis_gates={"rz", "sx", "x", "cz"}), 2, 5.0),
+        (64, 8, lambda: BackendTarget.line(64, basis_gates={"rz", "sx", "x", "cz"}), 0, 5.0),
     ],
 )
 def test_large_scale_16q_to_64q_transpile_compliance_and_speed(

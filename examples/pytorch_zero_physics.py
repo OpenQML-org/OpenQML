@@ -1,7 +1,7 @@
 """PyTorch layer training example with automatic NumPy fallback.
 
 Covers:
-  1. Selecting layer capacity from dimensions and a latency budget (`suggest_config`)
+  1. Deriving circuit dimensions from feature counts (`suggest_config`)
   2. Using `QuantumResidualBlock` and `QuantumLinear` inside `nn.Sequential`
   3. Replacing a linear layer in an existing `nn.Module` (`embed_quantum_layer`) and training with
   Adam
@@ -32,14 +32,14 @@ def run_pytorch_workflow() -> None:
     import torch.nn as nn
 
     torch.manual_seed(42)
-    cfg = suggest_config(in_features=8, out_features=8, latency_budget_ms=6.0)
+    cfg = suggest_config(in_features=8, out_features=8)
     print(f"[PyTorch] Recommended config: {cfg.summary()}")
 
     # 1. Use directly inside nn.Sequential
     model = nn.Sequential(
         nn.Linear(8, 8),
-        QuantumResidualBlock(8, capacity=cfg.capacity, seed=42).to_torch(),
-        QuantumLinear(8, 1, capacity="small", residual=False, seed=42).to_torch(),
+        QuantumResidualBlock(8, circuit_shape=cfg.circuit_shape, seed=42).to_torch(),
+        QuantumLinear(8, 1, circuit_shape=(4, 1), residual=False, seed=42).to_torch(),
     )
 
     x = torch.randn(24, 8)
@@ -57,7 +57,7 @@ def run_pytorch_workflow() -> None:
 
     # 2. Replace a linear layer in an existing MLP
     mlp = nn.Sequential(nn.Linear(6, 8), nn.Tanh(), nn.Linear(8, 8), nn.Tanh(), nn.Linear(8, 1))
-    embed_quantum_layer(mlp, capacity="small", residual=True, seed=7)
+    embed_quantum_layer(mlp, circuit_shape=(4, 1), residual=True, seed=7)
     x_mlp = torch.randn(16, 6)
     y_mlp = torch.cos(x_mlp[:, :1]) - 0.25 * x_mlp[:, 1:2]
     opt_mlp = torch.optim.Adam(mlp.parameters(), lr=0.05)
@@ -75,11 +75,11 @@ def run_pytorch_workflow() -> None:
 def run_numpy_fallback() -> None:
     """NumPy forward pass when PyTorch is not installed."""
     rng = np.random.default_rng(42)
-    cfg = suggest_config(in_features=8, out_features=4, latency_budget_ms=6.0)
+    cfg = suggest_config(in_features=8, out_features=4)
     print(f"[NumPy Fallback] Recommended config: {cfg.summary()}")
 
-    block = QuantumResidualBlock(8, capacity=cfg.capacity, seed=42)
-    head = QuantumLinear(8, 4, capacity="small", residual=True, seed=42)
+    block = QuantumResidualBlock(8, circuit_shape=cfg.circuit_shape, seed=42)
+    head = QuantumLinear(8, 4, circuit_shape=(4, 1), residual=True, seed=42)
     x = rng.normal(size=(12, 8))
     out = head(block(x))
     print(f"[NumPy Fallback] Forward output shape: {out.shape}")
@@ -91,7 +91,7 @@ def run_tabular_regressor() -> None:
     x = rng.normal(size=(400, 4))
     y = np.sin(x[:, 0]) + 0.5 * x[:, 1] - 0.2 * x[:, 2]
 
-    reg = QuantumRegressor(capacity="small", epochs=60, seed=0)
+    reg = QuantumRegressor(circuit_shape=(4, 1), epochs=60, seed=0)
     reg.fit(x[:300], y[:300])
     r2 = reg.score(x[300:], y[300:])
     print(f"[NumPy] QuantumRegressor test R^2: {r2:.3f}")

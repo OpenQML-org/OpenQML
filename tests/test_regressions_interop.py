@@ -207,11 +207,11 @@ def test_qasm31_lower_circuit_fractional_pow_multi_gate_still_raises():
 @pytest.mark.parametrize(
     ("name", "basis_gates"),
     [
-        ("ibm_heron", frozenset({"cz", "rz", "sx", "x"})),
+        ("rz_sx_cz", frozenset({"cz", "rz", "sx", "x"})),
         ("clifford_rz", frozenset({"cx", "h", "rz"})),
-        ("ionq_forte", frozenset({"rxx", "rz", "rx", "ry"})),
+        ("rx_ry_rxx", frozenset({"rxx", "rz", "rx", "ry"})),
         ("rigetti", frozenset({"cz", "rx", "rz"})),
-        ("google_willow", frozenset({"cz", "rz", "rx", "ry"})),
+        ("rx_ry_cz", frozenset({"cz", "rz", "rx", "ry"})),
         ("ibm_eagle_ecr", frozenset({"ecr", "rz", "sx", "x"})),
         ("iswap_rx_ry", frozenset({"iswap", "rx", "ry"})),
         ("rzz_u", frozenset({"rzz", "u"})),
@@ -278,8 +278,8 @@ def test_transpile_preserves_global_phase_symbolic_and_prove_equivalence():
         .cp(b, 0, 1)
     )
     for name, basis_gates in (
-        ("ibm_heron", frozenset({"cz", "rz", "sx", "x"})),
-        ("ionq_forte", frozenset({"rxx", "rz", "rx", "ry"})),
+        ("rz_sx_cz", frozenset({"cz", "rz", "sx", "x"})),
+        ("rx_ry_rxx", frozenset({"rxx", "rz", "rx", "ry"})),
         ("rzz_u", frozenset({"rzz", "u"})),
     ):
         target = transpile_mod.BackendTarget(

@@ -18,20 +18,13 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .._shape import CircuitShape, circuit_dimensions
 from ..errors import MissingDependencyError, ValidationError
 from .unified_hybrid import UnifiedHybridLayer
 
-CapacityLevel = Literal["small", "medium", "large", "expressive"]
 FrameworkName = Literal["numpy", "torch", "jax", "flax"]
 
-_CAPACITY_MAP: dict[str, tuple[int, int]] = {
-    "small": (4, 1),
-    "medium": (6, 2),
-    "large": (8, 3),
-    "expressive": (8, 3),
-}
-
-_MAX_HIDDEN_DIM = 16
+_DENSE_DISPATCH_WIDTH = 16
 
 
 def _import_torch() -> Any:
@@ -72,14 +65,6 @@ def _import_flax() -> tuple[Any, Any, Any]:
         ) from exc
 
 
-def _validate_capacity(capacity: str) -> tuple[int, int]:
-    if capacity not in _CAPACITY_MAP:
-        raise ValidationError(
-            f"capacity must be one of ('small', 'medium', 'large', 'expressive'); got {capacity!r}."
-        )
-    return _CAPACITY_MAP[capacity]
-
-
 def _validate_positive_int(value: int, name: str) -> int:
     if (
         isinstance(value, (bool, np.bool_))
@@ -102,14 +87,14 @@ def _validate_seed(seed: Any) -> int | None:
 
 
 def _resolve_latent_and_depth(
-    capacity: str,
+    circuit_shape: CircuitShape | None,
     *,
+    in_features: int | None,
     hidden_dim: int | None = None,
     n_qubits: int | None = None,
     n_layers: int | None = None,
 ) -> tuple[int, int]:
     """Resolve internal bottleneck width and depth from pure-ML or legacy kwargs."""
-    base_dim, base_depth = _validate_capacity(capacity)
 
     if hidden_dim is not None and n_qubits is not None and hidden_dim != n_qubits:
         raise ValidationError(
@@ -119,6 +104,14 @@ def _resolve_latent_and_depth(
 
     width_val = hidden_dim if hidden_dim is not None else n_qubits
     width_name = "hidden_dim" if hidden_dim is not None else "n_qubits"
+    if circuit_shape is not None:
+        base_dim, base_depth = circuit_dimensions(in_features, circuit_shape)
+        if (width_val is not None and width_val != base_dim) or (
+            n_layers is not None and n_layers != base_depth
+        ):
+            raise ValidationError("circuit_shape conflicts with explicit width or depth.")
+    elif width_val is None:
+        base_dim, base_depth = circuit_dimensions(in_features)
     if width_val is not None:
         width = _validate_positive_int(width_val, width_name)
     else:
@@ -127,7 +120,7 @@ def _resolve_latent_and_depth(
     if n_layers is not None:
         depth = _validate_positive_int(n_layers, "n_layers")
     else:
-        depth = base_depth
+        depth = base_depth if circuit_shape is not None else max(1, (width - 1).bit_length())
 
     return width, depth
 
@@ -320,7 +313,7 @@ def _build_dropin_hybrid_layer(
     *,
     seed: int | None = None,
 ) -> Any:
-    if n_qubits <= _MAX_HIDDEN_DIM:
+    if n_qubits <= _DENSE_DISPATCH_WIDTH:
         return UnifiedHybridLayer.from_dims(n_qubits, n_layers, seed=seed)
     return _ScalableMPSHybridAdapter(n_qubits, n_layers, seed=seed)
 
@@ -342,7 +335,7 @@ class DropInConfig:
 
     in_features: int
     out_features: int
-    capacity: CapacityLevel = "medium"
+    circuit_shape: CircuitShape | None = None
     residual: bool = True
     bias: bool = True
     hidden_dim: int | None = None
@@ -350,7 +343,9 @@ class DropInConfig:
     def __post_init__(self) -> None:
         _validate_positive_int(self.in_features, "in_features")
         _validate_positive_int(self.out_features, "out_features")
-        _resolve_latent_and_depth(self.capacity, hidden_dim=self.hidden_dim)
+        _resolve_latent_and_depth(
+            self.circuit_shape, in_features=self.in_features, hidden_dim=self.hidden_dim
+        )
 
 
 @dataclass(frozen=True)
@@ -360,7 +355,7 @@ class LayerSummary:
     layer_type: str
     in_features: int
     out_features: int
-    capacity: CapacityLevel
+    circuit_shape: CircuitShape | None
     latent_dim: int
     total_parameters: int
     residual: bool
@@ -368,7 +363,7 @@ class LayerSummary:
     def summary(self) -> str:
         return (
             f"{self.layer_type}(in_features={self.in_features}, out_features={self.out_features}, "
-            f"capacity={self.capacity!r}, latent_dim={self.latent_dim}, "
+            f"circuit_shape={self.circuit_shape!r}, latent_dim={self.latent_dim}, "
             f"params={self.total_parameters}, residual={self.residual})"
         )
 
@@ -396,7 +391,7 @@ def _resolve_restore_device(torch_mod: Any, device_str: str | None) -> Any:
 def _reconstruct_torch_quantum_linear(
     in_features: int,
     out_features: int,
-    capacity: CapacityLevel,
+    circuit_shape: CircuitShape | None,
     residual: bool,
     use_bias: bool,
     has_skip: bool,
@@ -414,7 +409,7 @@ def _reconstruct_torch_quantum_linear(
         in_features,
         out_features,
         hidden_dim=hidden_dim,
-        capacity=capacity,
+        circuit_shape=circuit_shape,
         residual=residual,
         bias=use_bias,
         n_layers=n_layers,
@@ -435,7 +430,7 @@ def _reconstruct_torch_quantum_linear(
 def _reconstruct_torch_quantum_residual_block(
     in_features: int,
     out_features: int,
-    capacity: CapacityLevel,
+    circuit_shape: CircuitShape | None,
     residual_scale: float,
     use_bias: bool,
     hidden_dim: int,
@@ -452,7 +447,7 @@ def _reconstruct_torch_quantum_residual_block(
         in_features,
         out_features,
         hidden_dim=hidden_dim,
-        capacity=capacity,
+        circuit_shape=circuit_shape,
         residual_scale=residual_scale,
         bias=use_bias,
         n_layers=n_layers,
@@ -472,7 +467,7 @@ def _reconstruct_torch_hybrid_mlp(
     hidden_dim: int,
     out_features: int,
     num_layers: int,
-    capacity: CapacityLevel,
+    circuit_shape: CircuitShape | None,
     residual: bool,
     use_bias: bool,
     dropout: float,
@@ -489,7 +484,7 @@ def _reconstruct_torch_hybrid_mlp(
         hidden_dim,
         out_features,
         num_layers=num_layers,
-        capacity=capacity,
+        circuit_shape=circuit_shape,
         residual=residual,
         bias=use_bias,
         dropout=dropout,
@@ -505,7 +500,7 @@ def _reconstruct_torch_hybrid_mlp(
 
 
 class QuantumLinear:
-    """Linear layer with standard ML arguments (`in_features`, `out_features`, `capacity`).
+    """Linear layer with standard ML arguments (`in_features`, `out_features`, `circuit_shape`).
 
     Aliased as `HybridLinear` for zero-quantum-jargon usage.
     """
@@ -516,7 +511,7 @@ class QuantumLinear:
         out_features: int,
         *,
         hidden_dim: int | None = None,
-        capacity: CapacityLevel = "medium",
+        circuit_shape: CircuitShape | None = None,
         residual: bool = True,
         bias: bool = True,
         seed: int | None = None,
@@ -528,13 +523,14 @@ class QuantumLinear:
         self.in_features = _validate_positive_int(in_features, "in_features")
         self.out_features = _validate_positive_int(out_features, "out_features")
         width, depth = _resolve_latent_and_depth(
-            capacity,
+            circuit_shape,
+            in_features=self.in_features,
             hidden_dim=hidden_dim,
             n_qubits=n_qubits,
             n_layers=n_layers,
         )
         validated_seed = _validate_seed(seed)
-        self.capacity: CapacityLevel = capacity
+        self.circuit_shape: CircuitShape = (width, depth)
         self.residual = bool(residual)
         self.use_bias = bool(bias)
         self.seed = validated_seed
@@ -577,7 +573,7 @@ class QuantumLinear:
             layer_type="QuantumLinear",
             in_features=self.in_features,
             out_features=self.out_features,
-            capacity=self.capacity,
+            circuit_shape=self.circuit_shape,
             latent_dim=self.latent_dim,
             total_parameters=int(total),
             residual=self.residual,
@@ -625,7 +621,7 @@ class QuantumLinear:
         out_f = self.out_features
         latent = self.latent_dim
         depth = self.depth
-        cap = self.capacity
+        cap = self.circuit_shape
         target_dtype = _resolve_torch_dtype(torch, self.dtype if dtype is None else dtype)
         target_device = self.device if device is None else device
 
@@ -637,7 +633,7 @@ class QuantumLinear:
                 self.in_features = in_f
                 self.out_features = out_f
                 self.hidden_dim = latent
-                self.capacity = cap
+                self.circuit_shape = cap
                 self.residual = use_residual
                 self._depth = depth
                 self.in_proj = nn.Linear(in_f, latent, bias=False, dtype=target_dtype)
@@ -731,7 +727,7 @@ class QuantumLinear:
                     (
                         self.in_features,
                         self.out_features,
-                        self.capacity,
+                        self.circuit_shape,
                         self.residual,
                         self.out_proj.bias is not None,
                         self.skip is not None,
@@ -747,7 +743,7 @@ class QuantumLinear:
             def extra_repr(self) -> str:
                 return (
                     f"in_features={self.in_features}, out_features={self.out_features}, "
-                    f"hidden_dim={self.hidden_dim}, capacity={self.capacity!r}, "
+                    f"hidden_dim={self.hidden_dim}, circuit_shape={self.circuit_shape!r}, "
                     f"residual={self.residual}"
                 )
 
@@ -848,7 +844,7 @@ class QuantumResidualBlock:
         *,
         in_features: int | None = None,
         hidden_dim: int | None = None,
-        capacity: CapacityLevel = "medium",
+        circuit_shape: CircuitShape | None = None,
         residual_scale: float = 0.2,
         bias: bool = True,
         seed: int | None = None,
@@ -869,7 +865,8 @@ class QuantumResidualBlock:
         )
 
         width, depth = _resolve_latent_and_depth(
-            capacity,
+            circuit_shape,
+            in_features=in_dim,
             hidden_dim=hidden_dim,
             n_qubits=n_qubits,
             n_layers=n_layers,
@@ -887,7 +884,7 @@ class QuantumResidualBlock:
         self.out_features = out_dim
         self.hidden_dim = width
         self.depth = depth
-        self.capacity: CapacityLevel = capacity
+        self.circuit_shape: CircuitShape = (width, depth)
         self.residual_scale = float(residual_scale)
         self.use_bias = bool(bias)
         self.seed = validated_seed
@@ -898,7 +895,7 @@ class QuantumResidualBlock:
             self.in_features,
             self.out_features,
             hidden_dim=width,
-            capacity=capacity,
+            circuit_shape=circuit_shape,
             residual=False,
             bias=self.use_bias,
             seed=validated_seed,
@@ -923,7 +920,7 @@ class QuantumResidualBlock:
             layer_type="QuantumResidualBlock",
             in_features=self.in_features,
             out_features=self.out_features,
-            capacity=self.capacity,
+            circuit_shape=self.circuit_shape,
             latent_dim=inner.latent_dim,
             total_parameters=int(total),
             residual=True,
@@ -966,7 +963,7 @@ class QuantumResidualBlock:
         out_f = self.out_features
         hidden_d = self.hidden_dim
         depth = self.depth
-        cap = self.capacity
+        cap = self.circuit_shape
         scale = self.residual_scale
         use_bias = self.use_bias
         skip_np = self.skip_proj
@@ -980,7 +977,7 @@ class QuantumResidualBlock:
                 self.in_features = in_f
                 self.out_features = out_f
                 self.hidden_dim = hidden_d
-                self.capacity = cap
+                self.circuit_shape = cap
                 self.residual_scale = scale
                 self._depth = depth
                 self._use_bias = use_bias
@@ -1036,7 +1033,7 @@ class QuantumResidualBlock:
                     (
                         self.in_features,
                         self.out_features,
-                        self.capacity,
+                        self.circuit_shape,
                         self.residual_scale,
                         self._use_bias,
                         self.hidden_dim,
@@ -1116,7 +1113,7 @@ class HybridMLP:
         out_features: int,
         *,
         num_layers: int = 2,
-        capacity: CapacityLevel = "small",
+        circuit_shape: CircuitShape | None = None,
         residual: bool = True,
         bias: bool = True,
         dropout: float = 0.0,
@@ -1128,7 +1125,7 @@ class HybridMLP:
         self.hidden_dim = _validate_positive_int(hidden_dim, "hidden_dim")
         self.out_features = _validate_positive_int(out_features, "out_features")
         self.num_layers = _validate_positive_int(num_layers, "num_layers")
-        _validate_capacity(capacity)
+        circuit_dimensions(self.in_features, circuit_shape)
         if (
             isinstance(dropout, (bool, np.bool_))
             or not isinstance(dropout, (int, float, np.integer, np.floating))
@@ -1137,7 +1134,7 @@ class HybridMLP:
         ):
             raise ValidationError(f"dropout must be in [0.0, 1.0); got {dropout!r}.")
         validated_seed = _validate_seed(seed)
-        self.capacity: CapacityLevel = capacity
+        self.circuit_shape: CircuitShape | None = circuit_shape
         self.residual = bool(residual)
         self.use_bias = bool(bias)
         self.dropout = float(dropout)
@@ -1152,7 +1149,7 @@ class HybridMLP:
                 QuantumLinear(
                     self.in_features,
                     self.out_features,
-                    capacity=capacity,
+                    circuit_shape=circuit_shape,
                     residual=residual,
                     bias=bias,
                     seed=None if seed is None else base_seed,
@@ -1165,7 +1162,7 @@ class HybridMLP:
                 QuantumLinear(
                     self.in_features,
                     self.hidden_dim,
-                    capacity=capacity,
+                    circuit_shape=circuit_shape,
                     residual=residual,
                     bias=bias,
                     seed=None if seed is None else base_seed,
@@ -1179,7 +1176,7 @@ class HybridMLP:
                     self.blocks.append(
                         QuantumResidualBlock(
                             self.hidden_dim,
-                            capacity=capacity,
+                            circuit_shape=circuit_shape,
                             bias=bias,
                             seed=s,
                             device=device,
@@ -1191,7 +1188,7 @@ class HybridMLP:
                         QuantumLinear(
                             self.hidden_dim,
                             self.hidden_dim,
-                            capacity=capacity,
+                            circuit_shape=circuit_shape,
                             residual=False,
                             bias=bias,
                             seed=s,
@@ -1203,7 +1200,7 @@ class HybridMLP:
                 QuantumLinear(
                     self.hidden_dim,
                     self.out_features,
-                    capacity=capacity,
+                    circuit_shape=circuit_shape,
                     residual=False,
                     bias=bias,
                     seed=None if seed is None else base_seed + self.num_layers,
@@ -1218,7 +1215,7 @@ class HybridMLP:
             layer_type="HybridMLP",
             in_features=self.in_features,
             out_features=self.out_features,
-            capacity=self.capacity,
+            circuit_shape=self.circuit_shape,
             latent_dim=self.hidden_dim,
             total_parameters=int(total),
             residual=self.residual,
@@ -1249,7 +1246,7 @@ class HybridMLP:
         hid = self.hidden_dim
         out_f = self.out_features
         n_layers = self.num_layers
-        cap = self.capacity
+        cap = self.circuit_shape
         use_res = self.residual
         use_bias = self.use_bias
         drop_p = self.dropout
@@ -1263,7 +1260,7 @@ class HybridMLP:
                 self.hidden_dim = hid
                 self.out_features = out_f
                 self.num_layers = n_layers
-                self.capacity = cap
+                self.circuit_shape = cap
                 self.residual = use_res
                 self._use_bias = use_bias
                 self.dropout_p = drop_p
@@ -1293,7 +1290,7 @@ class HybridMLP:
                         self.hidden_dim,
                         self.out_features,
                         self.num_layers,
-                        self.capacity,
+                        self.circuit_shape,
                         self.residual,
                         self._use_bias,
                         self.dropout_p,
@@ -1308,7 +1305,7 @@ class HybridMLP:
                 return (
                     f"in_features={self.in_features}, hidden_dim={self.hidden_dim}, "
                     f"out_features={self.out_features}, num_layers={self.num_layers}, "
-                    f"capacity={self.capacity!r}"
+                    f"circuit_shape={self.circuit_shape!r}"
                 )
 
         mod = _TorchHybridMLP()
@@ -1373,7 +1370,7 @@ class QuantumFeatureMap:
         out_features: int | None = None,
         *,
         hidden_dim: int | None = None,
-        capacity: CapacityLevel = "medium",
+        circuit_shape: CircuitShape | None = None,
         seed: int | None = None,
         n_qubits: int | None = None,
         n_layers: int | None = None,
@@ -1381,7 +1378,7 @@ class QuantumFeatureMap:
         self.in_features = in_features
         self.out_features = out_features
         self.hidden_dim = hidden_dim
-        self.capacity = capacity
+        self.circuit_shape = circuit_shape
         self.seed = seed
         self.n_qubits = n_qubits
         self.n_layers = n_layers
@@ -1391,7 +1388,8 @@ class QuantumFeatureMap:
         if "_latent_dim" in self.__dict__:
             return int(self.__dict__["_latent_dim"])
         width, _ = _resolve_latent_and_depth(
-            self.capacity,
+            self.circuit_shape,
+            in_features=self.in_features,
             hidden_dim=self.hidden_dim,
             n_qubits=self.n_qubits,
             n_layers=self.n_layers,
@@ -1403,7 +1401,8 @@ class QuantumFeatureMap:
         if "_depth" in self.__dict__:
             return int(self.__dict__["_depth"])
         _, depth = _resolve_latent_and_depth(
-            self.capacity,
+            self.circuit_shape,
+            in_features=self.in_features,
             hidden_dim=self.hidden_dim,
             n_qubits=self.n_qubits,
             n_layers=self.n_layers,
@@ -1416,7 +1415,7 @@ class QuantumFeatureMap:
             "in_features": self.in_features,
             "out_features": self.out_features,
             "hidden_dim": self.hidden_dim,
-            "capacity": self.capacity,
+            "circuit_shape": self.circuit_shape,
             "seed": self.seed,
             "n_qubits": self.n_qubits,
             "n_layers": self.n_layers,
@@ -1447,7 +1446,7 @@ class QuantumFeatureMap:
             self.__dict__.pop(attr, None)
         return self
 
-    def _validate_and_resolve(self) -> tuple[int | None, int, int, int, int]:
+    def _validate_and_resolve(self, feature_count: int) -> tuple[int | None, int, int, int, int]:
         in_f = (
             None
             if self.in_features is None
@@ -1459,7 +1458,8 @@ class QuantumFeatureMap:
             else _validate_positive_int(self.out_features, "out_features")
         )
         width, depth = _resolve_latent_and_depth(
-            self.capacity,
+            self.circuit_shape,
+            in_features=feature_count,
             hidden_dim=self.hidden_dim,
             n_qubits=self.n_qubits,
             n_layers=self.n_layers,
@@ -1471,8 +1471,8 @@ class QuantumFeatureMap:
 
     def fit(self, X: np.ndarray, y: np.ndarray | None = None) -> QuantumFeatureMap:
         del y
-        in_f, resolved_out, width, depth, eff_seed = self._validate_and_resolve()
-        x_arr, _ = _validate_array_2d(X, "X", expected_cols=in_f)
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        in_f, resolved_out, width, depth, eff_seed = self._validate_and_resolve(int(x_arr.shape[1]))
         self._latent_dim = width
         self._depth = depth
         self._resolved_out_features = resolved_out
@@ -1483,7 +1483,7 @@ class QuantumFeatureMap:
             self.in_features_,
             resolved_out,
             hidden_dim=width,
-            capacity=self.capacity,
+            circuit_shape=self.circuit_shape,
             residual=False,
             bias=False,
             seed=eff_seed,
@@ -1507,7 +1507,7 @@ class QuantumFeatureMap:
     def __repr__(self) -> str:
         return (
             f"HybridFeatureMap(in_features={self.in_features}, out_features={self.out_features}, "
-            f"capacity={self.capacity!r})"
+            f"circuit_shape={self.circuit_shape!r})"
         )
 
     def kernel_matrix(self, X1: np.ndarray, X2: np.ndarray | None = None) -> np.ndarray:
@@ -1525,7 +1525,7 @@ class _BaseQuantumEstimator:
         out_features: int | None,
         *,
         hidden_dim: int | None = None,
-        capacity: CapacityLevel = "medium",
+        circuit_shape: CircuitShape | None = None,
         epochs: int = 30,
         lr: float = 0.05,
         seed: int | None = None,
@@ -1535,7 +1535,7 @@ class _BaseQuantumEstimator:
         self.in_features = in_features
         self.out_features = out_features
         self.hidden_dim = hidden_dim
-        self.capacity = capacity
+        self.circuit_shape = circuit_shape
         self.epochs = epochs
         self.lr = lr
         self.seed = seed
@@ -1547,7 +1547,8 @@ class _BaseQuantumEstimator:
         if "_latent_dim" in self.__dict__:
             return int(self.__dict__["_latent_dim"])
         width, _ = _resolve_latent_and_depth(
-            self.capacity,
+            self.circuit_shape,
+            in_features=self.in_features,
             hidden_dim=self.hidden_dim,
             n_qubits=self.n_qubits,
             n_layers=self.n_layers,
@@ -1559,7 +1560,8 @@ class _BaseQuantumEstimator:
         if "_depth" in self.__dict__:
             return int(self.__dict__["_depth"])
         _, depth = _resolve_latent_and_depth(
-            self.capacity,
+            self.circuit_shape,
+            in_features=self.in_features,
             hidden_dim=self.hidden_dim,
             n_qubits=self.n_qubits,
             n_layers=self.n_layers,
@@ -1570,7 +1572,8 @@ class _BaseQuantumEstimator:
     def hybrid_layer(self) -> UnifiedHybridLayer:
         if "_hybrid_layer" not in self.__dict__ or self.__dict__["_hybrid_layer"] is None:
             width, depth = _resolve_latent_and_depth(
-                self.capacity,
+                self.circuit_shape,
+                in_features=self.in_features,
                 hidden_dim=self.hidden_dim,
                 n_qubits=self.n_qubits,
                 n_layers=self.n_layers,
@@ -1607,14 +1610,17 @@ class _BaseQuantumEstimator:
         ):
             self.__dict__.pop(attr, None)
 
-    def _validate_base_params(self) -> tuple[int | None, int, int, int, float, int]:
+    def _validate_base_params(
+        self, feature_count: int
+    ) -> tuple[int | None, int, int, int, float, int]:
         in_f = (
             None
             if self.in_features is None
             else _validate_positive_int(self.in_features, "in_features")
         )
         width, depth = _resolve_latent_and_depth(
-            self.capacity,
+            self.circuit_shape,
+            in_features=feature_count,
             hidden_dim=self.hidden_dim,
             n_qubits=self.n_qubits,
             n_layers=self.n_layers,
@@ -1743,7 +1749,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
         n_classes: int | None = None,
         *,
         hidden_dim: int | None = None,
-        capacity: CapacityLevel = "medium",
+        circuit_shape: CircuitShape | None = None,
         epochs: int = 30,
         lr: float = 0.05,
         seed: int | None = None,
@@ -1753,7 +1759,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
         self.in_features = in_features
         self.n_classes = n_classes
         self.hidden_dim = hidden_dim
-        self.capacity = capacity
+        self.circuit_shape = circuit_shape
         self.epochs = epochs
         self.lr = lr
         self.seed = seed
@@ -1766,7 +1772,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
             "in_features": self.in_features,
             "n_classes": self.n_classes,
             "hidden_dim": self.hidden_dim,
-            "capacity": self.capacity,
+            "circuit_shape": self.circuit_shape,
             "epochs": self.epochs,
             "lr": self.lr,
             "seed": self.seed,
@@ -1790,7 +1796,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
     def __repr__(self) -> str:
         return (
             f"HybridClassifier(in_features={self.in_features}, n_classes={self.n_classes}, "
-            f"capacity={self.capacity!r}, epochs={self.epochs})"
+            f"circuit_shape={self.circuit_shape!r}, epochs={self.epochs})"
         )
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> QuantumClassifier:
@@ -1798,7 +1804,10 @@ class QuantumClassifier(_BaseQuantumEstimator):
             raise ValidationError(
                 "HybridClassifier requires y to be passed, but the target y is None."
             )
-        in_f, width, depth, epochs_val, lr_val, eff_seed = self._validate_base_params()
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        in_f, width, depth, epochs_val, lr_val, eff_seed = self._validate_base_params(
+            int(x_arr.shape[1])
+        )
         n_classes_param = self.n_classes
         if n_classes_param is not None:
             if (
@@ -1810,7 +1819,6 @@ class QuantumClassifier(_BaseQuantumEstimator):
                     f"n_classes must be an integer >= 2; got {n_classes_param!r}."
                 )
             n_classes_param = int(n_classes_param)
-        x_arr, _ = _validate_array_2d(X, "X", expected_cols=in_f)
         y_arr = np.asarray(y)
         if y_arr.ndim == 2 and y_arr.shape[1] == 1:
             _warn_data_conversion(
@@ -1970,7 +1978,7 @@ class QuantumRegressor(_BaseQuantumEstimator):
         out_features: int = 1,
         *,
         hidden_dim: int | None = None,
-        capacity: CapacityLevel = "medium",
+        circuit_shape: CircuitShape | None = None,
         epochs: int = 30,
         lr: float = 0.05,
         seed: int | None = None,
@@ -1982,7 +1990,7 @@ class QuantumRegressor(_BaseQuantumEstimator):
         self.in_features = in_features
         self.out_features = out_features
         self.hidden_dim = hidden_dim
-        self.capacity = capacity
+        self.circuit_shape = circuit_shape
         self.epochs = epochs
         self.lr = lr
         self.seed = seed
@@ -1995,7 +2003,7 @@ class QuantumRegressor(_BaseQuantumEstimator):
             "in_features": self.in_features,
             "out_features": self.out_features,
             "hidden_dim": self.hidden_dim,
-            "capacity": self.capacity,
+            "circuit_shape": self.circuit_shape,
             "epochs": self.epochs,
             "lr": self.lr,
             "seed": self.seed,
@@ -2019,7 +2027,7 @@ class QuantumRegressor(_BaseQuantumEstimator):
     def __repr__(self) -> str:
         return (
             f"HybridRegressor(in_features={self.in_features}, out_features={self.out_features}, "
-            f"capacity={self.capacity!r}, epochs={self.epochs})"
+            f"circuit_shape={self.circuit_shape!r}, epochs={self.epochs})"
         )
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> QuantumRegressor:
@@ -2027,9 +2035,11 @@ class QuantumRegressor(_BaseQuantumEstimator):
             raise ValidationError(
                 "HybridRegressor requires y to be passed, but the target y is None."
             )
-        in_f, width, depth, epochs_val, lr_val, eff_seed = self._validate_base_params()
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        in_f, width, depth, epochs_val, lr_val, eff_seed = self._validate_base_params(
+            int(x_arr.shape[1])
+        )
         out_f = _validate_positive_int(self.out_features, "out_features")
-        x_arr, _ = _validate_array_2d(X, "X", expected_cols=in_f)
         y_in = np.asarray(y)
         if np.iscomplexobj(y_in):
             raise ValidationError("Complex data not supported for y.")
@@ -2127,11 +2137,10 @@ def auto_layer(
     out_features: int | None = None,
     *,
     hidden_dim: int | None = None,
-    capacity: CapacityLevel | None = None,
+    circuit_shape: CircuitShape | None = None,
     residual: bool = True,
     bias: bool = True,
     framework: FrameworkName = "numpy",
-    latency_budget_ms: float | None = None,
     seed: int | None = None,
     device: Any = None,
     dtype: Any = None,
@@ -2145,18 +2154,15 @@ def auto_layer(
     out_features:
         Output feature dimension (defaults to `in_features`).
     hidden_dim:
-        Optional internal bottleneck width (overrides capacity default).
-    capacity:
-        One of `"small"`, `"medium"`, `"large"`, or `"expressive"`. If `None` and
-        `latency_budget_ms` is given, automatically selected from latency budget.
+        Optional internal bottleneck width (inferred from input width when omitted).
+    circuit_shape:
+        Explicit (qubits, layers). Omit to infer both from the input width.
     residual:
         Whether to include a residual skip connection (recommended for deep nets).
     bias:
         Whether to include a learnable output bias.
     framework:
         Target backend: `"numpy"` (default), `"torch"`, `"jax"`, or `"flax"`.
-    latency_budget_ms:
-        Optional per-forward latency target in milliseconds to auto-select capacity.
     seed, device, dtype:
         Standard ML initialization and placement arguments.
     """
@@ -2169,38 +2175,12 @@ def auto_layer(
             f"framework must be one of ('numpy', 'torch', 'jax', 'flax'); got {framework!r}."
         )
 
-    chosen_capacity: CapacityLevel
-    if capacity is not None:
-        _validate_capacity(capacity)
-        chosen_capacity = capacity
-    elif latency_budget_ms is not None:
-        if isinstance(latency_budget_ms, (bool, np.bool_)) or not isinstance(
-            latency_budget_ms, (int, float, np.integer, np.floating)
-        ):
-            raise ValidationError(
-                f"latency_budget_ms must be positive and finite; got {latency_budget_ms!r}."
-            )
-        budget = float(latency_budget_ms)
-        if not math.isfinite(budget) or budget <= 0.0:
-            raise ValidationError(
-                f"latency_budget_ms must be positive and finite; got {latency_budget_ms!r}."
-            )
-        overhead = 0.004 * (in_f + out_f)
-        if 14.0 + overhead <= budget:
-            chosen_capacity = "large"
-        elif 4.5 + overhead <= budget:
-            chosen_capacity = "medium"
-        else:
-            chosen_capacity = "small"
-    else:
-        chosen_capacity = "medium"
-
     if residual and in_f == out_f:
         layer: Any = HybridResidualBlock(
             in_f,
             out_f,
             hidden_dim=hidden_dim,
-            capacity=chosen_capacity,
+            circuit_shape=circuit_shape,
             bias=bias,
             seed=seed,
             device=device,
@@ -2211,7 +2191,7 @@ def auto_layer(
             in_f,
             out_f,
             hidden_dim=hidden_dim,
-            capacity=chosen_capacity,
+            circuit_shape=circuit_shape,
             residual=residual,
             bias=bias,
             seed=seed,
@@ -2229,7 +2209,7 @@ def auto_layer(
 
 
 __all__ = [
-    "CapacityLevel",
+    "CircuitShape",
     "DropInConfig",
     "LayerSummary",
     "QuantumLinear",

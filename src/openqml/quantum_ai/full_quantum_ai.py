@@ -1,24 +1,15 @@
-"""Scalable End-to-End Full-Quantum AI Engine (Zero Transformer, Zero Autoregressive).
+"""Document and vector retrieval with matrix product states.
 
-Encodes arbitrary natural-language user input directly into multi-qubit Matrix Product
-States (MPS) via non-commuting entangling quantum circuits (scaling to 16-32+ qubits
-in polynomial O(n * chi^3) time), reasons in Hilbert space via:
-  1. Non-commutative brickwall Ry/Rz/Rzz MPS Quantum State Encoding (BCH order sensitivity)
-  2. Exact 1Q & 2Q Entangled Transverse Pauli Readout (<Y>, <Z>, <YY>, <ZZ>, <YZ>, <ZY>)
-  3. Coherent Generalized Quantum Singular Value Transformation (GQSVT; arXiv:2508.21390v2)
-  4. p-Body Quantum Gibbs Dense Associative Memory (zero classical softmax)
-  5. Quantum Sheaf Grover Amplitude Amplification & One-Shot Born-Rule POVM Collapse
-
-Supports continual knowledge ingestion (`ingest`), multi-hop quantum chaining (`ask`),
-quantum-geometric parameter adaptation (`fit`), and exact OpenQML `Circuit` export (`to_circuit`).
+Text and numeric inputs drive local rotations and nearest-neighbor interactions.
+Retrieval scores the states supplied to ingest or ingest_vectors. The optional
+observable mixture and polynomial filter use caller-supplied coefficients.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
-import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -32,12 +23,12 @@ from ..sim._mps import (
     _shift_center_to_pair,
     _two_site,
     mps_inner_product,
+    mps_log_inner_product,
 )
 from ._state_workspace import budget_bytes, require_bytes, state_bytes, state_factorization
 from .associative_flow import QuantumEntangledDAM
+from .native_quantum_ai import _TOKEN_RE
 from .qsvt_lchs import GQSPFitResult, fit_gqsp_angles, gqsvt_apply_operator
-
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 
 _PAULI_Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
 _PAULI_Z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
@@ -109,6 +100,31 @@ def _rzz_mat(theta: float) -> np.ndarray:
     return np.diag(np.array([e_neg, e_pos, e_pos, e_neg], dtype=np.complex128))
 
 
+def _normalized_overlaps(
+    memories: Iterable[list[np.ndarray]],
+    query: list[np.ndarray],
+    count: int,
+    correlations: np.ndarray | None = None,
+    fraction: float | None = None,
+) -> np.ndarray:
+    """Normalize before exponentiating, including when all overlaps are subnormal."""
+    phases = np.empty(count, dtype=np.complex128)
+    logs = np.empty(count, dtype=np.float64)
+    for i, sites in enumerate(memories):
+        phases[i], logs[i] = mps_log_inner_product(sites, query)
+    if fraction and correlations is not None:
+        with np.errstate(divide="ignore"):
+            direct = logs + np.log1p(-fraction)
+            observed = np.log(fraction * np.maximum(correlations, 0.0))
+        phases[~np.isfinite(logs)] = 1.0
+        logs = np.logaddexp(direct, observed)
+    peak = float(logs.max())
+    if not math.isfinite(peak):
+        raise ValueError("Query has no finite overlap with stored states.")
+    phases *= np.exp(logs - peak)
+    return phases / np.linalg.norm(phases)
+
+
 def _diagonal_gibbs(state: np.ndarray, beta: float, p_body: int) -> np.ndarray:
     state = state / np.linalg.norm(state)
     couplings = np.ones(state.size) if p_body == 2 else np.abs(state) ** (p_body - 2)
@@ -120,18 +136,20 @@ def _diagonal_gibbs(state: np.ndarray, beta: float, p_body: int) -> np.ndarray:
 class FullQuantumAIConfig:
     """Configuration for the scalable Full-Quantum AI engine."""
 
-    num_qubits: int = 16
+    num_qubits: int
     max_bond_dim: int | None = None
     svd_tolerance: float = 1e-10
     max_encoded_units: int | None = None
     gibbs_beta: float = 14.0
     p_body: int = 4
-    gqsvt_coeffs: tuple[complex, ...] = (0.36, 0.30, 0.16, -0.07, 0.03)
+    gqsvt_coeffs: tuple[complex, ...] | None = None
+    observable_fraction: float | None = None
+    initial_phase_weights: tuple[tuple[float, ...], ...] | None = None
     max_memory_mb: float | None = None
     factorization_device: str = "cpu"
 
     def __post_init__(self) -> None:
-        integer(self.num_qubits, "num_qubits", 2)
+        integer(self.num_qubits, "num_qubits", 1)
         if self.max_bond_dim is not None:
             integer(self.max_bond_dim, "max_bond_dim", 1)
         if self.max_encoded_units is not None:
@@ -184,14 +202,25 @@ class FullQuantumAI:
     quantum Gibbs associative memory, and Grover consistent-subspace amplification.
     """
 
-    def __init__(self, config: FullQuantumAIConfig | None = None) -> None:
-        self.config = config or FullQuantumAIConfig()
+    def __init__(self, config: FullQuantumAIConfig) -> None:
+        self.config = config
         n = self.config.num_qubits
         self._budget = budget_bytes(self.config.max_memory_mb)
         require_bytes(448 * n, self._budget, "Full quantum register")
-        self.phase_weights = np.ones((3, n), dtype=np.float64)
-        self._gqsp_fit: GQSPFitResult = fit_gqsp_angles(
-            np.asarray(self.config.gqsvt_coeffs, dtype=np.complex128)
+        self.phase_weights = (
+            np.ones((3, n), dtype=np.float64)
+            if self.config.initial_phase_weights is None
+            else np.array(self.config.initial_phase_weights, dtype=np.float64, copy=True)
+        )
+        if self.phase_weights.shape != (3, n) or not np.all(np.isfinite(self.phase_weights)):
+            raise ValueError("initial_phase_weights must be a finite (3, num_qubits) matrix.")
+        fraction = self.config.observable_fraction
+        if fraction is not None and not 0 <= fraction <= 1:
+            raise ValueError("observable_fraction must be in [0,1].")
+        self._gqsp_fit: GQSPFitResult | None = (
+            None
+            if self.config.gqsvt_coeffs is None
+            else fit_gqsp_angles(np.asarray(self.config.gqsvt_coeffs, dtype=np.complex128))
         )
         self._knowledge: list[_QuantumKnowledgeEntry] = []
         self._pauli_matrix: np.ndarray | None = (
@@ -215,7 +244,6 @@ class FullQuantumAI:
             "_knowledge_gram",
             "_vector_inputs",
             "_vector_targets",
-            "_vector_obs_matrix",
         ):
             array = getattr(self, name, None)
             if array is not None:
@@ -412,8 +440,12 @@ class FullQuantumAI:
             self._pauli_matrix = None
             self._knowledge_gram = None
             return
-        self._admit_gram(k_count, extra=8 * k_count * (6 * self.config.num_qubits - 4))
-        self._pauli_matrix = np.vstack([e.pauli_observables for e in self._knowledge])
+        extra = (
+            8 * k_count * (6 * self.config.num_qubits - 4) if self.config.observable_fraction else 0
+        )
+        self._admit_gram(k_count, extra=extra)
+        if self.config.observable_fraction:
+            self._pauli_matrix = np.vstack([e.pauli_observables for e in self._knowledge])
         if self._knowledge_gram is not None and self._knowledge_gram.shape == (
             old_count,
             old_count,
@@ -462,8 +494,10 @@ class FullQuantumAI:
                     continue
                 full_text = f"{topic}: {text}" if topic else text
                 sites, pauli_obs, ent_bits, _ = self.encode_to_mps(full_text)
-                p_norm = float(np.linalg.norm(pauli_obs))
-                unit_obs = pauli_obs / p_norm if p_norm > 1e-12 else np.zeros_like(pauli_obs)
+                unit_obs = np.empty(0, dtype=np.float64)
+                if self.config.observable_fraction:
+                    norm = float(np.linalg.norm(pauli_obs))
+                    unit_obs = pauli_obs / norm if norm else np.zeros_like(pauli_obs)
                 self._admit_gram(len(self._knowledge) + 1, extra=state_bytes(sites))
                 self._knowledge.append(
                     _QuantumKnowledgeEntry(
@@ -482,40 +516,6 @@ class FullQuantumAI:
             self._pauli_matrix, self._knowledge_gram = old_pauli, old_gram
             raise
         return added
-
-    def _query_amplitudes_subset(
-        self,
-        query_sites: list[np.ndarray],
-        query_obs: np.ndarray,
-        indices: np.ndarray,
-        pauli_corrs: np.ndarray,
-    ) -> np.ndarray:
-        """Compute complex amplitudes on active quantum subspace."""
-        m = indices.size
-        amps = np.empty(m, dtype=np.complex128)
-        for pos, idx in enumerate(indices):
-            ov_mps = complex(mps_inner_product(self._knowledge[int(idx)].mps_sites, query_sites))
-            phase = math.atan2(ov_mps.imag, ov_mps.real) if abs(ov_mps) > 1e-15 else 0.0
-            mag = 0.15 * abs(ov_mps) + 0.85 * max(float(pauli_corrs[pos]), 0.0)
-            amps[pos] = mag * complex(math.cos(phase), math.sin(phase))
-        norm = float(np.linalg.norm(amps))
-        if norm <= 1e-15:
-            return np.full(m, 1.0 / math.sqrt(float(m)), dtype=np.complex128)
-        return amps / norm
-
-    def _subspace_gram(self, indices: np.ndarray) -> np.ndarray:
-        k_count = len(self._knowledge)
-        if self._knowledge_gram is not None and indices.size == k_count:
-            return self._knowledge_gram
-        m = indices.size
-        gram = np.eye(m, dtype=np.complex128)
-        for a in range(m):
-            sa = self._knowledge[int(indices[a])].mps_sites
-            for b in range(a + 1, m):
-                ov = complex(mps_inner_product(sa, self._knowledge[int(indices[b])].mps_sites))
-                gram[a, b] = ov
-                gram[b, a] = ov.conjugate()
-        return 0.5 * (gram + gram.conj().T)
 
     def _gram_dam_retrieve(
         self,
@@ -589,31 +589,27 @@ class FullQuantumAI:
         query_circuit = self.to_circuit(prompt) if build_circuit else None
         q_sites, q_obs, ent_bits, max_bond = self.encode_to_mps(prompt)
 
-        # Stage 1: Single BLAS GEMV across all K normalized 1q/2q Pauli observable vectors
-        q_obs_norm = float(np.linalg.norm(q_obs))
-        if q_obs_norm > 1e-12 and self._pauli_matrix is not None:
-            all_pauli_corrs = self._pauli_matrix @ (q_obs / q_obs_norm)
-        else:
-            all_pauli_corrs = np.zeros(k_count, dtype=np.float64)
-
         self._admit_gram(k_count, extra=state_bytes(q_sites))
-        active_idx = np.arange(k_count, dtype=np.int64)
-        active_corrs = all_pauli_corrs
-
-        m = active_idx.size
-        q_amps = self._query_amplitudes_subset(q_sites, q_obs, active_idx, active_corrs)
-
-        # Stage 2: Coherent GQSVT (Liu et al. arXiv:2508.21390v2) mixed-parity operator transform
-        gram = self._subspace_gram(active_idx)
-        op_sem = (0.75 * np.eye(m, dtype=np.complex128) + 0.25 * gram) * (
-            np.abs(q_amps)[:, None] + 0.10
+        fraction = self.config.observable_fraction
+        correlations = None
+        if self._pauli_matrix is not None:
+            norm = float(np.linalg.norm(q_obs))
+            correlations = self._pauli_matrix @ (q_obs / norm if norm else q_obs)
+        q_amps = _normalized_overlaps(
+            (entry.mps_sites for entry in self._knowledge), q_sites, k_count, correlations, fraction
         )
-        psi_gqsvt, gqsvt_prob, _ = gqsvt_apply_operator(
-            op_sem,
-            q_amps,
-            np.asarray(self.config.gqsvt_coeffs, dtype=np.complex128),
-            fit=self._gqsp_fit,
-        )
+        gram = self._knowledge_gram
+        if gram is None:
+            raise ValueError("Document index is empty.")
+        if self.config.gqsvt_coeffs is None:
+            psi_gqsvt, gqsvt_prob = q_amps, 1.0
+        else:
+            psi_gqsvt, gqsvt_prob, _ = gqsvt_apply_operator(
+                gram * np.abs(q_amps)[:, None],
+                q_amps,
+                np.asarray(self.config.gqsvt_coeffs, dtype=np.complex128),
+                fit=self._gqsp_fit,
+            )
 
         # Stage 3: Gram-embedded p-Body Pure-Quantum Gibbs Associative Memory (zero softmax)
         evolved_state, hop_local = self._gram_dam_retrieve(
@@ -622,27 +618,35 @@ class FullQuantumAI:
 
         # Optional Stage 3b: Full-corpus multi-hop chaining using retrieved attractor as bridge
         if multi_hop and k_count >= 2:
-            hop_global = int(active_idx[hop_local])
-            hop_entry = self._knowledge[hop_global]
-            hop_corrs = self._pauli_matrix[active_idx] @ hop_entry.pauli_observables
-            hop_amps = self._query_amplitudes_subset(
-                hop_entry.mps_sites, hop_entry.pauli_observables, active_idx, hop_corrs
+            hop_entry = self._knowledge[hop_local]
+            hop_corrs = (
+                self._pauli_matrix @ hop_entry.pauli_observables
+                if self._pauli_matrix is not None
+                else None
             )
-            bridge_state = 0.75 * evolved_state + 0.25 * hop_amps
+            hop_amps = _normalized_overlaps(
+                (entry.mps_sites for entry in self._knowledge),
+                hop_entry.mps_sites,
+                k_count,
+                hop_corrs,
+                fraction,
+            )
+            bridge_state = evolved_state + hop_amps
             b_norm = float(np.linalg.norm(bridge_state))
             if b_norm > 1e-15:
                 bridge_state = bridge_state / b_norm
             evolved_state, _ = self._gram_dam_retrieve(
-                bridge_state, gram, beta=0.5 * self.config.gibbs_beta
+                bridge_state, gram, beta=self.config.gibbs_beta
             )
 
+        m = k_count
         # Stage 4: Coherent State-Level Grover Amplification (intrinsic threshold, top_k-invariant)
         raw_probs = np.abs(evolved_state) ** 2
         raw_probs = raw_probs / max(float(np.sum(raw_probs)), 1e-15)
         k_eff = min(int(top_k), m)
         order = np.argsort(raw_probs)[::-1]
         max_marked = max(1, m // 2)
-        consistent_local = [int(i) for i in order[:max_marked] if raw_probs[int(i)] > 0.25 / m]
+        consistent_local = [int(i) for i in order[:max_marked] if raw_probs[int(i)] > 1.0 / m]
         if not consistent_local:
             consistent_local = [int(order[0])]
 
@@ -669,16 +673,10 @@ class FullQuantumAI:
         sub_probs = sub_probs / max(float(np.sum(sub_probs)), 1e-15)
         stage5_marked_prob = float(np.sum(sub_probs[marked_mask]))
 
-        if m == k_count:
-            born_probs = sub_probs
-        else:
-            born_probs = np.zeros(k_count, dtype=np.float64)
-            born_probs[active_idx] = sub_probs
-
         ranked_local = np.argsort(sub_probs)[::-1][:k_eff]
-        matched_indices = tuple(int(active_idx[int(i)]) for i in ranked_local)
+        matched_indices = tuple(int(i) for i in ranked_local)
         return (
-            born_probs,
+            sub_probs,
             matched_indices,
             ent_bits,
             max_bond,
@@ -695,7 +693,7 @@ class FullQuantumAI:
         top_k: int = 3,
         multi_hop: bool = False,
     ) -> FullQuantumAnswer:
-        """Run end-to-end full-quantum inference (zero Transformer, zero autoregressive loop)."""
+        """Retrieve the highest-probability document and the requested supporting documents."""
         if not self._knowledge:
             raise ValueError("Knowledge substrate is empty. Call ingest(documents) first.")
         if top_k < 1:
@@ -721,19 +719,8 @@ class FullQuantumAI:
             for i in matched_indices
         )
 
-        primary = supporting[0]
-        if len(supporting) == 1 or born_probs[matched_indices[0]] >= 0.75:
-            answer_text = primary
-        else:
-            extra = [
-                supporting[j]
-                for j in range(1, len(supporting))
-                if born_probs[matched_indices[j]] >= 0.12
-            ]
-            answer_text = " ".join([primary, *extra]) if extra else primary
-
         return FullQuantumAnswer(
-            answer=answer_text,
+            answer=supporting[0],
             supporting_facts=supporting,
             born_probabilities=born_probs,
             matched_indices=matched_indices,
@@ -749,22 +736,22 @@ class FullQuantumAI:
 
     def fit(
         self,
-        qa_pairs: Sequence[tuple[str, int]],
+        training_pairs: Sequence[tuple[str, int]],
         *,
         epochs: int = 4,
         learning_rate: float = 0.08,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> list[float]:
         """Adapt quantum encoding phase weights via SPSA on Born-rule negative log-likelihood."""
         if not self._knowledge:
             raise ValueError("Knowledge substrate is empty. Call ingest(documents) first.")
-        if not qa_pairs:
-            raise ValueError("qa_pairs must be non-empty.")
+        if not training_pairs:
+            raise ValueError("training_pairs must be non-empty.")
         if epochs < 1 or learning_rate <= 0.0 or not math.isfinite(learning_rate):
             raise ValueError("epochs must be >= 1 and learning_rate must be finite positive.")
 
         k_count = len(self._knowledge)
-        for _, target_idx in qa_pairs:
+        for _, target_idx in training_pairs:
             if target_idx < 0 or target_idx >= k_count:
                 raise ValueError(f"target index {target_idx} out of range [0, {k_count}).")
 
@@ -781,13 +768,13 @@ class FullQuantumAI:
             self._knowledge_gram = None
             self.ingest(raw_entries)
             total = 0.0
-            for q_text, tgt in qa_pairs:
+            for q_text, tgt in training_pairs:
                 born_probs, *_ = self._ask_core(
                     q_text, top_k=1, multi_hop=False, build_circuit=False
                 )
                 p_tgt = max(float(born_probs[tgt]), 1e-12)
                 total -= math.log(p_tgt)
-            return total / float(len(qa_pairs))
+            return total / float(len(training_pairs))
 
         best_weights = self.phase_weights.copy()
         best_loss = _reencode_and_eval(best_weights)
@@ -835,17 +822,17 @@ class FullQuantumAI:
             self._budget,
             "Vector angle workspace",
         )
-        shifts = (np.arange(layers_eff, dtype=np.intp) * (2 * n if d > n else 7)) % d
+        shifts = (np.arange(layers_eff, dtype=np.intp) * (2 * n if d > n else 1)) % d
         q_idx = np.arange(n, dtype=np.intp)[None, :]
         i0 = ((2 if d > n else 1) * q_idx + shifts[:, None]) % d
         i1 = (2 * q_idx + 1 + shifts[:, None]) % d
-        ry = (0.35 + 0.85 * mapped[i0]) * w_ry[None, :]
-        rz = (0.25 + 0.75 * mapped[i1]) * w_rz[None, :]
+        ry = mapped[i0] * w_ry[None, :]
+        rz = mapped[i1] * w_rz[None, :]
         if n > 1:
             b_idx = np.arange(n - 1, dtype=np.intp)[None, :]
             ia = (b_idx + shifts[:, None]) % d
             ib = (b_idx + 1 + shifts[:, None]) % d
-            rzz = 0.55 * np.tanh(mapped[ia] * mapped[ib]) * w_rzz[None, : n - 1]
+            rzz = np.tanh(mapped[ia] * mapped[ib]) * w_rzz[None, : n - 1]
         else:
             rzz = np.zeros((layers_eff, 0), dtype=np.float64)
         return ry, rz, rzz
@@ -940,26 +927,23 @@ class FullQuantumAI:
                 raise ValueError("y must be a 1D array matching X sample count.")
             y_clean = y_arr.copy()
         new_sites: list[list[np.ndarray]] = []
-        obs_rows: list[np.ndarray] = []
         retained = x_arr.nbytes + y_clean.nbytes
         try:
             for i in range(x_arr.shape[0]):
                 self._pending_vector_bytes = retained
-                sites, pauli_obs, _, _ = self.encode_vector_to_mps(x_arr[i])
-                retained += state_bytes(sites) + 2 * pauli_obs.nbytes
+                sites, _, _, _ = self.encode_vector_to_mps(x_arr[i])
+                retained += state_bytes(sites)
                 self._pending_vector_bytes = 0
                 require_bytes(
                     self._resident_bytes() + retained, self._budget, "Vector training states"
                 )
                 new_sites.append(sites)
-                obs_rows.append(pauli_obs)
         finally:
             self._pending_vector_bytes = 0
         self._vector_task = task
         self._vector_targets = y_clean
         self._vector_inputs = x_arr.copy()
         self._vector_sites = new_sites
-        self._vector_obs_matrix = np.vstack(obs_rows)
         return int(x_arr.shape[0])
 
     def predict_vector(
@@ -968,7 +952,7 @@ class FullQuantumAI:
         """Run pure-quantum MPS + p-body Quantum Gibbs DAM inference on a feature vector."""
         if not hasattr(self, "_vector_sites") or not self._vector_sites:
             raise ValueError("No vector dataset ingested. Call ingest_vectors(X, y) first.")
-        q_sites, q_obs, ent_bits, max_bond = self.encode_vector_to_mps(vector)
+        q_sites, _, ent_bits, max_bond = self.encode_vector_to_mps(vector)
         k_count = len(self._vector_sites)
         require_bytes(
             self._resident_bytes() + state_bytes(q_sites) + 128 * k_count,
@@ -980,14 +964,8 @@ class FullQuantumAI:
             active_idx = active_idx[active_idx != int(_exclude_index)]
 
         m = int(active_idx.size)
-        amps = np.empty(m, dtype=np.complex128)
-        for pos, idx in enumerate(active_idx):
-            amps[pos] = mps_inner_product(self._vector_sites[int(idx)], q_sites)
-        amp_norm = float(np.linalg.norm(amps))
-        q_sub = (
-            amps / amp_norm
-            if amp_norm > 1e-15
-            else np.full(m, 1.0 / math.sqrt(m), dtype=np.complex128)
+        q_sub = _normalized_overlaps(
+            (self._vector_sites[int(idx)] for idx in active_idx), q_sites, m
         )
 
         # The identity-basis Hamiltonian is diagonal. Apply the same
@@ -1051,7 +1029,7 @@ class FullQuantumAI:
         task: str = "classification",
         epochs: int = 5,
         learning_rate: float = 0.10,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> list[float]:
         """Train pure-quantum MPS phase weights on continuous vectors via monotonic SPSA."""
         if epochs < 1:

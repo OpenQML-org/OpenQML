@@ -52,12 +52,22 @@ python -m openqml doctor --table
 
 ## 1. Quantum AI (`openqml.quantum_ai`)
 
-`openqml.quantum_ai` builds learning and inference primitives directly from quantum information objects rather than wrapping classical attention layers with small circuit add-ons. Pure states and density matrices represent data and class prototypes, completely positive trace-preserving (CPTP) Kraus maps govern evolution and noise recovery, and Born-rule POVMs produce class probabilities.
+`QuantumStateTransducer` learns string transformations from paired examples.
+It encodes input characters as quantum basis states, shares a normalized
+complex weight state across positions and measures the entire output register.
+It also accepts entangled inputs. Neither attention nor a next-token predictor
+is used. See [training and measurement](docs/quantum-ai.md#shared-state-transducer).
 
+`QuantumStateSequenceAI` learns a joint input/output state for text or numeric
+inputs. Its UTF-8 output register grows with the training targets unless a
+width is supplied. `NativeQuantumStateAI` learns a quantum prototype for
+each class. All three start without training examples or answers.
 
-**Trainable quantum-state sequence model.** `QuantumStateSequenceAI` encodes input directly into an MPS quantum state, learns normalized complex amplitudes of a joint input/output quantum register, and measures the conditional output state as a complete UTF-8 sequence. It has no learned classical embedding matrix, Transformer, token predictor, or response lookup table. `NativeQuantumStateAI` remains available for quantum-state prototype classification.
-
-The state-weight models accept independent register widths without a fixed qubit ceiling. A specified memory budget admits their working tensors, and an optional bond dimension limits entanglement when approximation is desired. They use OpenQML's C99 MPS kernels, BLAS/LAPACK for larger bonds, and optional CUDA offload for large local factorizations. These are simulated quantum states; the sequence model is a research implementation, not a pretrained general-purpose language model or a demonstrated quantum speedup.
+These models simulate quantum states on classical hardware. Tensor storage
+depends on the alphabet, entanglement, and register widths. Dense states
+can grow exponentially. The memory policy estimates the working space
+before allocating large tensors. Simulation results do not establish a
+hardware speedup or general language ability.
 
 Key components in `openqml.quantum_ai`:
 
@@ -82,8 +92,8 @@ from openqml import QuantumLinear, QuantumResidualBlock
 
 model = nn.Sequential(
     nn.Linear(16, 8),
-    QuantumResidualBlock(8, capacity="medium", seed=42).to_torch(),
-    QuantumLinear(8, 2, capacity="small", seed=42).to_torch(),
+    QuantumResidualBlock(8, circuit_shape=(6, 2), seed=42).to_torch(),
+    QuantumLinear(8, 2, circuit_shape=(4, 1), seed=42).to_torch(),
 )
 
 x = torch.randn(16, 16)
@@ -91,7 +101,7 @@ logits = model(x)
 logits.sum().backward()
 ```
 
-The same layer objects export to JAX via `.as_jax()` (returning `(params, apply_fn)`) and to Flax Linen via `.as_flax()`. To swap a linear layer inside an existing PyTorch module, call `embed_quantum_layer(mlp, capacity="medium", residual=True, seed=42)`. For array-based workflows, `QuantumClassifier`, `QuantumRegressor`, and `QuantumFeatureMap` follow a scikit-learn-like `fit` / `score` / `transform` / `kernel_matrix` interface; plain-named equivalents (`HybridLinear`, `HybridResidualBlock`, `HybridMLP`, `HybridClassifier`, `HybridRegressor`, `auto_layer`) are also exported.
+The same layer objects export to JAX via `.as_jax()` (returning `(params, apply_fn)`) and to Flax Linen via `.as_flax()`. To swap a linear layer inside an existing PyTorch module, call `embed_quantum_layer(mlp, circuit_shape=(6, 2), residual=True, seed=42)`. For array-based workflows, `QuantumClassifier`, `QuantumRegressor`, and `QuantumFeatureMap` follow a scikit-learn-like `fit` / `score` / `transform` / `kernel_matrix` interface; plain-named equivalents (`HybridLinear`, `HybridResidualBlock`, `HybridMLP`, `HybridClassifier`, `HybridRegressor`, `auto_layer`) are also exported.
 
 What is implemented under `openqml.qml` and `openqml.autodiff`:
 

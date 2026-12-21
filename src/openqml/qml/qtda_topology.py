@@ -26,7 +26,7 @@ import math
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 
@@ -1330,21 +1330,10 @@ class QuantumTopologicalFeatureExtractor:
         radii: Sequence[float] | None = None,
         diffusion_times: Sequence[float] = (0.1, 0.5, 1.0, 2.0),
         *,
-        capacity: Literal["small", "medium", "large", "expressive"] | None = None,
         tol: float = 1e-9,
         complex_tol: float = 0.0,
         num_auto_radii: int | None = None,
     ) -> None:
-        _cap_radii = {"small": 4, "medium": 8, "large": 12, "expressive": 12}
-        if capacity is not None and capacity not in _cap_radii:
-            raise ValidationError(
-                f"capacity must be one of {tuple(_cap_radii.keys())}; got {capacity!r}."
-            )
-        resolved_auto_radii = (
-            num_auto_radii
-            if num_auto_radii is not None
-            else (_cap_radii[capacity] if capacity is not None else 8)
-        )
         self._radii: np.ndarray | None = (
             np.sort(
                 _validate_float_sequence(radii, "radii", strictly_positive=False, min_value=0.0)
@@ -1361,10 +1350,11 @@ class QuantumTopologicalFeatureExtractor:
         )
         self._tol: float = _validate_finite_float(tol, "tol", strictly_positive=True)
         self._complex_tol: float = _validate_finite_float(complex_tol, "complex_tol", min_value=0.0)
-        self._num_auto_radii: int = _validate_positive_int(
-            resolved_auto_radii, "num_auto_radii", min_value=2
+        self._num_auto_radii = (
+            None
+            if num_auto_radii is None
+            else _validate_positive_int(num_auto_radii, "num_auto_radii", min_value=2)
         )
-        self._capacity = capacity
 
     @property
     def radii(self) -> np.ndarray | None:
@@ -1385,13 +1375,14 @@ class QuantumTopologicalFeatureExtractor:
             )
         if self._radii is not None:
             return self._radii.copy()
+        count = self._num_auto_radii or max(2, int(condensed.size).bit_length())
         pos = condensed[condensed > 0.0]
         if pos.size == 0:
-            return np.linspace(0.0, 1.0, self._num_auto_radii, dtype=np.float64)
+            return np.linspace(0.0, 1.0, count, dtype=np.float64)
         pos_finite = pos[np.isfinite(pos)]
         max_safe = 0.5 * float(np.finfo(np.float64).max)
         d_max = min(float(np.max(pos_finite)), max_safe) if pos_finite.size > 0 else max_safe
-        return np.linspace(0.05 * d_max, 0.95 * d_max, self._num_auto_radii, dtype=np.float64)
+        return np.linspace(0.05 * d_max, 0.95 * d_max, count, dtype=np.float64)
 
     def _resolve_radii(self, points: np.ndarray, radii: Sequence[float] | None) -> np.ndarray:
         if radii is not None:
@@ -1555,22 +1546,23 @@ class QuantumTopologicalFeatureExtractor:
                 )
 
         max_d = 0.0
+        pairs = 0
         for b, cloud in enumerate(clouds):
             pts_b = _validate_point_cloud(cloud, f"X[{b}]")
             upper = _pairwise_euclidean_pdist(pts_b)
+            pairs = max(pairs, int(upper.size))
             pos = upper[(upper > 0.0) & np.isfinite(upper)]
             if pos.size > 0:
                 max_d = max(max_d, float(np.max(pos)))
+        count = self._num_auto_radii or max(2, pairs.bit_length())
         if self._radii is not None:
             self._fitted_radii_ = self._radii.copy()
         elif max_d <= 0.0:
-            self._fitted_radii_ = np.linspace(0.0, 1.0, self._num_auto_radii, dtype=np.float64)
+            self._fitted_radii_ = np.linspace(0.0, 1.0, count, dtype=np.float64)
         else:
             max_safe = 0.5 * float(np.finfo(np.float64).max)
             d_max = min(max_d, max_safe)
-            self._fitted_radii_ = np.linspace(
-                0.05 * d_max, 0.95 * d_max, self._num_auto_radii, dtype=np.float64
-            )
+            self._fitted_radii_ = np.linspace(0.05 * d_max, 0.95 * d_max, count, dtype=np.float64)
         return self
 
     def transform(

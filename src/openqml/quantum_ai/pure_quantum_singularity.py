@@ -74,15 +74,16 @@ class PureQuantumSingularityOrganism:
         self.qca_engine = NonInvertibleQCACognitionEngine(lattice_size=6, seed=7)
         self.genesis_brain = PureQuantumGenesisBrain(mbqc_qubits=5)
 
-    def synthesize_one_shot(
-        self, semantic_phases: Sequence[float] = (0.41, 1.12, 0.73, 1.57)
-    ) -> PureQuantumSingularityReport:
+    def synthesize_one_shot(self, semantic_phases: Sequence[float]) -> PureQuantumSingularityReport:
         """Execute all 19 pure-quantum physics pillars and fuse via amplitude interference + Born
         collapse.
         """
+        if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
+            raise ValueError("Supply finite input phases.")
+        phases = np.resize(np.asarray(semantic_phases, dtype=float), 4)
         ico_rep = self.ico_engine.run_acausal_cognition()
         wh_rep = self.wormhole_engine.run_wormhole_teleportation()
-        frac_rep = self.fracton_engine.run_fracton_memory()
+        frac_rep = self.fracton_engine.run_fracton_memory(tuple(int(x) for x in np.cos(phases) < 0))
         tsvf_rep = self.tsvf_engine.run_tsvf_cognition()
         bio_rep = self.bio_engine.run_quantum_bio_enaqt()
         qca_rep = self.qca_engine.run_categorical_qca_cognition()
@@ -97,13 +98,6 @@ class PureQuantumSingularityOrganism:
         p_qca = qca_rep.decision_born_probs[:4]
         genesis_probabilities = genesis_report.unified_born_distribution[:4]
 
-        phases = np.array(
-            [
-                float(semantic_phases[i % len(semantic_phases)] if semantic_phases else 0.0)
-                for i in range(4)
-            ],
-            dtype=np.float64,
-        )
         amp = (
             np.sqrt(np.maximum(p_ico, 0.0)) * np.exp(1.0j * phases)
             + np.sqrt(np.maximum(p_wh, 0.0)) * np.exp(-0.5j * phases)

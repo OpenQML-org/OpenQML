@@ -80,11 +80,39 @@ def test_doc_python_code_block_executes(
     EXAMPLE_FILES,
     ids=[p.name for p in EXAMPLE_FILES],
 )
-def test_example_script_runs_cleanly(example_path: Path) -> None:
+def test_example_script_runs_cleanly(example_path: Path, tmp_path: Path) -> None:
+    from dataclasses import asdict
+
+    from tests._study_inputs import closedloop
+
+    args = []
+    if example_path.name == "demo_quantum_omega_closedloop.py":
+        path = tmp_path / "study.json"
+        path.write_text(json.dumps(asdict(closedloop())), encoding="utf-8")
+        args = [str(path), "--seed", "21"]
+    elif example_path.name == "state_transducer.py":
+        path = tmp_path / "training.jsonl"
+        path.write_text(
+            "".join(json.dumps({"input": str(k), "target": str(k)}) + "\n" for k in range(3)),
+            encoding="utf-8",
+        )
+        checkpoint = tmp_path / "w.npz"
+        args = [
+            "train",
+            str(path),
+            str(checkpoint),
+            "--iterations",
+            "60",
+            "--bond-dim",
+            "1",
+            "--seed",
+            "23",
+        ]
+
     env = os.environ.copy()
     env["PYTHONPATH"] = str(SRC_DIR)
     proc = subprocess.run(
-        [sys.executable, str(example_path)],
+        [sys.executable, str(example_path), *args],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
@@ -93,6 +121,14 @@ def test_example_script_runs_cleanly(example_path: Path) -> None:
     )
     assert proc.returncode == 0, f"{example_path.name} failed:\n{proc.stderr}"
     assert proc.stdout.strip() != ""
+    if example_path.name == "state_transducer.py":
+        query = str(120)
+        measured = subprocess.check_output(
+            [sys.executable, str(example_path), "measure", str(checkpoint), query, "--seed", "41"],
+            text=True,
+            env=env,
+        )
+        assert measured.strip() == query
 
 
 @pytest.mark.parametrize(
@@ -166,7 +202,7 @@ def test_zero_physics_api_contracts_and_fields() -> None:
     ):
         assert hasattr(card, attr)
 
-    mlp = oq.HybridMLP(4, 4, 2, num_layers=2, capacity="small", seed=42)
+    mlp = oq.HybridMLP(4, 4, 2, num_layers=2, circuit_shape=(4, 1), seed=42)
     x = rng.normal(size=(5, 4))
     assert mlp.forward(x).shape == (5, 2)
     assert mlp(x).shape == (5, 2)
