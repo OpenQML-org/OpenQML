@@ -5,10 +5,6 @@
   <img src="https://raw.githubusercontent.com/OpenUSA/OpenUSA/main/quantum_formula_matrix.gif" alt="Quantum Mechanics LaTeX Stream" width="100%" />
 </p>
 
-<p align="center">
-  <img src="https://commons.wikimedia.org/wiki/Special:FilePath/Nyu_short_color.svg" alt="NYU" height="38" />
-</p>
-
 [Website](https://openqml.org/) · [10-Minute Guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) · [API Reference](https://github.com/OpenQML-org/OpenQML/blob/main/docs/api.md) · [Examples](https://github.com/OpenQML-org/OpenQML/tree/main/examples) · [PyPI](https://pypi.org/project/openqml/)
 
 OpenQML is an open-source Python library for **Quantum AI**, **quantum-classical hybrid deep learning**, **quantitative finance**, and **cross-framework quantum programming**.
