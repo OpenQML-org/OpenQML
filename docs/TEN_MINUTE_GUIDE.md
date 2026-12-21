@@ -1,61 +1,71 @@
 # Getting started with OpenQML
 
-OpenQML works at two levels. For machine learning and finance, you can start
-with arrays or tensors and use the model or portfolio interfaces directly.
-For quantum programs, you can build a circuit or import one from another
-SDK, then choose the output and execution path. The quantum AI research
-interfaces are available alongside these workflows: use your own labeled
-states with the classifier or explore the HQ-QID components independently.
+OpenQML covers native quantum state learning alongside hybrid neural networks and quantitative finance. You can start directly from arrays or tensors without writing low-level circuits. When you need circuit control, you can construct circuits in OpenQML or import them from external quantum SDKs.
 
-This guide leads from installation to the four main areas of the library.
-Each section links to the relevant reference for model configuration, circuit
-semantics, resource limits and backend options.
+This guide walks through installation and the core workflows across the library.
 
 ## Installation
 
-Use Python 3.10 or later. Choose the installation that matches your workflow.
+OpenQML requires Python 3.10 or later. Install the package extra that matches your workflow:
 
 | Workflow | Command |
 | --- | --- |
-| Quantum AI, NumPy layers, tabular estimators, or portfolio tools | `python -m pip install -U openqml` |
-| PyTorch layers | `python -m pip install -U 'openqml[torch]'` |
-| JAX layers | `python -m pip install -U 'openqml[jax]'` |
-| Flax layers | `python -m pip install -U 'openqml[flax]'` |
-| HQ-QID on a supported CUDA device | `python -m pip install -U 'openqml[gpu]'` |
+| Core (Quantum AI and NumPy layers plus finance tools) | `python -m pip install -U openqml` |
+| PyTorch integration | `python -m pip install -U 'openqml[torch]'` |
+| JAX integration | `python -m pip install -U 'openqml[jax]'` |
+| Flax integration | `python -m pip install -U 'openqml[flax]'` |
+| HQ-QID on a supported CUDA GPU | `python -m pip install -U 'openqml[gpu]'` |
 
-Supported release wheels include the C99 CPU kernels. Source installations
-attempt the same extension and can fall back to NumPy/SciPy if the compiler
-is unavailable. Use `--only-binary=openqml` to require a precompiled wheel.
+Prebuilt release wheels bundle the C99 CPU kernels. Source builds compile the same extension when a C compiler is present and fall back to NumPy and SciPy otherwise. Pass `--only-binary=openqml` to require a precompiled wheel.
 
-Run `python -m openqml doctor --table` to check your installation. Use
-`python -m openqml doctor --check-imports` to test imports, including SciPy.
-For SDK-specific installation commands, see
-[cross-framework quantum programming](interoperability.md).
+Verify your installation from the command line:
 
-## Explore the quantum AI research APIs
+```sh
+python -m openqml doctor --table
+python -m openqml doctor --check-imports
+```
 
-For string transformations, train `QuantumStateTransducer` on paired strings.
-For whole UTF-8 outputs from text or vectors, use `QuantumStateSequenceAI`.
-The [training guide](quantum-ai.md#shared-state-transducer) explains their
-state representations, measurement and checkpoint formats.
+For external quantum SDK installation options, see [cross-framework quantum programming](interoperability.md).
 
-To classify data, pass labeled statevectors or density matrices to
-`oq.QuantumStateClassifier().fit(X, y)`. With a parameterized circuit, each
-row of `X` supplies one set of angles. See the [example](quantum-ai.md#classify-your-own-data).
+## Quantum AI (`openqml.quantumai`)
 
-`QuantumOmegaClosedLoop()` selects C99 on a native CPU build and NumPy on a
-portable build. To run all studies, provide a text study file and seed with
-`python examples/demo_quantum_omega_closedloop.py "$DATA" --seed "$SEED"`.
-The [study guide](quantum-ai.md#hq-qid-closed-loop-studies) describes the input.
+OpenQML provides native quantum state learners that train and infer directly in tensor-network or Hilbert-space representations.
 
-## Use layers in PyTorch, JAX, Flax, or NumPy
+```python
+from openqml.quantumai import NativeQuantumAIConfig, NativeQuantumStateAI
 
-`QuantumLinear` maps input features to an output dimension. Use
-`QuantumResidualBlock` for a residual layer with the same input and output
-dimension. Both can evaluate NumPy arrays directly. Their `.to_torch()`,
-`.as_jax()`, and `.as_flax()` methods return the corresponding framework
-interfaces. Input features go on the last axis, so a batch shaped `(B, C)`
-becomes `(B, out_features)` with `QuantumLinear`.
+cfg = NativeQuantumAIConfig(num_qubits=4, max_bond_dim=4)
+model = NativeQuantumStateAI(cfg).fit(
+    ["quantum state", "density matrix", "classical tree", "linear model"],
+    ["quantum", "quantum", "classical", "classical"],
+)
+
+pred = model.predict("quantum density")
+print(pred.predicted_label, pred.probabilities)
+```
+
+Other core entry points in `openqml.quantumai`:
+
+- **`QuantumStateTransducer`**: learns paired string transformations with shared amplitudes.
+- **`QuantumStateSequenceAI`**: models full UTF-8 output sequences from text or vector inputs. See the [training guide](quantum-ai.md#shared-state-transducer) for state representations and checkpoint formats.
+- **`QuantumStateClassifier`**: classifies labeled statevectors or density matrices via `oq.QuantumStateClassifier().fit(X, y)`. With a parameterized circuit, each row of `X` provides one set of angles. See the [classification example](quantum-ai.md#classify-your-own-data).
+- **`QuantumOmegaClosedLoop`**: selects C99 on native CPU builds and NumPy on portable builds. Run the full suite with a text file and explicit seed:
+
+```sh
+python examples/demo_quantum_omega_closedloop.py "$DATA" --seed "$SEED"
+```
+
+See the [study guide](quantum-ai.md#hq-qid-closed-loop-studies) for input formatting.
+
+## Neural network layers
+
+`QuantumLinear` projects input features to a new output width. `QuantumResidualBlock` keeps the input width unchanged with a residual connection. Both layers operate on the last feature axis so an input shaped `(B, C)` becomes `(B, out_features)` under `QuantumLinear`.
+
+Each layer works on NumPy arrays directly and exports to deep learning frameworks:
+
+- `.to_torch()` returns a PyTorch `nn.Module`.
+- `.as_jax()` returns a `(params, apply_fn)` pair for functional JAX.
+- `.as_flax()` returns a Flax Linen module.
 
 ### PyTorch (`nn.Sequential`)
 
@@ -75,6 +85,8 @@ logits = model(x)
 logits.sum().backward()
 ```
 
+For PyTorch-only codebases, import constructors from `openqml.quickstart` to instantiate `torch.nn.Module` objects directly.
+
 ### JAX and Flax
 
 ```python
@@ -92,20 +104,13 @@ variables = block.init(jax.random.PRNGKey(0), jnp.ones((4, 8)))
 out = block.apply(variables, jnp.ones((4, 8)))
 ```
 
-For PyTorch-only code, import the constructors from `openqml.quickstart` to
-get `torch.nn.Module` instances directly.
+### Circuit dimensions
 
-### Choose circuit dimensions
+Pass `circuit_shape=(width, depth)` explicitly to fix the circuit size. Omit it to infer dimensions from the input width. `suggest_config(in_features, out_features)` sets the width from the bit length of the feature count and picks a binary reduction depth of at least one. Measure execution time on your target device before scaling up.
 
-Pass `circuit_shape=(width, depth)` or omit it to infer dimensions from the
-input. `suggest_config(in_features, out_features)` uses the bit length of
-the feature count for width and a binary reduction depth, at least one.
-Measure execution time on your own device.
+### Replace a linear layer in PyTorch
 
-## Replace a linear layer in an existing PyTorch model
-
-`embed_quantum_layer` preserves the input and output dimensions of an `nn.Linear`
-layer. When `residual=True`, it copies the original weights to the shortcut.
+`embed_quantum_layer` swaps an existing `nn.Linear` layer in place while preserving its input and output dimensions. When `residual=True`, it copies the original linear weights into the shortcut path.
 
 ```python
 import torch
@@ -120,12 +125,9 @@ embed_quantum_layer(mlp, circuit_shape=(6, 2), residual=True, seed=42)
 opt = torch.optim.Adam(mlp.parameters(), lr=1e-2)
 ```
 
-## Fit a classifier, regressor, or feature map
+## Tabular estimators and feature maps
 
-Use `QuantumClassifier` for integer class labels and `QuantumRegressor` for
-continuous targets. Both infer feature width from the training data. The
-classifier also learns the label set. This example fits on 300 rows and scores
-the models on the remaining 100 rows.
+Use `QuantumClassifier` for integer class labels and `QuantumRegressor` for continuous targets. Both infer feature width from the training data. The classifier also infers the label set automatically.
 
 ```python
 import numpy as np
@@ -151,19 +153,13 @@ Z_test = fmap.transform(X_test)
 K = fmap.kernel_matrix(X_test, X_train)
 ```
 
-The feature map learns its scaling from the training rows. Each row of
-`K` contains the cosine similarities between one test embedding and the
-300 training embeddings. To inspect training progress, read
-`clf.loss_history_` or `reg.loss_history_` after fitting.
+`QuantumFeatureMap` learns its input scaling on the training rows. Each row of `K` stores cosine similarities between one test embedding and the 300 training embeddings. Inspect `clf.loss_history_` or `reg.loss_history_` after fitting to review epoch losses.
 
-## Allocate a portfolio and estimate risk
+## Portfolio allocation and risk estimation
 
-Put return observations in rows and assets in columns. `QuantPortfolioOptimizer`
-returns portfolio weights and can evaluate them in a rolling backtest. Pass a
-portfolio return series to `QuantRiskEstimator` to estimate value at risk and
-expected shortfall. `QuantAlphaSignal` takes a separate matrix of factor values
-and a vector of forward returns. The example uses simulated returns. Use
-`alloc.mode_used` and `risk.execution_path` to inspect the methods selected.
+Pass return matrices with observations along rows and assets along columns. `QuantPortfolioOptimizer` computes allocations and runs rolling out-of-sample backtests. `QuantRiskEstimator` estimates value at risk and expected shortfall on a portfolio return series. `QuantAlphaSignal` fits a bounded nonlinear signal from a factor matrix and forward returns.
+
+Inspect `alloc.mode_used` and `risk.execution_path` to see which solver path ran.
 
 ```python
 import numpy as np
@@ -179,7 +175,7 @@ bt = opt.backtest(returns, rebalance_every=20, lookback=60)
 print(alloc.summary())
 print(f"Backtest Sharpe: {bt.sharpe:.3f}, Max Drawdown: {bt.max_drawdown:.3%}")
 
-# 2) Tail-risk estimation (VaR, CVaR, volatility, tail ratio)
+# 2) Tail-risk estimation
 risk = QuantRiskEstimator(confidence=0.95, n_paths=1024, seed=42).estimate(returns @ alloc.weights)
 print(f"95% VaR: {risk.var:.4f}, 95% CVaR: {risk.cvar:.4f}")
 
@@ -194,9 +190,7 @@ print(f"Out-of-sample IC: {alpha.information_coefficient(factors[60:], fwd_ret[6
 
 ## Example scripts
 
-Run these commands from the root of a source checkout. All three scripts work
-with the base installation. If PyTorch is installed, the first two also show
-how to train layers inside a PyTorch model.
+Run these scripts from the root of a source checkout. All three run on the base installation. When PyTorch is installed, the first two also train layers inside a PyTorch model.
 
 ```sh
 python -m pip install -e .
@@ -207,10 +201,10 @@ python examples/quant_zero_physics.py
 
 ## Further reading
 
-- [Train hybrid layers with PyTorch, JAX, or Flax](hybrid-training.md)
-- [Build a model with `HybridArchitecture`](deep-learning.md)
-- [Read the HQ-QID report and select a backend](quantum-ai.md)
-- [Portfolio allocation, pricing, and risk](finance.md)
-- [Convert circuits and check target compatibility](interoperability.md)
-- [Choose a simulator and readout](runtime.md)
+- [Quantum AI guide and HQ-QID backends](quantum-ai.md)
+- [Hybrid training guide](hybrid-training.md)
+- [Deep learning with `HybridArchitecture`](deep-learning.md)
+- [Quantitative finance guide](finance.md)
+- [Cross-framework interoperability](interoperability.md)
+- [Simulators and runtime scheduling](runtime.md)
 - [Python API reference](api.md)
