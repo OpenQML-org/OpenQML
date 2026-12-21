@@ -8,9 +8,7 @@
 
 OpenQML is an open-source Python library for **Quantum AI**, **quantum-classical hybrid deep learning**, **quantitative finance**, and **cross-framework quantum programming**.
 
-Most quantum software stacks break down along a sharp boundary: circuit SDKs stop at gate construction and small-scale statevector simulation, while deep learning frameworks treat quantum circuits as opaque black boxes glued on through brittle bridges that lack quantum information geometry and hit an exponential memory wall around 25–30 qubits. OpenQML addresses both layers in a single codebase, connecting native quantum-state learning models, hybrid automatic differentiation, a unified circuit IR, and structure-aware simulation that scales from one qubit to arbitrarily wide systems whenever the circuit or observable admits a compact representation.
-
-The core package depends only on NumPy, SciPy, `packaging`, and `psutil`, backed by an optional C99 / OpenMP / SIMD (`AVX-512`, `AVX2`, `NEON`) CPU extension and optional Triton CUDA / NVIDIA cuQuantum execution. All top-level symbols are lazily loaded from nine subpackages (`quantumai`, `qml`, `autodiff`, `finance`, `ir`, `interop`, `sim`, `compute`, `runtime`), so `import openqml` stays lightweight even when PyTorch, JAX, Qiskit, or Stim are installed in the same environment.
+The core package requires only NumPy, SciPy, `packaging`, and `psutil`. Hot numerical loops run through an optional C99 / OpenMP / SIMD CPU extension, with optional Triton CUDA and NVIDIA cuQuantum backends on Linux GPUs. All top-level symbols are lazily loaded from nine subpackages—`quantumai`, `qml`, `autodiff`, `finance`, `ir`, `interop`, `sim`, `compute`, and `runtime`—so `import openqml` stays fast even when PyTorch, JAX, Qiskit, or Stim are installed alongside it.
 
 ## Installation
 
@@ -20,7 +18,7 @@ Python 3.10+ is required.
 python -m pip install -U openqml
 ```
 
-Install optional extras for the frameworks or backends you use:
+Install optional extras for the frameworks or backends you plan to use:
 
 ```bash
 python -m pip install "openqml[torch]"          # PyTorch
@@ -29,14 +27,14 @@ python -m pip install "openqml[flax]"           # JAX + Flax + Optax
 python -m pip install "openqml[qiskit]"         # Qiskit (also: aer, pennylane, cirq, qasm)
 python -m pip install "openqml[stim]"           # Stim Clifford backend
 python -m pip install "openqml[openfermion]"    # OpenFermion conversions
-python -m pip install "openqml[gpu]"            # PyTorch + Triton CUDA (Linux x86-64)
-python -m pip install "openqml[cuquantum]"      # NVIDIA cuQuantum CUDA 12 (Linux)
-python -m pip install "openqml[cuquantum-cu13]" # NVIDIA cuQuantum CUDA 13 (Linux)
-python -m pip install "openqml[compute]"        # cotengra / autoray contraction path search
+python -m pip install "openqml[gpu]"            # PyTorch + Triton CUDA on Linux x86-64
+python -m pip install "openqml[cuquantum]"      # NVIDIA cuQuantum CUDA 12 on Linux
+python -m pip install "openqml[cuquantum-cu13]" # NVIDIA cuQuantum CUDA 13 on Linux
+python -m pip install "openqml[compute]"        # cotengra and autoray contraction paths
 python -m pip install "openqml[all]"            # full integration stack
 ```
 
-Inspect your local environment, native C99 kernels, and available backends:
+Inspect your local environment, native C99 kernels, and detected backends:
 
 ```bash
 python -m openqml doctor --table
@@ -44,32 +42,59 @@ python -m openqml doctor --table
 
 ## 1. Quantum AI (`openqml.quantumai`)
 
-`openqml.quantumai` formulates learning, sequence transformation, retrieval, and inference directly in the mathematical objects of quantum mechanics rather than adapting Transformer attention or token-by-token autoregression. Representations live in statevectors, density matrices, and matrix product states (MPS); evolution is driven by completely positive trace-preserving (CPTP) channels and non-commuting operators; readout is performed via Born-rule collapse and generalized POVMs; and memory, recovery, and optimization are structured by Petz recovery maps and Bures / Fubini-Study geometry.
+`openqml.quantumai` builds learning, sequence transformation, and retrieval directly on quantum states, channels, and measurements rather than adapting Transformer attention or token-by-token autoregression. Data and parameters live in statevectors, density matrices, or Matrix Product States (MPS); evolution runs through completely positive trace-preserving (CPTP) Kraus maps and non-commuting operators; readout uses Born-rule collapse and generalized POVMs.
 
-### Native Quantum-State Models (MPS, Non-Autoregressive)
+### Native Quantum-State Models
 
-Rather than storing weights in classical floating-point tensors or generating outputs one autoregressive token at a time, `openqml.quantumai` provides four native MPS quantum-state models with no hard-coded qubit ceiling:
+Conventional hybrid networks store weights in classical floating-point tensors and call quantum circuits only as local feature maps. `openqml.quantumai` provides four MPS-backed models that keep states and weights in compressed tensor-network form, with no hard-coded qubit ceiling:
 
-- **`NativeQuantumStateAI`** (`NativeQuantumAIConfig`, `QuantumWeightState`): Trainable quantum-state prototype model. Inputs (text or continuous vectors) are encoded via `encode_input` / `to_circuit` into normalized `n`-qubit MPS states using non-commuting brickwall `Ry`/`Rz`/`Rzz` entangling circuits. All trainable weights are stored directly as normalized MPS quantum states (`save_quantum_weights`, `load_quantum_weights`, `verify_quantum_weights`, `weight_fidelity_matrix`, `weight_entanglement_entropies`), inference runs via single-pass interference and Born-rule readout (`predict`, `ask`), and training updates states directly on the MPS / Fubini-Study manifold (`fit`, `train_step`).
-- **`QuantumStateSequenceAI`** (`QuantumSequenceConfig`, `QuantumSequenceOutput`): Conditional quantum-state learning and whole-register sequence readout. The trainable parameter is a joint MPS `|W⟩` spanning input and output registers; a query `|x⟩` projects to `(⟨x| ⊗ I)|W⟩` (`condition`, `output_state`, `generate`), and measuring that fixed state yields a complete output register with no token predictor or autoregressive feedback.
-- **`QuantumStateTransducer`** (`QuantumTransducerConfig`): Supervised, variable-length string transformations driven by a single shared normalized four-register quantum state `W[input, output, left, right]`. Memory evolves by controlled isometries or postselected Bell projections (`fit`, `encode_input`, `transfer_instrument`, `condition`, `condition_state`), returning a single output MPS without feeding output symbols back as inputs.
-- **`FullQuantumAI`** (`FullQuantumAIConfig`, `FullQuantumAnswer`): MPS-based document and vector retrieval (`ingest`, `ask`, `fit`, `encode_to_mps`, `ingest_vectors`, `predict_vector`, `batch_predict_vectors`, `score_vectors`, `fit_vectors`).
+```python
+import openqml as oq
 
-### Encoders, Channels, Geometry, and Research Engines
+config = oq.NativeQuantumAIConfig(num_qubits=8, max_bond_dim=8)
+model = oq.NativeQuantumStateAI(config)
+model.fit(
+    ["quantum circuit", "bond yield", "entanglement", "portfolio risk"],
+    ["physics", "finance", "physics", "finance"],
+    epochs=4,
+    seed=42,
+)
 
-- **Classifiers, channel readout, and circuit lowering**: `QuantumStateClassifier` classifies labeled statevectors, density matrices, or parameterized circuit outputs (`oq.QuantumStateClassifier().fit(X, y)`). `QuantumChannelReadout` compiles a learned joint POVM measurement through a noisy quantum channel (`evolve`, `recover`, `probabilities`, `measure`). `CharacterQuantumEncoder`, `CharacterQuantumVocabulary`, and `BornRulePOVMDecoder` handle sequence-ordered symbol encoding and POVM decoding, while `export_to_openqml_circuit` lowers parameterized layers back into standard `openqml.Circuit` objects.
-- **Channels, recovery, and open-system dynamics**: `apply_cptp_channel`, `apply_kraus_ensemble`, `petz_recovery_map`, `petz_self_heal`, `lindblad_cptp_world_rollout`, and `lchs_nonunitary_evolve` implement trace-preserving evolution, Petz recovery, and non-unitary dynamics.
-- **Quantum information geometry and optimal transport**: `uhlmann_fidelity`, `von_neumann_entropy`, `bures_wasserstein_barycenter`, `bures_wasserstein_geodesic`, `entropic_qot_dual_block_ascent`, and `qib_cq_bottleneck_solver` support density-matrix prototype estimation and information-bottleneck analysis.
-- **Operator synthesis and diagnostics**: `fit_gqsp_angles`, `gqsp_apply_operator`, `robust_classical_shadows_mom`, `diagnose_barren_plateau`, and `zne_extrapolate`.
-- **Research architectures**: `QuantumOmegaClosedLoop`, continual learning with exact SLD-QFIM geometry (`ZeroForgettingSU8ContinualEngine`), alternating Petz recovery and Knill-Laflamme coding (`AdaptiveMirroredPetzAndKLSeesaw`), subspace and barycenter few-shot / active learning (`ClosedLoopQuantumSSLAndActiveEngine`), denoised associative memory (`ClosedLoopQAMDenoisedPipeline`), equilibrium propagation (`QuantumEquilibriumPropTrainer`), and physics-motivated memory and reasoning models (`PetzBayesianRetrodictionEngine`, `CTQWMultiHopReasoner`, `BosonicKerrCatReservoirEngine`, `FloquetTimeCrystalMemory`, `HolonomicWilczekZeeMemory`). Modules touching exponential full-state spaces enforce explicit memory-budget guards (`MemoryBudgetExceededError`) rather than silently exhausting RAM.
+pred = model.ask("superposition")
+print(pred.predicted_label, pred.probabilities)
+```
 
-This subpackage uses the C99 CPU extension when compiled, falls back to NumPy otherwise, and supports optional Triton CUDA kernels for batched complex matrix operations, channel evolution, and state distances. It is an active research codebase focused on simulated quantum state spaces, not a general-purpose language model.
+- **`NativeQuantumStateAI`**: Encodes raw text or continuous vectors into normalized `n`-qubit MPS states using non-commuting brickwall `Ry`/`Rz`/`Rzz` entangling circuits. Trainable weights are stored directly as normalized MPS quantum states (`QuantumWeightState`) that can be inspected for fidelity and entanglement entropy, saved to disk via `save_quantum_weights`, and reloaded with `load_quantum_weights`. Inference runs via single-pass interference and Born-rule readout, and training updates states directly on the MPS / Fubini-Study manifold.
+- **`QuantumStateSequenceAI`**: Performs conditional quantum-state learning and whole-register sequence readout. The trainable parameter is a joint MPS `|W⟩` spanning input and output registers. A query `|x⟩` projects onto `(⟨x| ⊗ I)|W⟩`, and measuring that fixed state produces an entire output register at once without a token predictor or autoregressive feedback loop.
+- **`QuantumStateTransducer`**: Learns supervised, variable-length string transformations using a single shared normalized four-register state `W[input, output, left, right]`. Memory evolves either by controlled isometries or by postselected Bell projections into one output MPS, with all sequence positions sharing `W` and no output symbol feeding back as the next input.
+- **`FullQuantumAI`** (imported from `openqml.quantumai`): Supports MPS-based document and vector retrieval through `ingest`, `ingest_vectors`, `ask`, and `predict_vector`, with optional polynomial filtering and observable mixtures.
+
+```python
+from openqml import QuantumStateTransducer, QuantumTransducerConfig
+
+transducer = QuantumStateTransducer(
+    QuantumTransducerConfig(bond_dim=4, trace_preserving=True, seed=7)
+)
+transducer.fit(["ab", "ba", "aa"], ["ba", "ab", "aa"], iterations=40)
+print(transducer.generate("ab", seed=7))
+```
+
+### State Classification, Open-System Dynamics, and Geometry
+
+Beyond the MPS models, `openqml.quantumai` provides building blocks for dense and factorized quantum state spaces:
+
+- **Classification and channel readout**: `QuantumStateClassifier` classifies labeled statevectors, density matrices, or parameterized circuit outputs via `fit` and `predict`. `QuantumChannelReadout` compiles a learned joint POVM measurement through a noisy quantum channel so readout and recovery stay coupled. `CharacterQuantumEncoder` and `BornRulePOVMDecoder` handle ordered symbol encoding and POVM decoding, and `export_to_openqml_circuit` lowers learned parameterized layers back into standard `openqml.Circuit` objects.
+- **Open-system evolution and recovery**: Direct Kraus channel application (`apply_cptp_channel` and `apply_kraus_ensemble`), continuous-time Lindblad rollouts, non-unitary LCHS evolution, and Petz transpose recovery maps (`petz_recovery_map` and `petz_self_heal`) for approximate channel reversal under noise.
+- **Quantum information geometry and optimal transport**: Uhlmann fidelity, von Neumann entropy, Bures-Wasserstein barycenters and geodesics for mixed-state prototype estimation, entropic quantum optimal transport via dual block ascent, and classical-quantum information bottleneck solvers.
+- **Operator synthesis, shadows, and research engines**: Generalized Quantum Signal Processing (`fit_gqsp_angles` and `gqsp_apply_operator`), median-of-means classical shadows, barren-plateau diagnostics, and zero-noise extrapolation. Higher-level research engines include `QuantumOmegaClosedLoop`, exact SLD-QFIM continual learning (`ZeroForgettingSU8ContinualEngine`), alternating Petz recovery and Knill-Laflamme coding (`AdaptiveMirroredPetzAndKLSeesaw`), denoised associative memory (`ClosedLoopQAMDenoisedPipeline`), few-shot and active learning on Bures barycenters (`ClosedLoopQuantumSSLAndActiveEngine`), equilibrium propagation, continuous-time quantum walk reasoning, and Floquet / holonomic memory models.
+
+Any routine that allocates exponential full-statevectors or density matrices checks memory budgets upfront and raises `MemoryBudgetExceededError` rather than exhausting RAM silently. This subpackage is an active research codebase for simulated quantum state spaces, not a general-purpose language model.
 
 Docs: [Quantum AI](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md)
 
 ## 2. Hybrid AI (`openqml.qml` and `openqml.autodiff`)
 
-Training quantum-classical models in practice usually hits two bottlenecks: awkward gradient plumbing between quantum simulators and deep learning frameworks, and slow convergence when Euclidean optimizers are applied to curved quantum state manifolds. The hybrid stack embeds parameterized quantum circuits directly into PyTorch, JAX, Flax, and NumPy computation graphs so quantum parameters and classical weights train end-to-end under the same loss function.
+The hybrid stack integrates parameterized quantum circuits into PyTorch, JAX, Flax, and NumPy models so quantum parameters and classical network weights train under the same loss function and optimizer loop.
 
 ```python
 import torch
@@ -87,24 +112,33 @@ logits = model(x)
 logits.sum().backward()
 ```
 
-The same layer objects export to JAX via `.as_jax()` (returning `(params, apply_fn)`) and to Flax Linen via `.as_flax()`. To swap a linear layer inside an existing PyTorch module, call `embed_quantum_layer(mlp, capacity="medium", residual=True, seed=42)`. For array-based workflows, `QuantumClassifier`, `QuantumRegressor`, and `QuantumFeatureMap` follow a scikit-learn-like `fit` / `score` / `transform` interface; plain-named equivalents (`HybridLinear`, `HybridResidualBlock`, `HybridMLP`, `HybridClassifier`, `HybridRegressor`, `auto_layer`) are also exported.
+The same layer objects export to functional JAX via `.as_jax()`, returning a `(params, apply_fn)` pair, and to Flax Linen via `.as_flax()`. To swap a linear layer inside an existing PyTorch module without rewriting the model, call `embed_quantum_layer`. For plain NumPy array workflows, `QuantumClassifier`, `QuantumRegressor`, and `QuantumFeatureMap` expose standard `fit`, `score`, and `transform` methods; plain-named equivalents such as `HybridLinear`, `HybridMLP`, `HybridClassifier`, and `auto_layer` are also available.
 
-What is implemented under `openqml.qml` and `openqml.autodiff`:
+### Layers, Sequence Blocks, and Low-Bit Adapters
 
-- **Structured layers and architectures**: `HybridArchitecture`, `DataReuploadingLayer`, `MPSQuantumLayer`, `ProjectedQuantumKernel`, `QuantumBoltzmannMachine`, `QuantumReservoirComputer`, `QuantumGraphOperator` (`build_torch_quantum_graph_conv`), `LindbladPlan`, `BornCircuitPlan`, and `QuantumDiffusionPlan`.
-- **Sequence and Transformer-scale blocks**: `HybridQuantumTransformerBlock`, `HybridQuantumLM` (`HybridLMConfig`), `TorchQuantumNystromAttention`, `TorchUnitarySpectralSSM`, `build_torch_hamiltonian_ssm` / `jax_hamiltonian_ssm`, `QuantumButterflyMoE`, `QuantumRMSNorm`, and `QuantumSwiGLU`.
-- **Quantum-inspired adapters and low-bit kernels**: `MPOLinear`, `MPOLoRALinear`, `ButterflyOFTLinear`, `MPOQuantizedLoRALinear`, `inject_quantum_adapters`, `merge_quantum_adapters`, NF4 blockwise quantization (`quantize_nf4_blockwise`, `dequantize_nf4_blockwise`), and Triton kernels (`triton_born_fidelity_attention`, `triton_unitary_ssm_scan`, `triton_batched_butterfly_apply`, `triton_nf4_linear`, `triton_rmsnorm`, `triton_swiglu`).
-- **Differentiation, geometry, and optimizers**: PyTorch and JAX autodiff, memory-efficient reversible adjoint differentiation (`AdjointPlan`, `adjoint_vjp`, `adjoint_jvp`), hardware-compatible `parameter_shift`, exact quantum Fisher and Fubini-Study metrics (`quantum_fisher`, `quantum_metric`), geometry-aware and second-order optimizers (`QuantumNaturalGradientOptimizer`, `DistanceAwareQNM`, `QuantumMuonOptimizer`, `RiemannianStiefelAdamW`, `MuonOptimizer`, `SophiaOptimizer`), and trainability diagnostics (`empirical_qntk`, `effective_dimension`, `expressibility_kl`, `meyer_wallach_entanglement`, `quantum_fourier_spectrum`).
+`openqml.qml` covers both small-to-medium variational models and larger sequence architectures:
+
+- **Variational and structured layers**: Data-reuploading layers, `MPSQuantumLayer`, projected quantum kernels, permutation-equivariant and graph convolution operators, quantum Boltzmann machines, quantum reservoir computing, and Lindblad / Born / diffusion circuit plans.
+- **Sequence and Transformer-scale blocks**: `HybridQuantumTransformerBlock`, `HybridQuantumLM`, quantum Nystrom attention, unitary spectral and Hamiltonian state-space models, butterfly MoE layers, `QuantumRMSNorm`, and `QuantumSwiGLU`.
+- **Quantum-inspired adapters and GPU kernels**: Matrix Product Operator linear and LoRA adapters (`MPOLinear` and `MPOLoRALinear`), butterfly orthogonal fine-tuning (`ButterflyOFTLinear`), NF4 blockwise quantization, adapter injection and merging utilities, and fused Triton kernels for Born-fidelity attention, unitary SSM scans, batched butterfly transforms, NF4 matmul, RMSNorm, and SwiGLU.
+
+### Differentiation, Quantum Geometry, and Optimizers
+
+`openqml.autodiff` matches gradient computation and parameter updates to the execution backend and state-space curvature:
+
+- **Differentiation**: Native PyTorch and JAX autodiff, memory-efficient reversible adjoint differentiation (`AdjointPlan`, `adjoint_vjp`, `adjoint_jvp`), and hardware-compatible parameter-shift rules.
+- **Manifold metrics and optimizers**: Exact quantum Fisher information and Fubini-Study metric tensors (`quantum_fisher` and `quantum_metric`), natural-gradient and Riemannian optimizers including `QuantumNaturalGradientOptimizer`, `DistanceAwareQNM`, `QuantumMuonOptimizer`, and `RiemannianStiefelAdamW`, plus `MuonOptimizer` and `SophiaOptimizer`.
+- **Trainability diagnostics**: Empirical QNTK, effective dimension, KL expressibility, Meyer-Wallach entanglement, and quantum Fourier spectra.
 
 Docs: [Models](https://github.com/OpenQML-org/OpenQML/blob/main/docs/models.md) · [Deep learning](https://github.com/OpenQML-org/OpenQML/blob/main/docs/deep-learning.md) · [Hybrid training](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md) · [Quantum geometry](https://github.com/OpenQML-org/OpenQML/blob/main/docs/native-geometry.md) · [Stateful & generative models](https://github.com/OpenQML-org/OpenQML/blob/main/docs/frontier-models.md)
 
 ## 3. Quantitative Finance (`openqml.finance`)
 
-`openqml.finance` exposes portfolio allocation under realistic constraints, tail-risk estimation, nonlinear factor signals, and derivative pricing through numerical interfaces built directly for quantitative workflows. Classical numerical solvers remain available alongside circuit-based plans, and each result records the execution path actually used.
+`openqml.finance` provides numerical interfaces for constrained portfolio allocation, tail-risk estimation, nonlinear factor signals, and derivative pricing without requiring users to hand-encode Ising Hamiltonians. Classical numerical solvers remain available alongside circuit-based plans, and every returned object records the execution path that ran.
 
 ```python
 import numpy as np
-from openqml import QuantPortfolioOptimizer, QuantRiskEstimator, QuantAlphaSignal
+from openqml import QuantPortfolioOptimizer, QuantRiskEstimator
 
 rng = np.random.default_rng(123)
 returns = rng.normal([0.0003, 0.0011, 0.0014, -0.0001], [0.014, 0.011, 0.012, 0.015], size=(120, 4))
@@ -118,13 +152,17 @@ risk = QuantRiskEstimator(confidence=0.95, n_paths=1024, seed=42).estimate(retur
 print(f"95% VaR: {risk.var:.4f}, 95% CVaR: {risk.cvar:.4f}")
 ```
 
-Main interfaces include `QuantPortfolioOptimizer` and `optimize_cardinality_portfolio` (mean-variance allocation, position caps, cardinality constraints, turnover penalties, transaction costs, slippage, and rolling out-of-sample backtests returning `PortfolioAllocation`, `CardinalityPortfolioResult`, and `QuantBacktestSummary`), `QuantRiskEstimator` (`RiskSnapshot` with VaR, CVaR, volatility, tail ratio), `QuantAlphaSignal` (bounded nonlinear factor signals in `[-1, 1]`), MPS-backed iterative quantum amplitude estimation (`IterativeQuantumAmplitudeEstimator`, `IQAEResult`), and rough-volatility pricing (`RoughBergomiQuantumPricer`, `RoughBergomiParams`, `RoughVolPricingReport`).
+Core capabilities in `openqml.finance`:
+
+- **Portfolio optimization and backtesting**: `QuantPortfolioOptimizer` and `optimize_cardinality_portfolio` support mean-variance objectives, position weight caps, cardinality constraints, turnover penalties, transaction costs, slippage, and rolling out-of-sample backtests.
+- **Risk and alpha signals**: `QuantRiskEstimator` computes VaR, CVaR, realized volatility, and tail ratios; `QuantAlphaSignal` generates bounded nonlinear factor signals in `[-1, 1]`.
+- **Amplitude estimation and derivative pricing**: `IterativeQuantumAmplitudeEstimator` provides MPS-backed iterative quantum amplitude estimation for wide pricing and risk circuits on CPUs, and `RoughBergomiQuantumPricer` handles rough-volatility option pricing.
 
 Docs: [Finance](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md)
 
 ## 4. Circuit IR and Interoperability (`openqml.ir` and `openqml.interop`)
 
-Rather than maintaining pairwise translators across a fragmented quantum ecosystem, OpenQML lowers programs into a single typed intermediate representation (`Circuit`, `CircuitBuilder`, symbolic `Parameter` and `Expression`, `Hamiltonian`, `SparseHamiltonian`, `SparsePauliString`, and `DynamicProgramIR`) that connects **Qiskit**, **PennyLane**, **Cirq**, **OpenQASM 3**, and **OpenFermion** (`from_openfermion`, `to_openfermion`).
+Instead of maintaining pairwise converters across quantum SDKs, OpenQML lowers programs into a shared intermediate representation built around `Circuit`, `CircuitBuilder`, symbolic `Parameter` and `Expression`, `Hamiltonian`, `SparseHamiltonian`, and `DynamicProgramIR`. That single IR connects **Qiskit**, **PennyLane**, **Cirq**, **OpenQASM 3**, and **OpenFermion**.
 
 ```python
 import openqml as oq
@@ -137,22 +175,48 @@ for artifact in plan.iter_exports([{"angle": 0.1}, {"angle": 0.4}]):
     print(artifact.value)
 ```
 
-Key utilities in `ir` and `interop`:
+### Conversion and Verification (`openqml.interop`)
 
-- **Conversion and semantic verification**: `convert`, `plan_conversion` (with partial binding via `bind(..., partial=True)`), `diagnose`, `interop_capabilities`, `semantic_diff`, `prove_equivalence`, and `CircuitEquivalenceChecker`. Unsupported host callbacks or control flow raise explicit diagnostics instead of silently altering program semantics.
-- **Compilation, synthesis, and analysis**: `transpile`, `decompose`, `simplify`, `fuse_pauli_rotations`, `kak_decompose`, `zyz_decompose`, `qsd_decompose`, `optimize_zx` (ZX-calculus optimization), `lightcone_reduce`, `compute_dla` (dynamical Lie algebra analysis), `QSPPhaseFinder`, `QSVTTransform`, `CircuitCutter`, `export_qir`, `to_json_ir` / `from_json_ir`, and fault-tolerant tooling (`BivariateBicycleCode`, `BPOSDDecoder`, `LatticeSurgeryCompiler`).
+`convert` and `plan_conversion` translate circuits across ecosystems while preserving symbolic parameters, wire order, and measurement semantics. Conversion plans can be prepared once and reused across parameter batches or partial bindings. Before converting, `diagnose` and `interop_capabilities` check target support for mid-circuit measurements, classical branches, and loops so unsupported constructs raise explicit diagnostics rather than silently altering behavior. `semantic_diff`, `prove_equivalence`, and `CircuitEquivalenceChecker` verify circuit equivalence across transformations.
+
+### Compilation, Synthesis, and Fault-Tolerant Tooling (`openqml.ir`)
+
+The compiler stack includes gate transpilation and decomposition via KAK, ZYZ, and quantum Shannon decompositions; circuit optimization via Pauli-rotation fusion, ZX-calculus rewriting (`optimize_zx`), and observable lightcone reduction; algebraic and algorithmic analysis via dynamical Lie algebra computation (`compute_dla`), QSP phase finding, QSVT transforms, and circuit cutting; serialization to QIR and JSON IR; and fault-tolerant qLDPC tooling including `BivariateBicycleCode`, `BPOSDDecoder`, and `LatticeSurgeryCompiler`.
 
 Docs: [Interoperability](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md)
 
 ## 5. Simulation, Compute, and Runtime (`openqml.sim`, `openqml.compute`, `openqml.runtime`)
 
-Dense statevector simulation hits an exponential `2^n` memory ceiling at a few dozen qubits. OpenQML removes arbitrary software qubit caps across its engines (retaining lower bounds only where mathematically required, such as multi-body interactions, bipartite entanglement entropy, or circuit cutting) and routes circuits to the mathematical representation that matches their structure:
+Dense statevector simulation hits an exponential `2^n` memory wall around 25–30 qubits. OpenQML removes arbitrary software qubit limits across its engines—keeping lower bounds only where the mathematics requires them, such as bipartite entanglement entropy or circuit cutting—and dispatches workloads via `UnifiedSimRouter` and `auto_simulate` to the representation that fits the circuit's structure:
 
-- **Simulation engines**: Exact dense statevector (`StatevectorBackend`, `CheckpointStatevectorSimulator`, `DistributedStateSimulator`, `MultiNodeStateSimulator`) and density-matrix simulation (`DensityMatrixBackend`, `NoisyDensityExecutor`, `QuantumTrajectoryPlan`) guarded by `MemoryBudgetExceededError`; truncated tensor networks and MPS (`TensorNetworkSimulator`, `TensorTrainState`, `TensorTrainOperator`, `MPSVariationalTrainer`, `tt_dmrg_ground_state`) with vectorized sampling and classical shadows scaling to hundreds of qubits; Clifford and extended stabilizer simulation (`StimBackend`, `ExtendedStabilizerPlan`) scaling to thousands of qubits; native C99 multi-word sparse Pauli propagation (`PauliPropagationPlan`, `SparsePauliPlan`, `SparsePauliLindbladModel`) tracking sparse observables up to tens of thousands of qubits; variational Monte Carlo (`QuantumVMCSolver`); and symmetry-subspace simulation (`SymmetrySubspaceSimulator`). `UnifiedSimRouter` and `auto_simulate` dispatch execution automatically from circuit structure and memory limits.
-- **Backends and hardware adapters**: Native C99 / OpenMP / SIMD (`AVX-512`, `AVX2`, `NEON`) CPU kernels, NumPy, `CUDABackend`, `CuQuantumBackend`, `StimBackend`, `AerBackend`, `QiskitEstimatorBackend`, `QiskitSamplerBackend`, `CirqDensityBackend`, and custom `QPUBackend` registration (`register_qpu_backend`, `auto_select_backend`, `list_backends`, `environment_report`).
-- **Error mitigation and estimation**: `mitigate_zne`, `mitigate_pec`, `mitigate_cdr`, `ReadoutMitigation`, `ShadowEstimatorPlan`, `AdaptiveAmplitudeEstimationPlan`, and `AmplitudeEstimationPlan`.
+| Engine / Representation | Typical Scaling | Primary Classes |
+| --- | --- | --- |
+| Dense statevector | Exact small-to-medium pure states (`O(2^n)`) | `StatevectorBackend`, `CheckpointStatevectorSimulator`, `DistributedStateSimulator`, `MultiNodeStateSimulator` |
+| Dense density matrix | Exact noisy mixed states and channels (`O(4^n)`) | `DensityMatrixBackend`, `NoisyDensityExecutor`, `QuantumTrajectoryPlan` |
+| Tensor networks & MPS | Hundreds of qubits at low-to-moderate entanglement | `TensorNetworkSimulator`, `TensorTrainState`, `TensorTrainOperator`, `MPSVariationalTrainer` |
+| Clifford & extended stabilizer | Thousands of qubits for Clifford and QEC workloads | `StimBackend`, `ExtendedStabilizerPlan` |
+| Sparse Pauli propagation | Up to tens of thousands of qubits for sparse observables | `PauliPropagationPlan`, `SparsePauliPlan`, `SparsePauliLindbladModel` |
+| Symmetry subspace & VMC | Conserved-sector and neural-state variational problems | `SymmetrySubspaceSimulator`, `QuantumVMCSolver` |
+
+Every dense execution path enforces explicit memory-budget guards and fails fast with `MemoryBudgetExceededError` instead of triggering an out-of-memory kill.
+
+Hardware and runtime adapters cover native C99 / OpenMP / SIMD CPU kernels, NumPy, `CUDABackend`, `CuQuantumBackend`, `AerBackend`, Qiskit and Cirq executors, and custom QPU registration via `QPUBackend` and `register_qpu_backend`. Built-in estimation and error-mitigation workflows include ZNE, PEC, CDR, readout mitigation, classical shadows (`ShadowEstimatorPlan`), and adaptive amplitude estimation (`AdaptiveAmplitudeEstimationPlan`).
 
 Docs: [Compute](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md) · [Runtime](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md)
+
+## Command-Line Interface
+
+Installing `openqml` registers the `openqml` CLI (also runnable as `python -m openqml`):
+
+```bash
+openqml doctor --table            # Check CPU kernels, ML frameworks, and backends
+openqml info                      # Show version, acceleration, and recommended backend
+openqml quickstart                # Run an end-to-end auto-backend check
+openqml inspect circuit.json      # Report qubit width, parameters, and operation counts
+openqml optimize circuit.json     # Optimize and lower to a target gate basis
+openqml convert circuit.json      # Convert between OpenQML JSON and OpenQASM 2/3
+openqml resources circuit.json    # Estimate memory and compute footprint
+```
 
 ## Documentation & License
 
