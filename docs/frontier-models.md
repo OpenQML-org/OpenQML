@@ -1,31 +1,20 @@
 # Stateful and generative models
 
-This part of the hybrid model library focuses on computation with internal
-state and on learned probability distributions. A recurrent
-`HybridArchitecture` carries a density matrix between steps, while a
-conditional Born generator maps a feature vector to outcome probabilities.
-The hybrid sequence model uses shifted input features and predicts an
-outcome distribution at each position. These are separate from OpenQML's
-native quantum AI research direction.
+This section of OpenQML covers hybrid architectures with explicit internal quantum state or learned probability distributions. A recurrent `HybridArchitecture` carries a density matrix across steps. A conditional Born generator maps feature vectors to outcome probabilities. An autoregressive sequence model consumes shifted token features and predicts an outcome distribution at every position. These hybrid architectures are separate from OpenQML's native quantum AI stack (`openqml.quantumai`).
 
-Build the model with PyTorch, JAX or Flax and manage the returned state
-explicitly for stateful tasks.
-[Training a hybrid model](deep-learning.md#parameters-and-progressive-training)
+Build any of these models with PyTorch or JAX and Flax and manage the returned state explicitly across sequence chunks. See [progressive depth training](deep-learning.md#progressive-depth-training) for trainer configuration.
 
-| Model | Entry point | Quantum computation |
+| Model | Constructor / Entry point | Quantum mechanism |
 | --- | --- | --- |
 | Quantum KAN | `HybridArchitecture.kan(input_features, output_features)` | Univariate reuploading activations with trainable frequencies and phases |
 | Recurrent network | `HybridArchitecture.recurrent(input_features, output_features)` | Input-conditioned CPTP evolution of an explicit density carry |
 | Conditional Born generator | `HybridArchitecture.generative(input_features, visible_qubits)` | Complete visible-register Born probabilities |
-| Autoregressive sequence model | `HybridArchitecture.language_model(vocab_qubits)` | Dissipative memory and trainable multi-outcome POVM |
-| Quantum-state diffusion | `QuantumDiffusionPlan` and `ChannelLayer` | Depolarizing forward process and shared time-conditioned reverse channel |
+| Autoregressive sequence model | `HybridArchitecture.language_model(vocab_qubits)` | Dissipative quantum memory with a trainable multi-outcome POVM |
+| Quantum-state diffusion | `QuantumDiffusionPlan` and `ChannelLayer` | Depolarizing forward process with a shared time-conditioned reverse channel |
 
-For models that consume a density carry, keep the returned state between
-chunks of the same sequence. At the start of an independent sequence, call
-with `state=None`. For standalone encoding or measurement of a state,
-see [Quantum AI components](quantum-ai.md#use-individual-components).
+For models with a density carry, pass the returned state between chunks of the same sequence. Pass `state=None` when starting an independent sequence. For standalone state encoding or measurement outside hybrid networks, see [Quantum AI components](quantum-ai.md#use-individual-components).
 
-## Train a sequence model
+## Autoregressive sequence modeling
 
 ```python
 import torch
@@ -50,20 +39,11 @@ metrics = trainer.step(
 generated, carry = model.sample_tokens(16, prompt=tokens[:1], seed=7)
 ```
 
-`vocab_qubits=k` selects `2**k` symbols. The default POVM can represent a
-vocabulary larger than the set of memory basis states.
-`measurement="basis"` requires `memory_qubits >= k`.
-Teacher forcing uses zero features at the start of a sequence and each
-previous token as the input for the next prediction. Pass the `[B, T]` mask to
-`shifted_tokens`, the model input dictionary, and `born_nll`. Masked IDs may
-use `-1`. Use `reset_mask` to reset the memory and the start-of-sequence
-features at segment boundaries.
-
-For JAX or Flax, reduce the token losses to one value per training example
-using `born_nll(p, ids, backend="jax", reduction="none").mean(axis=-1)`.
-The generative and language model constructors use `depth` to count blocks
-before the probability head. The head stays active as the scheduled depth
-changes, including when no prefix blocks are active.
+- `vocab_qubits=k` sets a vocabulary of `2**k` symbols. The default learned POVM supports vocabularies larger than the memory basis dimension. Passing `measurement="basis"` requires `memory_qubits >= k`.
+- Teacher forcing places zero features at sequence start and feeds each prior token to predict the next token.
+- For padded batches, pass the `[B, T]` mask to `shifted_tokens` and the model input dictionary as well as `born_nll` (masked IDs may use `-1`). Pass `reset_mask` to reset memory and start-of-sequence features at segment boundaries.
+- In JAX and Flax, reduce token losses to one scalar per example via `born_nll(p, ids, backend="jax", reduction="none").mean(axis=-1)`.
+- In generative and language constructors, `depth` counts prefix blocks before the probability head. The probability head stays active across every progressive depth stage even when zero prefix blocks are active.
 
 ## Explicit recurrent state
 
@@ -79,76 +59,61 @@ next_output, state = network(next_features, state=state, return_state=True)
 state = oq.detach_quantum_state(state)  # optional caller-selected BPTT boundary
 ```
 
-Here features have shape `[B, T, 8]` on the model device. The returned state
-maps block names to complex `[B, 2**m, 2**m]` density matrices for `m` memory
-wires. Passing it to the next chunk preserves gradients across chunks.
-Padding holds state and emits zeros. A reset starts from fresh memory.
-The layer validates incoming densities. It uses Hermitian symmetrization
-and trace normalization to remove floating-point drift from computed states.
+Inputs have shape `[B, T, 8]` on the model device. The returned `state` maps block names to complex `[B, 2**m, 2**m]` density matrices for `m` memory wires. Passing `state` into the next chunk preserves gradients across chunk boundaries. Padding holds the current state and emits zeros; resets start from fresh memory. Incoming density matrices are validated and cleaned via Hermitian symmetrization and trace normalization to remove floating-point drift.
 
-Each step appends a fresh pure environment, applies a shared SU(4)-based
-input-conditioned circuit, then traces out the environment. Optional gating
-uses an input-conditioned convex mixture with the identity channel. This
-CPTP construction supports learned writing and forgetting through a quantum
-channel. Ensemble readouts preserve the recurrent density carry.
+Each recurrent step appends a fresh pure environment and applies a shared SU(4)-based input-conditioned circuit before tracing out the environment. Optional gating forms an input-conditioned convex mixture with the identity channel so the CPTP map learns writing and forgetting. Ensemble readouts preserve the recurrent density carry.
 
-Use `scan="parallel"` on recurrent/language constructors, or `method="parallel"`
-on `QuantumChannelPlan.scan`, for associative channel composition. It preserves
-values and gradients, including gates, padding and resets. JAX uses
-`lax.associative_scan`; Torch uses batched prefix products. Logarithmic
-composition depth costs extra work and `O(B*T*16**m)` map storage. `max_work`
-and `max_memory_mb` reject oversized maps before allocation. Sequential density
-evolution remains the default. Select a scan mode using the target device's
-sequence-length, memory and execution-time measurements.
+### Parallel associative scans
 
-Streaming generation prefills once, then updates each stage once per new token.
-JAX uses an explicit key and compiled scan. Supported prefixes are memory,
-pointwise and quantum KAN. Stateless convolution/attention require their own
-context and cannot substitute a density carry for it.
+Set `scan="parallel"` on recurrent or language constructors (or `method="parallel"` on `QuantumChannelPlan.scan`) to compose channels associatively. Parallel scan preserves values and gradients across gates and padding as well as segment resets:
 
-## Measurements, activations and diffusion
+- JAX executes via `lax.associative_scan`.
+- PyTorch executes via batched prefix products.
 
-`QuantumPOVMPlan` constructs positive effects summing to identity by regularized
-Cholesky whitening of a complex operator frame with complete anchor effects.
-It avoids eigenvector derivatives at degenerate frames. Probabilities are
-`Tr(E_y*rho)` with optional physical mixing with the uniform distribution.
-There is no classical vocabulary projection or softmax after measurement.
-Frames are prepared per forward call inside its gradient graph.
+Logarithmic composition depth increases arithmetic work and requires `O(B * T * 16**m)` superoperator storage. `max_work` and `max_memory_mb` reject oversized maps before allocation. Sequential density evolution remains the default. Benchmark both modes on your target device for your sequence length and memory budget.
 
-Static Born heads recover visible probabilities from the complete ordered Z
-basis using a fast Walsh transform. They allocate no unused classical output
-layer or residual feed-forward head. KAN evaluates a shared univariate quantum
-basis per input coordinate, rather than a circuit for every coordinate pair.
-Sharing restricts the independent-edge KAN family. Default single-qubit
-RX/RY/RZ activations are efficiently classically simulable and provide a
-trainable periodic basis as an inductive bias.
+### Streaming generation
 
-Quantum-state diffusion uses `ChannelLayer(QuantumChannelPlan(...))` as a
-shared time-conditioned denoiser. In Torch it implements
-`layer(rho, layer.time_controls(t))`; JAX/Flax use explicit parameters and
-`plan.time_controls(t, backend="jax", like=weights)`.
-`process.loss(denoiser, rho0, integer_times, backend=..., like=weights)` returns
-per-example Hilbert-Schmidt error against the preceding forward density state.
-`process.sample(denoiser, batch_size, ...)` starts at the maximally mixed state.
-The forward process depolarizes; pure environments allow reverse entropy
-removal. The objective trains reverse channels on quantum density matrices.
+Streaming generation prefills the prompt once and then advances each stage once per generated token. JAX uses an explicit PRNG key and compiled scan. Supported streaming prefix blocks are:
 
-## Execution
+- Recurrent memory blocks
+- Pointwise blocks
+- Quantum KAN blocks
 
-Explicit density carries use native framework GPU/CPU execution. The planner
-excludes QPUs before availability checks and cost pruning because its numeric
-QPU interface cannot transfer arbitrary carries. `plan.unroll(weights, controls)`
-exports a bound circuit starting from zero with physical environment resets.
-This covers the final ungated channel sequence, not incoming density states,
-noninvasive intermediate readouts, convex gates or learned POVM export.
+Stateless convolution and attention blocks require their own sequence context and cannot substitute a density carry.
 
-Density storage remains exponential. Budgets cover primal buffers/descriptors,
-excluding autodiff tapes, allocator reserves and communication. Explicit
-carries do not support the distributed tensor mesh adapter. There is no fixed
-qubit ceiling; requested resources determine admission. Continuous-variable
-models, fault-tolerant constructions and fully coherent quantum attention
-require dedicated execution primitives beyond these discrete circuit families.
+## Measurements and generative heads
 
-Select model families using task-specific held-out metrics and the execution
-costs of the chosen representation. Each implementation's parameter ownership,
-state carry and resource controls are described above.
+### Trainable POVM (`QuantumPOVMPlan`)
+
+`QuantumPOVMPlan` builds positive measurement effects summing to identity through regularized Cholesky whitening of a complex operator frame with complete anchor effects. This avoids unstable eigenvector derivatives at degenerate frames. Outcome probabilities equal `Tr(E_y * rho)` with optional physical mixing toward the uniform distribution. There is no classical vocabulary projection or softmax layer after measurement. Frames are constructed inside the forward gradient graph on every call.
+
+### Static Born heads and Quantum KAN
+
+Static Born heads recover visible probabilities from the complete ordered Z basis via a fast Walsh transform without allocating an unused classical output layer or feed-forward head.
+
+Quantum KAN evaluates a shared univariate quantum basis per input coordinate rather than assigning a separate circuit to every coordinate pair. Default single-qubit RX/RY/RZ activations are efficiently classically simulable and act as a trainable periodic basis inductive bias.
+
+### Quantum-state diffusion
+
+Quantum-state diffusion uses `ChannelLayer(QuantumChannelPlan(memory_qubits=2, environment_qubits=1))` as a shared time-conditioned denoiser:
+
+- In PyTorch, invoke `layer(rho, layer.time_controls(t))`.
+- In JAX and Flax, pass explicit parameters with `plan.time_controls(t, backend="jax", like=weights)`.
+
+`process.loss(denoiser, rho0, integer_times, backend="torch", like=weights)` computes per-example Hilbert-Schmidt error against the preceding forward density state. `process.sample(denoiser, batch_size=4, backend="torch", like=weights)` initializes sampling from the maximally mixed state. The forward process depolarizes while fresh pure environments enable entropy removal in the reverse channel.
+
+## Execution and resource boundaries
+
+Explicit density carries run on native framework CPU or GPU devices. The runtime planner excludes QPUs before availability checks and cost pruning because the numeric QPU interface cannot transfer arbitrary density carries between calls.
+
+`plan.unroll(weights, controls)` exports a bound circuit starting from the zero state with physical environment resets. Exported unrolls cover the final ungated channel sequence only and do not export:
+
+- Incoming arbitrary density states
+- Noninvasive intermediate readouts
+- Convex gating mixtures
+- Learned POVM measurement frames
+
+Density-matrix storage scales exponentially in memory qubit count. Memory budgets cover primal buffers and descriptors while excluding autodiff tapes and allocator reserves plus communication overhead. Explicit carries do not support the distributed tensor mesh adapter. There is no fixed qubit ceiling; requested resources determine admission.
+
+Continuous-variable models and fault-tolerant constructions as well as fully coherent quantum attention require dedicated execution primitives outside these discrete circuit families. Choose model architectures using held-out task metrics alongside the memory and latency profile of the chosen representation.
