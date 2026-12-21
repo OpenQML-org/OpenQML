@@ -1,8 +1,13 @@
 # OpenQML
 
-[[https://img.shields.io/pypi/v/openqml.svg]](https://pypi.org/project/openqml/)
-[[https://img.shields.io/pypi/pyversions/openqml.svg]](https://pypi.org/project/openqml/)
-[[https://img.shields.io/badge/License-Apache_2.0-blue.svg]](https://github.com/OpenQML-org/OpenQML/blob/main/LICENSE)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/OpenUSA/OpenUSA/main/github_snake_nyu_3d.gif" alt="OpenUSA 3D Contribution Snake" width="100%" /><br/>
+  <img src="https://raw.githubusercontent.com/OpenUSA/OpenUSA/main/quantum_formula_matrix.gif" alt="Quantum Mechanics LaTeX Stream" width="100%" />
+</p>
+
+<p align="center">
+  <img src="https://commons.wikimedia.org/wiki/Special:FilePath/Nyu_short_color.svg" alt="NYU" height="38" />
+</p>
 
 [Website](https://openqml.org/) · [10-Minute Guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) · [API Reference](https://github.com/OpenQML-org/OpenQML/blob/main/docs/api.md) · [Examples](https://github.com/OpenQML-org/OpenQML/tree/main/examples) · [PyPI](https://pypi.org/project/openqml/)
 
