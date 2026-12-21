@@ -363,6 +363,27 @@ class QuantumChannelLearner:
                 state = (state @ unitary) * np.exp(1j * angle * axis)
         return state / np.linalg.norm(state)
 
+    def audit_recovery(self, value, *, reference):
+        """Trace out one emitted site and retrodict the encoded memory.
+
+        The trained readout acts once as a channel and again as a POVM on
+        the residual memory. The latter probabilities describe a second
+        site, whereas predict_proba measures the first.
+        """
+        from .quantum_error_mitigation_petz_recovery import PetzBayesianRetrodictionEngine
+
+        w = self._trained()
+        require_bytes(6 * w.nbytes, self._budget, "Learned instrument")
+        state = self.encode_input(value)
+        kraus = w[1:].transpose(0, 2, 1) * math.sqrt(self.memory_dim)
+        return PetzBayesianRetrodictionEngine().run_petz_retrodiction_audit(
+            state=state,
+            reference=reference,
+            kraus=kraus,
+            effects=kraus.conj().transpose(0, 2, 1) @ kraus,
+            max_memory_mb=(self._budget - w.nbytes) / (1 << 20),
+        )
+
     def predict_proba(self, value):
         """Measure the complete class POVM in the learned memory state."""
         if self.task != "classification":

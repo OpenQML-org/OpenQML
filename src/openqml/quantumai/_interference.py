@@ -17,17 +17,27 @@ def register_phases(inputs: Sequence[float], outcomes: int) -> np.ndarray:
 
 def interfere(phases, rates, *distributions):
     """Project an equal path superposition onto the coherent output port."""
-    probs = np.stack(distributions)
+    paths = [np.asarray(values, dtype=np.float64) for values in distributions]
+    if not paths or any(path.ndim != 1 or not path.size for path in paths):
+        raise ValidationError("Each path needs a nonempty vector of outcome weights.")
     rates = np.asarray(rates, dtype=np.float64)
-    if rates.shape != (len(probs),) or not np.isfinite(rates).all():
+    if rates.shape != (len(paths),) or not np.isfinite(rates).all():
         raise ValidationError("Each path requires one finite phase rate.")
-    if probs.shape[1:] != phases.shape or not np.isfinite(probs).all() or np.any(probs < -1e-12):
-        raise ValidationError("The paths must share one measurement register.")
-    mass = probs.sum(axis=1, keepdims=True)
-    if np.any(mass <= 0):
-        raise ValidationError("A path has no probability mass.")
-    paths = np.sqrt(np.maximum(probs, 0) / mass) * np.exp(1j * rates[:, None] * phases)
-    amplitudes = paths.sum(axis=0)
+    # Embed basis labels in the largest register. Shorter paths have zero
+    # amplitude on the remaining labels. No sorting or postselection by rank.
+    size = max(map(len, paths))
+    angles = register_phases(phases, size)
+    amplitudes = np.zeros(size, dtype=np.complex128)
+    for weights, rate in zip(paths, rates, strict=True):
+        if not np.isfinite(weights).all() or np.any(weights < -1e-12):
+            raise ValidationError("Outcome weights must be finite and nonnegative.")
+        weights = np.maximum(weights, 0.0)
+        mass = weights.sum()
+        if not np.isfinite(mass) or mass <= 0:
+            raise ValidationError("A path has no finite probability mass.")
+        amplitudes[: len(weights)] += np.sqrt(weights / mass) * np.exp(
+            1j * rate * angles[: len(weights)]
+        )
     norm = np.linalg.norm(amplitudes)
     if not np.isfinite(norm) or norm <= np.finfo(float).eps * len(paths):
         raise ValidationError("The selected interference port has zero probability.")

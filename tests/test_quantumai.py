@@ -2063,6 +2063,37 @@ def _transcendent():
     )
 
 
+def _scar():
+    return qai.QuantumScarMemoryEngine(
+        chain_length=10,
+        revival_window=(2, 5.5),
+        entropy_times=np.linspace(0, 15, 41),
+        energy_window=1.5,
+        overlap_cutoff=0.005,
+    )
+
+
+def _chaos():
+    return qai.QuantumChaosKrylovEngine(
+        spin_j=120,
+        initial_state=np.eye(64)[21],
+        times=np.linspace(0, 10, 51),
+        kicks=(0.5, 6.0),
+        integrable_fields=(1, -1.05, 0),
+        chaotic_fields=(1, -1.05, 0.5),
+    )
+
+
+def _recovery():
+    gamma = 0.35
+    return qai.PetzBayesianRetrodictionEngine().run_petz_retrodiction_audit(
+        state=np.diag([0.4, 0.6]),
+        reference=np.eye(2) / 2,
+        kraus=[np.diag([1, np.sqrt(1 - gamma)]), np.array([[0, np.sqrt(gamma)], [0, 0]])],
+        effects=[np.diag(row) for row in np.eye(2)],
+    )
+
+
 def _omega():
     return qai.PureQuantumOmegaOrganism(
         battery_qubits=4,
@@ -2070,11 +2101,10 @@ def _omega():
         g=1.0,
         hopping_t=1.0,
         pairing_delta=1.0,
-        scar_chain_length=10,
+        scar=_scar(),
         kitaev_sites=12,
         metrology_spins=12,
-        kicked_top_j=120,
-        ising_sites=6,
+        chaos=_chaos(),
         transcendent=_transcendent(),
         phase_rates=(0.8, -0.55, 0.35, -0.75, 0.45, -0.3, 0),
         seed=7,
@@ -2085,7 +2115,7 @@ def _omega():
         mu_trivial=3.0,
         phi_true=0.07,
         dephasing_gamma=0.2,
-        gamma=0.35,
+        recovery=_recovery(),
     )
 
 
@@ -2374,17 +2404,51 @@ def test_quantum_battery_superabsorption_and_ergotropy() -> None:
     assert np.isclose(sum(rep.born_probs), 1.0, atol=1e-12)
 
 
+def test_scar_blockade_basis_and_dense_memory_admission():
+    from openqml import ResourceError
+
+    options = dict(
+        revival_window=(0.1, 0.9), entropy_times=[0.5], energy_window=1.0, overlap_cutoff=0.1
+    )
+    for length in (2, 4, 6, 8):
+        chain = qai.QuantumScarMemoryEngine(length, **options)
+        expected = [i for i in range(1 << length) if not (i & ((i << 1) | (i >> (length - 1))))]
+        np.testing.assert_array_equal(chain.basis, expected)
+        diff = chain.basis[:, None] ^ chain.basis[None, :]
+        np.testing.assert_array_equal(chain.H_pxp, (diff != 0) & ((diff & (diff - 1)) == 0))
+    with pytest.raises(ResourceError):
+        qai.QuantumScarMemoryEngine(10000, max_memory_mb=1, **options)
+
+
+def test_krylov_dimension_and_single_mode_depend_on_the_supplied_state():
+    from openqml import ValidationError
+
+    options = dict(
+        spin_j=4,
+        times=[0, 1],
+        kicks=(0.4, 2.0),
+        integrable_fields=(1, 0, 0),
+        chaotic_fields=(1, 0, 0.3),
+    )
+    for n in (1, 3, 5):
+        engine = qai.QuantumChaosKrylovEngine(initial_state=np.eye(1, 1 << n)[0], **options)
+        assert engine.L == n
+        np.testing.assert_array_equal(engine.run_chaos_krylov_audit().born_probs, [1.0])
+    with pytest.raises(ValidationError):
+        qai.QuantumChaosKrylovEngine(initial_state=np.ones(3) / np.sqrt(3), **options)
+
+
 def test_pxp_quantum_many_body_scars_eth_violation() -> None:
     """Verify PXP Fibonacci subspace (L=10 -> dim=123), |Z_2> revival F > 0.65 vs thermal decay."""
-    from openqml.quantumai import QuantumScarMemoryEngine
 
-    rep = QuantumScarMemoryEngine(chain_length=10).run_scar_revival_audit(t_max=20.0, n_steps=401)
+    rep = _scar().run_scar_revival_audit(t_max=20.0, n_steps=401)
+    assert len(rep.born_probs) == rep.fibonacci_dim
     assert rep.fibonacci_dim == 123
     assert rep.scar_revival_fidelity > 0.65
     assert rep.thermal_mean_late_fidelity < 0.25
     assert rep.scar_mean_entropy < rep.thermal_mean_entropy
     assert rep.scar_zero_eigenstate_entropy < rep.mid_spectrum_thermal_mean_entropy
-    assert np.isclose(sum(rep.born_probs_top4), 1.0, atol=1e-12)
+    assert np.isclose(sum(rep.born_probs), 1.0, atol=1e-12)
 
 
 def test_kitaev_majorana_zero_modes_and_ising_braiding() -> None:
@@ -2427,30 +2491,25 @@ def test_quantum_metrology_heisenberg_limit_and_oat() -> None:
 
 def test_quantum_kicked_top_chaos_and_krylov_complexity() -> None:
     """Verify QKT regular-to-chaotic <r> transition & Lanczos Krylov chaotic spreading."""
-    from openqml.quantumai import QuantumChaosKrylovEngine
 
-    rep = QuantumChaosKrylovEngine(spin_j=120, ising_sites=6).run_chaos_krylov_audit()
+    rep = _chaos().run_chaos_krylov_audit()
     assert rep.qkt_unitarity_err_regular < 1e-12
     assert rep.qkt_unitarity_err_chaotic < 1e-12
     assert rep.spectral_transition_delta > 0.08
     assert rep.krylov_norm_err_integrable < 1e-12
     assert rep.krylov_norm_err_chaotic < 1e-12
     assert rep.krylov_peak_chaotic > rep.krylov_peak_integrable
-    assert np.isclose(sum(rep.born_probs_top4), 1.0, atol=1e-12)
+    assert np.isclose(sum(rep.born_probs), 1.0, atol=1e-12)
 
 
 def test_universal_petz_recovery_and_bayesian_retrodiction() -> None:
-    """Verify Petz CPTP, fixed-point recovery, DPI, JRSWW bound, & functorial Bayesian
-    retrodiction.
-    """
-    from openqml.quantumai import PetzBayesianRetrodictionEngine
-
-    rep = PetzBayesianRetrodictionEngine().run_petz_retrodiction_audit(gamma=0.35)
+    """Check Petz fixed points and posteriors for the supplied damping channel."""
+    rep = _recovery()
     assert rep.tp_err < 1e-12
     assert rep.choi_min_eigenvalue >= -1e-12
     assert rep.fixed_point_err < 1e-12
     assert rep.dpi_drop_delta_d >= -1e-12
-    assert rep.petz_recovered_fidelity >= rep.jrsww_lower_bound
+    np.testing.assert_allclose(rep.bures_distance**2, 2 * (1 - rep.petz_recovered_fidelity))
     assert rep.petz_recovered_fidelity > rep.noisy_fidelity
     assert rep.functorial_composition_err < 1e-12
     assert rep.bayesian_total_prob_err < 1e-12
@@ -2461,6 +2520,8 @@ def test_pure_quantum_omega_31_pillar_organism() -> None:
     """Verify unified 31-component HQ-QID PureQuantumOmegaOrganism passes all invariants."""
 
     rep = _omega().synthesize_one_shot(np.arange(4) / 4)
+    assert len(rep.unified_born_distribution) >= len(rep.chaos_krylov.born_probs) > 4
+    assert np.sum(rep.unified_born_distribution[4:]) > 0
     assert rep.all_invariants_passed is True
     assert all(rep.invariants_passed.values())
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
@@ -2588,8 +2649,8 @@ def test_hyper_coupled_8_stage_state_to_state_continuum() -> None:
         alpha=2.0,
         drive_strength=0.05,
         battery=qai.QuantumBatterySuperabsorptionEngine(n_qubits=4, omega=1.0, g=1.0),
-        chaos=qai.QuantumChaosKrylovEngine(spin_j=120, ising_sites=6),
-        scar=qai.QuantumScarMemoryEngine(chain_length=10),
+        chaos=_chaos(),
+        scar=_scar(),
         metrology=qai.QuantumMetrologyHeisenbergEngine(n_spins=12),
         **_continuum_inputs(),
     ).run_continuum(

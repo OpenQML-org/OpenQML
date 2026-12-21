@@ -286,7 +286,7 @@ class SovereignQuantumContinuum:
                 raise ValueError("Supply four finite amplitudes with nonzero norm.")
         if not stim_arr.size or not np.isfinite(stim_arr).all():
             raise ValueError("Supply a nonempty finite stimulus.")
-        phases = tuple(map(float, np.resize(stim_arr, 4)))
+        phases = tuple(map(float, stim_arr))
         omega_rep = self.omega.synthesize_one_shot(semantic_phases=phases)
         gqsp_rep = self.gqsp_engine.evaluate(stimulus)
         kerr_rep = self.kerr_cat_engine.evaluate(stimulus, self.alpha_low, self.alpha_high)

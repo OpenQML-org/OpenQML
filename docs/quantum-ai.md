@@ -82,6 +82,30 @@ The CPU path uses OpenQML's compiled transfer sweep where available, with NumPy 
 
 The CUDA path groups examples by path length. OpenQML's Triton kernels contract the indexed complex matrices, accumulate gradients of shared amplitudes and compute class probabilities. SciPy optimization, polar decompositions and output MPS factorization run on the CPU. The position-aligned `QuantumStateTransducer` also accepts `backend="cuda"` in `fit` when `trace_preserving=True`. Its early output sites only depend on earlier input positions. Choose `QuantumChannelLearner` for targets that require the entire observation.
 
+### Memory recovery and retrodiction
+
+Call `model.audit_recovery(query, reference=prior)` on a trained channel. Supply the prior as a normalized ket or a density matrix in the same memory space. The model encodes the query, traces out the first output and uses the learned instrument to measure the remaining memory. The resulting `born_probs` describe a second site. Use `predict_proba` for the first-site class distribution.
+
+For a separate channel, supply its Kraus matrices and the output POVM. A channel may change dimension. The input and reference states share an input space, and the effects act on the output space.
+
+```python
+from openqml.quantumai import PetzBayesianRetrodictionEngine
+
+
+def recover(query_state, prior, kraus, effects):
+    return PetzBayesianRetrodictionEngine().run_petz_retrodiction_audit(
+        state=query_state, reference=prior, kraus=kraus, effects=effects
+    )
+```
+
+The result includes `recovered_state`, its `bures_distance` from the query, and the posterior state for each outcome under the prior. A zero-probability outcome has no posterior. The fidelity gain is only defined for equal input and output dimensions. Recovery quality depends on the channel and the prior.
+
+### Complete measurement registers
+
+Krylov and scar studies return `born_probs` in basis order. Coherent fusion uses the widest register, embedding shorter paths with zero amplitude at unused indices. No probability mass is discarded by ranking outcomes.
+
+`QuantumChaosKrylovEngine` takes a spin, a normalized `initial_state`, `times`, two `kicks` and two field triples named `integrable_fields` and `chaotic_fields`. Each triple contains the ZZ coupling and the X and Z fields. The initial state determines the number of Ising sites. `QuantumScarMemoryEngine` takes a chain length, `revival_window`, `entropy_times`, `energy_window` and `overlap_cutoff`. Pass these engines as `chaos` and `scar`, together with a Petz result as `recovery`, when building `PureQuantumOmegaOrganism`.
+
 ## Usage
 
 Supply observations and labels from your own training set. Prototype training requires the Born exponent, encoding depth, learning rate, repulsion scale, epoch count and decay factor. An explicit seed fixes the stream. Omit it to draw a fresh stream. Save a trained model with `model.save_quantum_weights(path)` and restore it with the same class's `load_quantum_weights(path)` method.

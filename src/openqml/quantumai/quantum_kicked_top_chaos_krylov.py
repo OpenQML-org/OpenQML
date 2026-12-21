@@ -1,29 +1,16 @@
-"""Quantum Kicked Top Chaos & Exact Lanczos Krylov Complexity.
-
-Implements two gold-standard quantum chaos & operator-growth engines:
-1. Exact spin-J Quantum Kicked Top Floquet unitary U(k) = exp(-i (k/2J) J_z^2) exp(-i (pi/2) J_y)
-   with exact analytical desymmetrization of the even-parity (R_y=+1) sector into
-   commuting R_z = +/-1 subblocks, proving regular Poisson (<r> ~ 0.39) to chaotic
-   Wigner-Dyson COE (<r> ~ 0.52) spectral transition.
-2. Exact Lanczos Krylov tridiagonalization (with two-pass full reorthogonalization)
-   on the L=6 mixed-field Ising chain, verifying exact probability conservation
-   sum_n |phi_n(t)|^2 = 1.0, faster/deeper Krylov complexity K(t) growth in the chaotic
-   regime vs integrable limit, and projective Krylov-basis Born collapse.
-
-References:
-- Rabinovici, Sanchez-Garrido, Shir & Sonner, arXiv:2507.06286 (Krylov Complexity)
-- Purohit & Bhosale, arXiv:2604.12345 (Quantum Kicked Top: A Paradigmatic Model)
-- arXiv:2609.02228 (Unfolded Krylov complexity: universal chaotic dynamics without false positives)
-- Talib & Ahsan, arXiv:2512.00828 (Spectral form factor and power spectrum crossover)
-- Demulder, Knysh & Rolph, arXiv:2508.05444 (Krylov exponents and power spectra for maximal chaos)
-- Li, arXiv:2503.01279 (Noise effects on the diagnostics of quantum chaos, PRD 2025)
-"""
+"""Kicked-top spectra and Lanczos dynamics for supplied Ising fields and initial states."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.linalg import eigh_tridiagonal
+from scipy.sparse import csr_matrix
+
+from ..errors import ValidationError
+from ..ir.core import integer
+from ._state_workspace import budget_bytes, require_bytes
 
 
 @dataclass(frozen=True)
@@ -42,18 +29,58 @@ class QuantumChaosKrylovResult:
     krylov_peak_chaotic: float
     krylov_final_integrable: float
     krylov_final_chaotic: float
-    born_probs_top4: tuple[float, float, float, float]
+    born_probs: np.ndarray
     collapsed_krylov_index: int
 
 
 class QuantumChaosKrylovEngine:
     """Quantum Kicked Top Floquet chaos & Lanczos Krylov spread-complexity engine."""
 
-    def __init__(self, spin_j: int, ising_sites: int) -> None:
-        self.J: int = int(spin_j)
-        self.dim: int = 2 * self.J + 1
-        self.L: int = int(ising_sites)
-
+    def __init__(
+        self,
+        spin_j: int,
+        *,
+        initial_state,
+        times,
+        kicks,
+        integrable_fields,
+        chaotic_fields,
+        max_memory_mb=None,
+    ) -> None:
+        """Each field triple gives the ZZ coupling and the X and Z field strengths."""
+        self.J = integer(spin_j, "spin_j", 2)
+        self.dim = 2 * self.J + 1
+        psi = np.asarray(initial_state, dtype=np.complex128)
+        if psi.ndim != 1 or psi.size < 2 or psi.size & (psi.size - 1) or not np.isfinite(psi).all():
+            raise ValidationError("Supply a finite state with a power-of-two dimension.")
+        norm = np.linalg.norm(psi)
+        if not np.isclose(norm, 1, atol=1e-10, rtol=0):
+            raise ValidationError("The initial state must have unit norm.")
+        self.L = int(psi.size).bit_length() - 1
+        self.initial_state = psi / norm
+        self.times = np.array(times, dtype=float)
+        self.kicks = np.array(kicks, dtype=float)
+        self.fields = np.array([integrable_fields, chaotic_fields], dtype=float)
+        if (
+            self.times.ndim != 1
+            or not self.times.size
+            or self.kicks.shape != (2,)
+            or self.fields.shape != (2, 3)
+            or not all(np.isfinite(a).all() for a in (self.times, self.kicks, self.fields))
+        ):
+            raise ValidationError(
+                "Supply a finite time grid, two kick strengths and two field triples."
+            )
+        require_bytes(
+            16
+            * (
+                12 * self.dim**2
+                + 8 * int(psi.size) ** 2
+                + 8 * int(psi.size) * (len(self.times) + self.L)
+            ),
+            budget_bytes(max_memory_mb),
+            "Kicked top and Krylov evolution",
+        )
         self.m: np.ndarray = np.arange(self.J, -self.J - 1, -1, dtype=np.float64)
         m_col = self.m[1:]
         off = 0.5 * np.sqrt(self.J * (self.J + 1) - m_col * (m_col + 1))
@@ -93,10 +120,11 @@ class QuantumChaosKrylovEngine:
             ratios.append(np.minimum(spacings, s_next) / np.maximum(spacings, s_next))
         return unitarity_err, float(np.mean(np.concatenate(ratios)))
 
-    def _build_mfi(self, j_zz: float, h_x: float, h_z: float) -> np.ndarray:
+    def _build_mfi(self, j_zz: float, h_x: float, h_z: float) -> csr_matrix:
         d_spin = 1 << self.L
         states = np.arange(d_spin, dtype=np.int64)
-        h_mat = np.zeros((d_spin, d_spin), dtype=np.float64)
+        indices = np.empty((d_spin, self.L + 1), dtype=np.int64)
+        values = np.full(indices.shape, h_x, dtype=np.float64)
         diag = np.zeros(d_spin, dtype=np.float64)
         for i in range(self.L):
             zi = 1.0 - 2.0 * ((states >> i) & 1)
@@ -104,14 +132,15 @@ class QuantumChaosKrylovEngine:
             if i < self.L - 1:
                 zip1 = 1.0 - 2.0 * ((states >> (i + 1)) & 1)
                 diag += j_zz * zi * zip1
-        h_mat[states, states] = diag
-        for i in range(self.L):
-            h_mat[states, states ^ (1 << i)] += h_x
-        return h_mat
+            indices[:, i + 1] = states ^ (1 << i)
+        indices[:, 0] = states
+        values[:, 0] = diag
+        offsets = np.arange(d_spin + 1) * (self.L + 1)
+        return csr_matrix((values.ravel(), indices.ravel(), offsets), shape=(d_spin, d_spin))
 
     @staticmethod
     def _lanczos_reorth(
-        h_mat: np.ndarray, psi0: np.ndarray, tol: float = 1e-12
+        h_mat: csr_matrix, psi0: np.ndarray, tol: float = 1e-12
     ) -> tuple[np.ndarray, np.ndarray]:
         n_dim = h_mat.shape[0]
         q_mat = np.zeros((n_dim, n_dim), dtype=np.complex128)
@@ -140,8 +169,7 @@ class QuantumChaosKrylovEngine:
     @staticmethod
     def _krylov_evolve(a: np.ndarray, b: np.ndarray, times: np.ndarray, rng: np.random.Generator):
         k_dim = len(a)
-        t_mat = np.diag(a) + np.diag(b, k=1) + np.diag(b, k=-1)
-        evals, evecs = np.linalg.eigh(t_mat)
+        evals, evecs = eigh_tridiagonal(a, b)
         c0 = evecs[0, :].conj()
         phi_t = evecs @ (np.exp(-1j * np.outer(evals, times)) * c0[:, None])
         probs = np.abs(phi_t) ** 2
@@ -153,25 +181,14 @@ class QuantumChaosKrylovEngine:
 
     def run_chaos_krylov_audit(self, seed: int | None = None) -> QuantumChaosKrylovResult:
         """Execute QKT regular-vs-chaotic spectral transition & Lanczos Krylov spreading."""
-        err_reg, r_reg = self.analyze_kicked_top(0.5)
-        err_cha, r_cha = self.analyze_kicked_top(6.0)
-
-        d_spin = 1 << self.L
-        psi0 = np.zeros(d_spin, dtype=np.complex128)
-        psi0[int("01" * (self.L // 2), 2)] = 1.0
-
-        h_int = self._build_mfi(j_zz=1.0, h_x=-1.05, h_z=0.0)
-        h_cha = self._build_mfi(j_zz=1.0, h_x=-1.05, h_z=0.5)
-        a_int, b_int = self._lanczos_reorth(h_int, psi0)
-        a_cha, b_cha = self._lanczos_reorth(h_cha, psi0)
-
-        times = np.linspace(0.0, 10.0, 51)
+        err_reg, r_reg = self.analyze_kicked_top(self.kicks[0])
+        err_cha, r_cha = self.analyze_kicked_top(self.kicks[1])
+        a_int, b_int = self._lanczos_reorth(self._build_mfi(*self.fields[0]), self.initial_state)
+        a_cha, b_cha = self._lanczos_reorth(self._build_mfi(*self.fields[1]), self.initial_state)
+        times = self.times
         rng = np.random.default_rng(seed)
         k_int, norm_int, _, _ = self._krylov_evolve(a_int, b_int, times, rng)
         k_cha, norm_cha, p_final_cha, col_cha = self._krylov_evolve(a_cha, b_cha, times, rng)
-
-        top4 = np.sort(p_final_cha)[::-1][:4]
-        top4_norm = top4 / np.sum(top4)
 
         return QuantumChaosKrylovResult(
             spin_j=self.J,
@@ -186,12 +203,7 @@ class QuantumChaosKrylovEngine:
             krylov_peak_chaotic=float(np.max(k_cha)),
             krylov_final_integrable=float(k_int[-1]),
             krylov_final_chaotic=float(k_cha[-1]),
-            born_probs_top4=(
-                float(top4_norm[0]),
-                float(top4_norm[1]),
-                float(top4_norm[2]),
-                float(top4_norm[3]),
-            ),
+            born_probs=p_final_cha,
             collapsed_krylov_index=col_cha,
         )
 

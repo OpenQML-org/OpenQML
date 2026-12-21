@@ -216,3 +216,80 @@ def test_native_born_kernel_uses_hermitian_effects_without_transpose(dim):
         cpu.born_readout(
             states, effects, states.view(float).ravel()[: probs.size].reshape(probs.shape)
         )
+
+
+def test_rectangular_petz_retrodiction_with_more_outcomes_than_dimensions():
+    engine = oq.quantumai.PetzBayesianRetrodictionEngine()
+    rng = np.random.default_rng(90)
+    v = np.linalg.qr(rng.normal(size=(5, 3)) + 1j * rng.normal(size=(5, 3)))[0]
+    ket = np.array([1.0, 0, 1j]) / np.sqrt(2)
+    ref = np.diag([0.2, 0.3, 0.5])
+    basis = np.linalg.qr(rng.normal(size=(7, 5)) + 1j * rng.normal(size=(7, 5)))[0]
+    effects = [_pure(a.conj()) for a in basis]
+    report = engine.run_petz_retrodiction_audit(
+        state=ket, reference=ref, kraus=[v], effects=effects
+    )
+    np.testing.assert_allclose(report.born_probs, np.abs(basis @ v @ ket) ** 2, atol=1e-13)
+    np.testing.assert_allclose(report.recovered_state, _pure(ket), atol=1e-12)
+    assert report.fidelity_gain is None and report.noisy_fidelity is None
+    assert report.bures_distance < 1e-6
+    assert report.bayesian_total_prob_err < 1e-12
+    assert report.functorial_composition_err < 1e-12
+    for p, post in zip(report.prior_probs, report.posterior_states, strict=True):
+        assert p > 0 and np.isclose(np.trace(post), 1)
+    with pytest.raises(ValidationError):
+        engine.run_petz_retrodiction_audit(
+            state=ket, reference=ref, kraus=[v], effects=effects[:-1]
+        )
+    with pytest.raises(ValidationError):
+        engine.run_petz_retrodiction_audit(state=ket, reference=ref, kraus=[v / 2], effects=effects)
+    with pytest.raises(ValidationError):
+        engine.run_petz_retrodiction_audit(
+            state=ket, reference=ref, kraus=[v], effects=[2 * np.eye(5), -np.eye(5)]
+        )
+    with pytest.raises(ResourceError):
+        engine.run_petz_retrodiction_audit(
+            state=ket, reference=ref, kraus=[v], effects=effects, max_memory_mb=1e-4
+        )
+
+
+def test_petz_zero_probability_and_disjoint_support_have_no_fictitious_posterior():
+    report = oq.quantumai.PetzBayesianRetrodictionEngine().run_petz_retrodiction_audit(
+        state=[0, 1],
+        reference=[1, 0],
+        kraus=[np.eye(2)],
+        effects=[np.diag(row) for row in np.eye(2)],
+    )
+    assert report.prior_probs == (1, 0)
+    assert report.born_probs == (0, 1)
+    assert report.posterior_states[1] is None and report.dpi_drop_delta_d is None
+    np.testing.assert_allclose(report.recovered_state, np.diag([1, 0]))
+    assert report.bures_distance == pytest.approx(np.sqrt(2))
+
+
+def test_learned_channel_retrodiction_matches_second_register():
+    model = oq.QuantumChannelLearner(3, task="sequence", backend="cpu", seed=42)
+    data = np.random.default_rng(13).normal(size=(4, 2))
+    model.fit(data, [str(i) * 2 for i in range(len(data))], iterations=2)
+    ref = np.eye(3) / 3
+    report = model.audit_recovery(data[0], reference=ref)
+    output = model.condition(data[0])
+    width = len(model.output_symbols).bit_length()
+    measured = output.reduced_density(output.output_wires[width:])
+    np.testing.assert_allclose(
+        report.born_probs, np.diag(measured).real[: len(report.born_probs)], atol=1e-12
+    )
+    assert report.tp_err < 1e-10 and report.fixed_point_err < 1e-10
+    assert report.bayesian_total_prob_err < 1e-10
+
+
+def test_interference_embeds_all_outcomes_in_basis_order():
+    from openqml.quantumai._interference import interfere
+
+    short = np.array([0.0, 1.0])
+    long = np.arange(13, dtype=float)
+    long /= long.sum()
+    result = interfere([0.0], [0.2, 0.7], short, long)
+    expected = np.sqrt(long)
+    expected[1] += 1
+    np.testing.assert_allclose(result, expected / np.linalg.norm(expected))

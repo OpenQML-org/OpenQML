@@ -132,15 +132,15 @@ class PureQuantumGenesisBrain:
         genesis_kcbs = float(genesis_output["kcbs_witness"])
         genesis_ergotropy = float(genesis_output["ergotropy"])
 
-        # Pure-quantum amplitude fusion across all engines into a normalized 4D cognitive state
-        # (no Softmax: strictly normalized complex amplitudes -> Born rule |psi_i|^2)
-        p_mbqc = np.pad(mbqc_rep.output_born_probs, (0, 2))[:4]
-        p_cd = cd_rep.ground_born_probs[:4]
-        p_zeno = np.pad(zeno_rep.final_born_probs, (0, 2))[:4]
-        p_hol = np.pad(hol_rep.memory_born_probs, (0, 2))[:4]
-        p_swap = swap_rep.nonlocal_born_probs[:4]
-
-        psi_unified = interfere(phases, self.phase_rates, p_mbqc, p_cd, p_zeno, p_hol, p_swap)
+        psi_unified = interfere(
+            semantic_phases,
+            self.phase_rates,
+            mbqc_rep.output_born_probs,
+            cd_rep.ground_born_probs,
+            zeno_rep.final_born_probs,
+            hol_rep.memory_born_probs,
+            swap_rep.nonlocal_born_probs,
+        )
         born_dist = np.abs(psi_unified) ** 2
         born_sum = float(np.sum(born_dist))
 

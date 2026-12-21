@@ -110,25 +110,16 @@ class PureQuantumSingularityOrganism:
         qca_rep = self.qca_engine.run_categorical_qca_cognition()
         genesis_report = self.genesis_brain.think_one_shot(semantic_phases=semantic_phases)
 
-        # Pure-quantum 4D amplitude fusion across all 19 components (no Softmax: exact Born rule)
-        p_ico = ico_rep.born_probs[:4]
-        p_wh = wh_rep.decoded_born_probs[:4]
-        p_frac = frac_rep.born_probs.reshape(4, 4).sum(axis=1)
-        p_tsvf = tsvf_rep.retrocausal_abl_probs.reshape(4, 2).sum(axis=1)
-        p_bio = np.pad(bio_rep.router_born_probs_0deg, (0, 1))[:4]
-        p_qca = qca_rep.decision_born_probs[:4]
-        genesis_probabilities = genesis_report.unified_born_distribution[:4]
-
         psi_unified = interfere(
-            phases,
+            semantic_phases,
             self.phase_rates,
-            p_ico,
-            p_wh,
-            p_frac,
-            p_tsvf,
-            p_bio,
-            p_qca,
-            genesis_probabilities,
+            ico_rep.born_probs,
+            wh_rep.decoded_born_probs,
+            frac_rep.born_probs,
+            tsvf_rep.retrocausal_abl_probs,
+            bio_rep.router_born_probs_0deg,
+            qca_rep.decision_born_probs,
+            genesis_report.unified_born_distribution,
         )
         born_dist = np.abs(psi_unified) ** 2
         born_sum = float(np.sum(born_dist))

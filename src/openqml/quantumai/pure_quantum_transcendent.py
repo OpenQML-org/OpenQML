@@ -30,7 +30,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._interference import interfere, register_phases
+from ._interference import interfere
 from .gkp_non_gaussian_cognition import GKPNonGaussianCognitionEngine, GKPNonGaussianResult
 from .magic_wigner_cognition import MagicWignerCognitionEngine, MagicWignerResult
 from .mipt_critical_cognition import MIPTCriticalCognitionEngine, MIPTCriticalResult, MIPTStudy
@@ -114,10 +114,9 @@ class PureQuantumTranscendentOrganism:
         """
         if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
             raise ValueError("Supply finite input phases.")
-        phases = register_phases(semantic_phases, 4)
 
         magic_rep = self.magic_engine.cognitive_interference_collapse(
-            stimulus=phases, seed=self.seed
+            stimulus=np.asarray(semantic_phases), seed=self.seed
         )
         qrf_rep = self.qrf_engine.switch_frame_and_collapse(x_b0=self.frame, seed=self.seed)
         tele_rep = self.telepathy_engine.run_consensus_audit(seed=self.seed)
@@ -130,18 +129,8 @@ class PureQuantumTranscendentOrganism:
             semantic_phases=semantic_phases
         )
 
-        # Pure-quantum 4D amplitude interference across all 25 components -> exact Born collapse
-        p_magic = np.array([*magic_rep.born_probs, 0.0], dtype=np.float64)
-        p_qrf_raw = np.asarray(qrf_rep.born_probs, dtype=np.float64)
-        p_qrf = np.array(
-            [
-                p_qrf_raw[0],
-                p_qrf_raw[1],
-                p_qrf_raw[2],
-                float(np.sum(p_qrf_raw[3:])),
-            ],
-            dtype=np.float64,
-        )
+        p_magic = magic_rep.born_probs
+        p_qrf = qrf_rep.born_probs
         p_tele = np.array(
             [
                 tele_rep.mp_mean_win_prob,
@@ -183,10 +172,10 @@ class PureQuantumTranscendentOrganism:
         )
         p_mipt = np.maximum(p_mipt, 0.0)
         p_mipt /= max(float(np.sum(p_mipt)), 1e-15)
-        singularity_probabilities = singularity_report.unified_born_distribution[:4]
+        singularity_probabilities = singularity_report.unified_born_distribution
 
         psi_unified = interfere(
-            phases,
+            semantic_phases,
             self.phase_rates,
             p_magic,
             p_qrf,

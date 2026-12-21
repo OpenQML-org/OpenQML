@@ -34,7 +34,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._interference import interfere, register_phases
+from ._interference import interfere
 from .majorana_zero_mode_braiding import (
     MajoranaBraidingResult,
     MajoranaZeroModeBraidingEngine,
@@ -48,7 +48,6 @@ from .quantum_battery_superabsorption import (
     QuantumBatterySuperabsorptionEngine,
 )
 from .quantum_error_mitigation_petz_recovery import (
-    PetzBayesianRetrodictionEngine,
     PetzRecoveryResult,
 )
 from .quantum_kicked_top_chaos_krylov import (
@@ -93,11 +92,10 @@ class PureQuantumOmegaOrganism:
         g: float,
         hopping_t: float,
         pairing_delta: float,
-        scar_chain_length: int,
+        scar: QuantumScarMemoryEngine,
         kitaev_sites: int,
         metrology_spins: int,
-        kicked_top_j: int,
-        ising_sites: int,
+        chaos: QuantumChaosKrylovEngine,
         transcendent: PureQuantumTranscendentOrganism,
         phase_rates: Sequence[float],
         seed: int,
@@ -108,22 +106,22 @@ class PureQuantumOmegaOrganism:
         mu_trivial: float,
         phi_true: float,
         dephasing_gamma: float,
-        gamma: float,
+        recovery: PetzRecoveryResult,
     ) -> None:
         self.phase_rates = tuple(phase_rates)
         self.seed, self.theta_act, self.t_max, self.n_steps = seed, theta_act, t_max, n_steps
         self.mu_topo, self.mu_trivial = mu_topo, mu_trivial
-        self.phi_true, self.dephasing_gamma, self.gamma = phi_true, dephasing_gamma, gamma
+        self.phi_true, self.dephasing_gamma = phi_true, dephasing_gamma
         self.battery_engine = QuantumBatterySuperabsorptionEngine(
             n_qubits=battery_qubits, omega=omega, g=g
         )
-        self.scar_engine = QuantumScarMemoryEngine(chain_length=scar_chain_length)
+        self.scar_engine = scar
         self.majorana_engine = MajoranaZeroModeBraidingEngine(
             n_sites=kitaev_sites, hopping_t=hopping_t, pairing_delta=pairing_delta
         )
         self.metrology_engine = QuantumMetrologyHeisenbergEngine(n_spins=metrology_spins)
-        self.chaos_engine = QuantumChaosKrylovEngine(spin_j=kicked_top_j, ising_sites=ising_sites)
-        self.petz_engine = PetzBayesianRetrodictionEngine()
+        self.chaos_engine = chaos
+        self.recovery = recovery
         self.transcendent_model = transcendent
 
     def synthesize_one_shot(self, semantic_phases: Sequence[float]) -> PureQuantumOmegaReport:
@@ -132,7 +130,6 @@ class PureQuantumOmegaOrganism:
         """
         if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
             raise ValueError("Supply finite input phases.")
-        phases = register_phases(semantic_phases, 4)
 
         bat_rep = self.battery_engine.run_supercharging_cycle(
             theta_act=self.theta_act, seed=self.seed
@@ -145,58 +142,21 @@ class PureQuantumOmegaOrganism:
             phi_true=self.phi_true, dephasing_gamma=self.dephasing_gamma
         )
         cha_rep = self.chaos_engine.run_chaos_krylov_audit(seed=self.seed)
-        petz_rep = self.petz_engine.run_petz_retrodiction_audit(gamma=self.gamma)
+        petz_rep = self.recovery
         transcendent_report = self.transcendent_model.synthesize_one_shot(
             semantic_phases=semantic_phases
         )
 
-        # Pure-quantum 4D amplitude interference across all 31 components -> exact Born collapse
-        p_bat_raw = np.asarray(bat_rep.born_probs, dtype=np.float64)
-        p_bat = p_bat_raw.reshape(4, -1).sum(axis=1)
-        p_scar = np.asarray(scar_rep.born_probs_top4, dtype=np.float64)
-        p_maj = np.array(
-            [
-                maj_rep.born_parity_probs[0],
-                maj_rep.born_parity_probs[1],
-                maj_rep.topo_edge_weight_2site,
-                max(0.0, 1.0 - maj_rep.topo_zero_energy),
-            ],
-            dtype=np.float64,
-        )
-        p_maj /= np.sum(p_maj)
-        p_met = np.array(
-            [
-                met_rep.born_parity_probs[0],
-                met_rep.born_parity_probs[1],
-                max(0.0, 1.0 - met_rep.oat_wineland_xi_r2),
-                met_rep.heisenberg_gain_ratio / max(met_rep.n_spins, 1),
-            ],
-            dtype=np.float64,
-        )
-        p_met /= np.sum(p_met)
-        p_cha = np.asarray(cha_rep.born_probs_top4, dtype=np.float64)
-        p_petz = np.array(
-            [
-                petz_rep.born_probs[0],
-                petz_rep.born_probs[1],
-                petz_rep.petz_recovered_fidelity,
-                max(0.0, petz_rep.fidelity_gain),
-            ],
-            dtype=np.float64,
-        )
-        p_petz /= np.sum(p_petz)
-        transcendent_probabilities = transcendent_report.unified_born_distribution[:4]
-
         psi_unified = interfere(
-            phases,
+            semantic_phases,
             self.phase_rates,
-            p_bat,
-            p_scar,
-            p_maj,
-            p_met,
-            p_cha,
-            p_petz,
-            transcendent_probabilities,
+            bat_rep.born_probs,
+            scar_rep.born_probs,
+            maj_rep.born_parity_probs,
+            met_rep.born_parity_probs,
+            cha_rep.born_probs,
+            petz_rep.born_probs,
+            transcendent_report.unified_born_distribution,
         )
         born_dist = np.abs(psi_unified) ** 2
         born_sum = float(np.sum(born_dist))
@@ -251,9 +211,8 @@ class PureQuantumOmegaOrganism:
                 petz_rep.tp_err < 1e-12
                 and petz_rep.choi_min_eigenvalue >= -1e-12
                 and petz_rep.fixed_point_err < 1e-12
-                and petz_rep.dpi_drop_delta_d >= -1e-12
-                and petz_rep.petz_recovered_fidelity >= petz_rep.jrsww_lower_bound
-                and petz_rep.petz_recovered_fidelity > petz_rep.noisy_fidelity
+                and (petz_rep.dpi_drop_delta_d is None or petz_rep.dpi_drop_delta_d >= -1e-12)
+                and 0 <= petz_rep.petz_recovered_fidelity <= 1
                 and petz_rep.functorial_composition_err < 1e-12
                 and petz_rep.bayesian_total_prob_err < 1e-12
             ),

@@ -7,45 +7,12 @@ from collections.abc import Sequence
 import numpy as np
 
 from ..errors import NumericalError, ValidationError
-from ..sim.qinfo_bottleneck import _to_complex_array, _validate_density_matrix
+from ._channel_validation import _check_identity, _density, _operators
 from ._classifier import QuantumStateClassifier
 from ._native_dense import adjoint, hermitian
 from ._state_workspace import budget_bytes, require_bytes
 from .quantum_error_mitigation_petz_recovery import PetzBayesianRetrodictionEngine
 from .state_sequence import QuantumSequenceOutput
-
-
-def _operators(items, name, dim, *, square):
-    matrices = _to_complex_array(items, name)
-    if (
-        matrices.ndim != 3
-        or not len(matrices)
-        or matrices.shape[1] < 2
-        or matrices.shape[2] != dim
-        or (square and matrices.shape[1] != dim)
-        or not np.isfinite(matrices).all()
-    ):
-        raise ValidationError(
-            f"Expected a finite nonempty stack of {name} with input dimension {dim}."
-        )
-    return matrices
-
-
-def _density(state, dim):
-    value = _to_complex_array(state, "state")
-    if value.shape == (dim,):
-        norm = np.linalg.norm(value)
-        if not np.isclose(norm, 1.0, atol=1e-10, rtol=0.0):
-            raise ValidationError("Provide a normalized statevector.")
-        return np.outer(value, value.conj()) / norm**2
-    if value.shape != (dim, dim):
-        raise ValidationError(f"Expected a vector or density matrix of dimension {dim}.")
-    return _validate_density_matrix(value)
-
-
-def _check_identity(matrix, message):
-    if not np.allclose(matrix, np.eye(matrix.shape[-1]), atol=1e-9, rtol=0):
-        raise ValidationError(message)
 
 
 class QuantumChannelReadout:
