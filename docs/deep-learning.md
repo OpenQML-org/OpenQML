@@ -1,62 +1,43 @@
 # Deep learning with OpenQML
 
-OpenQML provides several ways to incorporate quantum–classical computation
-into a neural network without changing the surrounding training framework.
-A `QuantumLinear` layer maps one feature width to another, while
-`QuantumResidualBlock` retains the input width. Both operate along the last
-feature axis and can be built for PyTorch, JAX or Flax.
+OpenQML lets you add quantum-classical computation to standard neural networks without replacing your training framework. `QuantumLinear` maps one feature width to another. `QuantumResidualBlock` preserves the input width. Both layers operate along the last feature axis and export directly to PyTorch or JAX and Flax.
 
-For image, sequence and graph inputs, `HybridArchitecture` describes
-complete models with convolution, attention, graph and stateful blocks.
-The specification separates parameter layout and resource policy from
-the framework-specific implementation.
-[Model input shapes](models.md#structured-hybrid-architectures) ·
-[Gradients and optimizers](hybrid-training.md)
+For full multi-block models, `HybridArchitecture` separates parameter layout and resource policy from the framework implementation. The same architecture definition builds across supported backends with identical parameter names.
 
-## Computational principles
+- [Model input shapes](models.md#structured-hybrid-architectures)
+- [Gradients and optimizers](hybrid-training.md)
+- [Models and estimators](models.md)
 
-The structured hybrid model maps classical features to circuit controls,
-then evaluates selected observables after parameterized quantum evolution.
-Writing the prepared state as $\rho(x,\theta)$, a readout is
-$f_j(x,\theta)=\operatorname{Tr}(O_j\rho(x,\theta))$. The resulting real
-features are projected and combined with classical operations and residual
-connections. For pure unitary circuits, the same expression becomes
-$\langle\psi(x,\theta)|O_j|\psi(x,\theta)\rangle$.
+## How hybrid layers compute
 
-A loss on the final model output supplies cotangents to both the classical
-and quantum branches. Local differentiable paths compute derivatives of
-the readouts with respect to features and weights. For a pure-state inverse
-sweep, each preceding state can be reconstructed by applying the adjoint
-gate, which changes the activation-storage cost. Channel evolution uses
-density-state or supported Pauli-transfer differentiation. External
-executors are subject to their own sampling and gradient-query contracts.
+A structured hybrid model maps classical features into circuit controls. After parameterized quantum evolution, the layer evaluates selected observables as expectation values (`Tr(O * rho)` for mixed states or `<psi | O | psi>` for pure unitary states). Classical projections and residual connections then combine those real-valued readouts with the rest of the network.
 
-A quantum feature representation is not required for every operation.
-For instance, the shared-state attention model computes local
-Hilbert-Schmidt overlaps after a learned Pauli channel and uses classical
-sufficient statistics for aggregation. The convolution model reuses a
-cell over spatial windows; the graph model reuses a cell over edges or
-ordered pairs. This separates the cost of preparing quantum features from
-the cost of combining them, and keeps the framework's loss and optimizer
-in control. More specific formulas and supported shapes are given in
-[models and estimators](models.md).
+During backpropagation, the outer loss sends cotangents to both the classical branch and the quantum branch. Differentiation follows the active execution path:
+
+- **Pure-state inverse sweeps**: reconstruct each preceding state with the adjoint gate to reduce activation storage.
+- **Channel evolution**: differentiate through density-state evolution or supported Pauli-transfer paths.
+- **External executors**: follow the sampling and gradient-query contract of the target backend.
+
+Not every operation requires a full quantum state representation. The shared-state attention model computes local Hilbert-Schmidt overlaps after a learned Pauli channel and aggregates them with classical sufficient statistics. The convolution model reuses one quantum cell across spatial windows. The graph model reuses one cell across edges or ordered pairs. This design separates feature preparation cost from aggregation cost while keeping your framework optimizer in control.
 
 ## Neural network layers
 
-### Choose circuit dimensions
+### Circuit dimensions
 
-Pass `circuit_shape=(width, depth)` or omit it to infer dimensions from the
-input. `suggest_config(in_features, out_features)` uses the bit length of
-the feature count for width and a binary reduction depth, at least one.
-Measure execution time on your own device.
+Pass `circuit_shape=(width, depth)` explicitly to fix the circuit size. Omit it to infer dimensions from the input width. `suggest_config(in_features, out_features)` sets the width from the bit length of the feature count and chooses a binary reduction depth of at least one. Measure execution time on your target device before scaling up.
 
 ### `QuantumLinear` and `QuantumResidualBlock`
 
-- `QuantumLinear(in_features, out_features, ...)` projects features with a
-  trainable nonlinear branch and an optional linear shortcut.
-- `QuantumResidualBlock(dim, ...)` applies layer normalization before its
-  trainable branch and scales that branch by `residual_scale`.
-- Both layers expose `.forward(x)` (NumPy), `.summary()`, `.to_torch(dtype=None)`, `.as_jax()`, and `.as_flax()`.
+- `QuantumLinear(in_features, out_features)` projects features through a trainable nonlinear branch with an optional linear shortcut.
+- `QuantumResidualBlock(dim)` applies layer normalization before its trainable branch and scales the branch output by `residual_scale`.
+
+Both layers expose the same export interface:
+
+- `.forward(x)` runs NumPy inference.
+- `.summary()` returns the layer configuration.
+- `.to_torch(dtype=None)` converts the layer into a PyTorch `nn.Module`.
+- `.as_jax()` returns a `(params, apply_fn)` pair for functional JAX.
+- `.as_flax()` returns a Flax Linen module.
 
 ```python
 import torch
@@ -76,12 +57,9 @@ y = net(x)
 y.sum().backward()
 ```
 
-### Replace a linear layer in an existing PyTorch model
+### Replace a linear layer in PyTorch
 
-`embed_quantum_layer(model, target_layer=None, ...)` replaces an `nn.Linear`
-layer while preserving its input and output dimensions. By default, it chooses
-the second-to-last linear layer, or the only one if the model has just one.
-With `residual=True`, the replacement copies the existing weights to its shortcut.
+`embed_quantum_layer(model, target_layer=None)` swaps an existing `nn.Linear` layer in place while keeping its input and output dimensions. When `target_layer` is omitted, it selects the second-to-last linear layer (or the only linear layer if just one exists). With `residual=True`, the replacement copies the existing linear weights into its shortcut path.
 
 ```python
 import torch
@@ -94,7 +72,7 @@ embed_quantum_layer(mlp, circuit_shape=(6, 2), residual=True, seed=7)
 optimizer = torch.optim.AdamW(mlp.parameters(), lr=1e-2)
 ```
 
-### Use layers in JAX and Flax
+### JAX and Flax
 
 ```python
 import jax
@@ -112,150 +90,167 @@ variables = flax_block.init(jax.random.PRNGKey(0), jnp.ones((4, 8)))
 out = flax_block.apply(variables, jnp.ones((4, 8)))
 ```
 
-### NumPy estimators and feature maps
+### NumPy estimators
 
-Use `QuantumClassifier`, `QuantumRegressor`, and `QuantumFeatureMap` directly
-with NumPy arrays. See [models and estimators](models.md).
+For standalone NumPy workflows outside deep learning frameworks, see [models and estimators](models.md):
 
-## `HybridArchitecture` and progressive training
+- `QuantumClassifier`
+- `QuantumRegressor`
+- `QuantumFeatureMap`
 
-`HybridArchitecture` defines the blocks, quantum cells, projections, parameter
-layout, and resource policy. PyTorch, JAX, and Flax use the same architecture
-and parameter names.
+## `HybridArchitecture`
 
-## Model composition
+`HybridArchitecture` defines the block stack and resource policy once. PyTorch and JAX/Flax builds share the same parameter layout and parameter names.
 
-Each hybrid block has two pre-normalized, gated residual branches:
+### Block structure
 
-1. Apply RMS normalization to the input features and project the windows,
-   tokens, or edges that feed the quantum branches. Combine their outputs with
-   convolution, attention, or aggregation and add a gated update to the input.
-2. Normalize the resulting features, pass them through SwiGLU, and add a second
-   gated residual update.
+A stem maps raw inputs to a fixed hidden width. The residual stack preserves leading batch and token axes. A final readout pools the configured positions and maps the hidden width to logits or task outputs.
 
-A stem maps input features to a fixed hidden width. The final readout maps
-that width to logits or task features. The network preserves leading batch
-and token axes through the residual stack, and the configured readout decides
-which positions to pool.
-`projection_policy="auto"` chooses an MPO when it uses fewer parameters than a
-dense map. `bond_dimension` controls MPO capacity; `"dense"` and `"tensor-train"`
-pin a representation. Fewer parameters do not guarantee lower GPU latency.
+Each hybrid block runs two pre-normalized gated residual branches:
 
-`QuantumCellSpec` selects multiscale, residual-channel, shared QCNN, full-width
-feature or portable custom circuits. `OperatorSpec` defines pointwise,
-convolution, attention or graph composition; see the [model interfaces](models.md).
-Pass one specification for every block, or a tuple with one per block.
-Hybrid blocks exchange classical feature tensors. A residual-channel cell keeps
-its quantum data register across its internal sublayers and implements
-`rho_next = (1-p) rho + p U rho U†`, with `p = sin(alpha/2)²`. Controlled
-RY/RZ/RZZ gates and one resettable ancilla implement this channel without
-postselection. Multiscale cells use disentanglers and configurable retained spaces.
+1. Apply RMS normalization to the input features. Project the spatial windows (for images) or tokens (for sequences) or edges (for graphs) into the quantum branches. Combine the branch outputs with the configured operator and add a gated update to the input.
+2. Normalize the updated features. Pass them through SwiGLU and add a second gated residual update.
 
-`HybridArchitecture.depth` is allocated hybrid depth. `QuantumCellSpec.depth`
-is quantum depth within a cell. These are independent capacity controls.
-`resource_profile()` reports parameters, projection choices, quantum circuits
-and storage estimates before training; `max_parameters` and `max_memory_mb`
-control admission without imposing a fixed qubit ceiling.
+### Projection policies
 
-## Parameters and progressive training
+Control projection parameterization with `projection_policy` and `bond_dimension`:
 
-All blocks have their parameters allocated before optimizer construction.
-`active_depth` changes execution, not ownership or parameter shapes. Gates start
-at zero, so activating a previously frozen block initially preserves the model
-function. Gates receive gradients first; quantum branch weights begin learning
-once the gates open. This is an initialization strategy, not a general absence
-of barren plateaus.
+- `"auto"` chooses an MPO projection when it uses fewer parameters than a dense map.
+- `"dense"` pins a standard dense linear projection.
+- `"tensor-train"` pins an MPO representation whose capacity is set by `bond_dimension`.
 
-`DepthSchedule(((0, 1), (100, 2), (200, 4)))` activates one, two and four blocks
-at those counts of successful optimizer updates. Skipped nonfinite updates do
-not advance the curriculum. Inactive Torch parameters retain `grad=None` and
-are untouched by AdamW. JAX/Flax use `StagewiseOptimizer`: inactive blocks keep
-both parameters and optimizer moments/counters unchanged, including weight decay.
-Growing depth preserves old optimizer state and does not replace parameters.
+Fewer parameters do not guarantee lower GPU latency.
 
-| Framework | Build and ownership | Training |
+### Quantum cells and operators
+
+Pass one `QuantumCellSpec` and one `OperatorSpec` to share across all blocks. You can also pass a tuple with one entry per block. Hybrid blocks exchange classical feature tensors at block boundaries.
+
+Supported `QuantumCellSpec` types:
+
+- **Multiscale**: uses disentanglers with configurable retained spaces.
+- **Residual-channel**: keeps its quantum data register across internal sublayers using controlled RY/RZ/RZZ gates and one resettable ancilla without postselection. Each sublayer implements `rho_next = (1 - p) * rho + p * U * rho * U_dagger` with `p = sin(alpha / 2)^2`.
+- **Shared QCNN**: reuses a shared convolutional quantum circuit.
+- **Full-width feature**: operates across the full allocated width.
+- **Portable custom circuit**: wraps a user-defined portable circuit.
+
+Supported `OperatorSpec` compositions (see [model interfaces](models.md)):
+
+- **Pointwise**
+- **Convolution**
+- **Attention**
+- **Graph**
+
+### Depth and resource profiling
+
+`HybridArchitecture.depth` sets the allocated hybrid block count. `QuantumCellSpec.depth` sets the internal quantum circuit depth inside a cell. These two capacity controls are independent.
+
+Call `resource_profile()` before training to inspect parameter counts and projection choices along with quantum circuit counts and storage estimates. Set `max_parameters` and `max_memory_mb` to enforce admission limits without imposing a fixed qubit ceiling.
+
+## Progressive depth training
+
+All block parameters are allocated before optimizer construction. `active_depth` changes which blocks execute without changing parameter ownership or shapes.
+
+Gates initialize at zero. Activating a previously frozen block initially preserves the model function. Gates receive gradients first. Quantum branch weights begin learning once the gates open. This is an initialization strategy rather than a general guarantee against barren plateaus.
+
+### Depth schedules
+
+Pass `DepthSchedule(((0, 1), (100, 2), (200, 4)))` to grow `active_depth` by successful optimizer updates:
+
+- Update `0`: 1 active block
+- Update `100`: 2 active blocks
+- Update `200`: 4 active blocks
+
+Skipped nonfinite updates do not advance the curriculum. In PyTorch, inactive parameters retain `grad=None` and stay untouched by AdamW. In JAX and Flax, `StagewiseOptimizer` keeps both parameters and optimizer state (including moments and weight decay) unchanged for inactive blocks. Growing depth preserves existing optimizer state without replacing parameters.
+
+### Framework trainers
+
+| Framework | Build and ownership | Training loop |
 | --- | --- | --- |
-| PyTorch | `architecture.build("torch")`; one `ParameterDict` | `model.trainer(...)`, then `step(batch, loss(model, batch))` |
-| JAX | `architecture.build("jax")`; `init(key)` returns a flat PyTree | `model.trainer(optimizer, loss(model, params, batch), key=...)`, then `step(batch)` |
-| Flax | `architecture.build("flax")`; Linen `init`/`apply` with the same parameter names | `module.trainer(..., variables=...)`; trained parameters remain usable in `module.apply(trainer.variables, inputs)` |
+| PyTorch | `architecture.build("torch")` creates one `ParameterDict` | `model.trainer(optimizer)` then `trainer.step(batch, loss(model, batch))` |
+| JAX | `architecture.build("jax")` where `init(key)` returns a flat PyTree | `model.trainer(optimizer, loss_fn, key=key)` then `trainer.step(batch)` |
+| Flax | `architecture.build("flax")` with Linen `init` and `apply` sharing parameter names | `module.trainer(optimizer, loss_fn, variables=variables)` with weights usable in `module.apply(trainer.variables, inputs)` |
 
-Torch accepts a scalar mean or per-example loss; JAX/Flax training losses return
-one value per example. Microbatches accumulate into one optimizer update.
-Quantum and classical gradient norms are reported separately before clipping.
-Torch supplies role-based optimizer groups, including a separate quantum
-learning rate and no automatic angle decay. Other optimizers can be supplied;
-Optax transforms with callable parameter labels work with the stagewise groups.
+PyTorch accepts a scalar mean loss or a per-example loss. JAX and Flax training losses must return one value per example. Microbatches accumulate into a single optimizer update. Quantum and classical gradient norms are reported separately before clipping.
 
-`model.make_train_step(...)` provides pure JIT-compatible JAX/Flax updates for
-callers managing their own distributed loop. Compile a new update function at
-a curriculum boundary and retain the existing parameter/optimizer trees.
-Torch DDP supports progressive training with `find_unused_parameters=True` and
-`static_graph=False`. The existing global sample weighting handles unequal
-local batch sizes.
+PyTorch provides role-based optimizer groups with a separate quantum learning rate and no automatic angle weight decay. Custom optimizers are also supported. Optax transforms with callable parameter labels work directly with stagewise groups.
 
-`trainer.save(path)` stores the architecture identity, active depth, curriculum,
-parameters, optimizer state and update counters. Torch also saves its RNG state;
-JAX/Flax use an atomic, pickle-free NPZ checkpoint and validate the initialized
-optimizer tree. Recreate the same optimizer transform when loading. Dataset
-position and stochastic state owned by a custom loss/data loader remain caller-owned.
+### Custom loops and distributed training
+
+Call `model.make_train_step(optimizer, loss_fn)` for pure JIT-compatible JAX and Flax updates in custom distributed loops. Compile a new update function at each curriculum boundary while keeping the existing parameter and optimizer trees.
+
+PyTorch DDP supports progressive training with `find_unused_parameters=True` and `static_graph=False`. Global sample weighting handles unequal local batch sizes automatically.
+
+### Checkpointing
+
+`trainer.save(path)` stores the full training state:
+
+- Architecture identity
+- Active depth and curriculum schedule
+- Model parameters
+- Optimizer state and update counters
+
+PyTorch also saves its RNG state. JAX and Flax write an atomic pickle-free NPZ checkpoint and validate the initialized optimizer tree on load. Recreate the same optimizer transform before loading. Dataset position and stochastic state owned by a custom loss or data loader remain caller-owned.
 
 ## Execution and optimization
 
-Set `native_execution="pauli-transfer"` on `HybridArchitecture` to compile exact
-batched sparse Pauli transfers for native Torch/JAX cells. It is useful when
-restricted observables have small propagation frontiers; growth beyond explicit
-work/memory limits raises an error. Other native choices are `auto`, `pauli`,
-`planned` and `tensor-network` (with bounded shared-contraction reuse enabled).
-Torch layers prepare transfer index/sign constants on their construction device
-once; moving a layer remains valid and direct plans can call `prepare_torch(like)`.
-This selects a local algorithm; QPU routes still
-execute source circuits and quoted numerical gradients.
+### Native execution backends
 
-For restricted unitary compilation, `fuse_pauli_rotations(circuit)` returns a
-signed Clifford-frame fusion report with before/after resources. It crosses only
-commuting Pauli rotations and fixed Clifford gates, retaining barriers and full
-global phase. `optimize(...,pauli_fusion=True)` and a layer's
-`optimization_options={"pauli_fusion":True}` with `optimize=True` enable the pass
-in training. `max_pauli_work` bounds its search; this is not an optimal synthesis
-or a complete [Symphony](https://arxiv.org/abs/2608.11579) implementation.
+Set `native_execution` on `HybridArchitecture` to choose the local simulation strategy for native PyTorch and JAX cells:
 
-`architecture.schedule(scheduler=..., workload=...)` plans the entire active
-network. It combines per-cell nondominated hardware choices under shared cost,
-latency and readout-error constraints; it can select different devices for
-different blocks. A bounded Pareto search prevents exponential planning growth.
-The forecast counts controlled-gate shift recipes, measurement groups, sequential
-microbatch forward/backward phases, client chunk sizes and declared classical work.
+- `"pauli-transfer"`: compiles exact batched sparse Pauli transfers for restricted observables with small propagation frontiers. Growth beyond explicit work or memory limits raises an error.
+- `"auto"`: selects a native execution path automatically.
+- `"pauli"`: runs Pauli-based evaluation.
+- `"planned"`: runs the planned local executor.
+- `"tensor-network"`: runs tensor-network contraction with bounded shared-contraction reuse enabled.
 
-The integrated trainers replan at update boundaries. Execution stays pinned
-through every primal/pullback pair. Changing a route replaces a parameter-free
-execution view; it preserves model parameters and optimizer state. Native
-Torch transfers remain differentiable. JAX retains its native platform inside
-a JIT graph and uses an explicit first-order numeric bridge for other devices.
-Quote sources should identify calibration revisions without changing for every
-telemetry poll; unchanged routes reuse compiled execution views.
-With a `BudgetLedger`, integrated trainers reserve the native and declared
-classical cost before an update; QPU calls reserve their refreshed quotes at
-submission. Failed updates retain reservations. Direct model calls and custom
-training loops own their native accounting. These are forecast reservations,
-not reconciled cloud invoices.
+PyTorch layers prepare transfer index and sign constants once on their construction device. Moving a layer across devices remains valid. Direct execution plans can also call `prepare_torch(like)`.
 
-Block rematerialization reduces native activation storage. It is disabled for
-external QPU calls so backward does not resubmit stochastic jobs. A Torch
-`tensor_mesh` and calibrated `interconnect` connect admitted unitary cells to
-the internal contraction executor; mixed-state cells remain local. Tensor ranks share
-canonical parameters and use separate data-parallel groups. Tensor-parallel
-checkpoints use one file per global rank and require the matching topology.
-A pinned tensor mesh uses caller-owned distributed accounting. Automatic
-single-device budget/deadline profiles are rejected for this mode.
+This setting controls local simulation only. QPU routes still execute source circuits and quoted numerical gradients.
 
-Exact circuit/mixed-state cost can still grow exponentially with entangled
-width. A shallow retained space or low MPO bond rank constrains expressivity.
-Choose retained width, bond rank and circuit depth together with the task's
-validation loss, gradient diagnostics and available execution budget.
+### Pauli rotation fusion
 
-The gated identity initialization follows [ReZero](https://arxiv.org/abs/2003.04887).
-Quantum residual channels draw on [postselection-free quantum residual networks,
-2026](https://arxiv.org/abs/2604.06866); standalone `DeepQuantumPlan.grow` uses the
-identity-embedding principle studied in [progressive depth training,
-2026](https://arxiv.org/abs/2607.16800). These research results are not performance
-guarantees for every architecture built with the library.
+For restricted unitary compilation, `fuse_pauli_rotations(circuit)` returns a signed Clifford-frame fusion report with before-and-after resource counts. The pass crosses only commuting Pauli rotations and fixed Clifford gates while retaining barriers and global phase.
+
+Enable the pass in training using either option:
+
+- Call `optimize(circuit, pauli_fusion=True)` directly.
+- Set `optimize=True` with `optimization_options={"pauli_fusion": True}` on a layer.
+
+`max_pauli_work` bounds its search. This pass is not an optimal circuit synthesizer or a complete [Symphony](https://arxiv.org/abs/2608.11579) implementation.
+
+### Multi-device scheduling and budgets
+
+`architecture.schedule(scheduler=scheduler, workload=workload)` plans the active network across available devices. It combines per-cell nondominated hardware choices under shared limits on cost and latency as well as readout error. Different blocks can target different devices. A bounded Pareto search prevents exponential planning growth.
+
+The schedule forecast accounts for:
+
+- Controlled-gate shift recipes
+- Measurement groups
+- Sequential microbatch forward and backward phases
+- Client chunk sizes
+- Declared classical work
+
+Integrated trainers replan at update boundaries while keeping execution pinned across every primal and pullback pair. Changing a route swaps a parameter-free execution view without disturbing model parameters or optimizer state. Native PyTorch transfers remain differentiable. JAX stays on its native platform inside a JIT graph and uses an explicit first-order numeric bridge for external devices.
+
+Quote sources should identify calibration revisions rather than changing on every telemetry poll so unchanged routes reuse compiled execution views.
+
+With a `BudgetLedger`, integrated trainers reserve native and declared classical cost before each update. QPU calls reserve refreshed quotes at submission. Failed updates retain their reservations. Direct model calls and custom training loops own their native accounting. These entries are forecast reservations rather than reconciled cloud invoices.
+
+### Rematerialization and tensor parallelism
+
+Block rematerialization lowers native activation memory. It is disabled automatically for external QPU calls so backward passes do not resubmit stochastic jobs.
+
+In PyTorch, a `tensor_mesh` with a calibrated `interconnect` connects admitted unitary cells to the internal contraction executor. Mixed-state cells remain local. Tensor ranks share canonical parameters and use separate data-parallel groups. Tensor-parallel checkpoints write one file per global rank and require the matching topology on load. A pinned tensor mesh uses caller-owned distributed accounting and rejects automatic single-device budget or deadline profiles.
+
+### Scaling considerations
+
+Exact circuit and mixed-state simulation cost can still grow exponentially with entangled width. A shallow retained space or a low MPO bond rank limits expressivity. Tune retained width and bond rank together with circuit depth using validation loss and gradient diagnostics within your available execution budget.
+
+## References
+
+- Gated identity initialization follows [ReZero](https://arxiv.org/abs/2003.04887).
+- Quantum residual channels draw on [postselection-free quantum residual networks (2026)](https://arxiv.org/abs/2604.06866).
+- Standalone `DeepQuantumPlan.grow` uses the identity-embedding principle studied in [progressive depth training (2026)](https://arxiv.org/abs/2607.16800).
+- Restricted Pauli rotation fusion references [Symphony](https://arxiv.org/abs/2608.11579).
+
+These research results inform the implementation rather than guaranteeing performance for every architecture built with OpenQML.
