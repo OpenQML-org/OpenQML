@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 from ..ir.core import CHANNEL_GATES, Circuit, Operation, expression
 from ..ir.zx_opt import optimize_zx
@@ -1759,7 +1760,7 @@ def _lightsabre_route_dag(
     lookahead_size: int = 20,
     lookahead_weight: float = 0.5,
     decay_delta: float = 0.001,
-    seed: int = 0,
+    seed: int | None = None,
     max_swaps: int | None = None,
 ) -> tuple[Circuit | None, dict[int, int], dict[int, int], int]:
     """Incremental front-layer & extended-set LightSABRE router on a prebuilt flat-array DAG.
@@ -1786,7 +1787,7 @@ def _lightsabre_route_dag(
         else tuple(range(n_phys))
     )
 
-    if seed == 0:
+    if seed is None or seed == 0:
         l2p = list(usable_pool[:n_log])
     else:
         rng = np.random.default_rng(seed)
@@ -2219,7 +2220,7 @@ def _lightsabre_route(
     lookahead_size: int = 20,
     lookahead_weight: float = 0.5,
     decay_delta: float = 0.001,
-    seed: int = 0,
+    seed: int | None = None,
 ) -> tuple[Circuit, dict[int, int], dict[int, int], int]:
     """LightSABRE-style SWAP router with lookahead, decay, and release-valve deadlock breaker."""
     dag = _build_routing_dag(circuit)
@@ -2256,7 +2257,7 @@ def transpile(
     optimization_level: Literal[0, 1, 2, 3] = 2,
     routing_trials: int = 4,
     export_format: str | None = None,
-    seed: int = 0,
+    seed: int | None = None,
 ) -> TranspileResult:
     """Transpile a Circuit (or Qiskit/PennyLane/Cirq/OpenQASM3 program) to a hardware BackendTarget.
 
@@ -2301,7 +2302,7 @@ def transpile(
                 dag,
                 circuit,
                 target,
-                seed=seed + t,
+                seed=None if seed is None and t == 0 else resolve_seed(seed) + t,
                 max_swaps=best_swaps if best_routed is not None else None,
             )
         except ValidationError as exc:

@@ -12,7 +12,7 @@ from openqml.quantumai import (
 
 def test_native_quantumai_text_training_and_quantum_weight_norms(tmp_path):
     """Train on multilingual text, verify loss drops, 100% accuracy, and unit-norm MPS weights."""
-    cfg = NativeQuantumAIConfig(num_qubits=12, max_bond_dim=12, born_order=2)
+    cfg = NativeQuantumAIConfig(num_qubits=12, max_bond_dim=12, born_order=2, encoding_layers=2)
     model = NativeQuantumStateAI(cfg)
 
     chars = [chr(0x4E00 + i) for i in range(3)]
@@ -30,6 +30,7 @@ def test_native_quantumai_text_training_and_quantum_weight_norms(tmp_path):
         learning_rate=0.35,
         repulsion_scale=0.65,
         seed=100,
+        lr_decay=0.9,
     )
     assert report.num_weight_states == 3
     assert report.max_weight_norm_error < 1e-8
@@ -78,16 +79,20 @@ def test_native_quantumai_vector_training_and_online_step():
     y = ["cluster_pos"] * 6 + ["cluster_neg"] * 6
 
     model = NativeQuantumStateAI(
-        NativeQuantumAIConfig(num_qubits=10, max_bond_dim=10, born_order=2)
+        NativeQuantumAIConfig(num_qubits=10, max_bond_dim=10, born_order=2, encoding_layers=2)
     )
-    report = model.fit(X, y, epochs=5, learning_rate=0.35, seed=7)
+    report = model.fit(
+        X, y, epochs=5, learning_rate=0.35, seed=7, repulsion_scale=0.6, lr_decay=0.9
+    )
     assert report.accuracy_history[-1] >= 0.9
     metrics = model.evaluate(X, y)
     assert metrics["accuracy"] >= 0.9
     assert model.verify_quantum_weights()["max_norm_error"] < 1e-8
 
     # Online continual learning step
-    loss, _, fid = model.train_step(np.zeros(8), "cluster_zero")
+    loss, _, fid = model.train_step(
+        np.zeros(8), "cluster_zero", learning_rate=0.25, repulsion_scale=0.5
+    )
     assert np.isfinite(loss)
     assert 0.0 <= fid <= 1.0
     assert "cluster_zero" in model.labels
@@ -96,11 +101,13 @@ def test_native_quantumai_vector_training_and_online_step():
 def test_native_quantumai_high_qubit_100q_end_to_end():
     """Verify end-to-end training & inference at n=100 qubits (no hardcoded qubit cap)."""
     model = NativeQuantumStateAI(
-        NativeQuantumAIConfig(num_qubits=100, max_bond_dim=8, born_order=2)
+        NativeQuantumAIConfig(num_qubits=100, max_bond_dim=8, born_order=2, encoding_layers=2)
     )
     texts = [" ".join([chr(65 + i)] * 4 + [str(k)]) for i in range(2) for k in range(2)]
     labels = [x[0] for x in texts]
-    report = model.fit(texts, labels, epochs=3, learning_rate=0.35, seed=10)
+    report = model.fit(
+        texts, labels, epochs=3, learning_rate=0.35, seed=10, repulsion_scale=0.6, lr_decay=0.9
+    )
     assert report.num_qubits == 100
     assert report.max_weight_norm_error < 1e-8
     assert report.accuracy_history[-1] == 1.0

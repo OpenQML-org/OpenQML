@@ -309,7 +309,7 @@ class QuantumSwiGLU:
         hidden_dim: int | None = None,
         modulation: float | None = None,
         quantum_modulation: float = 0.25,
-        seed: int | None = 42,
+        seed: int | None = None,
         device: Any = None,
         dtype: Any = None,
     ) -> None:

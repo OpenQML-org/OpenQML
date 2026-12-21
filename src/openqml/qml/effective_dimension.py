@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 from ..ir.core import Circuit
 from ..sim.dense import statevector
@@ -169,9 +170,10 @@ def effective_dimension(
     num_theta_samples: int = 16,
     gamma: float = 1.0,
     rank_tol: float = 1e-6,
-    seed: int = 0,
+    seed: int | None = None,
 ) -> EffectiveDimensionReport:
     """Compute the Abbas et al. (2021) Quantum Fisher Effective Dimension curve."""
+    seed = resolve_seed(seed)
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
     if (

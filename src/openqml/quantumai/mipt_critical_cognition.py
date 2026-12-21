@@ -1,28 +1,40 @@
-"""Measurement-Induced Phase Transition (MIPT) & SOC Horizon Cognition.
-
-Implements exact monitored 1D Haar-random brick-wall quantum circuits on L system
-qubits + 1 maximally entangled reference ancilla R (N = L + 1 qubits):
-1. Volume-law / dynamical quantum error-correcting phase (low p = 0.02): high
-   half-chain entanglement S(L/2) and dynamically protected ancilla S(rho_R) > 0.5 bits.
-2. Area-law / disentangled phase (high p = 0.45): collapsed S(L/2) and rapidly
-   purified ancilla S(rho_R) < 0.15 bits.
-3. Closed-loop Self-Organized Critical (SOC) memory-horizon controller tuning the
-   Born-collapse measurement rate p_t toward the entanglement critical point p_c.
-
-References:
-- Zhang & Zhang, arXiv:2608.03102 (Typical Output States of Monitored Random Clifford Circuits)
-- arXiv:2609.25201 (MIPT and Logical-Space Localization in Floquet Monitored Clifford Circuits)
-- arXiv:2607.12386 (Measurement-induced phase transition in space)
-- He & Brun, arXiv:2511.21866 (Measure and Forget Dynamics in Random Circuits)
-- arXiv:2508.13045 (Dynamic syndrome decoder in volume-law phases of hybrid quantum circuits)
-- arXiv:2512.18783 (Noisy Monitored Quantum Circuits)
-"""
+"""Entanglement and reference-qubit retention in monitored Haar circuits."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
+
+from .._random import resolve_seed
+
+
+@dataclass(frozen=True)
+class MIPTStudy:
+    """Measurement rates and feedback settings for a pair of monitored circuits."""
+
+    low_rate: float
+    high_rate: float
+    initial_rate: float
+    target_entropy: float
+    gain: float
+    controller_depth: int
+    controller_batch: int
+
+    def __post_init__(self):
+        if not 0 <= self.low_rate < self.high_rate <= 1:
+            raise ValueError("Require 0 <= low_rate < high_rate <= 1.")
+        if not 0 <= self.initial_rate <= 1:
+            raise ValueError("initial_rate must be a probability.")
+        if not all(np.isfinite(v) and v >= 0 for v in (self.target_entropy, self.gain)):
+            raise ValueError("Entropy and gain must be finite and non-negative.")
+
+
+def _check_run(depth, batch):
+    if any(
+        isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 1 for v in (depth, batch)
+    ):
+        raise ValueError("depth and batch must be positive integers.")
 
 
 @dataclass(frozen=True)
@@ -128,8 +140,11 @@ class MIPTCriticalCognitionEngine:
         return s_a, s_r
 
     def simulate_phase(
-        self, p_meas: float, depth: int = 14, batch: int = 16, seed: int = 42
+        self, p_meas: float, depth: int, batch: int, seed: int | None = None
     ) -> tuple[float, float]:
+        _check_run(depth, batch)
+        if not 0 <= p_meas <= 1:
+            raise ValueError("p_meas must be a probability.")
         rng = np.random.default_rng(seed)
         psi = self.init_bell_ancilla_batch(batch)
         for t in range(depth):
@@ -144,14 +159,22 @@ class MIPTCriticalCognitionEngine:
 
     def run_soc_horizon_controller(
         self,
-        depth: int = 16,
-        s_half_target: float = 1.35,
-        p_init: float = 0.35,
-        kp: float = 0.10,
-        batch: int = 12,
-        seed: int = 7,
+        depth: int,
+        s_half_target: float,
+        p_init: float,
+        kp: float,
+        batch: int,
+        seed: int | None = None,
     ) -> tuple[float, float, float]:
         """Closed-loop SOC controller driving p_t from area-law toward critical horizon."""
+        _check_run(depth, batch)
+        if (
+            not 0 <= p_init <= 1
+            or not 0 <= s_half_target <= self.L / 2
+            or not np.isfinite(kp)
+            or kp < 0
+        ):
+            raise ValueError("Invalid controller probability, entropy target or gain.")
         rng = np.random.default_rng(seed)
         psi = self.init_bell_ancilla_batch(batch)
         p_t = np.full(batch, p_init, dtype=np.float64)
@@ -166,20 +189,23 @@ class MIPTCriticalCognitionEngine:
                 psi = self.apply_projective_z_batch(psi, q, meas_flags[:, q], rng)
             s_half, s_r = self.entropies_batch(psi)
             err = (s_half - s_half_target) / (self.L / 2.0)
-            p_t = np.clip(p_t + kp * err, 0.005, 0.50)
+            p_t = np.clip(p_t + kp * err, 0.0, 1.0)
         return float(np.mean(p_t)), float(np.mean(s_half)), float(np.mean(s_r))
 
     def run_mipt_audit(
-        self, depth: int = 14, batch: int = 16, seed: int = 42
+        self, depth: int, batch: int, *, study: MIPTStudy, seed: int | None = None
     ) -> MIPTCriticalResult:
-        """Verify volume-law QEC vs area-law purification and SOC critical relaxation."""
-        s_half_vol, s_r_vol = self.simulate_phase(p_meas=0.02, depth=depth, batch=batch, seed=seed)
-        s_half_area, s_r_area = self.simulate_phase(
-            p_meas=0.45, depth=depth, batch=batch, seed=seed + 1
-        )
-        p_init = 0.35
+        """Compare the supplied measurement rates and evaluate feedback independently."""
+        seed = resolve_seed(seed)
+        s_half_vol, s_r_vol = self.simulate_phase(study.low_rate, depth, batch, seed)
+        s_half_area, s_r_area = self.simulate_phase(study.high_rate, depth, batch, seed + 1)
         p_final, sh_soc, sr_soc = self.run_soc_horizon_controller(
-            depth=depth + 2, s_half_target=1.35, p_init=p_init, kp=0.10, batch=12, seed=seed + 2
+            study.controller_depth,
+            study.target_entropy,
+            study.initial_rate,
+            study.gain,
+            study.controller_batch,
+            seed + 2,
         )
         return MIPTCriticalResult(
             n_system_qubits=self.L,
@@ -188,7 +214,7 @@ class MIPTCriticalCognitionEngine:
             volume_law_s_ancilla=s_r_vol,
             area_law_s_half=s_half_area,
             area_law_s_ancilla=s_r_area,
-            soc_p_initial=p_init,
+            soc_p_initial=study.initial_rate,
             soc_p_final=p_final,
             soc_s_half_final=sh_soc,
             soc_s_ancilla_final=sr_soc,
@@ -196,4 +222,4 @@ class MIPTCriticalCognitionEngine:
         )
 
 
-__all__ = ["MIPTCriticalResult", "MIPTCriticalCognitionEngine"]
+__all__ = ["MIPTStudy", "MIPTCriticalResult", "MIPTCriticalCognitionEngine"]

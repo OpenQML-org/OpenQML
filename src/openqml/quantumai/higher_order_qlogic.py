@@ -199,13 +199,14 @@ def quantum_abductive_synthesis(
     pi_obs: np.ndarray,
     n_qubits: int,
     *,
-    beta_lik: float = 10.0,
-    lambda_s: float = 0.35,
-    lambda_p: float = 0.45,
-    lr: float = 0.15,
-    steps: int = 350,
-    delta: float = 1e-8,
-    restarts: int = 2,
+    beta_lik: float,
+    lambda_s: float,
+    lambda_p: float,
+    lr: float,
+    steps: int,
+    delta: float,
+    restarts: int,
+    seed: int | None = None,
 ) -> QuantumAbductionResult:
     """Infer minimum-complexity explanatory hypothesis via Quantum Mirror Descent."""
     from ..compute.kernel import check_qubit_memory_budget
@@ -227,8 +228,8 @@ def quantum_abductive_synthesis(
 
     best_rho = eye_d / dim
     best_obj = np.inf
-    for seed in range(restarts):
-        rng = np.random.default_rng(100 + seed)
+    rng = np.random.default_rng(seed)
+    for _ in range(restarts):
         a_mat = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))
         rho = a_mat @ a_mat.conj().T
         rho /= np.trace(rho)

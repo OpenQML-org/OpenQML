@@ -1308,13 +1308,13 @@ class IterativeQuantumAmplitudeEstimator:
 class RoughBergomiParams:
     """Parameters of the Rough Bergomi (Bayer-Friz-Gatheral 2016) model."""
 
-    spot: float = 100.0
-    xi0: float = 0.04
-    hurst: float = 0.1
-    eta: float = 1.9
-    rho: float = -0.7
-    rate: float = 0.0
-    dividend_yield: float = 0.0
+    spot: float
+    xi0: float
+    hurst: float
+    eta: float
+    rho: float
+    rate: float
+    dividend_yield: float
 
     def __post_init__(self) -> None:
         for name in ("spot", "xi0", "hurst", "eta", "rho", "rate", "dividend_yield"):
@@ -1492,15 +1492,28 @@ class RoughBergomiQuantumPricer:
                 vol_val = _validate_real_scalar(vol, "vol", min_value=0.0, strict_min=True)
                 eff_xi0 = vol_val * vol_val
             else:
-                eff_xi0 = 0.04 if xi0 is None else xi0
+                eff_xi0 = xi0
+            if (
+                spot is None
+                or eff_xi0 is None
+                or hurst is None
+                or eta is None
+                or rho is None
+                or rate is None
+                or dividend_yield is None
+            ):
+                raise ValidationError(
+                    "Supply RoughBergomiParams or spot, xi0 (or vol), hurst, eta, "
+                    "rho, rate and dividend_yield."
+                )
             params = RoughBergomiParams(
-                spot=100.0 if spot is None else spot,
+                spot=spot,
                 xi0=eff_xi0,
-                hurst=0.1 if hurst is None else hurst,
-                eta=1.9 if eta is None else eta,
-                rho=-0.7 if rho is None else rho,
-                rate=0.0 if rate is None else rate,
-                dividend_yield=0.0 if dividend_yield is None else dividend_yield,
+                hurst=hurst,
+                eta=eta,
+                rho=rho,
+                rate=rate,
+                dividend_yield=dividend_yield,
             )
         elif not isinstance(params, RoughBergomiParams):
             raise ValidationError(

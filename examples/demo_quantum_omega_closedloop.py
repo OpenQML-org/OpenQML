@@ -2,9 +2,19 @@
 
 import argparse
 import json
+from dataclasses import fields
 from pathlib import Path
 
-from openqml.quantumai import QAMReadout, QuantumOmegaClosedLoop, TextStudyData
+import numpy as np
+
+from openqml.quantumai import (
+    ContinualStudy,
+    QAMReadout,
+    QuantumOmegaClosedLoop,
+    RecoveryStudy,
+    TextStudyData,
+    TransferStudy,
+)
 
 
 def main() -> None:
@@ -13,12 +23,44 @@ def main() -> None:
         "data", type=Path, help="UTF-8 JSON with training, evaluation, order_pairs and readout"
     )
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument(
+        "--states",
+        required=True,
+        type=Path,
+        help="NPZ with recovery, continual training and transfer arrays",
+    )
     args = parser.parse_args()
+    with np.load(args.states, allow_pickle=False) as arrays:
+
+        def study(cls):
+            options = {}
+            for field in fields(cls):
+                if field.name == "tasks":
+                    options["tasks"] = [
+                        tuple(
+                            arrays[f"task_{i}_{name}"]
+                            for name in ("train", "labels", "test", "targets")
+                        )
+                        for i in range(int(arrays["task_count"]))
+                    ]
+                elif field.name in arrays:
+                    value = arrays[field.name]
+                    options[field.name] = value.item() if value.ndim == 0 else value
+            return cls(**options)
+
+        recovery = study(RecoveryStudy)
+        continual = study(ContinualStudy)
+        transfer = study(TransferStudy)
     raw = json.loads(args.data.read_text(encoding="utf-8"))
     readout = QAMReadout(**raw.pop("readout"))
     data = TextStudyData(**raw)
     report = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(
-        data, seed=args.seed, readout=readout
+        data,
+        seed=args.seed,
+        readout=readout,
+        recovery=recovery,
+        continual=continual,
+        transfer=transfer,
     )
 
     print("Channel recovery")
@@ -40,7 +82,7 @@ def main() -> None:
         f"{report.bosonic_stiefel_err:.2e}, {report.bosonic_cptp_err:.2e}"
     )
 
-    print("\nContinual learning on four SU(8) tasks")
+    print("\nContinual learning on the supplied SU(8) tasks")
     regimes = (
         ("Sequential", report.su8_naive_acc, report.su8_naive_bwt),
         ("Diagonal QEWC", report.su8_diag_qewc_acc, report.su8_diag_qewc_bwt),
@@ -60,12 +102,12 @@ def main() -> None:
         f"{report.ssl_ood_pretrained_acc:.2%} ({report.ssl_ood_transfer_gain * 100:+.2f} pp)"
     )
     print(
-        f"  Accuracy after five queries (active, random): "
+        f"  Accuracy after {transfer.query_budget} queries (active, random): "
         f"{report.active_final_acc:.2%}, {report.random_final_acc:.2%}"
     )
     print(
-        f"  Queries to reach 85% accuracy (active, random): "
-        f"{report.active_queries_to_85:g}, {report.random_queries_to_85:g}"
+        f"  Queries to reach {transfer.target_accuracy:.0%} accuracy (active, random): "
+        f"{report.active_queries_to_target:g}, {report.random_queries_to_target:g}"
     )
 
     print("\nAssociative memory and subword readout")

@@ -72,7 +72,7 @@ class QuantumConceptualBlender:
         dim: int,
         bridges: Sequence[tuple[float, np.ndarray, np.ndarray]],
         fusion_unitary: np.ndarray,
-        swap_coupling: float = 0.25,
+        swap_coupling: float,
     ) -> None:
         self.dim = int(dim)
         h_blend = np.zeros((dim * dim, dim * dim), dtype=np.complex128)
@@ -147,8 +147,8 @@ class NonMarkovianPragmaticComb:
         h_e: np.ndarray,
         couplings: Sequence[tuple[np.ndarray, np.ndarray]],
         *,
-        g_prag: float = 1.0,
-        dt: float = 1.0,
+        g_prag: float,
+        dt: float,
     ) -> None:
         self.d_s, self.d_e = int(d_s), int(d_e)
         h_tot = np.kron(_herm(h_s), np.eye(d_e)) + np.kron(np.eye(d_s), _herm(h_e))

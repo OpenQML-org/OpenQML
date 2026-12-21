@@ -152,7 +152,14 @@ def test_copula_tail_dependence_independent_discrete_no_inflation(
     qubits_per_asset: int,
 ) -> None:
     cfg = QuantumCopulaConfig(
-        n_assets=2, qubits_per_asset=qubits_per_asset, dequantize=False, tail_quantile=0.10
+        n_assets=2,
+        qubits_per_asset=qubits_per_asset,
+        dequantize=False,
+        tail_quantile=0.10,
+        n_layers=2,
+        bandwidth_multipliers=(0.25, 0.5, 1.0, 2.0),
+        lr=0.15,
+        max_iters=40,
     )
     plan = QuantumCopulaPlan(cfg)
     rng = np.random.default_rng(123)
@@ -171,7 +178,15 @@ def test_copula_tail_dependence_independent_discrete_no_inflation(
 
 
 def test_copula_tail_dependence_constant_column_zero_off_diagonal() -> None:
-    cfg = QuantumCopulaConfig(n_assets=3, qubits_per_asset=2, tail_quantile=0.10)
+    cfg = QuantumCopulaConfig(
+        n_assets=3,
+        qubits_per_asset=2,
+        tail_quantile=0.10,
+        n_layers=2,
+        bandwidth_multipliers=(0.25, 0.5, 1.0, 2.0),
+        lr=0.15,
+        max_iters=40,
+    )
     plan = QuantumCopulaPlan(cfg)
     rng = np.random.default_rng(7)
     U = np.column_stack(
@@ -195,7 +210,9 @@ def test_copula_tail_dependence_constant_column_zero_off_diagonal() -> None:
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("bad_opt", [None, 123, True, ["call"]])
 def test_heston_cos_price_rejects_non_string_option_type(bad_opt: object) -> None:
-    pricer = HestonCOSPricer(HestonCOSParams())
+    pricer = HestonCOSPricer(
+        HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0)
+    )
     with pytest.raises(ValidationError):
         pricer.price(100.0, 100.0, 1.0, bad_opt)  # type: ignore[arg-type]
 
@@ -360,21 +377,31 @@ def test_quantum_risk_simplex_projection_and_validation() -> None:
     assert np.allclose(proj, np.array([1.0, 0.0, 0.0]), atol=1e-12)
 
     with pytest.raises(ValidationError):
-        QuantumRegimeKellyAllocator(kelly_fraction=float("nan"))
+        QuantumRegimeKellyAllocator(
+            kelly_fraction=float("nan"), num_regimes=2, cvar_alpha=0.95, cvar_penalty=1.5
+        )
     with pytest.raises(ValidationError):
-        QuantumRegimeKellyAllocator(cvar_penalty=float("inf"))
+        QuantumRegimeKellyAllocator(
+            cvar_penalty=float("inf"), num_regimes=2, kelly_fraction=0.5, cvar_alpha=0.95
+        )
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(return_weight=float("nan"))
+        QuantumFactorCVaRAllocator(return_weight=float("nan"), alpha=0.95, max_weight=0.5)
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(return_weight=float("inf"))
+        QuantumFactorCVaRAllocator(return_weight=float("inf"), alpha=0.95, max_weight=0.5)
 
     R = np.random.default_rng(0).normal(0.001, 0.02, size=(20, 3))
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(seed=0).allocate(R + 1j * R)
+        QuantumFactorCVaRAllocator(seed=0, alpha=0.95, return_weight=0.5, max_weight=0.5).allocate(
+            R + 1j * R
+        )
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(seed=0).allocate(R > 0)
+        QuantumFactorCVaRAllocator(seed=0, alpha=0.95, return_weight=0.5, max_weight=0.5).allocate(
+            R > 0
+        )
     with pytest.raises(ValidationError):
-        QuantumRegimeKellyAllocator().allocate(R + 1j * R)
+        QuantumRegimeKellyAllocator(
+            num_regimes=2, kelly_fraction=0.5, cvar_alpha=0.95, cvar_penalty=1.5
+        ).allocate(R + 1j * R)
 
 
 def test_deadzone_projection_extreme_dynamic_range() -> None:

@@ -294,6 +294,7 @@ def test_dupire_local_vol_vectorized_and_banded_pde_parity() -> None:
         smile=0.0,
         term_slope=0.0,
         option_type="call",
+        div=0.0,
     )
     assert abs(res_flat.discrete_exact_price - res_flat.black_scholes_atm_price) < 0.25
     assert math.isclose(res_flat.mean_local_vol, 0.2, rel_tol=1e-12, abs_tol=1e-12)
@@ -318,7 +319,14 @@ def test_multi_asset_stress_tester_exact_scalar_parity_and_cholesky_cache() -> N
     corr2 = 0.10 * np.ones((9, 9)) + 0.90 * np.eye(9)
 
     tester = qg.QuantumMultiAssetStressTester(specs, positions)
-    rep = tester.stress_test(corr1, n_scenarios=256, seed=77)
+    rep = tester.stress_test(
+        corr1,
+        n_scenarios=256,
+        seed=77,
+        spot_shock_vol=0.08,
+        vol_shock_std=0.03,
+        rate_shock_std=0.005,
+    )
 
     # Scalar reference with identical RNG draws
     n = len(specs)
@@ -352,10 +360,7 @@ def test_multi_asset_stress_tester_exact_scalar_parity_and_cholesky_cache() -> N
             )
             exact_ref[s_idx] += positions[i] * (p_new - base_p[i])
             taylor_ref[s_idx] += (
-                d_ref[i] * ds
-                + 0.5 * g_ref[i] * ds * ds
-                + v_ref[i] * eff_dv
-                + r_ref[i] * dr[s_idx]
+                d_ref[i] * ds + 0.5 * g_ref[i] * ds * ds + v_ref[i] * eff_dv + r_ref[i] * dr[s_idx]
             )
 
     np.testing.assert_allclose(rep.delta_vector, d_ref, rtol=1e-11, atol=1e-11)
@@ -366,7 +371,14 @@ def test_multi_asset_stress_tester_exact_scalar_parity_and_cholesky_cache() -> N
     np.testing.assert_allclose(rep.taylor_delta_gamma_vega_pnl, taylor_ref, rtol=1e-10, atol=1e-10)
 
     # Verify Cholesky cache invalidates when correlation matrix changes
-    rep2 = tester.stress_test(corr2, n_scenarios=256, seed=77)
+    rep2 = tester.stress_test(
+        corr2,
+        n_scenarios=256,
+        seed=77,
+        spot_shock_vol=0.08,
+        vol_shock_std=0.03,
+        rate_shock_std=0.005,
+    )
     assert not np.allclose(rep.exact_stress_pnl, rep2.exact_stress_pnl)
 
 

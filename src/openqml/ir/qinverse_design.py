@@ -40,6 +40,7 @@ from typing import Any
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError, _require_choice
 from ..sim.dense import statevector as dense_statevector
 from .core import Circuit, CircuitBuilder, _require_circuit, integer
@@ -1452,9 +1453,10 @@ class GRAPEOptimizer:
         target_fidelity: float | None = None,
         ftol: float = 1e-12,
         gtol: float = 1e-9,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> GRAPEResult:
         """Optimize control pulses via L-BFGS-B with exact analytical GRAPE gradients."""
+        seed = resolve_seed(seed)
         from scipy.optimize import minimize
 
         max_it = integer(max_iter, "max_iter", 1)
@@ -1691,13 +1693,14 @@ class QuantumHamiltonianDiscovery:
         num_qubits: int,
         *,
         num_states: int | None = None,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> np.ndarray:
         """Generate a well-conditioned set of pure initial probe states.
 
         Combines product Pauli eigenstates (|0>, |+>, |+i>) with Haar-random
         complex pure states to ensure full column rank of the Ehrenfest design matrix.
         """
+        seed = resolve_seed(seed)
         width = integer(num_qubits, "num_qubits", 1)
         dim = 1 << width
         target_count = (

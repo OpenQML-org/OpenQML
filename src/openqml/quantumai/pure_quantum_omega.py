@@ -34,6 +34,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ._interference import interfere, register_phases
 from .majorana_zero_mode_braiding import (
     MajoranaBraidingResult,
     MajoranaZeroModeBraidingEngine,
@@ -94,7 +95,21 @@ class PureQuantumOmegaOrganism:
         kicked_top_j: int,
         ising_sites: int,
         transcendent: PureQuantumTranscendentOrganism,
+        phase_rates: Sequence[float],
+        seed: int,
+        theta_act: float,
+        t_max: float,
+        n_steps: int,
+        mu_topo: float,
+        mu_trivial: float,
+        phi_true: float,
+        dephasing_gamma: float,
+        gamma: float,
     ) -> None:
+        self.phase_rates = tuple(phase_rates)
+        self.seed, self.theta_act, self.t_max, self.n_steps = seed, theta_act, t_max, n_steps
+        self.mu_topo, self.mu_trivial = mu_topo, mu_trivial
+        self.phi_true, self.dephasing_gamma, self.gamma = phi_true, dephasing_gamma, gamma
         self.battery_engine = QuantumBatterySuperabsorptionEngine(n_qubits=battery_qubits)
         self.scar_engine = QuantumScarMemoryEngine(chain_length=scar_chain_length)
         self.majorana_engine = MajoranaZeroModeBraidingEngine(n_sites=kitaev_sites)
@@ -109,14 +124,20 @@ class PureQuantumOmegaOrganism:
         """
         if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
             raise ValueError("Supply finite input phases.")
-        phases = np.resize(np.asarray(semantic_phases, dtype=float), 4)
+        phases = register_phases(semantic_phases, 4)
 
-        bat_rep = self.battery_engine.run_supercharging_cycle(theta_act=0.1, seed=7)
-        scar_rep = self.scar_engine.run_scar_revival_audit(t_max=20.0, n_steps=401)
-        maj_rep = self.majorana_engine.run_majorana_braiding_audit(mu_topo=0.2, mu_trivial=3.0)
-        met_rep = self.metrology_engine.run_heisenberg_sensing(phi_true=0.07, dephasing_gamma=0.2)
-        cha_rep = self.chaos_engine.run_chaos_krylov_audit(seed=2026)
-        petz_rep = self.petz_engine.run_petz_retrodiction_audit(gamma=0.35)
+        bat_rep = self.battery_engine.run_supercharging_cycle(
+            theta_act=self.theta_act, seed=self.seed
+        )
+        scar_rep = self.scar_engine.run_scar_revival_audit(t_max=self.t_max, n_steps=self.n_steps)
+        maj_rep = self.majorana_engine.run_majorana_braiding_audit(
+            mu_topo=self.mu_topo, mu_trivial=self.mu_trivial
+        )
+        met_rep = self.metrology_engine.run_heisenberg_sensing(
+            phi_true=self.phi_true, dephasing_gamma=self.dephasing_gamma
+        )
+        cha_rep = self.chaos_engine.run_chaos_krylov_audit(seed=self.seed)
+        petz_rep = self.petz_engine.run_petz_retrodiction_audit(gamma=self.gamma)
         transcendent_report = self.transcendent_model.synthesize_one_shot(
             semantic_phases=semantic_phases
         )
@@ -158,16 +179,17 @@ class PureQuantumOmegaOrganism:
         p_petz /= np.sum(p_petz)
         transcendent_probabilities = transcendent_report.unified_born_distribution[:4]
 
-        amp = (
-            np.sqrt(np.maximum(p_bat, 0.0)) * np.exp(0.8j * phases)
-            + np.sqrt(np.maximum(p_scar, 0.0)) * np.exp(-0.55j * phases)
-            + np.sqrt(np.maximum(p_maj, 0.0)) * np.exp(0.35j * phases)
-            + np.sqrt(np.maximum(p_met, 0.0)) * np.exp(-0.75j * phases)
-            + np.sqrt(np.maximum(p_cha, 0.0)) * np.exp(0.45j * phases)
-            + np.sqrt(np.maximum(p_petz, 0.0)) * np.exp(-0.3j * phases)
-            + np.sqrt(np.maximum(transcendent_probabilities, 0.0))
+        psi_unified = interfere(
+            phases,
+            self.phase_rates,
+            p_bat,
+            p_scar,
+            p_maj,
+            p_met,
+            p_cha,
+            p_petz,
+            transcendent_probabilities,
         )
-        psi_unified = amp / max(float(np.linalg.norm(amp)), 1e-15)
         born_dist = np.abs(psi_unified) ** 2
         born_sum = float(np.sum(born_dist))
 

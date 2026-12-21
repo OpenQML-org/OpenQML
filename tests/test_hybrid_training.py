@@ -37,7 +37,7 @@ def test_thermalizer_preserves_uniform_state_angles_and_respects_energy_shifts()
 @pytest.mark.parametrize("task", ["classification", "regression", "alpha"])
 def test_numpy_training_is_independent_of_chunk_boundaries(task, monkeypatch):
     x = np.random.default_rng(17).normal(size=(13, 4))
-    options = dict(circuit_shape=(4, 1), epochs=3, seed=8)
+    options = dict(circuit_shape=(4, 1), epochs=3, lr=0.05, seed=8)
     if task == "classification":
         model = oq.QuantumClassifier(**options)
         y = np.resize([-2, 7, 12], len(x))

@@ -83,7 +83,7 @@ class RouterConfig:
     pp_trunc_coeff: float = 1e-5
     fusion_max_qubits: int = 3
     trajectory_samples: int = 512
-    trajectory_seed: int = 42
+    trajectory_seed: int | None = None
     force_engine: EngineKind | None = None
 
     def __post_init__(self) -> None:

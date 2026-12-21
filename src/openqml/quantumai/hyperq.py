@@ -61,7 +61,7 @@ class HyperQIQPCircuitHypernetwork:
         num_qubits: int,
         latent_dim: int,
         chord_stride: int | None = None,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
         self.cond_dim = cond_dim
         self.num_qubits = num_qubits

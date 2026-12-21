@@ -32,30 +32,55 @@ For external quantum SDK installation options, see [cross-framework quantum prog
 OpenQML provides native quantum state learners that train and infer directly in tensor-network or Hilbert-space representations.
 
 ```python
-from openqml.quantumai import NativeQuantumAIConfig, NativeQuantumStateAI
+import openqml as oq
 
-cfg = NativeQuantumAIConfig(num_qubits=4, max_bond_dim=4)
-model = NativeQuantumStateAI(cfg).fit(
-    ["quantum state", "density matrix", "classical tree", "linear model"],
-    ["quantum", "quantum", "classical", "classical"],
-)
 
-pred = model.predict("quantum density")
-print(pred.predicted_label, pred.probabilities)
+def train_prototypes(
+    inputs,
+    labels,
+    query,
+    *,
+    qubits,
+    layers,
+    order,
+    epochs,
+    lr,
+    repulsion,
+    decay,
+    seed=None,
+    memory_mb=None,
+):
+    config = oq.NativeQuantumAIConfig(
+        num_qubits=qubits,
+        encoding_layers=layers,
+        born_order=order,
+        max_memory_mb=memory_mb,
+    )
+    model = oq.NativeQuantumStateAI(config)
+    report = model.fit(
+        inputs,
+        labels,
+        epochs=epochs,
+        learning_rate=lr,
+        repulsion_scale=repulsion,
+        lr_decay=decay,
+        seed=seed,
+    )
+    return model, report, model.ask(query)
 ```
 
 Other core entry points in `openqml.quantumai`:
 
 - **`QuantumStateTransducer`**: learns paired string transformations with shared amplitudes.
-- **`QuantumStateSequenceAI`**: models full UTF-8 output sequences from text or vector inputs. See the [training guide](quantum-ai.md#shared-state-transducer) for state representations and checkpoint formats.
-- **`QuantumStateClassifier`**: classifies labeled statevectors or density matrices via `oq.QuantumStateClassifier().fit(X, y)`. With a parameterized circuit, each row of `X` provides one set of angles. See the [classification example](quantum-ai.md#classify-your-own-data).
+- **`QuantumStateSequenceAI`**: models full UTF-8 output sequences from text or vector inputs. See the [training guide](quantum-ai.md#string-transduction-quantumstatetransducer) for state representations and checkpoint formats.
+- **`QuantumStateClassifier`**: classifies labeled statevectors or density matrices via `oq.QuantumStateClassifier().fit(X, y)`. With a parameterized circuit, each row of `X` provides one set of angles. See the [classification example](quantum-ai.md#state-classification-and-noisy-channel-readout).
 - **`QuantumOmegaClosedLoop`**: selects C99 on native CPU builds and NumPy on portable builds. Run the full suite with a text file and explicit seed:
 
 ```sh
-python examples/demo_quantum_omega_closedloop.py "$DATA" --seed "$SEED"
+python examples/demo_quantum_omega_closedloop.py "$DATA" --states "$STATES" --seed "$SEED"
 ```
 
-See the [study guide](quantum-ai.md#hq-qid-closed-loop-studies) for input formatting.
+See the [study guide](quantum-ai.md#closed-loop-studies-and-error-correcting-codes) for input formatting.
 
 ## Neural network layers
 
@@ -70,19 +95,16 @@ Each layer works on NumPy arrays directly and exports to deep learning framework
 ### PyTorch (`nn.Sequential`)
 
 ```python
-import torch
-import torch.nn as nn
+from torch import nn
 from openqml import QuantumLinear, QuantumResidualBlock
 
-model = nn.Sequential(
-    nn.Linear(16, 8),
-    QuantumResidualBlock(8, circuit_shape=(6, 2), seed=42).to_torch(),
-    QuantumLinear(8, 2, circuit_shape=(4, 1), seed=42).to_torch(),
-)
 
-x = torch.randn(16, 16)
-logits = model(x)
-logits.sum().backward()
+def build_model(features, *, outputs, seed=None):
+    width = features.shape[-1]
+    return nn.Sequential(
+        QuantumResidualBlock(width, seed=seed).to_torch(),
+        QuantumLinear(width, outputs, seed=seed).to_torch(),
+    )
 ```
 
 For PyTorch-only codebases, import constructors from `openqml.quickstart` to instantiate `torch.nn.Module` objects directly.
@@ -90,18 +112,15 @@ For PyTorch-only codebases, import constructors from `openqml.quickstart` to ins
 ### JAX and Flax
 
 ```python
-import jax
-import jax.numpy as jnp
 from openqml import QuantumLinear, QuantumResidualBlock
 
-# Functional JAX (params, apply_fn)
-params, apply_fn = QuantumLinear(8, 4, circuit_shape=(4, 1), seed=42).as_jax()
-y = apply_fn(params, jnp.ones((8, 8)))
 
-# Flax Linen module
-block = QuantumResidualBlock(8, circuit_shape=(4, 1), seed=42).as_flax()
-variables = block.init(jax.random.PRNGKey(0), jnp.ones((4, 8)))
-out = block.apply(variables, jnp.ones((4, 8)))
+def apply_layers(x, key, *, outputs, seed=None):
+    width = x.shape[-1]
+    params, apply = QuantumLinear(width, outputs, seed=seed).as_jax()
+    block = QuantumResidualBlock(width, seed=seed).as_flax()
+    variables = block.init(key, x)
+    return apply(params, block.apply(variables, x))
 ```
 
 ### Circuit dimensions
@@ -113,16 +132,11 @@ Pass `circuit_shape=(width, depth)` explicitly to fix the circuit size. Omit it 
 `embed_quantum_layer` swaps an existing `nn.Linear` layer in place while preserving its input and output dimensions. When `residual=True`, it copies the original linear weights into the shortcut path.
 
 ```python
-import torch
-import torch.nn as nn
 from openqml import embed_quantum_layer
 
-mlp = nn.Sequential(nn.Linear(12, 8), nn.ReLU(), nn.Linear(8, 4))
 
-# Targets the second-to-last nn.Linear by default (or pass target_layer="0")
-embed_quantum_layer(mlp, circuit_shape=(6, 2), residual=True, seed=42)
-
-opt = torch.optim.Adam(mlp.parameters(), lr=1e-2)
+def replace_layer(model, name, *, seed=None):
+    return embed_quantum_layer(model, target_layer=name, seed=seed)
 ```
 
 ## Tabular estimators and feature maps
@@ -130,30 +144,18 @@ opt = torch.optim.Adam(mlp.parameters(), lr=1e-2)
 Use `QuantumClassifier` for integer class labels and `QuantumRegressor` for continuous targets. Both infer feature width from the training data. The classifier also infers the label set automatically.
 
 ```python
-import numpy as np
-from openqml import QuantumClassifier, QuantumRegressor, QuantumFeatureMap
+from openqml import QuantumClassifier, QuantumFeatureMap, QuantumRegressor
 
-rng = np.random.default_rng(42)
-X = rng.normal(size=(400, 4))
-y_cls = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
-y_reg = np.sin(X[:, 0]) + 0.3 * X[:, 1]
-X_train, X_test = X[:300], X[300:]
 
-clf = QuantumClassifier(circuit_shape=(4, 1), epochs=60, seed=42)
-clf.fit(X_train, y_cls[:300])
-print("Classification accuracy:", clf.score(X_test, y_cls[300:]))
-
-reg = QuantumRegressor(circuit_shape=(4, 1), epochs=60, seed=42)
-reg.fit(X_train, y_reg[:300])
-print("Regression R^2:", reg.score(X_test, y_reg[300:]))
-
-fmap = QuantumFeatureMap(out_features=6, circuit_shape=(4, 1), seed=42)
-Z_train = fmap.fit_transform(X_train)
-Z_test = fmap.transform(X_test)
-K = fmap.kernel_matrix(X_test, X_train)
+def fit_table(train_x, labels, values, test_x, *, epochs, lr, width, seed=None):
+    settings = dict(epochs=epochs, lr=lr, seed=seed)
+    clf = QuantumClassifier(**settings).fit(train_x, labels)
+    reg = QuantumRegressor(**settings).fit(train_x, values)
+    fmap = QuantumFeatureMap(out_features=width, seed=seed).fit(train_x)
+    return clf, reg, fmap.kernel_matrix(test_x, train_x)
 ```
 
-`QuantumFeatureMap` learns its input scaling on the training rows. Each row of `K` stores cosine similarities between one test embedding and the 300 training embeddings. Inspect `clf.loss_history_` or `reg.loss_history_` after fitting to review epoch losses.
+`QuantumFeatureMap` learns its input scaling on the training rows. Each row of `K` stores cosine similarities between one test embedding and the training embeddings. Inspect `clf.loss_history_` or `reg.loss_history_` after fitting to review epoch losses.
 
 ## Portfolio allocation and risk estimation
 
@@ -162,42 +164,28 @@ Pass return matrices with observations along rows and assets along columns. `Qua
 Inspect `alloc.mode_used` and `risk.execution_path` to see which solver path ran.
 
 ```python
-import numpy as np
-from openqml import QuantPortfolioOptimizer, QuantRiskEstimator, QuantAlphaSignal
+from openqml import QuantPortfolioOptimizer, QuantRiskEstimator
 
-rng = np.random.default_rng(123)
-returns = rng.normal([0.0003, 0.0011, 0.0014, -0.0001], [0.014, 0.011, 0.012, 0.015], size=(120, 4))
 
-# 1) Portfolio optimization and rolling out-of-sample backtest
-opt = QuantPortfolioOptimizer(risk_aversion=1.0, max_weight=0.6, cardinality=2, seed=42)
-alloc = opt.optimize(returns)
-bt = opt.backtest(returns, rebalance_every=20, lookback=60)
-print(alloc.summary())
-print(f"Backtest Sharpe: {bt.sharpe:.3f}, Max Drawdown: {bt.max_drawdown:.3%}")
-
-# 2) Tail-risk estimation
-risk = QuantRiskEstimator(confidence=0.95, n_paths=1024, seed=42).estimate(returns @ alloc.weights)
-print(f"95% VaR: {risk.var:.4f}, 95% CVaR: {risk.cvar:.4f}")
-
-# 3) Bounded nonlinear alpha signal in [-1, 1]
-factors = rng.normal(0.0, 0.8, size=(80, 4))
-fwd_ret = 0.01 * np.tanh(factors[:, 0] * factors[:, 1]) + rng.normal(0.0, 0.002, size=80)
-alpha = QuantAlphaSignal(circuit_shape=(4, 1), epochs=20, lr=0.08, seed=42).fit(
-    factors[:60], fwd_ret[:60]
-)
-print(f"Out-of-sample IC: {alpha.information_coefficient(factors[60:], fwd_ret[60:]):.3f}")
+def assess(returns, *, allocation, backtest, risk):
+    optimizer = QuantPortfolioOptimizer(**allocation)
+    portfolio = optimizer.optimize(returns)
+    history = optimizer.backtest(returns, **backtest)
+    tail = QuantRiskEstimator(**risk).estimate(returns @ portfolio.weights)
+    return portfolio, history, tail
 ```
 
 ## Example scripts
 
-Run these scripts from the root of a source checkout. All three run on the base installation. When PyTorch is installed, the first two also train layers inside a PyTorch model.
+From a source checkout, pass an NPZ archive with a two-dimensional `features` matrix and one-dimensional `labels` and `forward_returns` arrays. The split is the number of training rows. The PyTorch example uses the NumPy regressor if PyTorch is unavailable.
 
 ```sh
-python -m pip install -e .
-python examples/ten_minute_quickstart.py
-python examples/pytorch_zero_physics.py
-python examples/quant_zero_physics.py
+python examples/ten_minute_quickstart.py "$DATA" --split "$TRAIN_ROWS" --epochs "$EPOCHS" --lr "$LR"
+python examples/pytorch_zero_physics.py "$DATA" --epochs "$EPOCHS" --lr "$LR"
+python examples/quant_zero_physics.py "$RETURNS" "$OPTIONS"
 ```
+
+The portfolio script reads an NPY return matrix and a JSON object with three sections. Set `risk_aversion`, `min_weight`, `max_weight` and `turnover_penalty` under `allocation`. Supply `lookback`, `rebalance_every`, `transaction_cost_bps`, `slippage_bps`, `risk_free_rate` and `periods_per_year` under `backtest`. Put `confidence` and `n_paths` under `risk`.
 
 ## Further reading
 

@@ -25,8 +25,8 @@ class LPDOState:
     def __init__(
         self,
         num_qubits: int,
-        chi_max: int = 8,
-        kappa_max: int = 8,
+        chi_max: int,
+        kappa_max: int,
     ) -> None:
         self.num_qubits = num_qubits
         self.chi_max = chi_max

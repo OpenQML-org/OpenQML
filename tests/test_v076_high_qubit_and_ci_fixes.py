@@ -445,16 +445,32 @@ def test_quantumai_tail_modules_guard_exponential_allocations():
         quantum_iit_phi(np.eye(2, dtype=np.complex128), n_qubits=20)
     with pytest.raises(ResourceError):
         quantum_global_workspace_ignition(
-            np.eye(2, dtype=np.complex128), np.eye(2, dtype=np.complex128), n_modules=20
+            np.eye(2, dtype=np.complex128),
+            np.eye(2, dtype=np.complex128),
+            n_modules=20,
+            zz_coupling=0.6,
         )
     with pytest.raises(ResourceError):
-        FeedbackQRCAndTDQELM(num_qubits=20)
+        FeedbackQRCAndTDQELM(
+            num_qubits=20, j_coupling=1.0, hx=1.05, hz=0.5, dt=0.8, a_in=0.5, a_fb=1.1
+        )
     with pytest.raises(ResourceError):
         su2_swap_generator(20, 0, 1)
     with pytest.raises(ResourceError):
         permutation_matrix(tuple(range(20)))
     with pytest.raises(ResourceError):
-        quantum_abductive_synthesis([], np.eye(2, dtype=np.complex128), n_qubits=12)
+        quantum_abductive_synthesis(
+            [],
+            np.eye(2, dtype=np.complex128),
+            n_qubits=12,
+            beta_lik=10.0,
+            lambda_s=0.35,
+            lambda_p=0.45,
+            lr=0.15,
+            steps=350,
+            delta=1e-08,
+            restarts=2,
+        )
     with pytest.raises(ResourceError):
         build_su2_commutant_basis(12)
 

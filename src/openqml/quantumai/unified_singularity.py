@@ -547,7 +547,7 @@ class UnifiedFusedQuantumBrain:
         src_protos: list[np.ndarray],
         tgt_protos: list[np.ndarray],
         *,
-        steps: int = 80,
+        steps: int,
     ) -> float:
         """Fit the Stage-2 Cayley-Stiefel unitary domain adapter (returns BW^2 reduction ratio)."""
         if not self.use_domain_adapter:
@@ -680,7 +680,7 @@ class UnifiedFusedQuantumBrain:
         self,
         new_prototypes: Sequence[np.ndarray | QuantumStatePacket],
         *,
-        blend_alpha: float = 0.65,
+        blend_alpha: float,
     ) -> float:
         """Stage 5b: QFIM-protected continual consolidation preventing catastrophic forgetting.
 

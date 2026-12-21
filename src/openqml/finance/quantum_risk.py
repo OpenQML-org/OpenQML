@@ -29,6 +29,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 from ..ir.core import Circuit, CircuitBuilder, Operation
 from ..ir.parameters import Expression
@@ -572,8 +573,9 @@ class QuantumPortfolioCVaRDecomposer:
         alpha: float = 0.95,
         confidence_alpha: float = 0.05,
         shots_per_round: int = 128,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         if isinstance(num_qubits, bool) or not isinstance(num_qubits, (int, np.integer)):
             raise ValidationError(f"num_qubits must be an integer; got {num_qubits!r}.")
         nq = int(num_qubits)
@@ -1019,13 +1021,14 @@ class QuantumFactorCVaRAllocator:
     def __init__(
         self,
         *,
-        alpha: float = 0.95,
-        return_weight: float = 0.5,
-        max_weight: float = 0.5,
+        alpha: float,
+        return_weight: float,
+        max_weight: float,
         num_qubits: int = 5,
         epsilon: float = 0.02,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         alpha_val = _validate_real_scalar(alpha, "alpha", min_value=0.5)
         if alpha_val >= 1.0:
             raise ValidationError("alpha must be in [0.5, 1.0).")
@@ -1407,10 +1410,10 @@ class QuantumRegimeKellyAllocator:
     def __init__(
         self,
         *,
-        num_regimes: int = 2,
-        kelly_fraction: float = 0.5,
-        cvar_alpha: float = 0.95,
-        cvar_penalty: float = 1.5,
+        num_regimes: int,
+        kelly_fraction: float,
+        cvar_alpha: float,
+        cvar_penalty: float,
         max_em_iters: int = 40,
         max_opt_iters: int = 250,
     ) -> None:

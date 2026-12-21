@@ -103,7 +103,7 @@ class MajoranaZeroModeBraidingEngine:
         return e0, e1, w_end2
 
     def run_majorana_braiding_audit(
-        self, mu_topo: float = 0.2, mu_trivial: float = 3.0
+        self, mu_topo: float, mu_trivial: float
     ) -> MajoranaBraidingResult:
         """Verify topological vs trivial Kitaev phases, Ivanov Ising braiding, & parity Born
         collapse.

@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 
 from .._math import logsumexp
+from .._random import resolve_seed
 from ..errors import ValidationError
 
 
@@ -1010,7 +1011,7 @@ def quantum_score_matching_loss(
                 if not bool(jnp.all(jnp.isfinite(x))):
                     raise ValidationError("x contains NaN or Inf.")
             b, d = x.shape
-            key = jax.random.PRNGKey(0 if seed is None else int(seed))
+            key = jax.random.PRNGKey(resolve_seed(seed))
             eps = jax.random.normal(key, (b, n_noise, d), dtype=x.dtype)
             x_tilde = (x[:, None, :] + jnp.asarray(sigma, dtype=x.dtype) * eps).reshape(
                 (b * n_noise, d)

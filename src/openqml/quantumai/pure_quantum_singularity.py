@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ._interference import interfere, register_phases
 from .fracton_subsystem_memory import FractonMemoryReport, FractonSubsystemMemoryEngine
 from .indefinite_causal_gravity import (
     IndefiniteCausalGravityEngine,
@@ -66,8 +67,15 @@ class PureQuantumSingularityOrganism:
     """19-component Quantum-state Cognitive Organism (HQ-QID)."""
 
     def __init__(
-        self, *, genesis: PureQuantumGenesisBrain, n_majoranas: int, lattice_size: int, seed: int
+        self,
+        *,
+        genesis: PureQuantumGenesisBrain,
+        n_majoranas: int,
+        lattice_size: int,
+        seed: int,
+        phase_rates: Sequence[float],
     ) -> None:
+        self.phase_rates = tuple(phase_rates)
         self.ico_engine = IndefiniteCausalGravityEngine()
         self.wormhole_engine = TraversableWormholeSYKEngine(n_majoranas=n_majoranas, seed=seed)
         self.fracton_engine = FractonSubsystemMemoryEngine()
@@ -82,7 +90,7 @@ class PureQuantumSingularityOrganism:
         """
         if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
             raise ValueError("Supply finite input phases.")
-        phases = np.resize(np.asarray(semantic_phases, dtype=float), 4)
+        phases = register_phases(semantic_phases, 4)
         ico_rep = self.ico_engine.run_acausal_cognition()
         wh_rep = self.wormhole_engine.run_wormhole_teleportation()
         frac_rep = self.fracton_engine.run_fracton_memory(tuple(int(x) for x in np.cos(phases) < 0))
@@ -100,16 +108,17 @@ class PureQuantumSingularityOrganism:
         p_qca = qca_rep.decision_born_probs[:4]
         genesis_probabilities = genesis_report.unified_born_distribution[:4]
 
-        amp = (
-            np.sqrt(np.maximum(p_ico, 0.0)) * np.exp(1.0j * phases)
-            + np.sqrt(np.maximum(p_wh, 0.0)) * np.exp(-0.5j * phases)
-            + np.sqrt(np.maximum(p_frac, 0.0)) * np.exp(0.35j * phases)
-            + np.sqrt(np.maximum(p_tsvf, 0.0)) * np.exp(-0.85j * phases)
-            + np.sqrt(np.maximum(p_bio, 0.0)) * np.exp(0.6j * phases)
-            + np.sqrt(np.maximum(p_qca, 0.0)) * np.exp(-0.25j * phases)
-            + np.sqrt(np.maximum(genesis_probabilities, 0.0))
+        psi_unified = interfere(
+            phases,
+            self.phase_rates,
+            p_ico,
+            p_wh,
+            p_frac,
+            p_tsvf,
+            p_bio,
+            p_qca,
+            genesis_probabilities,
         )
-        psi_unified = amp / max(float(np.linalg.norm(amp)), 1e-15)
         born_dist = np.abs(psi_unified) ** 2
         born_sum = float(np.sum(born_dist))
 

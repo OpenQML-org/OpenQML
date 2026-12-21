@@ -128,9 +128,7 @@ def test_beta_ppf_and_clopper_pearson_exact_parity(k: int, n: int, alpha: float)
     lo, hi = clopper_pearson_interval(k, n, alpha)
     ref_lo = 0.0 if k == 0 else _reference_beta_ppf_bisect(0.5 * alpha, float(k), float(n - k + 1))
     ref_hi = (
-        1.0
-        if k == n
-        else _reference_beta_ppf_bisect(1.0 - 0.5 * alpha, float(k + 1), float(n - k))
+        1.0 if k == n else _reference_beta_ppf_bisect(1.0 - 0.5 * alpha, float(k + 1), float(n - k))
     )
     assert math.isclose(lo, ref_lo, rel_tol=1e-12, abs_tol=1e-12)
     assert math.isclose(hi, ref_hi, rel_tol=1e-12, abs_tol=1e-12)
@@ -172,7 +170,10 @@ def test_black_scholes_price_and_implied_vol_exact_parity() -> None:
     # Zero-vol intrinsic parity
     z_vec = black_scholes_price_vec(spot, strikes, maturity, rate, 0.0, "european_call", div)
     z_ref = np.array(
-        [black_scholes_price(spot, float(k), maturity, rate, 0.0, "european_call", div) for k in strikes]
+        [
+            black_scholes_price(spot, float(k), maturity, rate, 0.0, "european_call", div)
+            for k in strikes
+        ]
     )
     np.testing.assert_allclose(z_vec, z_ref, rtol=1e-14, atol=1e-14)
 
@@ -263,7 +264,11 @@ def test_iqae_direct_born_probability_exact_seeded_parity() -> None:
 @pytest.mark.parametrize("hurst", [0.05, 0.1, 0.25, 0.45])
 def test_volterra_covariance_exact_parity_vs_gl64(hurst: float) -> None:
     pricer = RoughBergomiQuantumPricer(
-        params=RoughBergomiParams(hurst=hurst), num_steps=32, num_paths=16
+        params=RoughBergomiParams(
+            hurst=hurst, spot=100.0, xi0=0.04, eta=1.9, rho=-0.7, rate=0.0, dividend_yield=0.0
+        ),
+        num_steps=32,
+        num_paths=16,
     )
     got = pricer.volterra_covariance_matrix(1.5, 32)
     ref = _reference_volterra_cov_gl64(hurst, 1.5, 32)
@@ -273,7 +278,9 @@ def test_volterra_covariance_exact_parity_vs_gl64(hurst: float) -> None:
 @pytest.mark.parametrize("antithetic", [True, False])
 @pytest.mark.parametrize("num_paths", [16, 17])
 def test_simulate_paths_cholesky_exact_seeded_parity(antithetic: bool, num_paths: int) -> None:
-    params = RoughBergomiParams(spot=100.0, xi0=0.04, hurst=0.12, eta=1.9, rho=-0.7, rate=0.03)
+    params = RoughBergomiParams(
+        spot=100.0, xi0=0.04, hurst=0.12, eta=1.9, rho=-0.7, rate=0.03, dividend_yield=0.0
+    )
     m_steps = 12
     maturity = 0.75
     seed = 2026
@@ -328,7 +335,9 @@ def test_simulate_paths_cholesky_exact_seeded_parity(antithetic: bool, num_paths
 
 
 def test_hybrid_fft_convolution_exact_equivalence_and_pricing_accuracy() -> None:
-    params = RoughBergomiParams(spot=100.0, xi0=0.04, hurst=0.1, eta=1.9, rho=-0.7, rate=0.02)
+    params = RoughBergomiParams(
+        spot=100.0, xi0=0.04, hurst=0.1, eta=1.9, rho=-0.7, rate=0.02, dividend_yield=0.0
+    )
     m_steps = 32
     maturity = 1.0
     dt = maturity / m_steps
@@ -375,7 +384,9 @@ def test_hybrid_fft_convolution_exact_equivalence_and_pricing_accuracy() -> None
 
 def test_turbocharged_european_pricer_and_multi_strike_strip() -> None:
     # When eta == 0, turbocharged conditional BS must recover exact Black-Scholes to machine precision
-    bs_params = RoughBergomiParams(spot=100.0, xi0=0.09, hurst=0.1, eta=0.0, rho=-0.6, rate=0.03)
+    bs_params = RoughBergomiParams(
+        spot=100.0, xi0=0.09, hurst=0.1, eta=0.0, rho=-0.6, rate=0.03, dividend_yield=0.0
+    )
     strikes = np.array([80.0, 90.0, 100.0, 110.0, 120.0])
     pricer_bs = RoughBergomiQuantumPricer(
         params=bs_params, num_paths=2048, num_steps=32, scheme="hybrid", seed=11
@@ -386,7 +397,9 @@ def test_turbocharged_european_pricer_and_multi_strike_strip() -> None:
     assert np.all(np.abs(turbo_p - exact_bs) < np.maximum(4.0 * turbo_se, 0.25))
 
     # Multi-strike IQAE strip on Rough Bergomi
-    rb_params = RoughBergomiParams(spot=100.0, xi0=0.04, hurst=0.1, eta=1.9, rho=-0.7, rate=0.02)
+    rb_params = RoughBergomiParams(
+        spot=100.0, xi0=0.04, hurst=0.1, eta=1.9, rho=-0.7, rate=0.02, dividend_yield=0.0
+    )
     pricer = RoughBergomiQuantumPricer(
         params=rb_params, num_paths=4096, num_steps=32, num_bins=32, iqae_epsilon=0.01, seed=42
     )
@@ -399,4 +412,13 @@ def test_turbocharged_european_pricer_and_multi_strike_strip() -> None:
 
     # Invalid scheme validation
     with pytest.raises(ValidationError):
-        RoughBergomiQuantumPricer(scheme="unknown_scheme")
+        RoughBergomiQuantumPricer(
+            scheme="unknown_scheme",
+            spot=100.0,
+            xi0=0.04,
+            hurst=0.1,
+            eta=1.9,
+            rho=-0.7,
+            rate=0.0,
+            dividend_yield=0.0,
+        )

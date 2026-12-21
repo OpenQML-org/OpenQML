@@ -79,7 +79,9 @@ def test_quantum_cva_dividend_yield_discounts_spot_leg() -> None:
     r, q, T, spot = 0.03, 0.08, 2.0, 100.0
     fair_forward_strike = spot * math.exp((r - q) * T)
     params = HestonCOSParams(v0=1e-12, kappa=2.0, theta=1e-12, sigma_v=0.0, rho=0.0, r=r, q=q)
-    engine = QuantumCVAEngine(params, counterparty_hazard=0.02, own_hazard=0.01, lgd=0.6)
+    engine = QuantumCVAEngine(
+        params, counterparty_hazard=0.02, own_hazard=0.01, lgd=0.6, wwr_rho=0.35
+    )
     res = engine.compute_cva(spot, fair_forward_strike, T, n_steps=12, n_paths=200, seed=7)
     # Without exp(-q*(T-t)), MTM at t << T would be inflated by ~spot*(1 - exp(-q*T)) ≈ 14.8!
     assert res.peak_epe < 1e-2
@@ -109,7 +111,12 @@ def test_quantum_cva_dividend_yield_discounts_spot_leg() -> None:
 )
 def test_heston_cos_params_domain_validation(bad_kwargs: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
-        HestonCOSParams(**bad_kwargs)  # type: ignore[arg-type]
+        HestonCOSParams(
+            **(
+                dict(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0)
+                | bad_kwargs
+            )
+        )  # type: ignore[arg-type]
 
 
 def test_quantum_cva_engine_rejects_invalid_heston_domain_bypass() -> None:
@@ -124,7 +131,7 @@ def test_quantum_cva_engine_rejects_invalid_heston_domain_bypass() -> None:
     object.__setattr__(bad, "r", 0.03)
     object.__setattr__(bad, "q", 0.0)
     with pytest.raises(ValidationError):
-        QuantumCVAEngine(bad)
+        QuantumCVAEngine(bad, counterparty_hazard=0.025, own_hazard=0.01, lgd=0.6, wwr_rho=0.35)
 
     bad_rho = object.__new__(HestonCOSParams)
     object.__setattr__(bad_rho, "v0", 0.04)
@@ -135,7 +142,7 @@ def test_quantum_cva_engine_rejects_invalid_heston_domain_bypass() -> None:
     object.__setattr__(bad_rho, "r", 0.03)
     object.__setattr__(bad_rho, "q", 0.0)
     with pytest.raises(ValidationError):
-        QuantumCVAEngine(bad_rho)
+        QuantumCVAEngine(bad_rho, counterparty_hazard=0.025, own_hazard=0.01, lgd=0.6, wwr_rho=0.35)
 
 
 def test_heston_cos_params_allows_zero_vol_of_vol() -> None:
@@ -155,7 +162,9 @@ def test_sabr_calibrate_smile_rejects_invalid_density_grid_points(bad_pts: objec
             1.0,
             [80.0, 100.0, 120.0],
             [0.22, 0.20, 0.21],
-            density_grid_points=bad_pts,  # type: ignore[arg-type]
+            density_grid_points=bad_pts,
+            beta=0.5,
+            rate=0.0,  # type: ignore[arg-type]
         )
 
 
@@ -344,7 +353,14 @@ def test_deadzone_vjp_clarke_subdifferential_handles_boundary_ties() -> None:
 @pytest.mark.parametrize("qubits_per_asset", [1, 2])
 def test_copula_tail_dependence_comonotonic_discrete_quantized(qubits_per_asset: int) -> None:
     cfg = QuantumCopulaConfig(
-        n_assets=2, qubits_per_asset=qubits_per_asset, dequantize=False, tail_quantile=0.10
+        n_assets=2,
+        qubits_per_asset=qubits_per_asset,
+        dequantize=False,
+        tail_quantile=0.10,
+        n_layers=2,
+        bandwidth_multipliers=(0.25, 0.5, 1.0, 2.0),
+        lr=0.15,
+        max_iters=40,
     )
     plan = QuantumCopulaPlan(cfg)
     n_bins = 1 << qubits_per_asset
@@ -366,7 +382,16 @@ def test_copula_tail_dependence_comonotonic_discrete_quantized(qubits_per_asset:
 
 
 def test_copula_tail_dependence_independent_samples_low() -> None:
-    cfg = QuantumCopulaConfig(n_assets=2, qubits_per_asset=2, dequantize=True, tail_quantile=0.10)
+    cfg = QuantumCopulaConfig(
+        n_assets=2,
+        qubits_per_asset=2,
+        dequantize=True,
+        tail_quantile=0.10,
+        n_layers=2,
+        bandwidth_multipliers=(0.25, 0.5, 1.0, 2.0),
+        lr=0.15,
+        max_iters=40,
+    )
     plan = QuantumCopulaPlan(cfg)
     rng = np.random.default_rng(77)
     U_indep = rng.uniform(0.0, 1.0, size=(4000, 2))
@@ -380,7 +405,9 @@ def test_copula_tail_dependence_independent_samples_low() -> None:
 # ---------------------------------------------------------------------------
 def test_rough_bergomi_volterra_chol_cache_key_includes_hurst() -> None:
     pricer = RoughBergomiQuantumPricer(
-        params=RoughBergomiParams(hurst=0.10, eta=1.9, rho=-0.7, xi0=0.04),
+        params=RoughBergomiParams(
+            hurst=0.10, eta=1.9, rho=-0.7, xi0=0.04, spot=100.0, rate=0.0, dividend_yield=0.0
+        ),
         num_paths=16,
         num_steps=6,
         seed=42,
@@ -389,14 +416,18 @@ def test_rough_bergomi_volterra_chol_cache_key_includes_hurst() -> None:
     assert (0.1, 1.0, 6) in pricer._volterra_chol_cache
 
     # Mutate params to a different Hurst exponent and re-simulate with identical maturity/steps/seed
-    pricer.params = RoughBergomiParams(hurst=0.40, eta=1.9, rho=-0.7, xi0=0.04)
+    pricer.params = RoughBergomiParams(
+        hurst=0.40, eta=1.9, rho=-0.7, xi0=0.04, spot=100.0, rate=0.0, dividend_yield=0.0
+    )
     _, s_h2, v_h2 = pricer.simulate_paths(1.0, seed=42)
     assert (0.4, 1.0, 6) in pricer._volterra_chol_cache
     assert not np.allclose(v_h1, v_h2)
 
     # Fresh pricer initialized directly with hurst=0.40 must produce identical paths
     fresh = RoughBergomiQuantumPricer(
-        params=RoughBergomiParams(hurst=0.40, eta=1.9, rho=-0.7, xi0=0.04),
+        params=RoughBergomiParams(
+            hurst=0.40, eta=1.9, rho=-0.7, xi0=0.04, spot=100.0, rate=0.0, dividend_yield=0.0
+        ),
         num_paths=16,
         num_steps=6,
         seed=42,

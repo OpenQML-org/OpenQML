@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ._interference import interfere, register_phases
 from .adiabatic_instanton_reasoning import (
     AdiabaticInstantonReasoningEngine,
     CounterdiabaticReport,
@@ -62,7 +63,18 @@ class PureQuantumGenesisBrain:
     Born-rule collapse — completely free of classical neural shells.
     """
 
-    def __init__(self, mbqc_qubits: int, core: GenesisAutopoieticCore) -> None:
+    def __init__(
+        self,
+        mbqc_qubits: int,
+        core: GenesisAutopoieticCore,
+        *,
+        phase_rates: Sequence[float],
+        repeater_hops: int,
+        per_hop_p: float,
+    ) -> None:
+        self.phase_rates = tuple(phase_rates)
+        self.repeater_hops = repeater_hops
+        self.per_hop_p = per_hop_p
         self.mbqc_engine = MBQCClusterCognitionEngine(n_qubits=mbqc_qubits)
         self.adiabatic_engine = AdiabaticInstantonReasoningEngine()
         self.zeno_engine = QuantumZenoSteeringEngine()
@@ -73,12 +85,11 @@ class PureQuantumGenesisBrain:
     def think_one_shot(
         self,
         semantic_phases: Sequence[float],
-        n_repeater_hops: int = 3,
     ) -> PureQuantumGenesisReport:
         """Run the integrated study and collect the component results."""
         if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
             raise ValueError("Supply finite input phases.")
-        phases = np.resize(np.asarray(semantic_phases, dtype=float), 4)
+        phases = register_phases(semantic_phases, 4)
         mbqc_rep = self.mbqc_engine.infer_from_semantic_phases(semantic_phases)
 
         # Each pair of input phases sets orthogonal initial and final Bloch axes.
@@ -100,7 +111,9 @@ class PureQuantumGenesisBrain:
         inst_rep = self.adiabatic_engine.simulate_instanton_tunneling()
         zeno_rep = self.zeno_engine.run_full_zeno_steering()
         hol_rep = self.holonomic_memory.run_holonomic_memory_verification()
-        swap_rep = self.swapping_web.run_swapping_web(n_hops=n_repeater_hops)
+        swap_rep = self.swapping_web.run_swapping_web(
+            n_hops=self.repeater_hops, per_hop_p=self.per_hop_p
+        )
         genesis_output = self.genesis_core.infer_one_shot(phases[:2])
         genesis_born_sum = float(np.sum(np.asarray(genesis_output["born_probs"], dtype=np.float64)))
         genesis_kcbs = float(genesis_output["kcbs_witness"])
@@ -114,15 +127,7 @@ class PureQuantumGenesisBrain:
         p_hol = np.pad(hol_rep.memory_born_probs, (0, 2))[:4]
         p_swap = swap_rep.nonlocal_born_probs[:4]
 
-        amp = (
-            np.sqrt(np.maximum(p_mbqc, 0.0)) * np.exp(1.0j * phases)
-            + np.sqrt(np.maximum(p_cd, 0.0)) * np.exp(-0.5j * phases)
-            + np.sqrt(np.maximum(p_zeno, 0.0)) * np.exp(0.25j * phases)
-            + np.sqrt(np.maximum(p_hol, 0.0)) * np.exp(-0.75j * phases)
-            + np.sqrt(np.maximum(p_swap, 0.0))
-        )
-        norm = float(np.linalg.norm(amp))
-        psi_unified = amp / max(norm, 1e-15)
+        psi_unified = interfere(phases, self.phase_rates, p_mbqc, p_cd, p_zeno, p_hol, p_swap)
         born_dist = np.abs(psi_unified) ** 2
         born_sum = float(np.sum(born_dist))
 

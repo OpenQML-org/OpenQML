@@ -3,18 +3,15 @@
 Provides classical-friendly configuration recommendation (`suggest_config`),
 in-place PyTorch model wrapping (`embed_quantum_layer` / `embed_hybrid_layer`),
 PyTorch hybrid builders (`HybridLinear`, `HybridResidualBlock`,
-`HybridMLP`, `HybridClassifier`, `HybridRegressor`, `auto_layer`), and
-end-to-end baseline comparisons (`quick_benchmark`).
+`HybridMLP`, `HybridClassifier`, `HybridRegressor`, `auto_layer`).
 
 All deep-learning framework imports (`torch`, `jax`, `flax`) are strictly lazy.
 """
 
 from __future__ import annotations
 
-import math
-import time
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 
@@ -26,9 +23,6 @@ from .qml.dropin import (
     HybridRegressor,
     auto_layer,
 )
-from .qml.unified_hybrid import UnifiedHybridLayer
-
-BenchmarkTask = Literal["classification", "regression", "portfolio"]
 
 
 def _import_torch() -> Any:
@@ -433,204 +427,8 @@ def embed_quantum_layer(
 embed_hybrid_layer = embed_quantum_layer
 
 
-@dataclass(frozen=True)
-class QuickstartReport:
-    """End-to-end comparison report returned by `quick_benchmark`."""
-
-    task: BenchmarkTask
-    classical_metric_name: str
-    classical_metric: float
-    quantum_metric_name: str
-    quantum_metric: float
-    classical_time_ms: float
-    quantum_time_ms: float
-    seed: int
-    summary: str
-
-    def __str__(self) -> str:
-        return self.summary
-
-    def __repr__(self) -> str:
-        return (
-            f"QuickstartReport(task={self.task!r}, "
-            f"classical_{self.classical_metric_name}={self.classical_metric:.3f}, "
-            f"hybrid_{self.quantum_metric_name}={self.quantum_metric:.3f}, "
-            f"seed={self.seed})"
-        )
-
-
-def _ridge_fit_predict(
-    x_train: np.ndarray,
-    y_train: np.ndarray,
-    x_test: np.ndarray,
-    *,
-    l2: float = 1e-2,
-) -> np.ndarray:
-    x_tr = np.hstack([x_train, np.ones((x_train.shape[0], 1), dtype=np.float64)])
-    x_te = np.hstack([x_test, np.ones((x_test.shape[0], 1), dtype=np.float64)])
-    reg = l2 * np.eye(x_tr.shape[1], dtype=np.float64)
-    reg[-1, -1] = 0.0
-    w = np.linalg.solve(x_tr.T @ x_tr + reg, x_tr.T @ y_train)
-    return x_te @ w
-
-
-def quick_benchmark(
-    task: BenchmarkTask = "classification",
-    *,
-    seed: int = 42,
-) -> QuickstartReport:
-    """Run a sub-2-second synthetic diagnostic measuring classical baseline and OpenQML hybrid
-    metrics.
-    """
-    if task not in ("classification", "regression", "portfolio"):
-        raise ValidationError(
-            f"task must be 'classification', 'regression', or 'portfolio'; got {task!r}."
-        )
-    seed_val = _validate_seed(seed, allow_none=False)
-    assert seed_val is not None
-    seed = seed_val
-    rng = np.random.default_rng(seed)
-
-    if task == "classification":
-        # Concentric ring binary classification (non-linearly separable)
-        n_samples = 120
-        angles = rng.uniform(0.0, 2.0 * math.pi, size=n_samples)
-        y = (np.arange(n_samples) >= n_samples // 2).astype(np.float64)
-        radii = np.where(y == 1.0, 1.35, 0.45) + rng.normal(0.0, 0.12, size=n_samples)
-        x = np.column_stack([radii * np.cos(angles), radii * np.sin(angles)])
-        perm = rng.permutation(n_samples)
-        x, y = x[perm], y[perm]
-        x_tr, x_te = x[:80], x[80:]
-        y_tr, y_te = y[:80], y[80:]
-
-        t0 = time.perf_counter()
-        pred_cls = (_ridge_fit_predict(x_tr, y_tr * 2.0 - 1.0, x_te) >= 0.0).astype(np.float64)
-        c_ms = (time.perf_counter() - t0) * 1000.0
-        c_acc = float(np.mean(pred_cls == y_te))
-
-        t1 = time.perf_counter()
-        q_layer = UnifiedHybridLayer.from_dims(4, 1, seed=seed)
-        x_tr_q = np.hstack([x_tr, x_tr])
-        x_te_q = np.hstack([x_te, x_te])
-        z_tr = q_layer.forward(x_tr_q)
-        z_te = q_layer.forward(x_te_q)
-        pred_q = (_ridge_fit_predict(z_tr, y_tr * 2.0 - 1.0, z_te) >= 0.0).astype(np.float64)
-        q_ms = (time.perf_counter() - t1) * 1000.0
-        q_acc = float(np.mean(pred_q == y_te))
-
-        summary = (
-            f"[OpenQML Quickstart Benchmark: classification (seed={seed})]\n"
-            f"  Classical Linear Baseline : accuracy={c_acc:.3f} ({c_ms:.1f} ms)\n"
-            f"  OpenQML Hybrid Model      : accuracy={q_acc:.3f} ({q_ms:.1f} ms)"
-        )
-        return QuickstartReport(
-            task="classification",
-            classical_metric_name="accuracy",
-            classical_metric=c_acc,
-            quantum_metric_name="accuracy",
-            quantum_metric=q_acc,
-            classical_time_ms=c_ms,
-            quantum_time_ms=q_ms,
-            seed=seed,
-            summary=summary,
-        )
-
-    if task == "regression":
-        n_samples = 100
-        x = rng.uniform(-1.5, 1.5, size=(n_samples, 2))
-        y = np.sin(2.0 * x[:, 0]) * np.cos(2.0 * x[:, 1]) + rng.normal(0.0, 0.05, size=n_samples)
-        x_tr, x_te = x[:70], x[70:]
-        y_tr, y_te = y[:70], y[70:]
-
-        def _r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-            ss_res = float(np.sum((y_true - y_pred) ** 2))
-            ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
-            return 1.0 - ss_res / max(ss_tot, 1e-12)
-
-        t0 = time.perf_counter()
-        pred_c = _ridge_fit_predict(x_tr, y_tr, x_te)
-        c_ms = (time.perf_counter() - t0) * 1000.0
-        c_r2 = _r2(y_te, pred_c)
-
-        t1 = time.perf_counter()
-        q_layer = UnifiedHybridLayer.from_dims(4, 1, seed=seed)
-        x_tr_q = np.hstack([x_tr, x_tr])
-        x_te_q = np.hstack([x_te, x_te])
-        z_tr = q_layer.forward(x_tr_q)
-        z_te = q_layer.forward(x_te_q)
-        pred_q = _ridge_fit_predict(z_tr, y_tr, z_te, l2=1e-3)
-        q_ms = (time.perf_counter() - t1) * 1000.0
-        q_r2 = _r2(y_te, pred_q)
-
-        summary = (
-            f"[OpenQML Quickstart Benchmark: regression (seed={seed})]\n"
-            f"  Classical Linear Baseline : r2={c_r2:.3f} ({c_ms:.1f} ms)\n"
-            f"  OpenQML Hybrid Model      : r2={q_r2:.3f} ({q_ms:.1f} ms)"
-        )
-        return QuickstartReport(
-            task="regression",
-            classical_metric_name="r2",
-            classical_metric=c_r2,
-            quantum_metric_name="r2",
-            quantum_metric=q_r2,
-            classical_time_ms=c_ms,
-            quantum_time_ms=q_ms,
-            seed=seed,
-            summary=summary,
-        )
-
-    # task == "portfolio"
-    from .finance.quantum import CardinalityProblem
-    from .finance.quantum_portfolio import WarmStartCVaRQAOAPlan
-
-    n_assets = 4
-    n_days = 120
-    means = np.array([0.0002, 0.0012, 0.0015, -0.0001], dtype=np.float64)
-    vols = np.array([0.014, 0.011, 0.012, 0.016], dtype=np.float64)
-    rets = rng.normal(means, vols, size=(n_days, n_assets))
-    mu = np.mean(rets, axis=0)
-    cov = np.cov(rets, rowvar=False)
-
-    def _sharpe(w: np.ndarray) -> float:
-        port_rets = rets @ w
-        std = float(np.std(port_rets))
-        return float(np.mean(port_rets) / max(std, 1e-12) * math.sqrt(252.0))
-
-    t0 = time.perf_counter()
-    w_equal = np.full(n_assets, 1.0 / n_assets, dtype=np.float64)
-    c_ms = (time.perf_counter() - t0) * 1000.0
-    c_sharpe = _sharpe(w_equal)
-
-    t1 = time.perf_counter()
-    prob = CardinalityProblem(matrix=0.5 * cov, linear=-mu, cardinality=2)
-    plan = WarmStartCVaRQAOAPlan(prob, depth=1)
-    res = plan.solve(max_evals=16)
-    bits = np.asarray(res.best_bitstring, dtype=np.float64)
-    w_q = bits / max(float(np.sum(bits)), 1.0)
-    q_ms = (time.perf_counter() - t1) * 1000.0
-    q_sharpe = _sharpe(w_q)
-
-    summary = (
-        f"[OpenQML Quickstart Benchmark: portfolio (seed={seed})]\n"
-        f"  Classical Equal-Weight    : sharpe_ratio={c_sharpe:.3f} ({c_ms:.1f} ms)\n"
-        f"  OpenQML Hybrid Optimizer  : sharpe_ratio={q_sharpe:.3f} ({q_ms:.1f} ms)"
-    )
-    return QuickstartReport(
-        task="portfolio",
-        classical_metric_name="sharpe_ratio",
-        classical_metric=c_sharpe,
-        quantum_metric_name="sharpe_ratio",
-        quantum_metric=q_sharpe,
-        classical_time_ms=c_ms,
-        quantum_time_ms=q_ms,
-        seed=seed,
-        summary=summary,
-    )
-
-
 __all__ = [
     "AutoConfig",
-    "QuickstartReport",
     "QuantumLinear",
     "QuantumResidualBlock",
     "HybridLinear",
@@ -641,6 +439,5 @@ __all__ = [
     "auto_layer",
     "embed_quantum_layer",
     "embed_hybrid_layer",
-    "quick_benchmark",
     "suggest_config",
 ]

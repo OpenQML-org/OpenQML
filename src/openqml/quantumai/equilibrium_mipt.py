@@ -82,9 +82,9 @@ class QuantumEquilibriumPropTrainer:
         n_qubits: int,
         input_sites: Sequence[int],
         output_sites: Sequence[int],
-        coupling_j: float = 1.0,
-        temperature: float = 0.0,
-        seed: int = 42,
+        coupling_j: float,
+        temperature: float,
+        seed: int | None = None,
     ) -> None:
         if n_qubits < 3:
             raise ValueError("n_qubits must be >= 3 for exact diagonalization.")
@@ -232,10 +232,10 @@ class MonitoredMIPTMemory:
     def __init__(
         self,
         n_qubits: int,
-        depth: int = 4,
-        p_meas: float = 0.16,
-        p_forget: float = 0.0,
-        seed: int = 11,
+        depth: int,
+        p_meas: float,
+        p_forget: float,
+        seed: int | None = None,
     ) -> None:
         self.n_qubits = int(n_qubits)
         self.depth = int(depth)
@@ -262,7 +262,7 @@ class MonitoredMIPTMemory:
         return state * np.exp(-0.5j * angle * (z0 * z1))
 
     def run_trajectory(
-        self, initial_state: np.ndarray | None = None, seed: int = 0
+        self, initial_state: np.ndarray | None = None, seed: int | None = None
     ) -> MIPTMergeResult:
         rng = np.random.default_rng(seed)
         if initial_state is None:

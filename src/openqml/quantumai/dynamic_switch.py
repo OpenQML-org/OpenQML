@@ -70,7 +70,7 @@ def cmf_constant_depth_fanout(
     u0_list: list[np.ndarray],
     u1_list: list[np.ndarray],
     *,
-    seed: int = 42,
+    seed: int | None = None,
 ) -> CMFFanOutResult:
     """Execute deterministic O(1)-depth non-local fan-out via MCM+FF (arXiv:2609.39764).
 

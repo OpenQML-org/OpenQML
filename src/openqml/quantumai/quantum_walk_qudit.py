@@ -50,8 +50,8 @@ class CTQWMultiHopReasoner:
     def __init__(
         self,
         adjacency: np.ndarray,
-        chebyshev_order: int = 12,
-        phase_clip: float = 3.0,
+        chebyshev_order: int,
+        phase_clip: float,
     ) -> None:
         adj = np.asarray(adjacency, dtype=np.float64)
         if adj.ndim != 2 or adj.shape[0] != adj.shape[1]:
@@ -124,7 +124,7 @@ class QuditEntangledSlotDecoder:
     with QuCoWE purity monitoring Tr(rho_s^2) (arXiv:2511.10179).
     """
 
-    def __init__(self, num_slots: int, qudit_dim: int, seed: int = 42) -> None:
+    def __init__(self, num_slots: int, qudit_dim: int, seed: int | None = None) -> None:
         if num_slots < 2 or qudit_dim < 2:
             raise ValueError("num_slots >= 2 and qudit_dim >= 2 required.")
         self.num_slots = int(num_slots)

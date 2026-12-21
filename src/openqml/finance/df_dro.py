@@ -708,8 +708,8 @@ class DecisionFocusedWDROPlan:
     def __init__(
         self,
         *,
-        alpha: float = 0.95,
-        radius: float = 0.01,
+        alpha: float,
+        radius: float,
         projection: DeadzoneProjectionPlan | None = None,
         metric_diag: np.ndarray | None = None,
         metric_factors: np.ndarray | None = None,

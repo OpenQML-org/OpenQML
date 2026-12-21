@@ -49,7 +49,7 @@ class QuantumScarResult:
 class QuantumScarMemoryEngine:
     """Rydberg PXP Fibonacci-subspace ETH-immune quantum many-body scar memory."""
 
-    def __init__(self, chain_length: int = 10) -> None:
+    def __init__(self, chain_length: int) -> None:
         if chain_length < 6 or (chain_length % 2) != 0:
             raise ValueError("chain_length must be an even integer >= 6.")
         self.L: int = int(chain_length)
@@ -85,7 +85,7 @@ class QuantumScarMemoryEngine:
         pv = sv * sv
         return -np.sum(np.where(pv > 1e-12, pv * np.log(np.maximum(pv, 1e-15)), 0.0), axis=1)
 
-    def run_scar_revival_audit(self, t_max: float = 20.0, n_steps: int = 401) -> QuantumScarResult:
+    def run_scar_revival_audit(self, t_max: float, n_steps: int) -> QuantumScarResult:
         """Compare |Z_2> scar revivals vs |0...0> thermalization & verify scar eigenstate tower."""
         evals, evecs = np.linalg.eigh(self.H_pxp)
 

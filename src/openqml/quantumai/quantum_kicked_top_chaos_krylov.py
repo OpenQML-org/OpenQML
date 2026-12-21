@@ -49,7 +49,7 @@ class QuantumChaosKrylovResult:
 class QuantumChaosKrylovEngine:
     """Quantum Kicked Top Floquet chaos & Lanczos Krylov spread-complexity engine."""
 
-    def __init__(self, spin_j: int = 120, ising_sites: int = 6) -> None:
+    def __init__(self, spin_j: int, ising_sites: int) -> None:
         self.J: int = int(spin_j)
         self.dim: int = 2 * self.J + 1
         self.L: int = int(ising_sites)
@@ -151,7 +151,7 @@ class QuantumChaosKrylovEngine:
         col_n = int(rng.choice(k_dim, p=p_final))
         return k_t, norms, p_final, col_n
 
-    def run_chaos_krylov_audit(self, seed: int = 2026) -> QuantumChaosKrylovResult:
+    def run_chaos_krylov_audit(self, seed: int | None = None) -> QuantumChaosKrylovResult:
         """Execute QKT regular-vs-chaotic spectral transition & Lanczos Krylov spreading."""
         err_reg, r_reg = self.analyze_kicked_top(0.5)
         err_cha, r_cha = self.analyze_kicked_top(6.0)

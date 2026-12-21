@@ -184,7 +184,7 @@ def sample_clifford_circuit(
     *,
     shots: int = 1024,
     measure_qubits: list[int] | tuple[int, ...] | None = None,
-    seed: int = 42,
+    seed: int | None = None,
 ) -> np.ndarray:
     """Sample Z-basis bitstrings from an arbitrary-N-qubit Clifford circuit via C99 CHP tableau.
 

@@ -211,13 +211,14 @@ def qib_cq_bottleneck_solver(
     *,
     max_iter: int = 300,
     tol: float = 1e-8,
+    seed: int | None = None,
 ) -> QIBResult:
     """Self-consistent solver for c-q Quantum Information Bottleneck L = I(X;Z) - beta * I(Z;Y)."""
     px = np.asarray(p_x, dtype=np.float64)
     px = px / np.sum(px)
     n_x = px.shape[0]
-    rng = np.random.default_rng(2026)
-    q_zx = rng.uniform(0.2, 1.0, size=(n_x, dim_z))
+    rng = np.random.default_rng(seed)
+    q_zx = rng.random((n_x, dim_z))
     q_zx /= q_zx.sum(axis=1, keepdims=True)
 
     rho_y_given_z: list[np.ndarray] = []
@@ -321,7 +322,7 @@ def iterative_petz_recovery(
     rho_noisy: np.ndarray,
     kraus: Sequence[np.ndarray],
     *,
-    steps: int = 8,
+    steps: int,
 ) -> np.ndarray:
     """Prior-free Iterative Petz Recovery (IPR) starting from sigma_0 = I / d (Lautenbacher
     2026).

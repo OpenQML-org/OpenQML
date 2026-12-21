@@ -207,7 +207,11 @@ class TestInitStrategiesFixes:
 
         assert _compute_identity_pairing_ratio(c_hea) == pytest.approx(0.0)
         diag = diagnose_barren_plateau(
-            c_hea, PauliString("ZII"), n_samples=4, init_strategy="identity_block", seed=0
+            c_hea,
+            PauliString("ZII"),
+            n_samples=4,
+            init_strategy="identity_block",
+            seed=0,
         )
         assert diag.exact_identity_pairing_ratio == pytest.approx(0.0)
 

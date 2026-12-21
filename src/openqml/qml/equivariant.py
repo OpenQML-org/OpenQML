@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 from ..ir.core import Circuit
 from ..ir.observables import Hamiltonian, PauliString
@@ -358,8 +359,9 @@ class KoopmanVonNeumannLayer:
         dt: float = 1.0,
         unitary: bool = True,
         ridge: float = 1e-6,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         if input_dim < 1 or hilbert_dim < 2:
             raise ValueError("input_dim >= 1 and hilbert_dim >= 2 required.")
         if not (np.isfinite(bandwidth) and bandwidth > 0.0 and np.isfinite(dt) and dt > 0.0):

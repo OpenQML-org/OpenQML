@@ -1,109 +1,51 @@
-"""PyTorch layer training example with automatic NumPy fallback.
+"""Train a hybrid regressor on user-provided features and targets."""
 
-Covers:
-  1. Deriving circuit dimensions from feature counts (`suggest_config`)
-  2. Using `QuantumResidualBlock` and `QuantumLinear` inside `nn.Sequential`
-  3. Replacing a linear layer in an existing `nn.Module` (`embed_quantum_layer`) and training with
-  Adam
-  4. Training a standalone tabular `QuantumRegressor` in NumPy
-
-Run:
-    PYTHONPATH=src python3 examples/pytorch_zero_physics.py
-"""
-
-from __future__ import annotations
-
-from importlib.util import find_spec
+import argparse
 
 import numpy as np
 
-from openqml import (
-    QuantumLinear,
-    QuantumRegressor,
-    QuantumResidualBlock,
-    embed_quantum_layer,
-    suggest_config,
-)
+from openqml import QuantumLinear, QuantumRegressor, QuantumResidualBlock
 
 
-def run_pytorch_workflow() -> None:
-    """Train hybrid layers inside standard PyTorch modules."""
-    import torch
-    import torch.nn as nn
+def train(x, y, *, epochs, lr, seed):
+    try:
+        import torch
+        from torch import nn
+    except ImportError:
+        return QuantumRegressor(epochs=epochs, lr=lr, seed=seed).fit(x, y).predict(x)
 
-    torch.manual_seed(42)
-    cfg = suggest_config(in_features=8, out_features=8)
-    print(f"[PyTorch] Recommended config: {cfg.summary()}")
-
-    # 1. Use directly inside nn.Sequential
-    model = nn.Sequential(
-        nn.Linear(8, 8),
-        QuantumResidualBlock(8, circuit_shape=cfg.circuit_shape, seed=42).to_torch(),
-        QuantumLinear(8, 1, circuit_shape=(4, 1), residual=False, seed=42).to_torch(),
-    )
-
-    x = torch.randn(24, 8)
-    y = torch.sin(x[:, :1]) + 0.3 * x[:, 1:2]
-    opt = torch.optim.Adam(model.parameters(), lr=0.05)
-
-    loss_start = float(((model(x) - y) ** 2).mean().item())
-    for _ in range(10):
-        opt.zero_grad()
-        loss = ((model(x) - y) ** 2).mean()
+    width = x.shape[1]
+    targets = torch.as_tensor(y, dtype=torch.float32).reshape(len(x), -1)
+    features = torch.as_tensor(x, dtype=targets.dtype)
+    block = QuantumResidualBlock(width, seed=seed)
+    head = QuantumLinear(width, targets.shape[1], seed=seed)
+    model = nn.Sequential(block.to_torch(), head.to_torch()).to(dtype=targets.dtype)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    for _ in range(epochs):
+        optimizer.zero_grad()
+        loss = nn.functional.mse_loss(model(features), targets)
         loss.backward()
-        opt.step()
-    loss_end = float(((model(x) - y) ** 2).mean().item())
-    print(f"[PyTorch] Sequential MSE: {loss_start:.4f} -> {loss_end:.4f}")
-
-    # 2. Replace a linear layer in an existing MLP
-    mlp = nn.Sequential(nn.Linear(6, 8), nn.Tanh(), nn.Linear(8, 8), nn.Tanh(), nn.Linear(8, 1))
-    embed_quantum_layer(mlp, circuit_shape=(4, 1), residual=True, seed=7)
-    x_mlp = torch.randn(16, 6)
-    y_mlp = torch.cos(x_mlp[:, :1]) - 0.25 * x_mlp[:, 1:2]
-    opt_mlp = torch.optim.Adam(mlp.parameters(), lr=0.05)
-
-    mlp_start = float(((mlp(x_mlp) - y_mlp) ** 2).mean().item())
-    for _ in range(8):
-        opt_mlp.zero_grad()
-        loss = ((mlp(x_mlp) - y_mlp) ** 2).mean()
-        loss.backward()
-        opt_mlp.step()
-    mlp_end = float(((mlp(x_mlp) - y_mlp) ** 2).mean().item())
-    print(f"[PyTorch] embed_quantum_layer MSE: {mlp_start:.4f} -> {mlp_end:.4f}")
-
-
-def run_numpy_fallback() -> None:
-    """NumPy forward pass when PyTorch is not installed."""
-    rng = np.random.default_rng(42)
-    cfg = suggest_config(in_features=8, out_features=4)
-    print(f"[NumPy Fallback] Recommended config: {cfg.summary()}")
-
-    block = QuantumResidualBlock(8, circuit_shape=cfg.circuit_shape, seed=42)
-    head = QuantumLinear(8, 4, circuit_shape=(4, 1), residual=True, seed=42)
-    x = rng.normal(size=(12, 8))
-    out = head(block(x))
-    print(f"[NumPy Fallback] Forward output shape: {out.shape}")
-
-
-def run_tabular_regressor() -> None:
-    """Standalone tabular regression in NumPy."""
-    rng = np.random.default_rng(0)
-    x = rng.normal(size=(400, 4))
-    y = np.sin(x[:, 0]) + 0.5 * x[:, 1] - 0.2 * x[:, 2]
-
-    reg = QuantumRegressor(circuit_shape=(4, 1), epochs=60, seed=0)
-    reg.fit(x[:300], y[:300])
-    r2 = reg.score(x[300:], y[300:])
-    print(f"[NumPy] QuantumRegressor test R^2: {r2:.3f}")
+        optimizer.step()
+    model.eval()
+    with torch.no_grad():
+        return model(features).cpu().numpy().reshape(y.shape)
 
 
 def main() -> None:
-    if find_spec("torch") is None:
-        run_numpy_fallback()
-    else:
-        run_pytorch_workflow()
-
-    run_tabular_regressor()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("data", help="NPZ with features and forward_returns")
+    parser.add_argument("--epochs", required=True, type=int)
+    parser.add_argument("--lr", required=True, type=float)
+    parser.add_argument("--seed", type=int)
+    args = parser.parse_args()
+    with np.load(args.data, allow_pickle=False) as data:
+        x, y = data["features"], data["forward_returns"]
+    if x.ndim != 2 or y.shape != (len(x),) or args.epochs < 1 or not 0 < args.lr < np.inf:
+        parser.error(
+            "Provide aligned rows, a positive epoch count and a finite positive step size."
+        )
+    pred = train(x, y, epochs=args.epochs, lr=args.lr, seed=args.seed)
+    print("Training MSE", np.mean((pred.reshape(y.shape) - y) ** 2))
 
 
 if __name__ == "__main__":

@@ -445,7 +445,7 @@ class ModularFlowConceptExtractor:
     def decompose_multiscale_concepts(
         self,
         op_A: ArrayC,
-        freq_cutoffs: tuple[float, float] = (1e-8, 1.0),
+        freq_cutoffs: tuple[float, float],
     ) -> ModularSpectralDecomposition:
         o_eig = self._evecs.conj().T @ op_A @ self._evecs
         omega = np.abs(self._kappas[:, None] - self._kappas[None, :])

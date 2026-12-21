@@ -1319,7 +1319,7 @@ def _try_randomized_svd(
         a_work = a
         cols = n
 
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng([*a_work.shape, l_dim])
     # Draw range + 4 independent test-sketch vectors in matching dtype for pure BLAS3 GEMM
     omega_all = rng.standard_normal((cols, l_dim + 4)).astype(work_dtype, copy=False)
     y_all = a_work @ omega_all

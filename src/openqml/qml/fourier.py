@@ -245,7 +245,7 @@ def quantum_fourier_spectrum(
         min_gap = float(np.min(diffs)) if diffs.size > 0 else 1.0
         span = min(max(2.0 * math.pi, 2.0 * math.pi / max(min_gap, 0.05)), 200.0 * math.pi)
         m_grid = max(2 * n_freq + 5, 25)
-        rng_grid = np.random.default_rng(12345)
+        rng_grid = np.random.default_rng([n_freq, m_grid])
         step_x = span / float(m_grid)
         xs = (
             np.arange(m_grid, dtype=np.float64) + rng_grid.uniform(0.1, 0.9, size=m_grid)
@@ -289,7 +289,7 @@ def quantum_fourier_spectrum(
     # Independent off-grid reconstruction check
     max_rec_err = 0.0
     if verify_samples > 0:
-        rng = np.random.default_rng(0)
+        rng = np.random.default_rng([len(frequencies), int(verify_samples)])
         test_xs = rng.uniform(0.0, 2.0 * math.pi, size=int(verify_samples))
         for x_t in test_xs:
             b = dict(base_bindings)
@@ -399,7 +399,7 @@ def _create_torch_data_reuploading_layer():
             entangler: str = "rzz",
             trainable_frequencies: bool = True,
             init_strategy: str = "gaussian",
-            seed: int = 0,
+            seed: int | None = None,
         ) -> None:
             super().__init__()
             circuit, input_names, weight_names, freq_names = build_reuploading_circuit(
@@ -500,7 +500,7 @@ def DataReuploadingLayer(
     entangler: str = "rzz",
     trainable_frequencies: bool = True,
     init_strategy: str = "gaussian",
-    seed: int = 0,
+    seed: int | None = None,
 ):
     """Instantiate a native PyTorch Data Re-Uploading Quantum Layer."""
     cls = _create_torch_data_reuploading_layer()
@@ -525,7 +525,7 @@ def jax_reuploading_layer(
     entangler: str = "rzz",
     trainable_frequencies: bool = True,
     init_strategy: str = "gaussian",
-    seed: int = 0,
+    seed: int | None = None,
 ):
     """Build a native JAX Data Re-Uploading Quantum Layer compatible with jit/grad/vmap/Optax.
 

@@ -38,7 +38,7 @@ def test_petz_circuit_preserves_a_prior_with_ill_conditioned_channel_output():
     study = QuantumOmegaClosedLoop().petz_kl
     prefix = oq.Circuit(2).ry(0.01, 0).cx(0, 1)
     prior = oq.density_matrix(prefix)
-    restored = prefix.compose(study.to_circuit(sigma=prior, p_z=0))
+    restored = prefix.compose(study.to_circuit(sigma=prior, p_z=0, gamma_ad=0.25))
     np.testing.assert_allclose(oq.density_matrix(restored), prior, atol=1e-10, rtol=0)
 
 
@@ -65,4 +65,4 @@ def test_qam_circuit_keeps_only_the_coherence_of_undisturbed_basins():
 )
 def test_petz_circuit_rejects_invalid_channel_settings(options):
     with pytest.raises(oq.ValidationError):
-        QuantumOmegaClosedLoop().petz_kl.to_circuit(**options)
+        QuantumOmegaClosedLoop().petz_kl.to_circuit(**(dict(gamma_ad=0.25, p_z=0.15) | options))

@@ -262,6 +262,7 @@ from .mera_pt_symmetry import PTSymmetricEPAmplifier as PTSymmetricEPAmplifier
 from .mera_pt_symmetry import skew_hermitian_unitary as skew_hermitian_unitary
 from .mipt_critical_cognition import MIPTCriticalCognitionEngine as MIPTCriticalCognitionEngine
 from .mipt_critical_cognition import MIPTCriticalResult as MIPTCriticalResult
+from .mipt_critical_cognition import MIPTStudy as MIPTStudy
 from .native_quantumai import NativeQuantumAIConfig as NativeQuantumAIConfig
 from .native_quantumai import NativeQuantumPrediction as NativeQuantumPrediction
 from .native_quantumai import NativeQuantumStateAI as NativeQuantumStateAI
@@ -461,9 +462,12 @@ from .quantum_omega_closedloop import (
 from .quantum_omega_closedloop import (
     ClosedLoopQuantumSSLAndActiveEngine as ClosedLoopQuantumSSLAndActiveEngine,
 )
+from .quantum_omega_closedloop import ContinualStudy as ContinualStudy
 from .quantum_omega_closedloop import OmegaClosedLoopReport as OmegaClosedLoopReport
 from .quantum_omega_closedloop import QAMReadout as QAMReadout
 from .quantum_omega_closedloop import QuantumOmegaClosedLoop as QuantumOmegaClosedLoop
+from .quantum_omega_closedloop import RecoveryStudy as RecoveryStudy
+from .quantum_omega_closedloop import TransferStudy as TransferStudy
 from .quantum_omega_closedloop import (
     ZeroForgettingSU8ContinualEngine as ZeroForgettingSU8ContinualEngine,
 )

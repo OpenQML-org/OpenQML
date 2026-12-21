@@ -332,7 +332,7 @@ class QNASConfig:
     tau_end: float = 0.2
     tau_schedule: str = "exponential"
     l2_reg: float = 0.0
-    seed: int | None = 42
+    seed: int | None = None
 
     def __post_init__(self) -> None:
         if (

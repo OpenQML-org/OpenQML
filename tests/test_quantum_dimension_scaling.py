@@ -19,7 +19,9 @@ from openqml.sim._mps import mps_inner_product
 
 
 def test_full_model_register_units_and_vectors_are_budgeted():
-    model = FullQuantumAI(FullQuantumAIConfig(num_qubits=4, max_memory_mb=64))
+    model = FullQuantumAI(
+        FullQuantumAIConfig(num_qubits=4, max_memory_mb=64, p_body=4, gibbs_beta=14)
+    )
     assert model.config.max_bond_dim is None
     assert model.config.max_encoded_units is None
     prompt = " ".join(f"word{i}" for i in range(55))
@@ -37,14 +39,20 @@ def test_full_model_register_units_and_vectors_are_budgeted():
     second, *_ = model.encode_vector_to_mps(features, layers=1)
     assert abs(mps_inner_product(first, second)) < 0.999999
     with pytest.raises(ResourceError):
-        FullQuantumAI(FullQuantumAIConfig(num_qubits=100_000, max_memory_mb=1))
-    limited = FullQuantumAI(FullQuantumAIConfig(num_qubits=4, max_encoded_units=2))
+        FullQuantumAI(
+            FullQuantumAIConfig(num_qubits=100_000, max_memory_mb=1, p_body=4, gibbs_beta=14)
+        )
+    limited = FullQuantumAI(
+        FullQuantumAIConfig(num_qubits=4, max_encoded_units=2, p_body=4, gibbs_beta=14)
+    )
     with pytest.raises(ValueError, match="max_encoded_units"):
         limited.to_circuit(prompt)
 
 
 def test_full_model_retrieves_all_memory_states():
-    model = FullQuantumAI(FullQuantumAIConfig(num_qubits=3, max_memory_mb=64))
+    model = FullQuantumAI(
+        FullQuantumAIConfig(num_qubits=3, max_memory_mb=64, p_body=4, gibbs_beta=14)
+    )
     assert model.ingest([f"fact{i}" for i in range(67)]) == 67
     assert model._knowledge_gram.shape == (67, 67)
     response = model.ask("fact66", top_k=3, multi_hop=False)
@@ -62,7 +70,9 @@ def test_diagonal_gibbs_matches_dense_orthonormal_memory():
     rng = np.random.default_rng(5)
     psi = rng.normal(size=80) + 1j * rng.normal(size=80)
     for order in (2, 4, 6):
-        expected = QuantumEntangledDAM(np.eye(len(psi)), p_body=order).quantum_gibbs_retrieve(psi)
+        expected = QuantumEntangledDAM(
+            np.eye(len(psi)), p_body=order, beta=14.0
+        ).quantum_gibbs_retrieve(psi)
         np.testing.assert_allclose(_diagonal_gibbs(psi, 14.0, order), expected.retrieved_state)
 
 
@@ -89,7 +99,9 @@ def test_lie_text_and_training_in_arbitrary_dimension(dim, encoder_cls, learner_
         atol=1e-12,
     )
     corpus = [("quantum state", 0), ("stock market", 1), ("geometry", 2)]
-    initial, final = getattr(learner, train_method)(encoder, corpus, epochs=2)
+    initial, final = getattr(learner, train_method)(
+        encoder, corpus, epochs=2, lr_token=0.58, lr_sem=0.48, lie_decay=0.9
+    )
     assert np.isfinite(initial) and np.isfinite(final)
     np.testing.assert_allclose(sum(learner.povms), np.eye(dim), atol=1e-12)
     np.testing.assert_allclose(learner.u_sem.conj().T @ learner.u_sem, np.eye(dim), atol=1e-10)
@@ -197,7 +209,9 @@ def test_normalized_retrieval_keeps_relative_subnormal_overlaps():
 
 @pytest.mark.parametrize("fraction", [None, 0.35, 1.0])
 def test_document_memory_requires_data_and_supports_unicode(fraction):
-    model = FullQuantumAI(FullQuantumAIConfig(num_qubits=5, observable_fraction=fraction))
+    model = FullQuantumAI(
+        FullQuantumAIConfig(num_qubits=5, observable_fraction=fraction, p_body=4, gibbs_beta=14)
+    )
     docs = [chr(0x1F340 + i) for i in range(4)]
     with pytest.raises(ValueError, match="ingest"):
         model.ask(docs[0])
@@ -278,7 +292,7 @@ def test_memory_readout_matches_dense_channel_and_preserves_padding(count):
     assert engine.to_circuit(count).num_qubits == width
     np.testing.assert_allclose(sum(k.conj().T @ k for k in ops), np.eye(d))
     np.testing.assert_allclose(ops[0][2 * count :], np.eye(d)[2 * count :])
-    readout = QAMReadout(0.32, 0.17, 0, 2)
+    readout = QAMReadout(0.32, 0.17, 0, 2, 3, 0.55, 0.55)
     split = [(str(i), i) for i in range(count)]
     data = TextStudyData(split, split, [("a b", "b a")])
     results = engine.run(data, seed=19, readout=readout)
@@ -291,7 +305,9 @@ def test_memory_readout_matches_dense_channel_and_preserves_padding(count):
     assert results["qam_raw_fid"] == pytest.approx(np.trace(success[0] @ rho).real)
     assert results["qam_denoised_fid"] == pytest.approx(np.trace(success[0] @ after).real)
     assert results["subword_oov_acc"] == 1
-    x, y = (engine.encode_subword_state(t, max(2, count)) for t in data.order_pairs[0])
+    x, y = (
+        engine.encode_subword_state(t, max(2, count), readout=readout) for t in data.order_pairs[0]
+    )
     assert results["subword_order_dist"] == pytest.approx(np.linalg.norm(x - y), abs=1e-10)
     with pytest.raises(ResourceError):
         engine.to_circuit(1 << 20, max_memory_mb=1)
@@ -301,7 +317,7 @@ def test_memory_rejects_invalid_noise():
     from openqml.quantumai import QAMReadout
 
     with pytest.raises(ValidationError, match="probabilities"):
-        QAMReadout(1.1, 0, 0, 1)
+        QAMReadout(1.1, 0, 0, 1, 3, 0.55, 0.55)
 
 
 @pytest.mark.parametrize("dim", [2, 3, 5])
@@ -318,6 +334,14 @@ def test_code_signal_and_output_dimensions_are_independent(dim):
         noise_operators=[np.eye(ambient)],
         gqsp_angles=angles,
         n_classes=labels,
+        recovery_steps=55,
+        recovery_rate=3.2,
+        outer_iters=65,
+        inner_R=6,
+        inner_V=6,
+        eta_R=3.5,
+        eta_V=3.5,
+        quadrature_nodes=12,
         n_word_buckets=13,
         n_subword_buckets=17,
         magnus_gamma=0.5,
@@ -375,6 +399,14 @@ def test_recovery_adjoint_matches_explicit_nonunital_channel():
         noise_operators=noise,
         gqsp_angles=rng.normal(0, 0.15, (4, 3)),
         n_classes=3,
+        recovery_steps=55,
+        recovery_rate=3.2,
+        outer_iters=65,
+        inner_R=6,
+        inner_V=6,
+        eta_R=3.5,
+        eta_V=3.5,
+        quadrature_nodes=12,
         n_word_buckets=9,
         n_subword_buckets=7,
         magnus_gamma=0.4,

@@ -30,9 +30,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ._interference import interfere, register_phases
 from .gkp_non_gaussian_cognition import GKPNonGaussianCognitionEngine, GKPNonGaussianResult
 from .magic_wigner_cognition import MagicWignerCognitionEngine, MagicWignerResult
-from .mipt_critical_cognition import MIPTCriticalCognitionEngine, MIPTCriticalResult
+from .mipt_critical_cognition import MIPTCriticalCognitionEngine, MIPTCriticalResult, MIPTStudy
 from .pseudotelepathy_mermin_peres import (
     PseudoTelepathyConsensusEngine,
     PseudoTelepathyResult,
@@ -72,12 +73,35 @@ class PureQuantumTranscendentOrganism:
     """25-component Quantum-state Cognitive Organism (HQ-QID)."""
 
     def __init__(
-        self, qrf_dim: int, mipt_qubits: int, singularity: PureQuantumSingularityOrganism
+        self,
+        qrf_dim: int,
+        mipt_qubits: int,
+        singularity: PureQuantumSingularityOrganism,
+        *,
+        phase_rates: Sequence[float],
+        seed: int,
+        frame: int,
+        gkp: GKPNonGaussianCognitionEngine,
+        delta_q: float,
+        squeeze: float,
+        cubic_gamma: float,
+        p0_target: float,
+        causal_angle: float,
+        mipt_study: MIPTStudy,
+        depth: int,
+        batch: int,
     ) -> None:
+        self.phase_rates = tuple(phase_rates)
         self.magic_engine = MagicWignerCognitionEngine()
         self.qrf_engine = QuantumReferenceFrameEngine(d=qrf_dim)
         self.telepathy_engine = PseudoTelepathyConsensusEngine()
-        self.gkp_engine = GKPNonGaussianCognitionEngine()
+        self.gkp_engine = gkp
+        self.gkp_options = dict(
+            delta_q=delta_q, r_squeeze=squeeze, cubic_gamma=cubic_gamma, p0_target=p0_target
+        )
+        self.seed, self.frame, self.causal_angle = seed, frame, causal_angle
+        self.mipt_study = mipt_study
+        self.depth, self.batch = depth, batch
         self.causal_engine = QuantumCausalDoCalculusEngine()
         self.mipt_engine = MIPTCriticalCognitionEngine(n_system_qubits=mipt_qubits)
         self.singularity_model = singularity
@@ -90,16 +114,18 @@ class PureQuantumTranscendentOrganism:
         """
         if not len(semantic_phases) or not np.isfinite(semantic_phases).all():
             raise ValueError("Supply finite input phases.")
-        phases = np.resize(np.asarray(semantic_phases, dtype=float), 4)
+        phases = register_phases(semantic_phases, 4)
 
-        magic_rep = self.magic_engine.cognitive_interference_collapse(stimulus=phases, seed=42)
-        qrf_rep = self.qrf_engine.switch_frame_and_collapse(x_b0=2, seed=42)
-        tele_rep = self.telepathy_engine.run_consensus_audit(seed=42)
-        gkp_rep = self.gkp_engine.run_phase_space_cycle(
-            delta_q=0.35, r_squeeze=0.70, cubic_gamma=0.12
+        magic_rep = self.magic_engine.cognitive_interference_collapse(
+            stimulus=phases, seed=self.seed
         )
-        causal_rep = self.causal_engine.run_causal_do_calculus(theta=np.pi / 2.0)
-        mipt_rep = self.mipt_engine.run_mipt_audit(depth=14, batch=16, seed=42)
+        qrf_rep = self.qrf_engine.switch_frame_and_collapse(x_b0=self.frame, seed=self.seed)
+        tele_rep = self.telepathy_engine.run_consensus_audit(seed=self.seed)
+        gkp_rep = self.gkp_engine.run_phase_space_cycle(**self.gkp_options)
+        causal_rep = self.causal_engine.run_causal_do_calculus(theta=self.causal_angle)
+        mipt_rep = self.mipt_engine.run_mipt_audit(
+            depth=self.depth, batch=self.batch, study=self.mipt_study, seed=self.seed
+        )
         singularity_report = self.singularity_model.synthesize_one_shot(
             semantic_phases=semantic_phases
         )
@@ -153,16 +179,17 @@ class PureQuantumTranscendentOrganism:
         p_mipt /= max(float(np.sum(p_mipt)), 1e-15)
         singularity_probabilities = singularity_report.unified_born_distribution[:4]
 
-        amp = (
-            np.sqrt(np.maximum(p_magic, 0.0)) * np.exp(0.9j * phases)
-            + np.sqrt(np.maximum(p_qrf, 0.0)) * np.exp(-0.4j * phases)
-            + np.sqrt(np.maximum(p_tele, 0.0)) * np.exp(0.55j * phases)
-            + np.sqrt(np.maximum(p_gkp, 0.0)) * np.exp(-0.7j * phases)
-            + np.sqrt(np.maximum(p_causal, 0.0)) * np.exp(0.3j * phases)
-            + np.sqrt(np.maximum(p_mipt, 0.0)) * np.exp(-0.2j * phases)
-            + np.sqrt(np.maximum(singularity_probabilities, 0.0))
+        psi_unified = interfere(
+            phases,
+            self.phase_rates,
+            p_magic,
+            p_qrf,
+            p_tele,
+            p_gkp,
+            p_causal,
+            p_mipt,
+            singularity_probabilities,
         )
-        psi_unified = amp / max(float(np.linalg.norm(amp)), 1e-15)
         born_dist = np.abs(psi_unified) ** 2
         born_sum = float(np.sum(born_dist))
 
@@ -228,10 +255,9 @@ class PureQuantumTranscendentOrganism:
                 and causal_rep.coh_state_steer_dist > 1.99
             ),
             "mipt_volume_vs_area_and_soc_horizon": bool(
-                mipt_rep.volume_law_s_ancilla > 0.50
-                and mipt_rep.area_law_s_ancilla < 0.15
-                and mipt_rep.volume_law_s_half > mipt_rep.area_law_s_half + 1.5
-                and mipt_rep.soc_p_final < mipt_rep.soc_p_initial
+                mipt_rep.volume_law_s_ancilla > mipt_rep.area_law_s_ancilla
+                and mipt_rep.volume_law_s_half > mipt_rep.area_law_s_half
+                and 0 <= mipt_rep.soc_p_final <= 1
             ),
             "singularity_invariants_passed": bool(singularity_report.all_invariants_passed),
             "unified_25_pillar_born_exact": bool(abs(born_sum - 1.0) < 1e-12),

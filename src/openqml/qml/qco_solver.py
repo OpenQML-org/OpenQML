@@ -676,7 +676,7 @@ class QuantumNeuralCOSolver:
         cvar_alpha: float = 0.25,
         lr: float = 0.01,
         grad_clip: float | None = 5.0,
-        seed: int | None = 42,
+        seed: int | None = None,
     ) -> None:
         if not _is_int(n_layers) or n_layers < 1:
             raise ValidationError("n_layers must be an integer >= 1.")
@@ -1056,7 +1056,7 @@ class DifferentiableQUBOLayer:
         temperature: float = 0.5,
         method: str = "boltzmann",
         n_samples: int = 256,
-        seed: int | None = 42,
+        seed: int | None = None,
         max_cache_size: int = 64,
     ) -> None:
         if (

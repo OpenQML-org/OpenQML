@@ -20,6 +20,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from ._random import resolve_seed
+
 EngineStatus = Literal["ok", "skipped", "error"]
 CircuitFamily = Literal[
     "random_hea",
@@ -256,9 +258,10 @@ def run_simulator_benchmark(
     pauli_truncation: float = 1e-4,
     include_noisy: bool = True,
     max_memory_mb: float = 2048.0,
-    seed: int = 42,
+    seed: int | None = None,
 ) -> BenchmarkSuite:
     """Run unified timing, fusion, C/NumPy speedup, and cross-engine agreement benchmarks."""
+    seed = resolve_seed(seed)
     from . import __version__
     from .errors import ValidationError
     from .runtime.backends import ExecutionOptions

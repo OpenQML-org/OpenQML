@@ -7,11 +7,9 @@ observable mixture and polynomial filter use caller-supplied coefficients.
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -27,7 +25,7 @@ from ..sim._mps import (
 )
 from ._state_workspace import budget_bytes, require_bytes, state_bytes, state_factorization
 from .associative_flow import QuantumEntangledDAM
-from .native_quantumai import _TOKEN_RE
+from .native_quantumai import _extract_tokens, _token_gate_spec
 from .qsvt_lchs import GQSPFitResult, fit_gqsp_angles, gqsvt_apply_operator
 
 _PAULI_Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
@@ -41,45 +39,8 @@ _OBS_2Q = (
 
 
 def _extract_semantic_units(text: str) -> list[str]:
-    """Extract multilingual ordered semantic units (tokens, morphological stems, bigrams)."""
-    raw = _TOKEN_RE.findall(text.lower())
-    if not raw:
-        return ["<empty>"]
-    units: list[str] = []
-    for i, tok in enumerate(raw):
-        units.append(tok)
-        if tok.isascii() and tok.isalpha() and len(tok) >= 6:
-            units.append(f"~{tok[:5]}")
-        if i + 1 < len(raw):
-            units.append(f"{tok}:{raw[i + 1]}")
-    return units
-
-
-@lru_cache(maxsize=16384)
-def _unit_phases(
-    unit: str, num_qubits: int
-) -> tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...], tuple[tuple[int, float], ...]]:
-    """Cached sparse non-barren-plateau quantum phase generator for a semantic unit.
-
-    Returns compact active-wire records:
-      (active_wires, ry_values, rz_values, active_rzz_bonds)
-    so MPS and Circuit builders touch only O(1) active wires per unit regardless of n.
-    """
-    digest = hashlib.blake2b(unit.encode("utf-8"), digest_size=32).digest()
-    seed = int.from_bytes(digest[:8], "little")
-    rng = np.random.default_rng(seed)
-
-    k_active = min(3, num_qubits)
-    wires = tuple(int(w) for w in rng.choice(num_qubits, size=k_active, replace=False))
-    ry_vals = tuple(float(v) for v in rng.uniform(-0.95, 0.95, size=k_active))
-    rz_vals = tuple(float(v) for v in rng.uniform(-0.95, 0.95, size=k_active))
-    bond_acc: dict[int, float] = {}
-    if num_qubits >= 2:
-        for w in wires:
-            bond = w if w < num_qubits - 1 else num_qubits - 2
-            bond_acc[bond] = bond_acc.get(bond, 0.0) + float(rng.uniform(-0.6, 0.6))
-    bonds = tuple(sorted((b, ang) for b, ang in bond_acc.items() if abs(ang) > 1e-12))
-    return wires, ry_vals, rz_vals, bonds
+    """Keep input order without assuming a language or a fixed stem length."""
+    return list(_extract_tokens(text))
 
 
 def _ry_mat(theta: float) -> np.ndarray:
@@ -137,11 +98,11 @@ class FullQuantumAIConfig:
     """Configuration for the scalable Full-Quantum AI engine."""
 
     num_qubits: int
+    gibbs_beta: float
+    p_body: int
     max_bond_dim: int | None = None
     svd_tolerance: float = 1e-10
     max_encoded_units: int | None = None
-    gibbs_beta: float = 14.0
-    p_body: int = 4
     gqsvt_coeffs: tuple[complex, ...] | None = None
     observable_fraction: float | None = None
     initial_phase_weights: tuple[tuple[float, ...], ...] | None = None
@@ -301,7 +262,7 @@ class FullQuantumAI:
         scale_norm = 1.0 / math.sqrt(float(max(len(units), 1)))
 
         for step, unit in enumerate(units):
-            wires, ry_vals, rz_vals, bonds = _unit_phases(unit, n)
+            wires, ry_vals, rz_vals, bonds = _token_gate_spec(unit, n)
             for q, ry_v, rz_v in zip(wires, ry_vals, rz_vals, strict=True):
                 ry_ang = ry_v * float(w_ry[q]) * scale_norm
                 rz_ang = rz_v * float(w_rz[q]) * scale_norm
@@ -341,7 +302,7 @@ class FullQuantumAI:
         scale_norm = 1.0 / math.sqrt(float(max(len(units), 1)))
 
         for step, unit in enumerate(units):
-            wires, ry_vals, rz_vals, bonds = _unit_phases(unit, n)
+            wires, ry_vals, rz_vals, bonds = _token_gate_spec(unit, n)
             for q, ry_v, rz_v in zip(wires, ry_vals, rz_vals, strict=True):
                 ry_ang = ry_v * float(w_ry[q]) * scale_norm
                 rz_ang = rz_v * float(w_rz[q]) * scale_norm
@@ -690,14 +651,13 @@ class FullQuantumAI:
         self,
         prompt: str,
         *,
-        top_k: int = 3,
+        top_k: int | None = None,
         multi_hop: bool = False,
     ) -> FullQuantumAnswer:
         """Retrieve the highest-probability document and the requested supporting documents."""
         if not self._knowledge:
             raise ValueError("Knowledge substrate is empty. Call ingest(documents) first.")
-        if top_k < 1:
-            raise ValueError("top_k must be >= 1.")
+        top_k = len(self._knowledge) if top_k is None else integer(top_k, "top_k", 1)
 
         (
             born_probs,
@@ -738,8 +698,9 @@ class FullQuantumAI:
         self,
         training_pairs: Sequence[tuple[str, int]],
         *,
-        epochs: int = 4,
-        learning_rate: float = 0.08,
+        epochs: int,
+        learning_rate: float,
+        perturbation: float,
         seed: int | None = None,
     ) -> list[float]:
         """Adapt quantum encoding phase weights via SPSA on Born-rule negative log-likelihood."""
@@ -756,7 +717,9 @@ class FullQuantumAI:
                 raise ValueError(f"target index {target_idx} out of range [0, {k_count}).")
 
         rng = np.random.default_rng(seed)
-        eps = 0.05
+        if not math.isfinite(perturbation) or perturbation <= 0:
+            raise ValueError("perturbation must be finite and positive.")
+        eps = perturbation
         losses: list[float] = []
 
         raw_entries = [(e.topic, e.text) for e in self._knowledge]
@@ -783,11 +746,11 @@ class FullQuantumAI:
             delta = rng.choice([-1.0, 1.0], size=self.phase_weights.shape)
             orig = best_weights.copy()
 
-            loss_plus = _reencode_and_eval(np.clip(orig + eps * delta, 0.2, 2.5))
-            loss_minus = _reencode_and_eval(np.clip(orig - eps * delta, 0.2, 2.5))
+            loss_plus = _reencode_and_eval(orig + eps * delta)
+            loss_minus = _reencode_and_eval(orig - eps * delta)
 
             grad_est = ((loss_plus - loss_minus) / (2.0 * eps)) * delta
-            cand = np.clip(orig - learning_rate * grad_est, 0.2, 2.5)
+            cand = orig - learning_rate * grad_est
             cand_loss = _reencode_and_eval(cand)
             if cand_loss <= best_loss:
                 best_loss = cand_loss
@@ -802,21 +765,21 @@ class FullQuantumAI:
     # General-purpose continuous-vector pure-quantum AI interface
     # ------------------------------------------------------------------
     def _vector_angles(
-        self, vector: np.ndarray, *, layers: int = 2
+        self, vector: np.ndarray, *, layers: int | None = None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Fold arbitrary-dimension continuous vector into (L, n) Ry, Rz and (L, n-1) Rzz angles."""
         x = np.asarray(vector, dtype=np.float64).reshape(-1)
         if x.size == 0 or not np.all(np.isfinite(x)):
             raise ValueError("vector must be non-empty and finite.")
-        if layers < 1:
-            raise ValueError("layers must be >= 1.")
+        if layers is not None:
+            integer(layers, "layers", 1)
         n = self.config.num_qubits
         mapped = np.arctan(x)
         w_ry = self.phase_weights[0]
         w_rz = self.phase_weights[1]
         w_rzz = self.phase_weights[2]
         d = x.size
-        layers_eff = max(layers, (d + 2 * n - 1) // (2 * n))
+        layers_eff = max(layers or 0, (d + 2 * n - 1) // (2 * n))
         require_bytes(
             self._resident_bytes() + 128 * n * layers_eff + 32 * d,
             self._budget,
@@ -839,7 +802,7 @@ class FullQuantumAI:
 
     @state_factorization
     def encode_vector_to_mps(
-        self, vector: np.ndarray, *, layers: int = 2
+        self, vector: np.ndarray, *, layers: int | None = None
     ) -> tuple[list[np.ndarray], np.ndarray, float, int]:
         """Encode an arbitrary-dimension real vector directly into an n-qubit MPS quantum state."""
         n = self.config.num_qubits
@@ -888,7 +851,7 @@ class FullQuantumAI:
         X: np.ndarray,
         y: np.ndarray,
         *,
-        task: str = "classification",
+        task: str,
     ) -> int:
         """Ingest a continuous feature dataset (X, y) into the pure-quantum MPS memory substrate."""
         if task not in ("classification", "regression", "vector_regression"):
@@ -1026,9 +989,10 @@ class FullQuantumAI:
         X: np.ndarray,
         y: np.ndarray,
         *,
-        task: str = "classification",
-        epochs: int = 5,
-        learning_rate: float = 0.10,
+        task: str,
+        epochs: int,
+        learning_rate: float,
+        perturbation: float,
         seed: int | None = None,
     ) -> list[float]:
         """Train pure-quantum MPS phase weights on continuous vectors via monotonic SPSA."""
@@ -1036,16 +1000,17 @@ class FullQuantumAI:
             raise ValueError("epochs must be >= 1.")
         if not np.isfinite(learning_rate) or learning_rate <= 0.0:
             raise ValueError("learning_rate must be finite and > 0.")
+        if not math.isfinite(perturbation) or perturbation <= 0:
+            raise ValueError("perturbation must be finite and positive.")
         x_arr = np.asarray(X, dtype=np.float64)
         y_arr = np.asarray(y)
         self.ingest_vectors(x_arr, y_arr, task=task)
         rng = np.random.default_rng(seed)
         n_samples = x_arr.shape[0]
-        eval_count = min(n_samples, 16)
-        eval_idx = np.linspace(0, n_samples - 1, eval_count, dtype=int)
+        eval_idx = range(n_samples)
 
         def _eval_loss(weights: np.ndarray) -> float:
-            self.phase_weights = np.clip(weights, 0.2, 2.5).copy()
+            self.phase_weights = weights.copy()
             self.ingest_vectors(x_arr, y_arr, task=task)
             total = 0.0
             for idx in eval_idx:
@@ -1054,26 +1019,26 @@ class FullQuantumAI:
                     _exclude_index=int(idx) if n_samples > 1 else None,
                 )
                 if task == "classification":
-                    p_tgt = float(res["class_probabilities"].get(y_arr[int(idx)].item(), 1e-12))
+                    p_tgt = float(res["class_probabilities"].get(y_arr[int(idx)], 0.0))
                     total -= math.log(max(p_tgt, 1e-12))
                 else:
                     diff = np.asarray(res["prediction"], dtype=np.float64) - np.asarray(
                         y_arr[int(idx)], dtype=np.float64
                     )
                     total += float(np.mean(diff * diff))
-            return total / float(eval_count)
+            return total / float(n_samples)
 
-        best_w = np.clip(self.phase_weights, 0.2, 2.5).copy()
+        best_w = self.phase_weights.copy()
         best_loss = _eval_loss(best_w)
         losses: list[float] = []
         for ep in range(epochs):
             delta = rng.choice([-1.0, 1.0], size=best_w.shape)
-            ck = 0.08 / ((ep + 1) ** 0.101)
-            ak = learning_rate / ((ep + 1) ** 0.602)
-            l_plus = _eval_loss(np.clip(best_w + ck * delta, 0.2, 2.5))
-            l_minus = _eval_loss(np.clip(best_w - ck * delta, 0.2, 2.5))
+            ck = perturbation / math.sqrt(ep + 1)
+            ak = learning_rate / math.sqrt(ep + 1)
+            l_plus = _eval_loss(best_w + ck * delta)
+            l_minus = _eval_loss(best_w - ck * delta)
             grad = (l_plus - l_minus) / (2.0 * ck) * delta
-            cand = np.clip(best_w - ak * grad, 0.2, 2.5)
+            cand = best_w - ak * grad
             cand_loss = _eval_loss(cand)
             if cand_loss < best_loss:
                 best_loss = cand_loss

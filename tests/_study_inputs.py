@@ -57,7 +57,7 @@ def singularity():
 def closedloop_readout():
     from openqml.quantumai import QAMReadout
 
-    return QAMReadout(0.72, 0.08, 0.14, 20)
+    return QAMReadout(0.72, 0.08, 0.14, 20, 3, 0.55, 0.55)
 
 
 def closedloop():
@@ -148,6 +148,14 @@ def singularity_parameters(d):
         noise_operators=ops,
         gqsp_angles=angles,
         n_classes=d,
+        recovery_steps=55,
+        recovery_rate=3.2,
+        outer_iters=65,
+        inner_R=6,
+        inner_V=6,
+        eta_R=3.5,
+        eta_V=3.5,
+        quadrature_nodes=12,
         n_word_buckets=256,
         n_subword_buckets=128,
         magnus_gamma=0.65,
@@ -177,6 +185,10 @@ def singularity_parameters(d):
         tasks.append(rows)
     beta = 1.5
     analysis = dict(
+        ssl_steps=55,
+        ssl_rate=0.6,
+        ssl_margin=0.55,
+        negative_penalty=0.85,
         recovery_probes=probes,
         lr_enc=0.12,
         lr_gqsp=0.04,

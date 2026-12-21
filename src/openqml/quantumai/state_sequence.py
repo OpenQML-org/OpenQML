@@ -298,7 +298,7 @@ class QuantumStateSequenceAI:
         return _decode_bits(_sample_register(self.output_state(query), np.random.default_rng(seed)))
 
     @state_factorization
-    def train_step(self, query, target: str, *, learning_rate: float = 0.3) -> float:
+    def train_step(self, query, target: str, *, learning_rate: float) -> float:
         """Minimize conditional infidelity using a projected state-space tangent.
 
         Let v = normalize((<x| tensor I)W), a = <y|v>. The direction
@@ -406,8 +406,8 @@ class QuantumStateSequenceAI:
         inputs: Sequence,
         targets: Sequence[str],
         *,
-        epochs: int = 8,
-        learning_rate: float = 0.3,
+        epochs: int,
+        learning_rate: float,
         seed: int | None = None,
     ) -> QuantumSequenceTrainReport:
         integer(epochs, "epochs", 1)
@@ -446,7 +446,12 @@ class QuantumStateSequenceAI:
         target = Path(path)
         if target.suffix != ".npz":
             target = Path(str(target) + ".npz")
-        meta = {"format": 1, "config": asdict(self.config), "width": self._output_qubits}
+        meta = {
+            "format": 1,
+            "encoding": "angular",
+            "config": asdict(self.config),
+            "width": self._output_qubits,
+        }
         arrays = {f"s{i}": s for i, s in enumerate(self._sites)}
         np.savez(target, __meta__=np.array(json.dumps(meta)), **arrays)
         return target
@@ -467,6 +472,10 @@ class QuantumStateSequenceAI:
             meta = json.loads(str(data["__meta__"].item()))
             if meta.get("format") != 1:
                 raise ValidationError("Unsupported joint quantum checkpoint format.")
+            if meta.get("encoding") != "angular":
+                raise ValidationError(
+                    "Incompatible input encoding. Retrain the sequence model with angular inputs."
+                )
             cfg = meta["config"]
             if factorization_device is not None:
                 cfg["input"]["factorization_device"] = factorization_device

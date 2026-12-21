@@ -642,7 +642,7 @@ def _kak_factor_su4(u4: np.ndarray) -> KAKDecomposition:
             break
 
     if qr is None or d2 is None:
-        rng = np.random.default_rng(0)
+        rng = np.random.default_rng(None)
         for _ in range(16):
             ang = float(rng.uniform(0.0, math.pi))
             h = math.cos(ang) * gr + math.sin(ang) * gi
@@ -961,7 +961,7 @@ def _unitary_diagonalize(m_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         np.fill_diagonal(diag_m, 0.0)
         if float(np.max(np.abs(diag_m))) < 1e-12:
             return diag_vals, v_mat
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(None)
     for _ in range(8):
         gamma = float(rng.uniform(0.0, math.pi))
         herm = math.cos(gamma) * h_cos + math.sin(gamma) * h_sin

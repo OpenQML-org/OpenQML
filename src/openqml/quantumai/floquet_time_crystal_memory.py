@@ -20,16 +20,16 @@ import numpy as np
 class FloquetDTCConfig:
     """Configuration for the Krylov-fragmented Floquet Time-Crystal cognitive buffer."""
 
-    num_sectors: int = 4
-    spins_per_sector: int = 4
-    period: float = 1.0
-    j1_coupling: float = 1.15
-    j2_coupling: float = 0.35
-    stark_intra: float = 0.65
-    stark_inter: float = 4.0
-    pulse_detuning: float = 0.05
-    leakage_strength: float = 0.0
-    seed: int = 42
+    num_sectors: int
+    spins_per_sector: int
+    period: float
+    j1_coupling: float
+    j2_coupling: float
+    stark_intra: float
+    stark_inter: float
+    pulse_detuning: float
+    leakage_strength: float
+    seed: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +103,7 @@ def verify_pi_pairing_spectrum(
 class FloquetTimeCrystalMemory:
     """Krylov-fragmented prethermal Floquet DTC working-memory buffer with Born-rule recall."""
 
-    def __init__(self, config: FloquetDTCConfig = FloquetDTCConfig()) -> None:
+    def __init__(self, config: FloquetDTCConfig) -> None:
         self.config = config
         self.k_sectors = int(config.num_sectors)
         self.n_s = int(config.spins_per_sector)
@@ -220,7 +220,7 @@ class FloquetTimeCrystalMemory:
     def compute_subharmonic_spectrum(
         self,
         sector_id: int,
-        num_cycles: int = 64,
+        num_cycles: int,
         psi0: np.ndarray | None = None,
         detuning: float | None = None,
     ) -> SubharmonicSpectrum:
@@ -263,7 +263,7 @@ class FloquetTimeCrystalMemory:
 
     def measure_krylov_isolation(
         self,
-        num_cycles: int = 64,
+        num_cycles: int,
         u_floquet: np.ndarray | None = None,
     ) -> dict[str, float]:
         """Return block_diagonality_error, max_leakage, and cross-talk suppression ratio (dB)."""
@@ -294,7 +294,7 @@ class FloquetTimeCrystalMemory:
         self,
         sector_id: int,
         query_embedding: np.ndarray,
-        num_cycles: int = 32,
+        num_cycles: int,
         phase_kick: float = np.pi,
     ) -> RecallResult:
         """Execute zero-Softmax toggling-frame Born-rule resonant recall."""

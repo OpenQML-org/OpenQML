@@ -43,12 +43,12 @@ class SupermapConfig:
     d_in: int
     d_out: int
     d_mem: int
-    alpha_clip: float = 1e-4
-    beta_clip: float = 1.0
-    eta_bw: float = 0.6
-    gamma_ergotropy: float = 0.15
-    lambda_dla: float = 0.02
-    lambda_entropy: float = 0.01
+    alpha_clip: float
+    beta_clip: float
+    eta_bw: float
+    gamma_ergotropy: float
+    lambda_dla: float
+    lambda_entropy: float
     max_dla_dim: int | None = None
     rank_tol: float = 1e-7
 
@@ -382,7 +382,7 @@ class GenesisAutopoieticCore:
         self,
         config: SupermapConfig,
         h0: np.ndarray | None = None,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
         self.config = config
         self._rng = np.random.default_rng(seed)
@@ -531,7 +531,7 @@ class GenesisAutopoieticCore:
     def autopoietic_fit(
         self,
         target_chois: Sequence[np.ndarray],
-        n_steps: int = 20,
+        n_steps: int,
     ) -> list[EvolutionReport]:
         return [self.evolve_step(target_chois) for _ in range(int(n_steps))]
 

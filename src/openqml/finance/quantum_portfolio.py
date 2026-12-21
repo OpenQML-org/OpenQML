@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 from ..ir.core import Circuit
 from .quantum import CardinalityProblem
@@ -1154,13 +1155,14 @@ class QuantumBlackLittermanAllocator:
     def __init__(
         self,
         *,
-        risk_aversion: float = 2.5,
-        tau: float = 0.05,
-        cardinality: int = 3,
-        max_weight: float = 0.6,
+        risk_aversion: float,
+        tau: float,
+        cardinality: int,
+        max_weight: float,
         method: str = "warm_start_cvar",
-        seed: int = 0,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         ra_f = float(risk_aversion)
         if not math.isfinite(ra_f) or ra_f <= 0.0:
             raise ValidationError(
@@ -1354,14 +1356,14 @@ class QuantumOptimalExecutionPlanner:
         *,
         total_shares: float,
         num_slices: int,
-        horizon: float = 1.0,
-        volatility: float = 0.02,
-        permanent_impact: float = 2.5e-7,
-        temporary_impact: float = 2.5e-6,
-        bid_ask_spread: float = 0.01,
-        risk_aversion: float = 1e-6,
-        lot_size: float = 100.0,
-        max_slice_fraction: float = 0.5,
+        horizon: float,
+        volatility: float,
+        permanent_impact: float,
+        temporary_impact: float,
+        bid_ask_spread: float,
+        risk_aversion: float,
+        lot_size: float,
+        max_slice_fraction: float,
     ) -> None:
         if total_shares <= 0.0 or num_slices < 2 or horizon <= 0.0:
             raise ValidationError(
@@ -1808,8 +1810,9 @@ class QuantumBifurcationQUBOSolver:
         n_steps: int = 120,
         dt: float = 0.5,
         a0: float = 1.0,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         self.n_trajectories = int(n_trajectories)
         self.n_steps = int(n_steps)
         self.dt = float(dt)

@@ -78,7 +78,7 @@ jobs:
         import openqml as oq; import numpy as np; import sys;
         from openqml.quantumai import NativeQuantumStateAI, NativeQuantumAIConfig;
         circuit = oq.Circuit(10).h(0).cx(0, 9);
-        model = NativeQuantumStateAI(NativeQuantumAIConfig(num_qubits=128));
+        model = NativeQuantumStateAI(NativeQuantumAIConfig(num_qubits=128, born_order=2, encoding_layers=2));
         sites = model.encode_input('quantum state');
         from openqml.sim._mps import mps_inner_product;
         w = np.eye(2, dtype=np.complex128).reshape(1, 1, 2, 2) / np.sqrt(2);
@@ -221,7 +221,7 @@ jobs:
           np.testing.assert_array_equal(
               fast_hadamard_transform(np.arange(4.0), normalize='none'), [6, -2, -4, 0],
           )
-          params = HestonCOSParams()
+          params = HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0)
           pricer = HestonCOSPricer(params)
           call = pricer.price(100.0, 105.0, 1.0, 'call').price
           put = pricer.price(100.0, 105.0, 1.0, 'put').price

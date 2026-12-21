@@ -152,7 +152,7 @@ def test_extra_steps_empty_unicode_and_budget():
         ) == pytest.approx(1)
     before = m.amplitudes
     with pytest.raises(ResourceError):
-        m.fit(["a" * 100000], ["b"])
+        m.fit(["a" * 100000], ["b"], iterations=80)
     np.testing.assert_array_equal(before, m.amplitudes)
     m.fit(["\0", "😀"], ["🕊", "\0"], iterations=3)
     assert "\0" in m.output_symbols
@@ -161,19 +161,21 @@ def test_extra_steps_empty_unicode_and_budget():
 
 def test_joint_register_grows_with_utf8_and_rolls_back(tmp_path):
     m = QuantumStateSequenceAI(
-        QuantumSequenceConfig(NativeQuantumAIConfig(num_qubits=4, max_memory_mb=8))
+        QuantumSequenceConfig(
+            NativeQuantumAIConfig(num_qubits=4, max_memory_mb=8, born_order=2, encoding_layers=2)
+        )
     )
     a, b = [1.0, 0.0], [-1.0, 0.0]
     short = chr(0x3BB)
     long = chr(0x1F310) * 12
-    m.train_step(a, short)
+    m.train_step(a, short, learning_rate=0.3)
     assert m.output_qubits == 19
     assert m.fidelity(a, long) == 0
     with pytest.raises(ValidationError):
         m.train_step(b, long, learning_rate=-1)
     assert m.output_qubits == 19
     with pytest.raises(ResourceError):
-        m.train_step(b, long * 100)
+        m.train_step(b, long * 100, learning_rate=0.3)
     assert m.generate(a) == short
     m.fit([a, b], [short, long], epochs=10, learning_rate=0.5, seed=42)
     assert m.output_qubits == 433

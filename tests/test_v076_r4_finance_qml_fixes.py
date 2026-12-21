@@ -146,7 +146,18 @@ class TestRoughVolIQAEFixes:
             IterativeQuantumAmplitudeEstimator.build_distribution_circuit(
                 np.array([0.5, 0.5]), np.array([0.2 + 0.1j, 0.8])
             )
-        pricer = RoughBergomiQuantumPricer(num_paths=8, num_steps=4, seed=0)
+        pricer = RoughBergomiQuantumPricer(
+            num_paths=8,
+            num_steps=4,
+            seed=0,
+            spot=100.0,
+            xi0=0.04,
+            hurst=0.1,
+            eta=1.9,
+            rho=-0.7,
+            rate=0.0,
+            dividend_yield=0.0,
+        )
         complex_paths = np.ones((8, 5), dtype=np.complex128) * (100.0 + 1j)
         with pytest.raises(ValidationError):
             pricer.price_option(100.0, 1.0, spot_paths=complex_paths)
@@ -250,13 +261,29 @@ class TestAdaptFixes:
 class TestCopulaFixes:
     def test_bandwidth_multipliers_accepts_numpy_array(self) -> None:
         cfg = QuantumCopulaConfig(
-            n_assets=2, qubits_per_asset=2, bandwidth_multipliers=np.array([0.5, 1.0])
+            n_assets=2,
+            qubits_per_asset=2,
+            bandwidth_multipliers=np.array([0.5, 1.0]),
+            n_layers=2,
+            tail_quantile=0.1,
+            lr=0.15,
+            max_iters=40,
         )
         plan = QuantumCopulaPlan(cfg)
         assert plan.n_qubits == 4
 
     def test_compute_tail_dependence_rejects_out_of_unit_interval(self) -> None:
-        plan = QuantumCopulaPlan(QuantumCopulaConfig(n_assets=2, qubits_per_asset=2))
+        plan = QuantumCopulaPlan(
+            QuantumCopulaConfig(
+                n_assets=2,
+                qubits_per_asset=2,
+                n_layers=2,
+                bandwidth_multipliers=(0.25, 0.5, 1.0, 2.0),
+                tail_quantile=0.1,
+                lr=0.15,
+                max_iters=40,
+            )
+        )
         with pytest.raises(ValidationError):
             plan.compute_tail_dependence(np.array([[-0.1, 0.5], [0.2, 0.8]]), q=0.1)
         with pytest.raises(ValidationError):

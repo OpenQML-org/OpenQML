@@ -147,12 +147,12 @@ class FeedbackQRCAndTDQELM:
         self,
         num_qubits: int,
         *,
-        j_coupling: float = 1.0,
-        hx: float = 1.05,
-        hz: float = 0.5,
-        dt: float = 0.8,
-        a_in: float = 0.5,
-        a_fb: float = 1.1,
+        j_coupling: float,
+        hx: float,
+        hz: float,
+        dt: float,
+        a_in: float,
+        a_fb: float,
     ) -> None:
         self.num_qubits = int(num_qubits)
         self.a_in = float(a_in)
@@ -236,7 +236,7 @@ class FeedbackQRCAndTDQELM:
             outputs.append(feats)
         return np.stack(outputs, axis=1)
 
-    def fit_ridge(self, features: np.ndarray, targets: np.ndarray, lam: float = 1e-3) -> np.ndarray:
+    def fit_ridge(self, features: np.ndarray, targets: np.ndarray, lam: float) -> np.ndarray:
         """Closed-form ridge readout W* = (X^T X + lam I)^{-1} X^T Y (zero quantum backprop)."""
         x_raw = np.asarray(features, dtype=np.float64)
         x = np.concatenate([x_raw, np.ones((x_raw.shape[0], 1), dtype=np.float64)], axis=1)

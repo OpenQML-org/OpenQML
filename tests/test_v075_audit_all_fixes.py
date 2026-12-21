@@ -152,7 +152,15 @@ def test_finance_contains_only_genuine_quantum_classical_hybrid_modules() -> Non
     # Verify retained quantum portfolio optimizer & cost-aware backtest
     rng = np.random.default_rng(7)
     returns = rng.normal(0.0005, 0.012, size=(90, 4))
-    opt = QuantPortfolioOptimizer(mode="cardinality", cardinality=2, max_weight=0.6, seed=42)
+    opt = QuantPortfolioOptimizer(
+        mode="cardinality",
+        cardinality=2,
+        max_weight=0.6,
+        seed=42,
+        risk_aversion=1.0,
+        min_weight=0.0,
+        turnover_penalty=0.01,
+    )
     alloc = opt.optimize(returns)
     assert alloc.is_quantum_path is True
     bt = opt.backtest(returns, lookback=40, rebalance_every=20, transaction_cost_bps=25.0)

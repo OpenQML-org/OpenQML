@@ -7,7 +7,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..compute.kernel import resolve_memory_budget_bytes
+from ..errors import ResourceError, ValidationError
 
 
 @dataclass(frozen=True)
@@ -15,14 +16,15 @@ class QuantumCopulaConfig:
     """Configuration for QCBM Multivariate Copula modeling."""
 
     n_assets: int
-    qubits_per_asset: int = 3
-    n_layers: int = 2
-    bandwidth_multipliers: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0)
+    qubits_per_asset: int
+    n_layers: int
+    bandwidth_multipliers: tuple[float, ...]
+    tail_quantile: float
+    lr: float
+    max_iters: int
     dequantize: bool = True
-    tail_quantile: float = 0.10
-    lr: float = 0.15
-    max_iters: int = 40
-    seed: int = 42
+    seed: int | None = None
+    max_memory_mb: float | None = None
 
 
 @dataclass(frozen=True)
@@ -99,12 +101,35 @@ def _rbf_multi_kernel(A: np.ndarray, B: np.ndarray, bandwidths: np.ndarray) -> n
     return out / float(bw.size)
 
 
+def _grid_action(p, factors, n_assets):
+    """Apply a sum of tensor products of one-dimensional Gaussian kernels."""
+    result = np.zeros_like(p)
+    for factor in factors:
+        width = factor.shape[0]
+        values = p
+        for axis in range(n_assets):
+            values = (factor @ values.reshape(-1, width, width**axis)).ravel()
+        result += values
+    return result / len(factors)
+
+
+def _mean_kernel(points, samples, bandwidths, block):
+    """Evaluate empirical kernel means in tiles bounded by available workspace."""
+    sums = np.zeros(len(points))
+    for i in range(0, len(points), block):
+        x = points[i : i + block]
+        for j in range(0, len(samples), block):
+            kernel = _rbf_multi_kernel(x, samples[j : j + block], bandwidths)
+            sums[i : i + len(x)] += kernel.sum(axis=1)
+    return sums / len(samples)
+
+
 class QuantumCopulaPlan:
     """QCBM Copula modeling nonlinear multivariate tail dependence & stress scenarios.
 
     Encodes d assets across n = d * qubits_per_asset qubits, maps Born probabilities
     p_theta(x) = |<x|U(theta)|0>|^2 onto uniform marginals u in (0, 1)^d, trains via
-    multi-bandwidth RBF MMD^2 with exact parameter-shift gradients, and generates
+    multi-bandwidth RBF MMD^2 with exact adjoint gradients, and generates
     joint tail-stress scenarios.
     """
 
@@ -113,7 +138,8 @@ class QuantumCopulaPlan:
         qubits_per_asset = _check_int(config.qubits_per_asset, "qubits_per_asset", min_value=1)
         _check_int(config.n_layers, "n_layers", min_value=1)
         _check_int(config.max_iters, "max_iters", min_value=1)
-        _check_int(config.seed, "seed", min_value=0)
+        if config.seed is not None:
+            _check_int(config.seed, "seed", min_value=0)
         from ..compute.kernel import check_qubit_memory_budget
 
         n_total = n_assets * qubits_per_asset
@@ -121,7 +147,8 @@ class QuantumCopulaPlan:
             n_total,
             exponent_scale=1,
             itemsize=16,
-            copies=4,
+            copies=n_assets + 8,
+            max_memory_mb=config.max_memory_mb,
             label="QCBM Copula statevector",
         )
         try:
@@ -142,11 +169,17 @@ class QuantumCopulaPlan:
         lr_val = _check_real_scalar(config.lr, "lr")
         if lr_val <= 0.0:
             raise ValidationError("lr must be finite and strictly positive.")
+        self._budget = resolve_memory_budget_bytes(config.max_memory_mb)
         self.config = config
         self.n_qubits = n_total
         self._n_params = config.n_layers * n_total
         self._theta: np.ndarray | None = None
         self._sorted_marginals: np.ndarray | None = None
+        self._working_bytes = 8 * (
+            (1 << n_total) * (n_assets + 16) + 12 * self._n_params + 2 * config.max_iters
+        )
+        if self._working_bytes > self._budget:
+            raise ResourceError("Copula state and optimizer exceed the memory budget.")
         # Precompute lattice grid points u_grid of shape (2^n, d) at bin midpoints
         n_states = 1 << n_total
         m = config.qubits_per_asset
@@ -158,7 +191,7 @@ class QuantumCopulaPlan:
             shift = (d - 1 - j) * m
             kj = (states >> shift) & ((1 << m) - 1)
             grid[:, j] = (kj + 0.5) / scale
-        self._u_grid = np.clip(grid, 1e-6, 1.0 - 1e-6)
+        self._u_grid = grid
 
     def _cx_ring_perm(self) -> np.ndarray:
         perm = getattr(self, "_cached_cx_perm", None)
@@ -240,44 +273,53 @@ class QuantumCopulaPlan:
         return probs
 
     def fit(self, returns: np.ndarray) -> CopulaFitResult:
-        """Fit QCBM copula to historical asset returns (N, d) via exact parameter-shift MMD^2."""
+        """Fit QCBM copula to historical asset returns (N, d) via exact adjoint MMD^2."""
         Y = _check_real_array(returns, "returns")
-        if Y.ndim != 2 or Y.shape[1] != self.config.n_assets or Y.shape[0] < 10:
-            raise ValidationError(f"returns must have shape (N >= 10, {self.config.n_assets}).")
+        if Y.ndim != 2 or Y.shape[1] != self.config.n_assets or Y.shape[0] < 2:
+            raise ValidationError(f"returns must have shape (N >= 2, {self.config.n_assets}).")
         if not np.all(np.isfinite(Y)):
             raise ValidationError("returns must contain only finite values.")
-        self._sorted_marginals = np.sort(Y, axis=0)
-        V = _empirical_pit(Y)
-
-        # Median-heuristic multi-scale bandwidths
-        sub = V[: min(200, V.shape[0])]
-        sq = np.sum(sub * sub, axis=1, keepdims=True)
-        dmat = np.sqrt(np.maximum(sq + sq.T - 2.0 * (sub @ sub.T), 0.0))
-        med = max(float(np.median(dmat[np.triu_indices_from(dmat, k=1)])), 1e-3)
-        bandwidths = np.array(
-            [c * med for c in self.config.bandwidth_multipliers], dtype=np.float64
+        bins = 1 << self.config.qubits_per_asset
+        scales = np.asarray(self.config.bandwidth_multipliers, dtype=np.float64)
+        remaining = (
+            self._budget
+            - self._working_bytes
+            - 8 * ((scales.size + 3) * bins**2 + 8 * Y.size + self.config.n_assets**2 * 8)
         )
-
-        # Precompute kernel matrices K_gg (2^n x 2^n), K_gd (2^n x N), and data term
-        K_gg = _rbf_multi_kernel(self._u_grid, self._u_grid, bandwidths)
-        K_gd = _rbf_multi_kernel(self._u_grid, V, bandwidths)
-        K_dd = _rbf_multi_kernel(V, V, bandwidths)
-        k_gd_mean = np.mean(K_gd, axis=1)  # (2^n,)
-        data_term = float(np.mean(K_dd))
+        if remaining < 64:
+            raise ResourceError("Copula fit exceeds the memory budget.")
+        block = math.isqrt(remaining // 64)
+        V = _empirical_pit(Y)
+        # RMS pairwise distance over every observation, without a distance matrix.
+        radius = math.sqrt(2 * float(np.var(V, axis=0, ddof=1).sum()))
+        bandwidths = scales * (radius if radius > 0 else 1 / bins)
+        axis = (np.arange(bins, dtype=np.float64) + 0.5) / bins
+        squared = (axis[:, None] - axis[None, :]) ** 2
+        factors = tuple(np.exp(-0.5 * squared / (h * h)) for h in bandwidths)
+        # For small grids a single GEMV costs less than all axis contractions.
+        rows = len(self._u_grid)
+        dense = None
+        if rows <= len(factors) * self.config.n_assets * (bins + 1) and rows <= block:
+            dense = _rbf_multi_kernel(self._u_grid, self._u_grid, bandwidths)
+            block = math.isqrt((remaining - dense.nbytes) // 64) or 1
+        k_gd_mean = _mean_kernel(self._u_grid, V, bandwidths, block)
+        data_term = float(_mean_kernel(V, V, bandwidths, block).mean())
+        self._sorted_marginals = np.sort(Y, axis=0)
 
         rng = np.random.default_rng(self.config.seed)
-        theta = rng.uniform(-0.5, 0.5, size=self._n_params)
+        theta = rng.normal(scale=math.pi / math.sqrt(self._n_params), size=self._n_params)
         m_adam = np.zeros_like(theta)
         v_adam = np.zeros_like(theta)
         history: list[float] = []
 
         for step in range(1, self.config.max_iters + 1):
             p = self._probabilities(theta)
-            mmd2 = float(p @ (K_gg @ p) - 2.0 * np.dot(p, k_gd_mean) + data_term)
+            kp = dense @ p if dense is not None else _grid_action(p, factors, self.config.n_assets)
+            mmd2 = float(p @ kp - 2.0 * np.dot(p, k_gd_mean) + data_term)
             history.append(mmd2)
 
             # Exact adjoint gradient: d(MMD^2)/dtheta_k = 2 * (dp/dtheta_k)^T (K_gg p - k_gd_mean)
-            grad_p = 2.0 * (K_gg @ p - k_gd_mean)
+            grad_p = 2.0 * (kp - k_gd_mean)
             _, grad = self._forward_and_adjoint_grad(theta, grad_p)
 
             m_adam = 0.9 * m_adam + 0.1 * grad
@@ -287,9 +329,7 @@ class QuantumCopulaPlan:
             theta = theta - self.config.lr * mh / (np.sqrt(vh) + 1e-8)
 
         self._theta = theta.copy()
-        u_samp = self.sample_uniform(
-            max(1024, 16 * (1 << self.config.qubits_per_asset)), theta=theta
-        )
+        u_samp = self.sample_uniform(len(Y), theta=theta)
         lam_l, lam_u = self.compute_tail_dependence(u_samp, q=self.config.tail_quantile)
         return CopulaFitResult(
             theta=theta,
@@ -311,6 +351,8 @@ class QuantumCopulaPlan:
             raise ValidationError("Call fit() first or pass theta explicitly.")
         if th.shape != (self._n_params,) or not np.all(np.isfinite(th)):
             raise ValidationError(f"theta must be finite with length {self._n_params}.")
+        if self._working_bytes + 8 * n_samples * (3 * self.config.n_assets + 1) > self._budget:
+            raise ResourceError("Copula samples exceed the memory budget.")
         probs = self._probabilities(th)
         rng = np.random.default_rng(self.config.seed if seed is None else seed)
         idx = rng.choice(len(probs), size=n_samples, replace=True, p=probs)
@@ -389,7 +431,7 @@ class QuantumCopulaPlan:
         self,
         n_scenarios: int,
         *,
-        alpha: float = 0.10,
+        alpha: float | None = None,
         anchor_asset: int | None = None,
         seed: int | None = None,
     ) -> np.ndarray:
@@ -399,7 +441,7 @@ class QuantumCopulaPlan:
         if self._theta is None or self._sorted_marginals is None:
             raise ValidationError("Call fit(returns) before generating stress scenarios.")
         n_scenarios = _check_int(n_scenarios, "n_scenarios", min_value=1)
-        alpha = _check_real_scalar(alpha, "alpha")
+        alpha = _check_real_scalar(self.config.tail_quantile if alpha is None else alpha, "alpha")
         if not (0.0 < alpha <= 1.0):
             raise ValidationError("alpha must be finite and lie in (0, 1].")
         if seed is not None:
@@ -410,7 +452,9 @@ class QuantumCopulaPlan:
             or not (0 <= int(anchor_asset) < self.config.n_assets)
         ):
             raise ValidationError(f"anchor_asset must be in [0, {self.config.n_assets - 1}].")
-        pool_n = max(n_scenarios * int(math.ceil(4.0 / max(alpha, 1e-3))), 2048)
+        if n_scenarios > alpha * self._budget / (8 * self.config.n_assets):
+            raise ResourceError("Stress scenario pool exceeds the memory budget.")
+        pool_n = math.ceil(n_scenarios / alpha)
         u_pool = self.sample_uniform(pool_n, seed=seed)
         if anchor_asset is not None:
             mask = u_pool[:, anchor_asset] <= alpha

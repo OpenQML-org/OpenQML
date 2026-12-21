@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .._random import resolve_seed
 from .._shape import CircuitShape, circuit_dimensions
 from ..errors import MissingDependencyError, ValidationError
 from .unified_hybrid import UnifiedHybridLayer
@@ -1143,7 +1144,7 @@ class HybridMLP:
         self.dtype = dtype
 
         self.blocks: list[QuantumLinear | QuantumResidualBlock] = []
-        base_seed = 0 if validated_seed is None else validated_seed
+        base_seed = resolve_seed(validated_seed)
         if self.num_layers == 1:
             self.blocks.append(
                 QuantumLinear(
@@ -1465,7 +1466,7 @@ class QuantumFeatureMap:
             n_layers=self.n_layers,
         )
         validated_seed = _validate_seed(self.seed)
-        eff_seed = 0 if validated_seed is None else validated_seed
+        eff_seed = resolve_seed(validated_seed)
         resolved_out = width if out_f is None else out_f
         return in_f, resolved_out, width, depth, eff_seed
 
@@ -1526,8 +1527,8 @@ class _BaseQuantumEstimator:
         *,
         hidden_dim: int | None = None,
         circuit_shape: CircuitShape | None = None,
-        epochs: int = 30,
-        lr: float = 0.05,
+        epochs: int,
+        lr: float,
         seed: int | None = None,
         n_qubits: int | None = None,
         n_layers: int | None = None,
@@ -1579,7 +1580,7 @@ class _BaseQuantumEstimator:
                 n_layers=self.n_layers,
             )
             validated_seed = _validate_seed(self.seed)
-            eff_seed = 0 if validated_seed is None else validated_seed
+            eff_seed = resolve_seed(validated_seed)
             return _build_dropin_hybrid_layer(width, depth, seed=eff_seed)
         return self.__dict__["_hybrid_layer"]
 
@@ -1639,7 +1640,7 @@ class _BaseQuantumEstimator:
         ):
             raise ValidationError(f"lr must be positive and finite; got {self.lr!r}.")
         validated_seed = _validate_seed(self.seed)
-        eff_seed = 0 if validated_seed is None else validated_seed
+        eff_seed = resolve_seed(validated_seed)
         return in_f, width, depth, int(self.epochs), float(self.lr), eff_seed
 
     def _init_parameters(
@@ -1750,8 +1751,8 @@ class QuantumClassifier(_BaseQuantumEstimator):
         *,
         hidden_dim: int | None = None,
         circuit_shape: CircuitShape | None = None,
-        epochs: int = 30,
-        lr: float = 0.05,
+        epochs: int,
+        lr: float,
         seed: int | None = None,
         n_qubits: int | None = None,
         n_layers: int | None = None,
@@ -1979,8 +1980,8 @@ class QuantumRegressor(_BaseQuantumEstimator):
         *,
         hidden_dim: int | None = None,
         circuit_shape: CircuitShape | None = None,
-        epochs: int = 30,
-        lr: float = 0.05,
+        epochs: int,
+        lr: float,
         seed: int | None = None,
         n_qubits: int | None = None,
         n_layers: int | None = None,

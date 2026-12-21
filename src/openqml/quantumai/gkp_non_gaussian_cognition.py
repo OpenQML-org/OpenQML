@@ -55,9 +55,7 @@ class GKPNonGaussianResult:
 class GKPNonGaussianCognitionEngine:
     """Continuous-manifold bosonic GKP grid memory & non-Gaussian cubic phase engine."""
 
-    def __init__(
-        self, grid_points: int = 256, half_width: float = 10.0, delta: float = 0.30
-    ) -> None:
+    def __init__(self, grid_points: int, half_width: float, delta: float) -> None:
         self.M: int = int(grid_points)
         self.L: float = float(half_width)
         self.delta: float = float(delta)
@@ -114,10 +112,10 @@ class GKPNonGaussianCognitionEngine:
 
     def run_phase_space_cycle(
         self,
-        delta_q: float = 0.35,
-        r_squeeze: float = 0.70,
-        cubic_gamma: float = 0.12,
-        p0_target: float = 0.35,
+        delta_q: float,
+        r_squeeze: float,
+        cubic_gamma: float,
+        p0_target: float,
     ) -> GKPNonGaussianResult:
         """Execute GKP modular QEC, non-Gaussian cubic phase Wigner negativity, & Born readout."""
         orth_sq = float(np.abs(self.inner(self.psi_0L, self.psi_1L)) ** 2)

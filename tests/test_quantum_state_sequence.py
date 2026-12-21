@@ -22,7 +22,9 @@ from openqml.sim._mps import mps_log_inner_product
 def test_full_sequence_training_and_pickle_free_checkpoint(tmp_path):
     model = oq.QuantumStateSequenceAI(
         oq.QuantumSequenceConfig(
-            oq.NativeQuantumAIConfig(num_qubits=8, max_memory_mb=32),
+            oq.NativeQuantumAIConfig(
+                num_qubits=8, max_memory_mb=32, born_order=2, encoding_layers=2
+            ),
             output_qubits=65,
         )
     )
@@ -49,7 +51,9 @@ def test_full_sequence_training_and_pickle_free_checkpoint(tmp_path):
 
 @pytest.mark.parametrize("width", [1, 65, 257, 1025])
 def test_quantum_state_registers_no_fixed_width_limit(width):
-    cfg = oq.NativeQuantumAIConfig(num_qubits=width, max_memory_mb=32)
+    cfg = oq.NativeQuantumAIConfig(
+        num_qubits=width, max_memory_mb=32, born_order=2, encoding_layers=2
+    )
     model = oq.QuantumStateSequenceAI(oq.QuantumSequenceConfig(cfg, 37))
     # A single qubit can represent a valid state but not arbitrarily many
     # distinguishable text encodings. Test width and training independently.
@@ -68,7 +72,9 @@ def test_quantum_state_registers_no_fixed_width_limit(width):
 def test_width_and_memory_admission_and_explicit_bond_cap():
     with pytest.raises(ResourceError, match="memory budget"):
         oq.NativeQuantumStateAI(
-            oq.NativeQuantumAIConfig(num_qubits=10**12, max_memory_mb=1)
+            oq.NativeQuantumAIConfig(
+                num_qubits=10**12, max_memory_mb=1, born_order=2, encoding_layers=2
+            )
         ).encode_input("input")
     with pytest.raises(ResourceError):
         zero_state(10**8, max_memory_mb=1)
@@ -77,20 +83,28 @@ def test_width_and_memory_admission_and_explicit_bond_cap():
     with pytest.raises(ResourceError):
         state_to_density(np.ones(1024), max_memory_mb=1)
     model = oq.NativeQuantumStateAI(
-        oq.NativeQuantumAIConfig(num_qubits=12, max_bond_dim=2, max_memory_mb=8)
+        oq.NativeQuantumAIConfig(
+            num_qubits=12, max_bond_dim=2, max_memory_mb=8, born_order=2, encoding_layers=2
+        )
     )
     psi = model.encode_input(np.arange(12.0))
     assert max(max(s.shape[0], s.shape[2]) for s in psi) <= 2
 
 
 def test_input_not_silently_truncated_and_one_qubit():
-    model = oq.NativeQuantumStateAI(oq.NativeQuantumAIConfig(num_qubits=1))
+    model = oq.NativeQuantumStateAI(
+        oq.NativeQuantumAIConfig(num_qubits=1, born_order=2, encoding_layers=2)
+    )
     prefix = " ".join(["word"] * 80)
     assert len(model.to_circuit(prefix + " more").operations) > len(
         model.to_circuit(prefix).operations
     )
     assert len(model.to_circuit(np.arange(40)).operations) >= 80
-    model = oq.NativeQuantumStateAI(oq.NativeQuantumAIConfig(num_qubits=1, max_encoded_tokens=2))
+    model = oq.NativeQuantumStateAI(
+        oq.NativeQuantumAIConfig(
+            num_qubits=1, max_encoded_tokens=2, born_order=2, encoding_layers=2
+        )
+    )
     with pytest.raises(ValidationError, match="token budget"):
         model.encode_input("too many words")
 
@@ -142,7 +156,9 @@ def test_encoder_matches_exported_unitary_small_width():
     from openqml.quantumai.primitives import apply_rzz_to_state, apply_single_qubit_gate_to_state
 
     model = oq.NativeQuantumStateAI(
-        oq.NativeQuantumAIConfig(num_qubits=7, svd_tolerance=0, max_memory_mb=32)
+        oq.NativeQuantumAIConfig(
+            num_qubits=7, svd_tolerance=0, max_memory_mb=32, born_order=2, encoding_layers=2
+        )
     )
     for x in ["one two three four five six seven", np.arange(15.0)]:
         sites = model.encode_input(x)
@@ -185,10 +201,13 @@ def test_general_mps_backend_memory_derived_bond_limit():
 def test_large_input_and_output_registers():
     model = oq.QuantumStateSequenceAI(
         oq.QuantumSequenceConfig(
-            oq.NativeQuantumAIConfig(num_qubits=8193, max_memory_mb=32), output_qubits=4097
+            oq.NativeQuantumAIConfig(
+                num_qubits=8193, max_memory_mb=32, born_order=2, encoding_layers=2
+            ),
+            output_qubits=4097,
         )
     )
-    report = model.fit(["entanglement"], ["量子"], epochs=1)
+    report = model.fit(["entanglement"], ["量子"], epochs=1, learning_rate=0.3)
     assert report.num_qubits == 12290
     assert report.weight_norm_error < 1e-8
     assert model.generate("entanglement", seed=1) == "量子"

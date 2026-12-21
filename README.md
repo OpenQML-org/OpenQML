@@ -44,6 +44,8 @@ python -m openqml doctor --table
 
 `openqml.quantumai` builds models directly on quantum states, CPTP channels, and POVM measurements without Transformer attention or token-by-token autoregression.
 
+Each training example below accepts your observations and training settings. A training call returns a report. Keep the model instance for prediction and checkpoints. The angular input map requires retraining older prototype and joint-sequence weights. Existing transducer checkpoints use a separate input map.
+
 #### State-weight prototype learning
 
 `NativeQuantumStateAI` encodes text or numeric vectors into normalized `n`-qubit Matrix Product States (MPS) and stores all trainable weights directly as normalized MPS quantum states. Inference runs in a single interference pass with Born-rule readout, and training updates states on the MPS / Fubini-Study manifold with no hard qubit cap.
@@ -51,20 +53,42 @@ python -m openqml doctor --table
 ```python
 import openqml as oq
 
-config = oq.NativeQuantumAIConfig(num_qubits=8, max_bond_dim=8)
-model = oq.NativeQuantumStateAI(config)
-model.fit(
-    ["quantum circuit", "bond yield", "entanglement", "portfolio risk"],
-    ["physics", "finance", "physics", "finance"],
-    epochs=4,
-    seed=42,
-)
 
-pred = model.ask("superposition")
-print(pred.predicted_label, pred.probabilities)
-
-model.save_quantum_weights("weights.npz")
+def train_prototypes(
+    inputs,
+    labels,
+    query,
+    *,
+    qubits,
+    layers,
+    order,
+    epochs,
+    lr,
+    repulsion,
+    decay,
+    seed=None,
+    memory_mb=None,
+):
+    config = oq.NativeQuantumAIConfig(
+        num_qubits=qubits,
+        encoding_layers=layers,
+        born_order=order,
+        max_memory_mb=memory_mb,
+    )
+    model = oq.NativeQuantumStateAI(config)
+    report = model.fit(
+        inputs,
+        labels,
+        epochs=epochs,
+        learning_rate=lr,
+        repulsion_scale=repulsion,
+        lr_decay=decay,
+        seed=seed,
+    )
+    return model, report, model.ask(query)
 ```
+
+Save the trained prototype with `model.save_quantum_weights(path)`. The archive contains normalized state tensors, class labels and encoder settings.
 
 #### Whole-register sequence readout
 
@@ -73,13 +97,11 @@ model.save_quantum_weights("weights.npz")
 ```python
 import openqml as oq
 
-seq = oq.QuantumStateSequenceAI(
-    oq.QuantumSequenceConfig(
-        input=oq.NativeQuantumAIConfig(num_qubits=4, max_bond_dim=4),
-    )
-)
-seq.fit(["0", "1"], ["1", "0"], epochs=4, seed=42)
-print(seq.generate("0", seed=42))
+
+def train_sequence(inputs, targets, query, *, encoder, epochs, lr, seed=None):
+    model = oq.QuantumStateSequenceAI(oq.QuantumSequenceConfig(input=encoder))
+    report = model.fit(inputs, targets, epochs=epochs, learning_rate=lr, seed=seed)
+    return model, report, model.generate(query, seed=seed)
 ```
 
 #### Variable-length string transduction
@@ -89,11 +111,13 @@ print(seq.generate("0", seed=42))
 ```python
 from openqml import QuantumStateTransducer, QuantumTransducerConfig
 
-transducer = QuantumStateTransducer(
-    QuantumTransducerConfig(bond_dim=4, trace_preserving=True, seed=7)
-)
-transducer.fit(["ab", "ba", "aa"], ["ba", "ab", "aa"], iterations=40)
-print(transducer.generate("ab", seed=7))
+
+def train_channel(inputs, targets, query, *, bond_dim, iterations, seed=None):
+    model = QuantumStateTransducer(
+        QuantumTransducerConfig(bond_dim=bond_dim, trace_preserving=True, seed=seed)
+    )
+    report = model.fit(inputs, targets, iterations=iterations)
+    return model, report, model.generate(query, seed=seed)
 ```
 
 #### Retrieval, channels, and information geometry
@@ -112,19 +136,16 @@ See [docs/quantum-ai.md](https://github.com/OpenQML-org/OpenQML/blob/main/docs/q
 Drop parameterized quantum layers directly into PyTorch, JAX, or Flax models so quantum parameters and classical weights train under one loss function:
 
 ```python
-import torch
-import torch.nn as nn
+from torch import nn
 from openqml import QuantumLinear, QuantumResidualBlock
 
-model = nn.Sequential(
-    nn.Linear(16, 8),
-    QuantumResidualBlock(8, capacity="medium", seed=42).to_torch(),
-    QuantumLinear(8, 2, capacity="small", seed=42).to_torch(),
-)
 
-x = torch.randn(16, 16)
-logits = model(x)
-logits.sum().backward()
+def build_model(features, *, outputs, seed=None):
+    width = features.shape[-1]
+    return nn.Sequential(
+        QuantumResidualBlock(width, seed=seed).to_torch(),
+        QuantumLinear(width, outputs, seed=seed).to_torch(),
+    )
 ```
 
 Export any layer to functional JAX with `.as_jax()` or to Flax Linen with `.as_flax()`. To replace a linear layer inside an existing PyTorch module in place, call `embed_quantum_layer`.
@@ -132,15 +153,12 @@ Export any layer to functional JAX with `.as_jax()` or to Flax Linen with `.as_f
 For NumPy array workflows, `QuantumClassifier` and `QuantumRegressor` expose standard `fit` and `score` methods:
 
 ```python
-import numpy as np
 from openqml import QuantumClassifier
 
-rng = np.random.default_rng(42)
-X = rng.normal(size=(400, 4))
-y = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
 
-clf = QuantumClassifier(capacity="small", epochs=60, seed=42).fit(X[:300], y[:300])
-print("Test accuracy:", clf.score(X[300:], y[300:]))
+def classify(train_x, train_y, test_x, test_y, *, epochs, lr, seed=None):
+    clf = QuantumClassifier(epochs=epochs, lr=lr, seed=seed).fit(train_x, train_y)
+    return clf, clf.score(test_x, test_y)
 ```
 
 Plain-named equivalents such as `HybridLinear` and `HybridClassifier` are also exported.
@@ -153,22 +171,18 @@ See [Models](https://github.com/OpenQML-org/OpenQML/blob/main/docs/models.md) ·
 
 ### Quantitative Finance (`openqml.finance`)
 
-Run constrained portfolio allocation, rolling out-of-sample backtests, and tail-risk estimation directly on return matrices:
+Pass a return matrix and three dictionaries of [portfolio, backtest and risk settings](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md#example-scripts).
 
 ```python
-import numpy as np
 from openqml import QuantPortfolioOptimizer, QuantRiskEstimator
 
-rng = np.random.default_rng(123)
-returns = rng.normal([0.0003, 0.0011, 0.0014, -0.0001], [0.014, 0.011, 0.012, 0.015], size=(120, 4))
 
-opt = QuantPortfolioOptimizer(risk_aversion=1.0, max_weight=0.6, cardinality=2, seed=42)
-alloc = opt.optimize(returns)
-bt = opt.backtest(returns, rebalance_every=20, lookback=60)
-print(f"Backtest Sharpe: {bt.sharpe:.3f}, Max Drawdown: {bt.max_drawdown:.3%}")
-
-risk = QuantRiskEstimator(confidence=0.95, n_paths=1024, seed=42).estimate(returns @ alloc.weights)
-print(f"95% VaR: {risk.var:.4f}, 95% CVaR: {risk.cvar:.4f}")
+def assess(returns, *, allocation, backtest, risk):
+    optimizer = QuantPortfolioOptimizer(**allocation)
+    portfolio = optimizer.optimize(returns)
+    history = optimizer.backtest(returns, **backtest)
+    tail = QuantRiskEstimator(**risk).estimate(returns @ portfolio.weights)
+    return portfolio, history, tail
 ```
 
 The finance module also covers cardinality-constrained solvers (`optimize_cardinality_portfolio`), bounded nonlinear factor signals (`QuantAlphaSignal`), MPS-backed iterative quantum amplitude estimation (`IterativeQuantumAmplitudeEstimator`), and rough-volatility option pricing (`RoughBergomiQuantumPricer`). Classical numerical solvers remain available alongside circuit-based plans, and each result records the execution path used.

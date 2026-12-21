@@ -420,7 +420,7 @@ class DataReuploadingLayer(nn.Module):
             entangler=self.entangler,
             trainable_frequencies=self.trainable_frequencies,
             init_strategy=self.init_strategy,
-            seed=0 if self.seed is None else self.seed,
+            seed=self.seed,
         )
 
         def _init_weights(key):

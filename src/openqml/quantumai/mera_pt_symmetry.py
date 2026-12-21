@@ -73,7 +73,7 @@ class IsometricQuantumMERATree:
     wide and energy/loss gradients are provably immune to barren plateaus as L grows.
     """
 
-    def __init__(self, num_sites: int, bond_dim: int, seed: int = 42) -> None:
+    def __init__(self, num_sites: int, bond_dim: int, seed: int | None = None) -> None:
         if num_sites < 2 or (num_sites & (num_sites - 1)) != 0:
             raise ValueError("num_sites must be a power of 2 >= 2.")
         if bond_dim < 2:
@@ -197,10 +197,10 @@ class PTSymmetricEPAmplifier:
     def fast_orthogonalize(
         cls,
         theta: float,
-        J: float = 1.0,
-        Gamma: float = 0.85,
-        t_max: float = 3.0,
-        n_grid: int = 300,
+        J: float,
+        Gamma: float,
+        t_max: float,
+        n_grid: int,
     ) -> PTOrthogonalizationResult:
         """Orthogonalize two initially non-orthogonal candidate states faster than Hermitian limit.
 
@@ -263,9 +263,9 @@ class PTSymmetricEPAmplifier:
     def solve_biorthogonal_eigenstate(
         H: np.ndarray,
         *,
-        steps: int = 250,
-        lr: float = 0.08,
-        seed: int = 7,
+        steps: int,
+        lr: float,
+        seed: int | None = None,
     ) -> BiorthogonalSolveResult:
         """Self-consistent biorthogonal variance minimizer for non-Hermitian H != H^dag.
 

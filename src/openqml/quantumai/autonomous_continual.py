@@ -151,7 +151,7 @@ def quantum_infonce_loss(
     psi_pos: np.ndarray,
     neg_states: list[np.ndarray],
     *,
-    tau: float = 0.2,
+    tau: float,
 ) -> float:
     """Label-free self-supervised quantum fidelity InfoNCE contrastive loss."""
     pred = unitary_fn(theta) @ psi_q

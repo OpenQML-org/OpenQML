@@ -16,6 +16,11 @@
 
 ## Usage
 
+Supply observations and labels from your own training set. Prototype training requires the Born exponent, encoding depth, learning rate, repulsion scale, epoch count and decay factor. An explicit seed fixes the stream. Omit it to draw a fresh stream. Save a trained model with `model.save_quantum_weights(path)` and restore it with the same class's `load_quantum_weights(path)` method.
+
+
+The angular encoder maps finite coordinates through arctangent and sizes token rotations from UTF-8 length. Prototype and joint-sequence checkpoints made with the earlier encoder require retraining. The shared transducer uses a separate checkpoint format.
+
 ### Prototype classification (`NativeQuantumStateAI`)
 
 `NativeQuantumStateAI` encodes text or continuous vectors into normalized `n`-qubit Matrix Product States (MPS) and stores all trainable weights directly as normalized MPS quantum states. Inference runs in a single interference pass with Born-rule readout, and checkpoints store only the quantum weights and config.
@@ -23,20 +28,39 @@
 ```python
 import openqml as oq
 
-config = oq.NativeQuantumAIConfig(num_qubits=8, max_bond_dim=8)
-model = oq.NativeQuantumStateAI(config)
-model.fit(
-    ["quantum circuit", "bond yield", "entanglement", "portfolio risk"],
-    ["physics", "finance", "physics", "finance"],
-    epochs=4,
-    seed=42,
-)
 
-pred = model.ask("superposition")
-print(pred.predicted_label, pred.probabilities)
-
-path = model.save_quantum_weights("prototype_weights.npz")
-restored = oq.NativeQuantumStateAI.load_quantum_weights(path)
+def train_prototypes(
+    inputs,
+    labels,
+    query,
+    *,
+    qubits,
+    layers,
+    order,
+    epochs,
+    lr,
+    repulsion,
+    decay,
+    seed=None,
+    memory_mb=None,
+):
+    config = oq.NativeQuantumAIConfig(
+        num_qubits=qubits,
+        encoding_layers=layers,
+        born_order=order,
+        max_memory_mb=memory_mb,
+    )
+    model = oq.NativeQuantumStateAI(config)
+    report = model.fit(
+        inputs,
+        labels,
+        epochs=epochs,
+        learning_rate=lr,
+        repulsion_scale=repulsion,
+        lr_decay=decay,
+        seed=seed,
+    )
+    return model, report, model.ask(query)
 ```
 
 ### Whole-register sequence readout (`QuantumStateSequenceAI`)
@@ -44,21 +68,16 @@ restored = oq.NativeQuantumStateAI.load_quantum_weights(path)
 `QuantumStateSequenceAI` learns a single joint MPS across an input register and an output register. Conditioning on an encoded query projects onto the output register, and a single measurement produces a complete framed UTF-8 string with no autoregressive token loop.
 
 ```python
-from openqml import (
-    NativeQuantumAIConfig,
-    QuantumSequenceConfig,
-    QuantumStateSequenceAI,
-)
+import openqml as oq
 
-config = QuantumSequenceConfig(
-    input=NativeQuantumAIConfig(num_qubits=4, max_bond_dim=4, max_memory_mb=512)
-)
-model = QuantumStateSequenceAI(config)
-report = model.fit(["0", "1"], ["1", "0"], epochs=4, learning_rate=0.3, seed=42)
-print(model.generate("0", seed=42))
+
+def train_sequence(inputs, targets, query, *, encoder, epochs, lr, seed=None):
+    model = oq.QuantumStateSequenceAI(oq.QuantumSequenceConfig(input=encoder))
+    report = model.fit(inputs, targets, epochs=epochs, learning_rate=lr, seed=seed)
+    return model, report, model.generate(query, seed=seed)
 ```
 
-Leaving `output_qubits` unset lets the output register grow automatically to fit the longest training target. Checkpoints store only the complex site tensors and configuration.
+Pass a `NativeQuantumAIConfig` as `encoder`. Leaving `output_qubits` unset lets the output register grow automatically to fit the longest training target. Checkpoints store only the complex site tensors and configuration.
 
 ### String transduction (`QuantumStateTransducer`)
 
@@ -70,26 +89,27 @@ Leaving `output_qubits` unset lets the output register grow automatically to fit
 ```python
 from openqml import QuantumStateTransducer, QuantumTransducerConfig
 
-model = QuantumStateTransducer(
-    QuantumTransducerConfig(bond_dim=4, trace_preserving=True, max_memory_mb=512)
-)
-report = model.fit(["ab", "ba", "aa"], ["ba", "ab", "aa"], iterations=40)
 
-checkpoint = model.save_quantum_weights("state.npz")
-restored = QuantumStateTransducer.load_quantum_weights(checkpoint)
-print(restored.generate("ab"))
+def train_channel(inputs, targets, query, *, bond_dim, iterations, seed=None):
+    model = QuantumStateTransducer(
+        QuantumTransducerConfig(bond_dim=bond_dim, trace_preserving=True, seed=seed)
+    )
+    report = model.fit(inputs, targets, iterations=iterations)
+    return model, report, model.generate(query, seed=seed)
 ```
+
+The channel retains terminal memory. Use `output = model.condition(query)` and `output.output_wires` to select the answer bits for a reduced density matrix or joint measurement.
 
 To tie equivalent amplitudes across interchangeable characters, pass `exchangeable_symbols` and `symbol_slots` in the config. Both modes save pickle-free checkpoints and work with the [UTF-8 JSONL CLI example](../examples/state_transducer.py):
 
 ```bash
-python examples/state_transducer.py train "$DATA" state.npz --bond-dim "$D" --iterations "$STEPS"
+python examples/state_transducer.py train "$DATA" state.npz --bond-dim "$D" --iterations "$STEPS" --trace-preserving
 python examples/state_transducer.py measure state.npz "$QUERY"
 ```
 
 ### Document and vector retrieval (`FullQuantumAI`)
 
-`FullQuantumAI` (imported from `openqml.quantumai`) retrieves the highest-ranked document or vector from entries supplied to `ingest` or `ingest_vectors` using complex MPS overlaps. Pass `gqsvt_coeffs` to enable spectral filtering, or set `observable_fraction` to mix Pauli measurement correlations into the score.
+`FullQuantumAI` (imported from `openqml.quantumai`) retrieves the highest-ranked document or vector from entries supplied to `ingest` or `ingest_vectors` using complex MPS overlaps. Set `num_qubits`, `gibbs_beta` and `p_body` in `FullQuantumAIConfig`. Training takes explicit `epochs`, `learning_rate` and `perturbation`. Supply the vector task when ingesting vectors. Vector updates evaluate every row, and `ask` returns all supporting documents unless you request `top_k`. Pass `gqsvt_coeffs` to enable spectral filtering, or set `observable_fraction` to mix Pauli measurement correlations into the score.
 
 ### State classification and noisy channel readout
 
@@ -98,16 +118,17 @@ python examples/state_transducer.py measure state.npz "$QUERY"
 ```python
 import openqml as oq
 
-circuit = oq.Circuit(2).ry(oq.Parameter("theta"), 0).cx(0, 1)
-model = oq.QuantumStateClassifier(circuit, wires=(1,))
-model.fit([[0.0], [0.1], [3.0], [3.1]], ["low", "low", "high", "high"])
-print(model.predict([[0.3], [2.9]]).tolist())  # ['low', 'high']
+
+def classify_states(circuit, wires, bindings, labels, queries):
+    model = oq.QuantumStateClassifier(circuit, wires=wires).fit(bindings, labels)
+    return model, model.predict(queries)
 ```
 
 When outputs pass through a noisy channel, `QuantumChannelReadout` builds the Petz recovery map for the composed channel, pulls the classifier's square-root POVM back once, and evaluates calibrated Born probabilities directly on each input:
 
 ```python
 from openqml.quantumai import QuantumChannelReadout, QuantumStateClassifier
+
 
 def calibrated_measurement(model, queries, labels, wires, unitaries, kraus, query, budget_mb):
     states = [model.condition(x).reduced_density(wires) for x in queries]
@@ -125,7 +146,7 @@ Use `evolve` and `recover` to inspect intermediate density matrices, and `effect
 
 | Study | Focus |
 | --- | --- |
-| `petz_kl` | Rotated polar-projected Petz recovery on a noisy two-qubit channel and a bosonic photon-loss code |
+| `petz_kl` | Rotated polar-projected Petz recovery on supplied channels and a code isometry |
 | `qcl_su8` | Sequential continual learning on a three-qubit `SU(8)` model using SLD-QFIM spectral projection and replay |
 | `ssl_active` | Unlabeled Hilbert-Schmidt subspace transfer with Bures barycenters and QFIM / Holevo active queries |
 | `qam_oov` | Associative memory basin denoising and ordered `SU(d)` subword readout |
@@ -133,17 +154,32 @@ Use `evolve` and `recover` to inspect intermediate density matrices, and `effect
 ```python
 from openqml.quantumai import QAMReadout, QuantumOmegaClosedLoop, TextStudyData
 
-def evaluate(training, evaluation, order_pairs, noise, seed):
+
+def evaluate(training, evaluation, order_pairs, noise, seed, recovery, continual, transfer):
     data = TextStudyData(training, evaluation, order_pairs)
     return QuantumOmegaClosedLoop().run_full_closedloop_benchmark(
-        data, seed=seed, readout=QAMReadout(**noise)
+        data,
+        seed=seed,
+        readout=QAMReadout(**noise),
+        recovery=recovery,
+        continual=continual,
+        transfer=transfer,
     )
 ```
+
+Supply three independent inputs from `openqml.quantumai`. Each standalone engine accepts the corresponding object in `run`.
+
+- `RecoveryStudy` takes a prior, Kraus operators, normalized validation statevectors, a code isometry, a second channel for the code and an optimization schedule. Use `build_bosonic_photon_loss` if the experiment models photon loss.
+- `ContinualStudy` takes a sequence of training and evaluation splits, initial angles and learning settings. Each split contains training vectors, training labels, evaluation vectors and evaluation labels. The SU(8) engine uses eight amplitudes per row and binary labels.
+- `TransferStudy` takes paired density matrices, labeled transfer splits, an active query pool, evaluation states, a Hermitian probe, starting indices and query settings. Both selection methods use the same budget. A query count of `query_budget + 1` indicates that the target accuracy was never reached.
+
+For the CLI, pass the text records and readout settings in JSON. Give `--states` a pickle-free NPZ with keys matching the three study objects' field names. Store `tasks` as `task_count` and four arrays per zero-based index `i` named `task_{i}_train`, `task_{i}_labels`, `task_{i}_test` and `task_{i}_targets`. Each task may have a different row count.
 
 To build a custom holographic erasure code from commuting Pauli generators or an explicit isometry matrix:
 
 ```python
 from openqml.quantumai import HolographicIsometryCode, build_stabilizer_isometry
+
 
 def reduced_state(generators, logical_state, region, memory_mb):
     matrix = build_stabilizer_isometry(generators, max_memory_mb=memory_mb)
@@ -156,18 +192,14 @@ def reduced_state(generators, logical_state, region, memory_mb):
 Encoders and study channels export directly to standard `openqml.Circuit` objects for simulation, compilation, or conversion to external SDKs:
 
 ```python
-import numpy as np
 import openqml as oq
 
-vocab = oq.CharacterQuantumVocabulary().fit_texts(["quantum"])
-encoder = oq.CharacterQuantumEncoder(vocab, oq.QuantumEncodingConfig(num_qubits=2))
-token = vocab.encode_chars("q")[0]
-prepared = encoder.to_circuit(token, position=0)
 
-engine = oq.QuantumOmegaClosedLoop()
-channel = engine.petz_kl.to_circuit(sigma=np.eye(4) / 4)
-rho = oq.density_matrix(prepared.compose(channel))
-print(rho.trace().real)
+def export_encoding(texts, character, position, config, seed=None):
+    vocab = oq.CharacterQuantumVocabulary().fit_texts(texts)
+    encoder = oq.CharacterQuantumEncoder(vocab, config, seed=seed)
+    (token,) = vocab.encode_chars(character)
+    return encoder.to_circuit(token, position=position)
 ```
 
 For trainable rotation layers (`RZ-RY-RZ` plus CNOT rings), use `export_to_openqml_circuit` or `hardware_efficient_layer_spec` with `LayerCheckpoint`. See [interoperability.md](interoperability.md#quantum-ai-circuit-export) for SDK export and [hybrid-training.md](hybrid-training.md) for PyTorch, JAX, and Flax integration.

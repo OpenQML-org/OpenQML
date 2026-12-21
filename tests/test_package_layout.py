@@ -11,9 +11,12 @@ import pytest
 import openqml as oq
 
 
-def test_quickstart_runs_classification_and_finance_without_torch(monkeypatch, capsys):
+def test_quickstart_runs_classification_and_finance_without_torch(monkeypatch, capsys, tmp_path):
+    from tests._example_inputs import example_args
+
     monkeypatch.setitem(sys.modules, "torch", None)
     example = Path(__file__).resolve().parents[1] / "examples" / "ten_minute_quickstart.py"
+    monkeypatch.setattr(sys, "argv", [str(example), *example_args(example.name, tmp_path)])
     runpy.run_path(str(example), run_name="__main__")
     output = capsys.readouterr().out
     assert "QuantumClassifier test accuracy" in output

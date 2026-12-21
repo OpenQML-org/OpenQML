@@ -12,7 +12,7 @@ from openqml import quantumai as qai
 def test_character_circuit_matches_encoded_token(mode, positional):
     vocab = qai.CharacterQuantumVocabulary(["量"])
     for width, position in ((1, -1), (3, 2), (5, -3)):
-        cfg = qai.QuantumEncodingConfig(width, mode, positional)
+        cfg = qai.QuantumEncodingConfig(width, mode, positional, encoding_layers=2)
         encoder = qai.CharacterQuantumEncoder(vocab, cfg)
         token = vocab.add_char("子")
         circuit = encoder.to_circuit(token, position)
@@ -38,7 +38,7 @@ def test_shift_permutes_both_density_axes_of_qrac_state():
 
 
 def test_wide_amplitude_export_only_prepares_the_occupied_suffix():
-    cfg = qai.QuantumEncodingConfig(128, "amplitude", "none")
+    cfg = qai.QuantumEncodingConfig(128, "amplitude", "none", encoding_layers=2)
     encoder = qai.CharacterQuantumEncoder(qai.CharacterQuantumVocabulary(), cfg)
     circuit = encoder.to_circuit(-1)
     assert circuit == encoder.to_circuit(encoder.vocab.unk_id)

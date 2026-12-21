@@ -16,12 +16,14 @@ from openqml.quantumai.dqi_diffusion import DQIDirectCollapseSolver
 
 
 def test_legacy_answer_metadata_is_discarded(tmp_path):
-    model = oq.NativeQuantumStateAI(oq.NativeQuantumAIConfig(num_qubits=5))
+    model = oq.NativeQuantumStateAI(
+        oq.NativeQuantumAIConfig(num_qubits=5, born_order=2, encoding_layers=2)
+    )
     x = chr(0x3A3)
     with pytest.raises(ValidationError, match="no trained"):
         model.ask(x)
     label = str(ord(x))
-    model.train_step(x, label)
+    model.train_step(x, label, learning_rate=0.25, repulsion_scale=0.5)
     source = model.save_quantum_weights(tmp_path / "state")
     with np.load(source, allow_pickle=False) as data:
         arrays = dict(data)
@@ -56,7 +58,7 @@ def test_layer_dimensions_follow_features_or_explicit_shape():
 def test_signal_inference_and_torch_parity():
     torch = pytest.importorskip("torch")
     x = np.random.default_rng(41).normal(size=(9, 4))
-    model = QuantAlphaSignal(epochs=1, seed=14)
+    model = QuantAlphaSignal(epochs=1, seed=14, lr=0.05)
     assert model.resolved_shape_ is None
     model.fit(x, x[:, 1] - x[:, 0])
     assert model.resolved_shape_ == (3, 2)

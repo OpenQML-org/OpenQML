@@ -181,11 +181,11 @@ def fit_kraus_domain_adapter(
     tgt_protos: list[np.ndarray],
     u_init: np.ndarray,
     *,
-    rank: int = 2,
-    lr: float = 0.15,
-    steps: int = 100,
-    gamma: float = 1.5,
-    seed: int = 42,
+    rank: int,
+    lr: float,
+    steps: int,
+    gamma: float,
+    seed: int | None = None,
 ) -> tuple[list[np.ndarray], DomainAlignmentResult]:
     """Fit a CPTP Kraus domain adapter on the complex Stiefel manifold (vectorized)."""
     rng = np.random.default_rng(seed)

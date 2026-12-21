@@ -597,13 +597,13 @@ class QuantumCreditRiskEstimator:
 class HestonCOSParams:
     """Parameters for the Heston stochastic volatility model."""
 
-    v0: float = 0.04
-    kappa: float = 1.5
-    theta: float = 0.04
-    sigma_v: float = 0.3
-    rho: float = -0.7
-    r: float = 0.03
-    q: float = 0.0
+    v0: float
+    kappa: float
+    theta: float
+    sigma_v: float
+    rho: float
+    r: float
+    q: float
 
     def __post_init__(self) -> None:
         for fname in ("v0", "kappa", "theta", "sigma_v", "rho", "r", "q"):
@@ -946,10 +946,10 @@ class QuantumCVAEngine:
         self,
         heston_params: HestonCOSParams,
         *,
-        counterparty_hazard: float = 0.025,
-        own_hazard: float = 0.010,
-        lgd: float = 0.60,
-        wwr_rho: float = 0.35,
+        counterparty_hazard: float,
+        own_hazard: float,
+        lgd: float,
+        wwr_rho: float,
     ) -> None:
         if not isinstance(heston_params, HestonCOSParams):
             raise ValidationError("heston_params must be a HestonCOSParams instance.")
@@ -1008,7 +1008,7 @@ class QuantumCVAEngine:
         *,
         n_steps: int = 12,
         n_paths: int = 2000,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> CVAResult:
         """Simulate Heston exposure paths and integrate unilateral/bilateral CVA with WWR."""
         for fname, val in (("spot", spot), ("strike", strike), ("maturity", maturity)):

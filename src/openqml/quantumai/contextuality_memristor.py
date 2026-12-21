@@ -159,10 +159,10 @@ class QuantumMemristorCell:
 
 
 def simulate_memristor_hysteresis(
-    omega: float = 1.0,
+    omega: float,
     *,
-    steps_per_cycle: int = 300,
-    n_cycles: int = 3,
+    steps_per_cycle: int,
+    n_cycles: int,
 ) -> MemristorHysteresisResult:
     """Drive QuantumMemristorCell periodically and compute pinched-origin hysteresis area."""
     t = np.linspace(0.0, n_cycles * 2.0 * np.pi / omega, n_cycles * steps_per_cycle, endpoint=False)
@@ -196,7 +196,7 @@ def sqs_spiking_neuron_step(
     rho_mem: np.ndarray,
     h_pqc: np.ndarray,
     *,
-    seed: int = 0,
+    seed: int | None = None,
 ) -> SQSSpikeStepResult:
     """Single-shot Stochastic Quantum Spiking (SQS) neuron step with persistent quantum memory."""
     rng = np.random.default_rng(seed)

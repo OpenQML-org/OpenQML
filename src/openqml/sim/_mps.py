@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..compute.kernel import get_compute_kernel
 from ..errors import (
     BackendError,
@@ -394,7 +395,7 @@ def _hmt_qb_svd(
     if not math.isfinite(total_weight) or total_weight <= 0.0:
         return None
 
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng([*block.shape, ell])
     if np.iscomplexobj(block):
         omega = rng.standard_normal((columns, ell)) + 1j * rng.standard_normal((columns, ell))
     else:
@@ -1147,8 +1148,9 @@ class MPSVariationalTrainer:
         grad_method: str = "parameter_shift",
         learning_rate: float = 0.08,
         qng_damping: float = 1e-2,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         if grad_method not in {"adjoint", "qng", "parameter_shift", "spsa"}:
             raise ValidationError(
                 "grad_method must be 'adjoint', 'qng', 'parameter_shift', or 'spsa'."

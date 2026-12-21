@@ -12,12 +12,12 @@ The standard installation includes SciPy. Import these interfaces from `openqml.
 
 | Symbol | Purpose |
 | --- | --- |
-| `NativeQuantumAIConfig` | Configures the shared MPS input encoder with `num_qubits` plus optional `max_bond_dim` or `max_memory_mb` limits on a chosen `factorization_device`. |
-| `NativeQuantumStateAI` | Fits normalized class-prototype quantum states via `.fit(inputs, labels)` and scores inputs via `.predict(item)`. Supports inspecting and saving learned MPS tensors. |
-| `QuantumStateSequenceAI` | Fits input-target text pairs via `.fit(inputs, targets)` or `.train_step(query, target)`. Exposes `.condition(query)` for normalized output MPS states and `.generate(query, seed=0)` for whole-sequence sampling. Checkpoints via `.save_quantum_weights(path)` and `.load_quantum_weights(path)`. |
+| `NativeQuantumAIConfig` | Configures the shared MPS input encoder with `num_qubits`, `born_order` and `encoding_layers` plus optional `max_bond_dim` or `max_memory_mb` limits on a chosen `factorization_device`. |
+| `NativeQuantumStateAI` | Fits normalized class-prototype quantum states via `.fit(inputs, labels, epochs=epochs, learning_rate=lr, repulsion_scale=repulsion, lr_decay=decay)` and scores inputs via `.predict(item)`. Supports inspecting and saving learned MPS tensors. |
+| `QuantumStateSequenceAI` | Fits input-target text pairs via `.fit(inputs, targets, epochs=epochs, learning_rate=lr)` or `.train_step(query, target, learning_rate=lr)`. Exposes `.condition(query)` for normalized output MPS states and `.generate(query, seed=seed)` for whole-sequence sampling. Checkpoints via `.save_quantum_weights(path)` and `.load_quantum_weights(path)`. |
 | `QuantumSequenceOutput.reduced_density` | Traces out unselected sites in the output MPS and returns a density matrix in the requested wire order (`wires` with optional `max_memory_mb`). |
 | `QuantumTransducerConfig` | Configures a state transducer (`bond_dim=8`). Setting `trace_preserving=True` trains a causal quantum memory channel with a complete instrument per input and terminates output at the first blank on `output.output_wires`. |
-| `QuantumStateTransducer` | Learns shared amplitudes via `.fit(inputs, targets)`. Supports `.condition_state(sites)` for entangled inputs and `.generate(query)` for whole-register measurements along with `.fidelity(query, target)` for exact probabilities. Pass `joint=True` on `.fit` and `.log_fidelity` to include projection success. |
+| `QuantumStateTransducer` | Learns shared amplitudes via `.fit(inputs, targets, iterations=steps)`. Supports `.condition_state(sites)` for entangled inputs and `.generate(query)` for whole-register measurements along with `.fidelity(query, target)` for exact probabilities. Pass `joint=True` on `.fit` and `.log_fidelity` to include projection success. |
 | `QuantumChannelReadout` | Compiles a fitted classifier's measurement through ordered `unitaries` and `kraus` evolution with Petz recovery. Call `.measure(output, wires=wires)` on a conditional MPS or `.probabilities(state)` on a statevector or density matrix. |
 | `QuantumStateClassifier` | Fits states or parameter rows via `.fit(X, y)`. Exposes `.predict(X)` for class labels and `.score(X, y)` for accuracy along with `.transform(X)` for squared Bures distances in `classes_` order. |
 
@@ -25,21 +25,21 @@ The standard installation includes SciPy. Import these interfaces from `openqml.
 
 | Symbol | Purpose |
 | --- | --- |
-| `CharacterQuantumEncoder` | Encodes text into one `CharacterQuantumState` per character via `.encode_text(text)` using a vocabulary and `QuantumEncodingConfig`. |
-| `BornRulePOVMDecoder` | Takes a qubit count with vocabulary size and `BornDecoderConfig`. `.born_probabilities(state)` returns one probability per outcome. |
+| `CharacterQuantumEncoder` | Encodes text into one `CharacterQuantumState` per character via `.encode_text(text)` using a vocabulary and `QuantumEncodingConfig` with explicit `encoding_layers`. |
+| `BornRulePOVMDecoder` | Takes a qubit count with vocabulary size and `BornDecoderConfig(readout_layers=layers)`. `.born_probabilities(state)` returns one probability per outcome. |
 | `hardware_efficient_layer_spec` | Returns a `LayerSpec` matching the angle layout of `export_to_openqml_circuit`. The first `input_layers` take features and the remaining layers take trainable weights. |
 | `export_to_openqml_circuit` | Converts an array of shape `(layers, num_qubits, 3)` and a qubit count into an `ir.Circuit` in OpenQML wire order. |
 | `build_stabilizer_isometry` | Constructs a stabilizer encoding isometry from signed Pauli checks. See [code inputs](quantum-ai.md#supply-an-error-correcting-code). |
 | `HolographicIsometryCode` | Wraps an orthonormal encoding matrix with explicit `local_dim`. See [code inputs](quantum-ai.md#supply-an-error-correcting-code). |
 | `FloquetHoneycombDynamicalQECEngine` | Evaluates X/Y/Z pair checks and fault probes given `matchings` with `x_site` and `z_site`. |
-| `QAMReadout` | Configures channel noise (`p_flip` and `p_depolarize`) with `readout_std` and `trials_per_class`. Labels determine the register width. |
+| `QAMReadout` | Configures channel noise (`p_flip` and `p_depolarize`) with `readout_std` and `trials_per_class`. Set `subword_width`, `angle` and `decay` for the input rotations. Labels determine the register width. |
 | `PureQuantumIntelligence` | Runs optical quantum intelligence studies from a supplied `optical` specification. See [optical studies](quantum-ai.md#optical-and-continual-studies). |
 | `ApexAutonomousQuantumIntelligence` | Extends optical studies with an explicit `cooling` specification. See [optical studies](quantum-ai.md#optical-and-continual-studies). |
 | `FullSLDQFIMContinualLearner` | Compares continual-learning updates on caller-supplied density matrices via `.run_continual_benchmark(tasks, task_steps=steps)`. |
-| `QuantumOmegaClosedLoop` | Runs the full closed-loop suite via `.run_full_closedloop_benchmark(data, readout=readout, seed=seed)` and returns an `OmegaClosedLoopReport`. `.backend` reports the selected execution path. |
-| `AdaptiveMirroredPetzAndKLSeesaw` | Standalone Petz recovery and KL-seesaw engine (`petz_kl` on `QuantumOmegaClosedLoop`). Executes via `.run(seed=seed)`. |
-| `ZeroForgettingSU8ContinualEngine` | Standalone SU(8) continual-learning engine (`qcl_su8` on `QuantumOmegaClosedLoop`). Executes via `.run(seed=seed)`. |
-| `ClosedLoopQuantumSSLAndActiveEngine` | Standalone self-supervised and active-learning engine (`ssl_active` on `QuantumOmegaClosedLoop`). Executes via `.run(seed=seed)`. |
+| `QuantumOmegaClosedLoop` | Runs the full closed-loop suite via `.run_full_closedloop_benchmark(data, readout=readout, seed=seed, recovery=recovery, continual=continual, transfer=transfer)` and returns an `OmegaClosedLoopReport`. `.backend` reports the selected execution path. |
+| `AdaptiveMirroredPetzAndKLSeesaw` | Standalone Petz recovery and KL-seesaw engine (`petz_kl` on `QuantumOmegaClosedLoop`). Executes via `.run(recovery)`. |
+| `ZeroForgettingSU8ContinualEngine` | Standalone SU(8) continual-learning engine (`qcl_su8` on `QuantumOmegaClosedLoop`). Executes via `.run(continual)`. |
+| `ClosedLoopQuantumSSLAndActiveEngine` | Standalone self-supervised and active-learning engine (`ssl_active` on `QuantumOmegaClosedLoop`). Executes via `.run(transfer)`. |
 | `ClosedLoopQAMDenoisedPipeline` | Standalone QAM-denoised text readout pipeline (`qam_oov` on `QuantumOmegaClosedLoop`). Executes via `.run(data, readout=readout, seed=seed)`. |
 
 ### HQ-QID execution backends

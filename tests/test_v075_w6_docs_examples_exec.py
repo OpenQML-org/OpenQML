@@ -83,16 +83,21 @@ def test_doc_python_code_block_executes(
 def test_example_script_runs_cleanly(example_path: Path, tmp_path: Path) -> None:
     from dataclasses import asdict
 
+    from tests._example_inputs import example_args
     from tests._study_inputs import closedloop, closedloop_readout
 
-    args = []
+    args = example_args(example_path.name, tmp_path)
     if example_path.name == "demo_quantum_omega_closedloop.py":
         path = tmp_path / "study.json"
         path.write_text(
             json.dumps(dict(**asdict(closedloop()), readout=asdict(closedloop_readout()))),
             encoding="utf-8",
         )
-        args = [str(path), "--seed", "21"]
+        from tests._closedloop_inputs import write_studies
+
+        states = tmp_path / "study.npz"
+        write_studies(states)
+        args = [str(path), "--states", str(states), "--seed", "21"]
     elif example_path.name == "state_transducer.py":
         path = tmp_path / "training.jsonl"
         path.write_text(
@@ -169,7 +174,14 @@ def test_zero_physics_api_contracts_and_fields() -> None:
         size=(120, 4),
     )
 
-    opt = oq.QuantPortfolioOptimizer(risk_aversion=1.0, max_weight=0.6, cardinality=2, seed=42)
+    opt = oq.QuantPortfolioOptimizer(
+        risk_aversion=1.0,
+        max_weight=0.6,
+        cardinality=2,
+        seed=42,
+        min_weight=0.0,
+        turnover_penalty=0.01,
+    )
     alloc = opt.optimize(returns)
     for attr in (
         "weights",
@@ -182,7 +194,15 @@ def test_zero_physics_api_contracts_and_fields() -> None:
     ):
         assert hasattr(alloc, attr)
 
-    bt = opt.backtest(returns, rebalance_every=20, lookback=60)
+    bt = opt.backtest(
+        returns,
+        rebalance_every=20,
+        lookback=60,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        risk_free_rate=0.0,
+        periods_per_year=252,
+    )
     for attr in ("cumulative_return", "sharpe", "max_drawdown", "avg_turnover"):
         assert hasattr(bt, attr)
 

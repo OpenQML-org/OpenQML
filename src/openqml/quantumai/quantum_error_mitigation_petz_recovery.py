@@ -135,7 +135,7 @@ class PetzBayesianRetrodictionEngine:
             j_mat += np.outer(vec_k, vec_k.conj())
         return j_mat
 
-    def run_petz_retrodiction_audit(self, gamma: float = 0.35) -> PetzRecoveryResult:
+    def run_petz_retrodiction_audit(self, gamma: float) -> PetzRecoveryResult:
         """Verify Petz CPTP, fixed point, DPI, JRSWW bound, & functorial Bayesian retrodiction."""
         if not np.isfinite(gamma) or gamma < 0.0 or gamma > 1.0:
             raise ValueError(f"gamma must be finite and in [0, 1]; got {gamma!r}.")

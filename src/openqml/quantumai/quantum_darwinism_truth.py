@@ -74,11 +74,11 @@ class DarwinismConfig:
 
     n_fragments: int
     env_dim: int
-    delta: float = 0.05
+    delta: float
+    lambda_discord: float
+    lambda_coherence: float
+    rejection_threshold: float
     monitoring_mode: Literal["system", "apparatus"] = "apparatus"
-    lambda_discord: float = 4.0
-    lambda_coherence: float = 4.0
-    rejection_threshold: float = 0.35
     eps: float = 1e-12
 
     def __post_init__(self):

@@ -750,7 +750,7 @@ class UniversalHybridConfig:
     use_residual: bool = True
     include_entangling_obs: bool = True
     max_memory_mb: float = 256.0
-    seed: int = 42
+    seed: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -862,7 +862,7 @@ class UniversalHybridQuantumAI:
         task: str = "classification",
         num_qubits: int | None = None,
         quantum_layers: int | None = None,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> UniversalHybridQuantumAI:
         """Create a ready-to-train hybrid model without exposing any quantum parameters."""
         return cls(

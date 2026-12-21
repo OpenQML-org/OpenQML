@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..autodiff.adjoint import (
     _NUMPY_OPS,
     AdjointPlan,
@@ -1153,11 +1154,12 @@ class SelfHealingAnsatzCompiler:
         params: Mapping[str, float] | Sequence[float] | np.ndarray | None,
         *,
         n_probes: int = 8,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> TrainabilityDiagnosis:
         """Online diagnosis of local gradient variance, entangling density, QFIM rank, and BP
         risk.
         """
+        seed = resolve_seed(seed)
         _validate_circuit_and_observable(circuit, observable)
         probes_count = integer(n_probes, "n_probes", 2)
         seed_val = integer(seed, "seed", 0)
@@ -1393,9 +1395,10 @@ class SelfHealingAnsatzCompiler:
         params: dict[str, float],
         target_expectation: float,
         *,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> dict[str, float]:
         """Damped Newton/gradient refinement when target_expectation requires entanglement."""
+        seed = resolve_seed(seed)
         compact_c, compact_o, _ = _compact_circuit_and_observable(circuit, observable)
         work_circuit = circuit if compact_c is None else compact_c
         work_observable = observable if compact_c is None else compact_o
@@ -1703,9 +1706,10 @@ class SelfHealingAnsatzCompiler:
         params: Mapping[str, float] | Sequence[float] | np.ndarray | None,
         *,
         strategy: str = "auto",
-        seed: int = 42,
+        seed: int | None = None,
     ) -> HealingReport:
         """Apply self-healing compilation pass to mitigate barren plateaus."""
+        seed = resolve_seed(seed)
         num_qubits = _validate_circuit_and_observable(circuit, observable)
         chosen = _require_choice(strategy, _STRATEGIES, "strategy")
         seed_val = integer(seed, "seed", 0)

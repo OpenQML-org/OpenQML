@@ -465,7 +465,7 @@ class HybridNetwork(nn.Module):
             {"params": groups["plain"], "lr": lr, "weight_decay": 0},
         ]
 
-    def sample_tokens(self, steps, *, prompt=None, batch_size=1, seed=0):
+    def sample_tokens(self, steps, *, prompt=None, batch_size=1, seed: int | None = None):
         from ..autoregressive import sample_tokens
 
         self.architecture.validate_streaming_born()

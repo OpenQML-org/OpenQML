@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from .._math import as_ir_circuit
+from .._random import resolve_seed
 from ..autodiff.adjoint import (
     _NUMPY_OPS,
     AdjointPlan,
@@ -518,7 +519,7 @@ class UniversalHybridBridge:
         observable: Any = None,
         *,
         num_samples: int = 8,
-        seed: int = 42,
+        seed: int | None = None,
         atol: float = 1e-6,
         min_cosine_similarity: float = 0.999,
         parameters_a: Sequence[str] | None = None,
@@ -1241,13 +1242,14 @@ class UniversalHybridBridge:
         self,
         *,
         num_samples: int = 16,
-        seed: int = 42,
+        seed: int | None = None,
         method: str = "adjoint",
         rank_tol: float = 1e-6,
     ) -> dict[str, Any]:
         """Diagnose gradient variance & Fubini-Study effective rank on any imported
         cross-framework circuit.
         """
+        seed = resolve_seed(seed)
         integer(num_samples, "num_samples", 2)
         if self._multi_observable:
             raise ValidationError(
@@ -1504,7 +1506,7 @@ class UniversalHybridBridge:
         observables: Sequence[str | PauliString],
         *,
         num_snapshots: int = 512,
-        seed: int = 0,
+        seed: int | None = None,
         num_medians: int = 5,
     ) -> dict[str, Any]:
         """Estimate many Pauli observables simultaneously via Randomized Pauli Classical Shadows.
@@ -1513,6 +1515,7 @@ class UniversalHybridBridge:
         random Clifford (X/Y/Z) measurement snapshots with Median-of-Means concentration
         on ANY circuit imported from Qiskit, PennyLane, Cirq, OpenQASM 2.0/3.0, or OpenQML.
         """
+        seed = resolve_seed(seed)
         from ..sim.dense import statevector as _dense_sv
 
         integer(num_snapshots, "num_snapshots", 1)
@@ -1623,7 +1626,7 @@ class UniversalHybridBridge:
         *,
         depolarizing_rate: float = 0.01,
         num_samples: int = 512,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> dict[str, Any]:
         """Run Probabilistic Error Cancellation (PEC) via exact quasi-probability inversion.
 
@@ -1635,6 +1638,7 @@ class UniversalHybridBridge:
         on ANY circuit imported from Qiskit, PennyLane, Cirq, OpenQASM 2.0/3.0, or OpenQML.
         Uses exact pattern-memoized Monte Carlo sampling so unbiased PEC stays fast and exact.
         """
+        seed = resolve_seed(seed)
         p_rate = _validate_real_scalar(depolarizing_rate, "depolarizing_rate")
         if p_rate < 0.0 or p_rate >= 0.75:
             raise ValidationError(
@@ -1761,7 +1765,7 @@ class UniversalHybridBridge:
         *,
         depolarizing_rate: float = 0.015,
         num_training_circuits: int = 16,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> dict[str, Any]:
         """Run Clifford Data Regression (CDR — Czarnik et al., Quantum 2021) on any imported
         circuit.
@@ -1771,6 +1775,7 @@ class UniversalHybridBridge:
         Qiskit/PennyLane/Cirq/OpenQASM 3.0/OpenQML circuit, fits the optimal affine error
         mitigation map E_ideal ~= a * E_noisy + b, and mitigates the target expectation.
         """
+        seed = resolve_seed(seed)
         from ..ir.core import Operation
 
         p_rate = _validate_real_scalar(depolarizing_rate, "depolarizing_rate")
@@ -1917,7 +1922,7 @@ class UniversalHybridBridge:
         depolarizing_rate: float = 0.015,
         amplitude_damping_rate: float = 0.0,
         num_samples: int = 32,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> dict[str, Any]:
         """Run Randomized Compiling / Pauli Twirling (Wallman & Emerson, PRA 2016) on any imported
         circuit.
@@ -1929,6 +1934,7 @@ class UniversalHybridBridge:
         Works identically on circuits imported from Qiskit, PennyLane, Cirq, OpenQASM 2.0/3.0,
         or native OpenQML.
         """
+        seed = resolve_seed(seed)
         p_depol = _validate_real_scalar(depolarizing_rate, "depolarizing_rate")
         if p_depol < 0.0 or p_depol > 1.0:
             raise ValidationError(f"depolarizing_rate must be in [0.0, 1.0]; got {p_depol}.")
@@ -2582,7 +2588,7 @@ class UniversalHybridBridge:
         readout_error_01: float | Sequence[float] = 0.0,
         readout_error_10: float | Sequence[float] = 0.0,
         mitigate_readout: bool = False,
-        seed: int | None = 42,
+        seed: int | None = None,
     ) -> dict[str, Any]:
         r"""Estimate expectations with finite shots and optional SPAM noise and mitigation.
 
@@ -3390,7 +3396,7 @@ def audit_conversion(
     observable: Any = None,
     *,
     num_samples: int = 8,
-    seed: int = 42,
+    seed: int | None = None,
     atol: float = 1e-6,
     min_cosine_similarity: float = 0.999,
     parameters_a: Sequence[str] | None = None,
@@ -3400,6 +3406,7 @@ def audit_conversion(
     max_bond_dimension: int = 32,
 ) -> BridgeAuditReport:
     """Audit forward expectation and gradient consistency across two circuit representations."""
+    seed = resolve_seed(seed)
     integer(num_samples, "num_samples", 1)
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or int(seed) < 0:
         raise ValidationError(f"seed must be a non-negative integer; got {seed!r}.")

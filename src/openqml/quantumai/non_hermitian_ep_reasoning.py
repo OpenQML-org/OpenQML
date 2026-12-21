@@ -96,9 +96,9 @@ class HatanoNelsonInferenceChain:
     def __init__(
         self,
         num_steps: int,
-        hopping_t: float = 1.0,
-        asymmetry_g: float = 0.4,
-        damping_gamma: float = 0.5,
+        hopping_t: float,
+        asymmetry_g: float,
+        damping_gamma: float,
         disorder_potential: np.ndarray | None = None,
         boundary_feedback: float = 0.0,
     ) -> None:

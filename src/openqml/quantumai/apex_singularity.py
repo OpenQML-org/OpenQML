@@ -78,7 +78,7 @@ def compress_density_nystrom(
     power_iters: int = 1,
     mode: str = "renorm",
     adaptive_expand: bool = True,
-    seed: int = 42,
+    seed: int | None = None,
 ) -> LowRankDensityFactor:
     """Adaptive Low-Rank Nystrom compression guaranteeing exact Tr=1, PSD, and F >= 1 - Delta_tr."""
     if mode not in ("renorm", "isotropic"):
@@ -170,11 +170,11 @@ class ApexQuantumCognitiveCore:
         brain: UnifiedFusedQuantumBrain,
         *,
         compression_threshold_dim: int,
-        max_rank: int = 8,
+        max_rank: int,
         trace_tol: float = 1e-4,
         qdp_eps: float | None = None,
-        qdp_delta: float = 0.01,
-        qdp_bures_radius: float = 0.3,
+        qdp_delta: float,
+        qdp_bures_radius: float,
     ) -> None:
         self.brain = brain
         self.compression_threshold_dim = int(compression_threshold_dim)
@@ -188,7 +188,7 @@ class ApexQuantumCognitiveCore:
         self,
         pkt: QuantumStatePacket,
         *,
-        geodesic_t: float = 0.25,
+        geodesic_t: float,
         noise_kraus: list[np.ndarray] | None = None,
         audit_drift_kraus: list[np.ndarray] | None = None,
     ) -> ApexInferenceResult:

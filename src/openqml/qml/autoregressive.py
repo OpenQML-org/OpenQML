@@ -4,6 +4,7 @@ from contextlib import nullcontext
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
@@ -41,10 +42,11 @@ def sample_tokens(
     prompt=None,
     backend="numpy",
     like=None,
-    seed=0,
+    seed: int | None = None,
     key=None,
     max_memory_mb=256,
 ):
+    seed = resolve_seed(seed)
     classes, steps = integer(classes, "classes", 2), integer(steps, "steps", 1)
     batch_size = integer(batch_size, "batch_size", 1)
     ops = _TensorOps(backend, like)

@@ -30,6 +30,7 @@ from typing import Any
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 from ..ir.core import Circuit
 from ..sim.dense import statevector
@@ -377,7 +378,7 @@ def expressibility_kl(
     *,
     num_pairs: int = 256,
     num_bins: int = 75,
-    seed: int = 0,
+    seed: int | None = None,
     backend: str = "dense",
     max_bond_dimension: int = 32,
 ) -> ExpressibilityReport:
@@ -388,6 +389,7 @@ def expressibility_kl(
     (exact O(n * chi^3) MPS overlaps and 1-site RDM Meyer-Wallach Q for large-qubit
     tensor-network ansatz diagnostics).
     """
+    seed = resolve_seed(seed)
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
     if (
@@ -546,7 +548,7 @@ def quantum_effective_dimension(
     dataset_sizes: tuple[int, ...] | list[int] = (100, 1000, 10000),
     num_samples: int = 16,
     gamma: float = 1.0,
-    seed: int = 0,
+    seed: int | None = None,
     backend: str = "dense",
     max_bond_dimension: int = 32,
     rank_tol: float = 1e-8,
@@ -561,6 +563,7 @@ def quantum_effective_dimension(
         d_{gamma, n} = 2 * log( (1/S) * sum_s sqrt(det(I + (gamma*n/(2*pi*log n)) * F_hat_s)) )
                        / log(gamma*n/(2*pi*log n))
     """
+    seed = resolve_seed(seed)
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
     if (

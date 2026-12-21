@@ -99,9 +99,7 @@ def _reference_log_hmm(
         for t in range(1, T):
             m_prev = log_alpha[t - 1][:, None] + log_trans
             mx = np.max(m_prev, axis=0)
-            log_alpha[t] = (
-                mx + np.log(np.sum(np.exp(m_prev - mx[None, :]), axis=0)) + log_emit[t]
-            )
+            log_alpha[t] = mx + np.log(np.sum(np.exp(m_prev - mx[None, :]), axis=0)) + log_emit[t]
 
         log_beta = np.zeros((T, K), dtype=np.float64)
         for t in range(T - 2, -1, -1):
@@ -126,9 +124,7 @@ def _reference_log_hmm(
             xi = np.exp(log_xi)
             xi /= max(float(np.sum(xi)), 1e-15)
             xi_sum += xi
-        trans = (xi_sum + 1e-3) / np.maximum(
-            np.sum(xi_sum + 1e-3, axis=1, keepdims=True), 1e-15
-        )
+        trans = (xi_sum + 1e-3) / np.maximum(np.sum(xi_sum + 1e-3, axis=1, keepdims=True), 1e-15)
         pi0 = np.maximum(gamma[0], 1e-6)
         pi0 /= float(np.sum(pi0))
 
@@ -380,7 +376,12 @@ def test_regime_kelly_hmm_exact_equivalence(num_regimes: int) -> None:
     returns[T // 2 :] *= 2.5
 
     alloc = qr.QuantumRegimeKellyAllocator(
-        num_regimes=num_regimes, max_em_iters=25, max_opt_iters=100
+        num_regimes=num_regimes,
+        max_em_iters=25,
+        max_opt_iters=100,
+        kelly_fraction=0.5,
+        cvar_alpha=0.95,
+        cvar_penalty=1.5,
     )
     pi_opt, tr_opt, mu_opt, cov_opt, gam_opt = alloc._fit_hmm(returns)
     pi_ref, tr_ref, mu_ref, cov_ref, gam_ref = _reference_log_hmm(

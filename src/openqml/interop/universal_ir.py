@@ -1973,8 +1973,11 @@ class UniversalConverter:
             if source_ir.has_measurements or rt_circuit.has_measurements:
                 if source_ir.num_clbits != rt_circuit.num_clbits:
                     return True, 0.0, False
-                res_src = execute(source_ir, shots=4096, seed=0)
-                res_rt = execute(rt_circuit, shots=4096, seed=0)
+                from .._random import resolve_seed
+
+                shared_seed = resolve_seed(None)
+                res_src = execute(source_ir, shots=4096, seed=shared_seed)
+                res_rt = execute(rt_circuit, shots=4096, seed=shared_seed)
                 c_src = dict(res_src.counts)
                 c_rt = dict(res_rt.counts)
                 tot_src = float(sum(c_src.values()))

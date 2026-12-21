@@ -33,7 +33,7 @@ def small_angle_init(
     shape: tuple[int, ...],
     *,
     std: float = 0.05,
-    seed: int = 42,
+    seed: int | None = None,
 ) -> np.ndarray:
     """Initialize PQC angles in a small Gaussian neighborhood around zero."""
     rng = np.random.default_rng(seed)
@@ -43,9 +43,9 @@ def small_angle_init(
 def contraction_controlled_init(
     theta_anchor: np.ndarray,
     *,
-    target_kappa: float = 0.5,
+    target_kappa: float,
     dist: str = "gaussian",
-    seed: int = 42,
+    seed: int | None = None,
 ) -> np.ndarray:
     """Contraction-controlled localized pocket initialization (Kulshrestha et al.,
     arXiv:2606.18515).
@@ -71,8 +71,8 @@ def identity_block_init(
     layers: int,
     num_qubits: int,
     *,
-    seed: int = 42,
-    noise_std: float = 0.01,
+    seed: int | None = None,
+    noise_std: float,
 ) -> np.ndarray:
     """Initialize paired rotation blocks near identity so effective initial depth is O(1)."""
     rng = np.random.default_rng(seed)
@@ -165,12 +165,12 @@ def estimate_dla_dimension(
 
 
 def diagnose_barren_plateau(
-    num_qubits: int = 4,
-    layers: int = 4,
-    num_samples: int = 24,
+    num_qubits: int,
+    layers: int,
+    num_samples: int,
     *,
-    small_angle_std: float = 0.08,
-    seed: int = 42,
+    small_angle_std: float,
+    seed: int | None = None,
 ) -> BarrenPlateauReport:
     """Empirically compare parameter-shift gradient variance: small-angle vs. uniform random."""
     rng = np.random.default_rng(seed)

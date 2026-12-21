@@ -96,7 +96,7 @@ def compute_sld_qfim_and_uhlmann(
 def bures_natural_gradient_step(
     grad: np.ndarray,
     qfim_blocks: list[np.ndarray],
-    lr: float = 0.05,
+    lr: float,
     eps: float = 1e-4,
 ) -> np.ndarray:
     """Scale-invariant damped Bures-Helstrom natural gradient update (arXiv:2608.28379)."""
@@ -129,7 +129,7 @@ class LieAlgebraicUnitaryFlow:
     with 2*d*r complex parameters instead of d^2.
     """
 
-    def __init__(self, u0: np.ndarray, rank: int = 2, seed: int = 42) -> None:
+    def __init__(self, u0: np.ndarray, rank: int, seed: int | None = None) -> None:
         self.u0 = np.asarray(u0, dtype=np.complex128)
         self.dim = self.u0.shape[0]
         self.rank = int(rank)

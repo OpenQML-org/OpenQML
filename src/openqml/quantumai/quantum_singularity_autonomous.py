@@ -291,7 +291,7 @@ class BiconvexStiefelBlindQEC:
         }
 
     def optimize_recovery_only(
-        self, V0_fixed: np.ndarray, E_list: np.ndarray, steps: int = 55, eta_R: float = 3.2
+        self, V0_fixed: np.ndarray, E_list: np.ndarray, steps: int, eta_R: float
     ) -> tuple[np.ndarray, float]:
         r = self.recovery_rank
         d_L = self.d_logical
@@ -326,11 +326,11 @@ class BiconvexStiefelBlindQEC:
         self,
         V0_init: np.ndarray,
         E_list: np.ndarray,
-        outer_iters: int = 65,
-        inner_R: int = 6,
-        inner_V: int = 6,
-        eta_R: float = 3.5,
-        eta_V: float = 3.5,
+        outer_iters: int,
+        inner_R: int,
+        inner_V: int,
+        eta_R: float,
+        eta_V: float,
     ) -> tuple[np.ndarray, np.ndarray, float, float]:
         r = self.recovery_rank
         d_L = self.d_logical
@@ -1129,9 +1129,9 @@ class QuantumSelfSupervisedCuriosityEngine:
         anchor_rhos: Sequence[np.ndarray],
         pos_rhos: Sequence[np.ndarray],
         neg_rhos: Sequence[np.ndarray],
-        steps: int = 55,
-        lr: float = 0.65,
-        margin: float = 0.55,
+        steps: int,
+        lr: float,
+        margin: float,
     ) -> tuple[float, float, float]:
         def _mean_pn(U: np.ndarray) -> tuple[float, float]:
             po = [
@@ -1212,10 +1212,10 @@ class EntangledSURelationalReasoner:
         self,
         triples_pos: Sequence[tuple[int, int, int]],
         triples_neg: Sequence[tuple[int, int, int]],
-        steps: int = 360,
-        lr_u: float = 0.38,
-        lr_e: float = 0.38,
-        lam_neg: float = 0.85,
+        steps: int,
+        lr_u: float,
+        lr_e: float,
+        lam_neg: float,
     ) -> tuple[float, float]:
         eye = np.eye(self.d, dtype=np.complex128)
         w_pos = -1.0 / max(len(triples_pos), 1)
@@ -1410,6 +1410,14 @@ class QuantumSingularityAutonomous:
         basin_dim: int,
         gamma: float,
         seed: int,
+        recovery_steps: int,
+        recovery_rate: float,
+        outer_iters: int,
+        inner_R: int,
+        inner_V: int,
+        eta_R: float,
+        eta_V: float,
+        quadrature_nodes: int,
         recovery_rank: int | None = None,
         max_memory_mb: float | None = None,
     ) -> None:
@@ -1461,13 +1469,19 @@ class QuantumSingularityAutonomous:
             self.V0_fixed, self.E_noise_list
         )
         self.R_rot_petz = BiconvexStiefelBlindQEC.rotated_petz_gauss_legendre_kraus(
-            self.V0_fixed, self.E_noise_list, n_quad=12
+            self.V0_fixed, self.E_noise_list, n_quad=quadrature_nodes
         )
         self.R_super_petz, _ = self.qec_optimizer.optimize_recovery_only(
-            self.V0_fixed, self.E_noise_list, steps=55
+            self.V0_fixed, self.E_noise_list, steps=recovery_steps, eta_R=recovery_rate
         )
         self.V0_opt, self.R_biconvex, _, self.fe_biconvex = self.qec_optimizer.co_optimize(
-            self.V0_fixed, self.E_noise_list, outer_iters=65
+            self.V0_fixed,
+            self.E_noise_list,
+            outer_iters=outer_iters,
+            inner_R=inner_R,
+            inner_V=inner_V,
+            eta_R=eta_R,
+            eta_V=eta_V,
         )
 
         T_init = self.rng.normal(
@@ -1709,6 +1723,10 @@ class QuantumSingularityAutonomous:
         lr_povm: float,
         lie_decay: float,
         epochs: int,
+        ssl_steps: int,
+        ssl_rate: float,
+        ssl_margin: float,
+        negative_penalty: float,
         relation_steps: int,
         relation_lr: float,
     ) -> SingularityAutonomousReport:
@@ -1844,7 +1862,7 @@ class QuantumSingularityAutonomous:
                 ssl_pos.append(self.forward_single_state(group[(i + 1) % len(group)])[0])
                 ssl_neg.append(self.forward_single_state(other[i % len(other)])[0])
         ssl_b, ssl_a, ssl_gain = self.ssl_engine.contrastive_pretrain_su(
-            ssl_anchors, ssl_pos, ssl_neg, steps=55, lr=0.6
+            ssl_anchors, ssl_pos, ssl_neg, steps=ssl_steps, lr=ssl_rate, margin=ssl_margin
         )
 
         mem_protos = [
@@ -1860,7 +1878,12 @@ class QuantumSingularityAutonomous:
         # Component 5: Unitary relational learning
         triples_pos, triples_neg = relations.positive, relations.negative
         relation_init, relation_final = reasoner.fit_riemannian(
-            triples_pos, triples_neg, steps=relation_steps, lr_u=relation_lr, lr_e=relation_lr
+            triples_pos,
+            triples_neg,
+            steps=relation_steps,
+            lr_u=relation_lr,
+            lr_e=relation_lr,
+            lam_neg=negative_penalty,
         )
         relation_unit_err = float(
             max(np.linalg.norm(U.conj().T @ U - np.eye(reasoner.d)) for U in reasoner.U)

@@ -44,7 +44,7 @@ class QuantumEntangledDAM:
     using p-body dense interaction weighting or exact block-triangular CPTP Kraus attractors.
     """
 
-    def __init__(self, memories: np.ndarray, beta: float = 14.0, p_body: int = 4) -> None:
+    def __init__(self, memories: np.ndarray, beta: float, p_body: int) -> None:
         mem = np.asarray(memories, dtype=np.complex128)
         if mem.ndim != 2 or mem.shape[0] < 1 or mem.shape[1] < 1:
             raise ValueError("memories must be a non-empty 2D array with shape (K, D).")
@@ -255,7 +255,7 @@ def exact_qsbp_gaussian_bridge(
     mu1: np.ndarray,
     sigma1: np.ndarray,
     t: float,
-    beta: float = 0.25,
+    beta: float,
 ) -> QSBPBridgeResult:
     """Exact closed-form 1-step Quantum Schrödinger Bridge (Bordyuh et al., arXiv:2509.25980).
 

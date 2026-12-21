@@ -199,7 +199,7 @@ def verify_fibonacci_pentagon_hexagon() -> FibonacciAlgebraResult:
 class HoneycombFloquetCode:
     """Pure-NumPy GF(2) Hastings-Haah Honeycomb Floquet Dynamical QEC Code on an Lx x Ly torus."""
 
-    def __init__(self, lx: int = 3, ly: int = 3) -> None:
+    def __init__(self, lx: int, ly: int) -> None:
         if lx % 3 != 0 or ly % 3 != 0 or lx < 3 or ly < 3:
             raise ValueError("3-colorable hexagonal torus requires lx, ly >= 3 divisible by 3")
         self.lx = int(lx)

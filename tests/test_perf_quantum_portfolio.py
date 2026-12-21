@@ -31,9 +31,7 @@ from openqml.finance.quantum_portfolio import (
 from openqml.sim.dense import statevector
 
 
-def _ref_ising_diagonal_lsb(
-    J: np.ndarray, h: np.ndarray | None, offset: float = 0.0
-) -> np.ndarray:
+def _ref_ising_diagonal_lsb(J: np.ndarray, h: np.ndarray | None, offset: float = 0.0) -> np.ndarray:
     n = J.shape[0]
     j_sym = 0.5 * (J + J.T)
     np.fill_diagonal(j_sym, 0.0)
@@ -78,9 +76,11 @@ def _ref_capped_simplex(v: np.ndarray, k: float) -> np.ndarray:
     nu_lo, nu_hi = float(kinks[left]), float(kinks[right])
     s_lo = float(np.sum(np.clip(v - nu_lo, 0.0, 1.0)))
     s_hi = float(np.sum(np.clip(v - nu_hi, 0.0, 1.0)))
-    nu = 0.5 * (nu_lo + nu_hi) if abs(s_lo - s_hi) <= 1e-15 else nu_lo + (
-        (s_lo - k) / (s_lo - s_hi)
-    ) * (nu_hi - nu_lo)
+    nu = (
+        0.5 * (nu_lo + nu_hi)
+        if abs(s_lo - s_hi) <= 1e-15
+        else nu_lo + ((s_lo - k) / (s_lo - s_hi)) * (nu_hi - nu_lo)
+    )
     return np.clip(v - nu, 0.0, 1.0)
 
 
@@ -272,12 +272,14 @@ def test_recursive_qaoa_exact_reduced_solve_and_feasibility() -> None:
     assert res.feasible is True
     assert sum(res.bitstring) == k
     x = np.array(res.bitstring, dtype=np.float64)
-    np.testing.assert_allclose(res.objective, float(x @ Q @ x + b @ x + 0.5), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        res.objective, float(x @ Q @ x + b @ x + 0.5), rtol=1e-12, atol=1e-12
+    )
 
     # When cutoff_size >= n, RQAOA performs exact brute-force optimization
     res_exact = RecursiveQAOAPlan(prob, cutoff_size=n).solve()
     energies = _qubo_energies_msb(Q, b, 0.5)
-    states = ((np.arange(1 << n)[:, None] >> np.arange(n - 1, -1, -1)) & 1)
+    states = (np.arange(1 << n)[:, None] >> np.arange(n - 1, -1, -1)) & 1
     feas_e = energies[states.sum(axis=1) == k]
     np.testing.assert_allclose(res_exact.objective, float(np.min(feas_e)), rtol=1e-12, atol=1e-12)
 
@@ -298,7 +300,9 @@ def test_black_litterman_woodbury_matches_precision_inversion() -> None:
     )
 
     # 1. Full 2D SPD view_uncertainty
-    res_2d = allocator.allocate(cov, w_mkt, pick_matrix=P, view_returns=Q, view_uncertainty=omega_2d)
+    res_2d = allocator.allocate(
+        cov, w_mkt, pick_matrix=P, view_returns=Q, view_uncertainty=omega_2d
+    )
     mu_ref, cov_ref = _ref_black_litterman_posterior(cov, w_mkt, 2.5, 0.05, P, Q, omega_2d)
     np.testing.assert_allclose(res_2d.posterior_returns, mu_ref, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(res_2d.posterior_covariance, cov_ref, rtol=1e-10, atol=1e-10)
@@ -452,7 +456,9 @@ def test_simulated_bifurcation_and_cardinality_portfolio_consistency() -> None:
     F = rng.normal(0.0, 0.05, (40, 10))
     cov = F @ F.T + 0.02 * np.eye(40)
     mu = rng.uniform(0.01, 0.12, 40)
-    port = optimize_cardinality_portfolio(expected_returns=mu, cov=cov, cardinality=40, max_weight=0.2)
+    port = optimize_cardinality_portfolio(
+        expected_returns=mu, cov=cov, cardinality=40, max_weight=0.2
+    )
     np.testing.assert_allclose(np.sum(port.weights), 1.0, rtol=1e-10, atol=1e-10)
     assert np.all(port.weights <= 0.2 + 1e-10)
 
@@ -473,10 +479,23 @@ def test_performance_speedup_sanity() -> None:
     got = fast_ising_cost_diagonal(J, h, offset=0.5)
     t_fast = time.perf_counter() - t0
     np.testing.assert_allclose(got, ref, rtol=1e-10, atol=1e-10)
-    assert t_fast < t_ref * 0.25, f"Expected >=4x speedup on n=14 Ising diagonal ({t_fast:.4f}s vs {t_ref:.4f}s)"
+    assert t_fast < t_ref * 0.25, (
+        f"Expected >=4x speedup on n=14 Ising diagonal ({t_fast:.4f}s vs {t_ref:.4f}s)"
+    )
 
     # 2. Optimal execution planner T=32 completes well under 100 ms
-    planner = QuantumOptimalExecutionPlanner(total_shares=50000.0, num_slices=32, lot_size=100.0)
+    planner = QuantumOptimalExecutionPlanner(
+        total_shares=50000.0,
+        num_slices=32,
+        lot_size=100.0,
+        horizon=1.0,
+        volatility=0.02,
+        permanent_impact=2.5e-07,
+        temporary_impact=2.5e-06,
+        bid_ask_spread=0.01,
+        risk_aversion=1e-06,
+        max_slice_fraction=0.5,
+    )
     t0 = time.perf_counter()
     exec_res = planner.solve()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0

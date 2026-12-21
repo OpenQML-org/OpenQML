@@ -247,7 +247,7 @@ def test_defect5_classifier_multiclass_refit_and_sklearn_clone() -> None:
     y3 = np.array([0, 1, 2] * 5, dtype=np.int64)
 
     # 1. Passing in_features=4 without n_classes must NOT force n_classes=2
-    clf = QuantumClassifier(in_features=4, circuit_shape=(4, 1), epochs=2, seed=0)
+    clf = QuantumClassifier(in_features=4, circuit_shape=(4, 1), epochs=2, seed=0, lr=0.05)
     assert clf.n_classes is None
     clf.fit(X4, y3)
     assert clf.n_classes is None
@@ -258,7 +258,7 @@ def test_defect5_classifier_multiclass_refit_and_sklearn_clone() -> None:
     assert probs.shape == (15, 3)
 
     # 2. Re-fitting on new feature & class dimensions when in_features=None, n_classes=None
-    clf_auto = QuantumClassifier(circuit_shape=(4, 1), epochs=2, seed=0)
+    clf_auto = QuantumClassifier(circuit_shape=(4, 1), epochs=2, seed=0, lr=0.05)
     X3 = rng.normal(size=(10, 3))
     y2 = np.array([0, 1] * 5, dtype=np.int64)
     clf_auto.fit(X3, y2)
@@ -274,7 +274,7 @@ def test_defect5_classifier_multiclass_refit_and_sklearn_clone() -> None:
     assert clf_auto.predict_proba(X5).shape == (12, 4)
 
     # 3. Re-fitting QuantumRegressor and QuantumFeatureMap on new shapes
-    reg = QuantumRegressor(circuit_shape=(4, 1), epochs=2, seed=0)
+    reg = QuantumRegressor(circuit_shape=(4, 1), epochs=2, seed=0, lr=0.05)
     reg.fit(X3, rng.normal(size=(10,)))
     assert reg.in_features is None and reg.in_features_ == 3
     reg.fit(X5, rng.normal(size=(12,)))
@@ -313,8 +313,8 @@ def test_defect6_score_constant_targets_and_nan_rejection() -> None:
     y_reg = np.linspace(-1.0, 1.0, 10)
     y_cls = np.array([0, 1] * 5, dtype=np.int64)
 
-    reg = QuantumRegressor(circuit_shape=(4, 1), epochs=2, seed=0).fit(X, y_reg)
-    clf = QuantumClassifier(circuit_shape=(4, 1), epochs=2, seed=0).fit(X, y_cls)
+    reg = QuantumRegressor(circuit_shape=(4, 1), epochs=2, seed=0, lr=0.05).fit(X, y_reg)
+    clf = QuantumClassifier(circuit_shape=(4, 1), epochs=2, seed=0, lr=0.05).fit(X, y_cls)
 
     # Constant y (ss_tot == 0): must return 0.0 (not -1e12) when preds != y
     y_const = np.full(10, 5.0)
@@ -435,7 +435,7 @@ def test_dropin_regressor_scaling_and_classifier_label_bounds() -> None:
     )
 
     with pytest.raises(ValidationError):
-        QuantumRegressor(out_features=None, circuit_shape=(4, 1), epochs=1, seed=0)
+        QuantumRegressor(out_features=None, circuit_shape=(4, 1), epochs=1, seed=0, lr=0.05)
 
     X_big = np.full((4, 3), 1e308)
     fm_out = QuantumFeatureMap(circuit_shape=(4, 1), seed=0).fit_transform(X_big)
@@ -445,10 +445,10 @@ def test_dropin_regressor_scaling_and_classifier_label_bounds() -> None:
 
     X4 = np.array([[0.0, 0.0], [1.0, 1.0], [0.1, 0.1], [0.9, 0.9]])
     with pytest.raises(ValidationError):
-        QuantumClassifier(epochs=1, circuit_shape=(4, 1), seed=0).fit(
+        QuantumClassifier(epochs=1, circuit_shape=(4, 1), seed=0, lr=0.05).fit(
             X4, np.array([0.0, 1e30, 0.0, 1e30])
         )
     with pytest.raises(ValidationError):
-        QuantumClassifier(epochs=1, circuit_shape=(4, 1), seed=0).fit(
+        QuantumClassifier(epochs=1, circuit_shape=(4, 1), seed=0, lr=0.05).fit(
             X4, np.array([0, 2**63, 0, 2**63], dtype=np.uint64)
         )

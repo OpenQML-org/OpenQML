@@ -486,10 +486,8 @@ from .quantumai import QuantumOmegaClosedLoop as QuantumOmegaClosedLoop
 from .quantumai import QuantumStateClassifier as QuantumStateClassifier
 from .quantumai import hardware_efficient_layer_spec as hardware_efficient_layer_spec
 from .quickstart import AutoConfig as AutoConfig
-from .quickstart import QuickstartReport as QuickstartReport
 from .quickstart import embed_hybrid_layer as embed_hybrid_layer
 from .quickstart import embed_quantum_layer as embed_quantum_layer
-from .quickstart import quick_benchmark as quick_benchmark
 from .quickstart import suggest_config as suggest_config
 from .runtime import CostAwareBackend as CostAwareBackend
 from .runtime import DispatchCandidate as DispatchCandidate

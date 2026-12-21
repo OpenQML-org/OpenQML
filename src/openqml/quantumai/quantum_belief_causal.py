@@ -85,8 +85,8 @@ def run_loopy_quantum_bp(
     h_nodes: list[np.ndarray],
     h_edges: list[np.ndarray],
     *,
-    beta: float = 0.5,
-    damping: float = 0.5,
+    beta: float,
+    damping: float,
     max_iter: int = 300,
     tol: float = 1e-12,
 ) -> QBPInferenceResult:
@@ -274,7 +274,7 @@ class QuantumCausalInferenceResult:
 
 
 def evaluate_quantum_do_calculus_and_ico(
-    *, confounder_visibility: float = 0.85
+    *, confounder_visibility: float
 ) -> QuantumCausalInferenceResult:
     """Evaluate confounded Quantum SCM do-interventions, twin-world counterfactuals, and ICO
     witness.

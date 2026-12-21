@@ -133,8 +133,8 @@ class HybridDVCVSemanticEncoder:
         self,
         text: str,
         *,
-        kerr_strength: float = 0.35,
-        jc_coupling: float = 0.25,
+        kerr_strength: float,
+        jc_coupling: float,
         use_gkp_base: bool = False,
     ) -> DVCVEncodingResult:
         """Encode arbitrary Unicode characters into a single entangled qubit-oscillator state.

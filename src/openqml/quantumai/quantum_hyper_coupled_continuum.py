@@ -203,7 +203,7 @@ class HyperCoupledQuantumContinuum:
         return 0.5 * (rho_a + rho_a.conj().T)
 
     def _apply_bosonic_single_photon_loss(
-        self, rho_fock: np.ndarray, kappa_dt: float = 0.02
+        self, rho_fock: np.ndarray, kappa_dt: float
     ) -> np.ndarray:
         """Exact first-order CPTP single-photon loss Kraus channel in the supplied Fock space.
 
@@ -223,15 +223,30 @@ class HyperCoupledQuantumContinuum:
         tr = float(np.real(np.trace(out)))
         return out / max(tr, 1e-15)
 
-    def run_continuum(self, stimulus: Sequence[float]) -> HyperCoupledContinuumReport:
+    def run_continuum(
+        self,
+        stimulus: Sequence[float],
+        *,
+        seed: int,
+        theta_act: float,
+        recovery_mix: float,
+        fault_probability: float,
+        photon_loss: float,
+        t_max: float,
+        n_steps: int,
+        dephasing_gamma: float,
+    ) -> HyperCoupledContinuumReport:
         """Execute the full 8-stage live state-to-state hyper-coupled quantum continuum."""
+        for probability in (recovery_mix, fault_probability, photon_loss):
+            if not 0 <= probability <= 1:
+                raise ValueError("Mixing, fault and loss probabilities must be in [0,1].")
         vec = np.asarray(stimulus, dtype=np.float64).ravel()
         if vec.size == 0 or not np.isfinite(vec).all():
             raise ValueError("Supply a nonempty finite stimulus.")
 
         # =====================================================================
         # =====================================================================
-        bat_rep = self.battery_engine.run_supercharging_cycle(theta_act=0.1, seed=7)
+        bat_rep = self.battery_engine.run_supercharging_cycle(theta_act=theta_act, seed=seed)
         w_erg = float(bat_rep.ergotropy_charged)
         erg_phase = float(np.tanh(0.5 * max(w_erg, 0.1)))
 
@@ -308,7 +323,7 @@ class HyperCoupledQuantumContinuum:
         # =====================================================================
         # STAGE 3: Live rho_2 -> Chaos-Modulated Amplitude Damping -> 4D Petz Recovery
         # =====================================================================
-        chaos_rep = self.chaos_engine.run_chaos_krylov_audit(seed=2026)
+        chaos_rep = self.chaos_engine.run_chaos_krylov_audit(seed=seed)
         gamma = float(
             np.clip(0.32 + 0.25 * max(chaos_rep.spectral_transition_delta, 0.0), 0.28, 0.42)
         )
@@ -316,7 +331,7 @@ class HyperCoupledQuantumContinuum:
         rho_noisy = _apply_kraus(rho_2, kraus_ad)
         f_noisy = uhlmann_fidelity(rho_2, rho_noisy)
 
-        lam_reg = 0.15
+        lam_reg = recovery_mix
         sigma_prior = (1.0 - lam_reg) * rho_2 + lam_reg * (np.eye(4, dtype=np.complex128) / 4.0)
         rho_3 = _exact_petz_recovery(rho_noisy, sigma_prior, kraus_ad)
         f_petz = uhlmann_fidelity(rho_2, rho_3)
@@ -328,7 +343,7 @@ class HyperCoupledQuantumContinuum:
         rho_encoded = v_isg @ rho_3 @ v_isg.conj().T
         rho_encoded = 0.5 * (rho_encoded + rho_encoded.conj().T)
 
-        p_fault = 0.35
+        p_fault = fault_probability
         rho_fault = (1.0 - p_fault) * rho_encoded + p_fault * (
             self._fault @ rho_encoded @ self._fault.conj().T
         )
@@ -375,7 +390,7 @@ class HyperCoupledQuantumContinuum:
         rho_cat_gated_2d /= max(float(np.real(np.trace(rho_cat_gated_2d))), 1e-15)
         kc_gate_fid = uhlmann_fidelity(rho_4a_ideal_gated, rho_cat_gated_2d)
 
-        kappa_dt = 0.02
+        kappa_dt = photon_loss
         rho_cat_loss_30 = self._apply_bosonic_single_photon_loss(rho_cat_gated, kappa_dt=kappa_dt)
         rho_5 = v_cat.conj().T @ rho_cat_loss_30 @ v_cat
         rho_5 = 0.5 * (rho_5 + rho_5.conj().T)
@@ -402,7 +417,7 @@ class HyperCoupledQuantumContinuum:
         # =====================================================================
         # STAGE 6: PXP Rydberg Scar Revival Coherence Coupling onto Live rho_4
         # =====================================================================
-        scar_rep = self.scar_engine.run_scar_revival_audit(t_max=20.0, n_steps=401)
+        scar_rep = self.scar_engine.run_scar_revival_audit(t_max=t_max, n_steps=n_steps)
         c_scar = float(np.clip(scar_rep.scar_revival_fidelity, 0.0, 1.0))
         c_therm = float(np.clip(scar_rep.thermal_mean_late_fidelity, 0.0, 1.0))
 
@@ -422,7 +437,7 @@ class HyperCoupledQuantumContinuum:
         # estimation
         phi_probe = float(np.clip(phi_live * 0.12 + 0.04, 0.03, 0.12))
         met_rep = self.metrology_engine.run_heisenberg_sensing(
-            phi_true=phi_probe, dephasing_gamma=0.2
+            phi_true=phi_probe, dephasing_gamma=dephasing_gamma
         )
 
         # =====================================================================

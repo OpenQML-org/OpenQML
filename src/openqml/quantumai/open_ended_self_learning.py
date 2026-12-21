@@ -59,12 +59,12 @@ class QuantumEmpowermentResult:
 def riemannian_quantum_empowerment(
     kraus: list[np.ndarray],
     *,
-    k_actions: int = 4,
-    alpha: float = 0.5,
-    n_iters: int = 35,
-    lr_u: float = 0.25,
-    lr_p: float = 0.5,
-    seed: int = 0,
+    k_actions: int,
+    alpha: float,
+    n_iters: int,
+    lr_u: float,
+    lr_p: float,
+    seed: int | None = None,
 ) -> QuantumEmpowermentResult:
     """Maximize composite Holevo + coherent-information channel empowerment over SU(2)^K x Delta."""
     rng = np.random.default_rng(seed)
@@ -120,7 +120,7 @@ def riemannian_quantum_empowerment(
 def bures_dreaming_synthesize(
     prototype_rho: np.ndarray,
     *,
-    n_dreams: int = 8,
+    n_dreams: int,
     taus: list[float] | None = None,
 ) -> list[QuantumStatePacket]:
     """Synthesize zero-exemplar pseudo-rehearsal quantum dreams along Spherical Bures geodesics."""
@@ -215,9 +215,7 @@ def lie_algebra_dimension(
     return len(basis)
 
 
-def ewl_quantum_self_play(
-    *, n_steps: int = 200, lr: float = 0.15, seed: int = 7
-) -> EWLSelfPlayResult:
+def ewl_quantum_self_play(*, n_steps: int, lr: float, seed: int | None = None) -> EWLSelfPlayResult:
     """Discover Pareto-optimal Quantum Nash Equilibrium (3,3) via EWL extragradient self-play."""
     # Classical pool {G_Y}: converges to (D, D) = (1, 1)
     u_d = _ewl_unitary(np.pi, 0.0)

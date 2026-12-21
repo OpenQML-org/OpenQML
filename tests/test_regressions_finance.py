@@ -35,13 +35,15 @@ def test_cvar_decomposer_num_qubits_upper_bound() -> None:
 
 
 def test_factor_cvar_allocator_num_qubits_upper_bound() -> None:
-    alloc = QuantumFactorCVaRAllocator(num_qubits=12)
+    alloc = QuantumFactorCVaRAllocator(num_qubits=12, alpha=0.95, return_weight=0.5, max_weight=0.5)
     assert alloc.num_qubits == 12
 
     with pytest.raises(ValidationError):
-        QuantumFactorCVaRAllocator(num_qubits=0)
+        QuantumFactorCVaRAllocator(num_qubits=0, alpha=0.95, return_weight=0.5, max_weight=0.5)
     for high_nq in (13, 16, 20):
-        hi_alloc = QuantumFactorCVaRAllocator(num_qubits=high_nq)
+        hi_alloc = QuantumFactorCVaRAllocator(
+            num_qubits=high_nq, alpha=0.95, return_weight=0.5, max_weight=0.5
+        )
         assert hi_alloc.num_qubits == high_nq
 
 

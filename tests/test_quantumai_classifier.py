@@ -11,7 +11,7 @@ def test_encoder_and_state_classification_use_the_public_namespace():
     assert oq.QuantumOmegaClosedLoop is oq.quantumai.QuantumOmegaClosedLoop
     vocab = oq.CharacterQuantumVocabulary().fit_texts(["量子"])
     for mode in ("qrac", "unitary"):
-        config = oq.QuantumEncodingConfig(2, mode, "none")
+        config = oq.QuantumEncodingConfig(2, mode, "none", encoding_layers=2)
         encoder = oq.CharacterQuantumEncoder(vocab, config)
         states = encoder.encode_text("量子量子")
         labels = ["first", "second", "first", "second"]

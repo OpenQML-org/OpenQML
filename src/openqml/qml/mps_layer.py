@@ -2410,7 +2410,7 @@ def _create_torch_mps_quantum_layer():
             max_bond_dimension: int = 32,
             max_discarded_weight: float | None = None,
             init_strategy: str = "gaussian",
-            seed: int = 0,
+            seed: int | None = None,
             dtype: Any = None,
         ) -> None:
             super().__init__()
@@ -2603,7 +2603,7 @@ def MPSQuantumLayer(
     max_bond_dimension: int = 32,
     max_discarded_weight: float | None = None,
     init_strategy: str = "gaussian",
-    seed: int = 0,
+    seed: int | None = None,
     dtype: Any = None,
 ):
     """Instantiate an end-to-end differentiable MPS-backed PyTorch quantum layer."""

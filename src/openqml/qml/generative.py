@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..compute.kernel import _array_backend, memory_budget
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
@@ -399,8 +400,9 @@ class MPSBornMachine:
         bond_dim: int | None = None,
         max_bond_dim: int = 16,
         cutoff: float = 1e-10,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         self.num_qubits = integer(num_qubits, "num_qubits", 2)
         self.max_bond_dim = integer(max_bond_dim, "max_bond_dim", 1)
         if bond_dim is None:
@@ -486,8 +488,9 @@ class MPSBornMachine:
         """Exact mean negative log-likelihood -(1/B) sum log p(x)."""
         return float(-np.mean(self.log_prob(samples)))
 
-    def sample(self, num_samples: int, *, seed: int = 0) -> np.ndarray:
+    def sample(self, num_samples: int, *, seed: int | None = None) -> np.ndarray:
         """Exact O(N * chi^2) autoregressive ancestral sampling (zero MCMC burn-in)."""
+        seed = resolve_seed(seed)
         n_samp = integer(num_samples, "num_samples", 1)
         self._right_canonicalize()
         rng = np.random.default_rng(int(seed))

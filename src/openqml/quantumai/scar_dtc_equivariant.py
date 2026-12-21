@@ -101,7 +101,7 @@ class PXPQuantumScarMemory:
         self.n_qubits = int(n_qubits)
         self.H = build_pxp_hamiltonian(self.n_qubits, pbc=pbc)
 
-    def simulate_neel_revivals(self, t_max: float = 8.0, n_steps: int = 81) -> PXPScarRevivalResult:
+    def simulate_neel_revivals(self, t_max: float, n_steps: int) -> PXPScarRevivalResult:
         """Evolve |Z2> = |1010...> under H_PXP and measure revival fidelity & backflow."""
         neel_idx = sum(1 << i for i in range(0, self.n_qubits, 2))
         psi0 = np.zeros(1 << self.n_qubits, dtype=np.complex128)
@@ -199,7 +199,7 @@ class FloquetDTCReservoir:
         z2 = (self.z_signs[:-1] * self.z_signs[1:]) @ probs
         return np.concatenate([z1, z2])
 
-    def evolve_subharmonic(self, x: np.ndarray, n_cycles: int = 12) -> DTCSubharmonicResult:
+    def evolve_subharmonic(self, x: np.ndarray, n_cycles: int) -> DTCSubharmonicResult:
         """Evolve under U_F for n_cycles and measure period-2T subharmonic order."""
         psi = self.encode_input(x)
         z0_hist = np.empty(n_cycles + 1, dtype=np.float64)
@@ -317,7 +317,7 @@ def compute_exact_dla_dim(
     return len(basis)
 
 
-def audit_z2_gauge_equivariance(n_sites: int, seed: int = 7) -> GaugeEquivarianceResult:
+def audit_z2_gauge_equivariance(n_sites: int, seed: int | None = None) -> GaugeEquivarianceResult:
     """Project random local generators onto the Z_2 Gauss-law commutant & audit DLA dim."""
     n_qubits = 2 * n_sites
     dim = 1 << n_qubits

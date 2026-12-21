@@ -15,12 +15,14 @@ from typing import Any
 
 import numpy as np
 
+from .._random import resolve_seed
 from .._shape import CircuitShape, circuit_dimensions
 from ..errors import ValidationError
 from ..ir.core import Circuit, Parameter
 from ..ir.observables import PauliString
 from ..qml.unified_hybrid import UnifiedHybridLayer
 from ..sim.dense import statevector
+from .copula import QuantumCopulaConfig, QuantumCopulaPlan
 from .df_dro import solve_deadzone_projection
 from .quantum import CardinalityProblem
 from .quantum_portfolio import (
@@ -440,10 +442,10 @@ class QuantPortfolioOptimizer:
 
     def __init__(
         self,
-        risk_aversion: float = 1.0,
-        max_weight: float = 0.35,
-        min_weight: float = 0.0,
-        turnover_penalty: float = 0.01,
+        risk_aversion: float,
+        max_weight: float,
+        min_weight: float,
+        turnover_penalty: float,
         cardinality: int | None = None,
         mode: str = "auto",
         seed: int | None = None,
@@ -928,12 +930,12 @@ class QuantPortfolioOptimizer:
         self,
         returns: Any,
         *,
-        rebalance_every: int = 20,
-        lookback: int = 60,
-        transaction_cost_bps: float = 10.0,
-        slippage_bps: float = 0.0,
-        risk_free_rate: float = 0.0,
-        periods_per_year: int = 252,
+        rebalance_every: int,
+        lookback: int,
+        transaction_cost_bps: float,
+        slippage_bps: float,
+        risk_free_rate: float,
+        periods_per_year: int,
     ) -> QuantBacktestSummary:
         """Run a rolling-window out-of-sample portfolio backtest with weight drift and transaction
         costs.
@@ -1098,6 +1100,8 @@ def _build_alpha_hybrid_layer(circuit_shape: CircuitShape, seed: int | None) -> 
 def _reconstruct_torch_quant_alpha(
     circuit_shape: CircuitShape,
     seed: int | None,
+    epochs: int,
+    lr: float,
     in_dim: int | None,
     dtype_name: str,
     state_dict_np: dict[str, np.ndarray],
@@ -1108,7 +1112,7 @@ def _reconstruct_torch_quant_alpha(
     import torch
 
     dt = getattr(torch, dtype_name, torch.float32)
-    sig = QuantAlphaSignal(circuit_shape=circuit_shape, seed=seed)
+    sig = QuantAlphaSignal(circuit_shape=circuit_shape, seed=seed, epochs=epochs, lr=lr)
     if has_stats and "feat_mean" in state_dict_np and "feat_std" in state_dict_np:
         sig._feat_mean = state_dict_np["feat_mean"].copy()
         sig._feat_std = state_dict_np["feat_std"].copy()
@@ -1126,8 +1130,8 @@ class QuantAlphaSignal:
         self,
         *,
         circuit_shape: CircuitShape | None = None,
-        epochs: int = 25,
-        lr: float = 0.05,
+        epochs: int,
+        lr: float,
         seed: int | None = None,
     ) -> None:
         if circuit_shape is not None:
@@ -1352,6 +1356,7 @@ class QuantAlphaSignal:
         n_q = self._n_q
         cap = self.resolved_shape_
         seed_val = self.seed
+        epochs, lr = self.epochs, self.lr
 
         proj_w = self._proj_w
         proj_b = self._proj_b
@@ -1426,6 +1431,8 @@ class QuantAlphaSignal:
                     (
                         self._circuit_shape,
                         self._seed,
+                        epochs,
+                        lr,
                         resolved_in,
                         dt_name,
                         sd_np,
@@ -1448,13 +1455,15 @@ class QuantRiskEstimator:
 
     def __init__(
         self,
-        confidence: float = 0.95,
-        n_paths: int = 2048,
+        confidence: float | None = None,
+        n_paths: int | None = None,
         seed: int | None = None,
         *,
         confidence_level: float | None = None,
         method: str = "classical",
     ) -> None:
+        if (confidence is None) == (confidence_level is None):
+            raise ValidationError("Supply exactly one of confidence or confidence_level.")
         raw_conf = confidence if confidence_level is None else confidence_level
         conf = _validate_real(raw_conf, "confidence")
         if not (0.5 < conf < 1.0):
@@ -1718,8 +1727,8 @@ class QuantumOUMeanReversionPlanner:
         self,
         *,
         dt: float = 1.0 / 252.0,
-        discount_rate: float = 0.05,
-        transaction_cost: float = 0.002,
+        discount_rate: float,
+        transaction_cost: float,
     ) -> None:
         if dt <= 0.0 or discount_rate <= 0.0 or transaction_cost < 0.0:
             raise ValidationError(
@@ -2031,12 +2040,12 @@ class YieldCurveTermStructureEngine:
         self,
         params: NSSParams,
         *,
-        maturity: float = 10.0,
-        coupon_rate: float = 0.04,
-        freq: int = 2,
-        face: float = 100.0,
-        key_tenors: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0),
-        bump_bp: float = 1.0,
+        maturity: float,
+        coupon_rate: float,
+        freq: int,
+        face: float,
+        key_tenors: tuple[float, ...],
+        bump_bp: float,
     ) -> dict[str, Any]:
         """
         Price a fixed-coupon bond and compute Modified Duration, Convexity, and Key-Rate DV01s.
@@ -2146,11 +2155,14 @@ class HybridQuantumClassicalPricer:
     Quantum Copula specifically estimate the non-Gaussian jump-tail residual.
     """
 
-    def __init__(
-        self, *, seed: int = 42, num_paths: int = 4096, iqae_epsilon: float = 0.01
-    ) -> None:
-        if num_paths < 64:
-            raise ValidationError("num_paths must be >= 64.")
+    def __init__(self, *, seed: int | None = None, num_paths: int, iqae_epsilon: float) -> None:
+        seed = resolve_seed(seed)
+        if (
+            isinstance(num_paths, bool)
+            or not isinstance(num_paths, (int, np.integer))
+            or num_paths < 1
+        ):
+            raise ValidationError("num_paths must be a positive integer.")
         if not math.isfinite(iqae_epsilon) or iqae_epsilon <= 0.0:
             raise ValidationError("iqae_epsilon must be finite positive.")
         self.seed = int(seed)
@@ -2165,9 +2177,9 @@ class HybridQuantumClassicalPricer:
         maturity: float,
         rate: float,
         sigma: float,
-        jump_intensity: float = 0.5,
-        jump_mean: float = -0.08,
-        jump_std: float = 0.15,
+        jump_intensity: float,
+        jump_mean: float,
+        jump_std: float,
         option_type: str = "european_call",
     ) -> HybridControlVariateResult:
         """Price a Merton jump-diffusion option via BS control variate + quantum IQAE residual."""
@@ -2259,15 +2271,15 @@ class HybridQuantumClassicalPricer:
     def estimate_portfolio_tail_risk(
         self,
         returns: Any,
-        weights: Sequence[float] | np.ndarray | None = None,
+        weights: Sequence[float] | np.ndarray | dict[str, float],
         *,
-        confidence: float = 0.95,
+        confidence: float,
+        copula_config: QuantumCopulaConfig,
     ) -> dict[str, Any]:
         """Fuse classical Gaussian analytical VaR/CVaR with entangled QuantumCopula tail correction.
 
         Accepts a pandas DataFrame, dict of asset return series, or 2D numpy array (T, N).
         """
-        from .copula import QuantumCopulaConfig, QuantumCopulaPlan
 
         if (
             isinstance(confidence, (bool, np.bool_))
@@ -2298,11 +2310,11 @@ class HybridQuantumClassicalPricer:
                 raise ValidationError("returns must be a 2D array, dict of series, or DataFrame.")
             asset_names = [f"asset_{i}" for i in range(mat.shape[1])]
 
-        if mat.ndim != 2 or mat.shape[0] < 10 or mat.shape[1] < 2 or not np.isfinite(mat).all():
-            raise ValidationError("returns must be finite with shape (T >= 10, N >= 2).")
+        if mat.ndim != 2 or mat.shape[0] < 2 or mat.shape[1] < 2 or not np.isfinite(mat).all():
+            raise ValidationError("returns must be finite with shape (T >= 2, N >= 2).")
         n_assets = mat.shape[1]
         if weights is None:
-            w = np.full(n_assets, 1.0 / n_assets, dtype=np.float64)
+            raise ValidationError("Supply the portfolio weights for the return columns.")
         elif isinstance(weights, dict):
             missing = [a for a in asset_names if a not in weights]
             if missing:
@@ -2329,51 +2341,38 @@ class HybridQuantumClassicalPricer:
         gauss_cvar = max(gauss_var, -(port_mu - port_sigma * phi_z / max(alpha, 1e-9)))
 
         # 2. Entangled QuantumCopula non-Gaussian joint tail correction
-        q_dim = min(n_assets, 4)
-        qpa = 2 if q_dim >= 4 else 3
-        top_idx = np.argsort(np.abs(w))[::-1][:q_dim]
-        sub_mat = mat[:, top_idx]
-        sub_w = w[top_idx]
-        sub_w = sub_w / max(float(np.sum(np.abs(sub_w))), 1e-12) * float(np.sum(np.abs(w)))
-        copula = QuantumCopulaPlan(
-            QuantumCopulaConfig(
-                n_assets=q_dim,
-                qubits_per_asset=qpa,
-                n_layers=2,
-                max_iters=25,
-                seed=self.seed,
-            )
-        )
-        fit_res = copula.fit(sub_mat)
-        n_mc = 4096
+        if copula_config.n_assets != n_assets:
+            raise ValidationError("Copula asset count must match the return matrix.")
+        copula = QuantumCopulaPlan(copula_config)
+        fit_res = copula.fit(mat)
+        qpa = copula_config.qubits_per_asset
+        n_mc = self.num_paths
         u_samples = copula.sample_uniform(n_mc, theta=fit_res.theta, seed=self.seed)
         sim_ret = np.empty_like(u_samples)
-        for j in range(q_dim):
-            sim_ret[:, j] = np.quantile(sub_mat[:, j], np.clip(u_samples[:, j], 1e-4, 1.0 - 1e-4))
-        q_port_losses = -(sim_ret @ sub_w)
+        for j in range(n_assets):
+            sim_ret[:, j] = np.quantile(mat[:, j], np.clip(u_samples[:, j], 1e-4, 1.0 - 1e-4))
+        q_port_losses = -(sim_ret @ w)
         q_var = float(np.quantile(q_port_losses, conf))
         tail_mask = q_port_losses >= q_var
         q_cvar = float(np.mean(q_port_losses[tail_mask])) if np.any(tail_mask) else q_var
 
         # Matched-discretization Gaussian copula reference to cancel binning & marginal bias
         rng_ref = np.random.default_rng(self.seed + 1009)
-        sub_corr = np.corrcoef(sub_mat, rowvar=False)
+        sub_corr = np.corrcoef(mat, rowvar=False)
         sub_corr = np.nan_to_num(sub_corr, nan=0.0, posinf=0.0, neginf=0.0)
         np.fill_diagonal(sub_corr, 1.0)
         eigvals, eigvecs = np.linalg.eigh(0.5 * (sub_corr + sub_corr.T))
         chol = eigvecs @ np.diag(np.sqrt(np.maximum(eigvals, 1e-12)))
-        z_g = rng_ref.standard_normal((n_mc, q_dim)) @ chol.T
+        z_g = rng_ref.standard_normal((n_mc, n_assets)) @ chol.T
         u_g = 0.5 * (1.0 + np.vectorize(math.erf)(z_g / math.sqrt(2.0)))
         n_bins = float(1 << qpa)
         u_g_binned = (
             np.floor(np.clip(u_g, 0.0, 1.0 - 1e-12) * n_bins) + rng_ref.random(u_g.shape)
         ) / n_bins
         g_sim_ret = np.empty_like(u_g_binned)
-        for j in range(q_dim):
-            g_sim_ret[:, j] = np.quantile(
-                sub_mat[:, j], np.clip(u_g_binned[:, j], 1e-4, 1.0 - 1e-4)
-            )
-        g_ref_losses = -(g_sim_ret @ sub_w)
+        for j in range(n_assets):
+            g_sim_ret[:, j] = np.quantile(mat[:, j], np.clip(u_g_binned[:, j], 1e-4, 1.0 - 1e-4))
+        g_ref_losses = -(g_sim_ret @ w)
         sub_g_var = float(np.quantile(g_ref_losses, conf))
         g_tail_mask = g_ref_losses >= sub_g_var
         sub_g_cvar = float(np.mean(g_ref_losses[g_tail_mask])) if np.any(g_tail_mask) else sub_g_var

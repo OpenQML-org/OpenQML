@@ -177,10 +177,10 @@ class RiemannianSemanticHamiltonianLearner:
         self,
         encoder: NonCommutativeQuantumTextEncoder,
         corpus: Sequence[tuple[str, int]],
-        epochs: int = 50,
-        lr_token: float = 0.65,
-        lr_sem: float = 0.45,
-        lie_decay: float = 0.90,
+        epochs: int,
+        lr_token: float,
+        lr_sem: float,
+        lie_decay: float,
     ) -> tuple[float, float]:
         """Train token Hermitian generators H_w in i*su(d) + semantic H_sem(theta) via Frechet
         gradients.
@@ -305,9 +305,9 @@ class StiefelCPTPMemoryChannel:
         patterns: Sequence[np.ndarray],
         noisy_probes: Sequence[np.ndarray],
         probe_targets: Sequence[np.ndarray],
-        steps: int = 90,
-        lr: float = 0.60,
-        alpha: float = 1.8,
+        steps: int,
+        lr: float,
+        alpha: float,
     ) -> tuple[float, float]:
         """Train a channel to return noisy probes to their target states."""
 

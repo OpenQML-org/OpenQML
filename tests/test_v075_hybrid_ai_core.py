@@ -161,7 +161,11 @@ def test_init_strategies_reports_true_identity_pairing_ratio() -> None:
         oq.Circuit(3).ry(oq.Parameter("a"), 0).rx(oq.Parameter("b"), 1).rz(oq.Parameter("c"), 2)
     )
     diag_unpaired = diagnose_barren_plateau(
-        c_unpaired, oq.PauliString("ZII"), n_samples=4, init_strategy="identity_block", seed=0
+        c_unpaired,
+        oq.PauliString("ZII"),
+        n_samples=4,
+        init_strategy="identity_block",
+        seed=0,
     )
     assert diag_unpaired.exact_identity_pairing_ratio == pytest.approx(0.0)
 
@@ -174,7 +178,11 @@ def test_init_strategies_reports_true_identity_pairing_ratio() -> None:
         .ry(oq.Parameter("p3"), 1)
     )
     diag_paired = diagnose_barren_plateau(
-        c_paired, oq.PauliString("ZI"), n_samples=4, init_strategy="identity_block", seed=0
+        c_paired,
+        oq.PauliString("ZI"),
+        n_samples=4,
+        init_strategy="identity_block",
+        seed=0,
     )
     assert diag_paired.exact_identity_pairing_ratio == pytest.approx(1.0)
 
@@ -683,6 +691,7 @@ def test_quantum_greeks_and_correlated_basket_pricer() -> None:
         maturity=1.0,
         rate=0.05,
         payoff_type="best_of_call",
+        weights=(0.5, 0.5),
     )
     p_bask = bp.price(
         spots=(100.0, 100.0),
@@ -692,6 +701,7 @@ def test_quantum_greeks_and_correlated_basket_pricer() -> None:
         maturity=1.0,
         rate=0.05,
         payoff_type="basket_call",
+        weights=(0.5, 0.5),
     )
     p_worst = bp.price(
         spots=(100.0, 100.0),
@@ -701,6 +711,7 @@ def test_quantum_greeks_and_correlated_basket_pricer() -> None:
         maturity=1.0,
         rate=0.05,
         payoff_type="worst_of_call",
+        weights=(0.5, 0.5),
     )
     assert p_best.price >= p_bask.price >= p_worst.price
 
@@ -3394,7 +3405,15 @@ def test_quantum_dupire_local_vol_pricer_flat_smile_and_skew():
     )
     # 1. Flat smile: Dupire local vol must equal atm_vol everywhere
     lv_flat = pricer.dupire_local_vol(
-        spot=100.0, strike=105.0, rate=0.03, div=0.0, tau=0.5, atm_vol=0.22, skew=0.0, smile=0.0
+        spot=100.0,
+        strike=105.0,
+        rate=0.03,
+        div=0.0,
+        tau=0.5,
+        atm_vol=0.22,
+        skew=0.0,
+        smile=0.0,
+        term_slope=0.0,
     )
     assert abs(lv_flat - 0.22) < 1e-3
 
@@ -3409,6 +3428,8 @@ def test_quantum_dupire_local_vol_pricer_flat_smile_and_skew():
         skew=-0.12,
         smile=0.04,
         option_type="call",
+        div=0.0,
+        term_slope=0.0,
     )
     put_res = pricer.price_option(
         spot=100.0,
@@ -3419,6 +3440,8 @@ def test_quantum_dupire_local_vol_pricer_flat_smile_and_skew():
         skew=-0.12,
         smile=0.04,
         option_type="put",
+        div=0.0,
+        term_slope=0.0,
     )
     assert isinstance(call_res, QuantumLocalVolResult)
     assert call_res.min_local_vol < call_res.max_local_vol
@@ -4112,7 +4135,9 @@ def test_incremental_mps_adjoint_qng_black_litterman_and_grad_cert():
             [0.005, 0.004, 0.006, 0.035],
         ]
     )
-    bl = QuantumBlackLittermanAllocator(cardinality=2, max_weight=0.7, seed=42).allocate(
+    bl = QuantumBlackLittermanAllocator(
+        cardinality=2, max_weight=0.7, seed=42, risk_aversion=2.5, tau=0.05
+    ).allocate(
         cov,
         np.array([0.30, 0.25, 0.25, 0.20]),
         pick_matrix=np.array([[1.0, -1.0, 0.0, 0.0]]),
@@ -4410,9 +4435,9 @@ def test_frontier_shadows_c99_mps_born_regime_kelly_and_ftqc() -> None:
     # 3. QuantumRegimeKellyAllocator detects crash regime and tilts defensive
     r_bull = rng.normal(loc=[0.0004, 0.0012, 0.0010], scale=[0.005, 0.012, 0.014], size=(100, 3))
     r_bear = rng.normal(loc=[0.0002, -0.0035, -0.0040], scale=[0.006, 0.032, 0.035], size=(50, 3))
-    rk = QuantumRegimeKellyAllocator(num_regimes=2, kelly_fraction=0.5, cvar_penalty=2.0).allocate(
-        np.vstack([r_bull, r_bear])
-    )
+    rk = QuantumRegimeKellyAllocator(
+        num_regimes=2, kelly_fraction=0.5, cvar_penalty=2.0, cvar_alpha=0.95
+    ).allocate(np.vstack([r_bull, r_bear]))
     assert abs(float(np.sum(rk.weights)) - 1.0) < 1e-10
     assert rk.portfolio_cvar_95 >= rk.portfolio_var_95 - 1e-12
     assert rk.weights[0] > 0.4
@@ -4809,7 +4834,15 @@ def test_frontier_dsb_qubo_kfac_nss_yield_and_qwc_grouping():
     mats = np.array([0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 30.0])
     fit = eng.calibrate_nss(mats, eng.zero_rate(mats, true_nss))
     assert fit.rmse_bps < 1e-5 and fit.positive_forwards
-    bond = eng.bond_risk_and_key_rate_dv01(fit.params, maturity=10.0, coupon_rate=0.045)
+    bond = eng.bond_risk_and_key_rate_dv01(
+        fit.params,
+        maturity=10.0,
+        coupon_rate=0.045,
+        freq=2,
+        face=100.0,
+        key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+        bump_bp=1.0,
+    )
     assert bond["dv01_reconciliation_err"] < 1e-6
 
     # 4. QWC Measurement Grouping & Shot-Variance Certification

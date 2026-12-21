@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError, _as_tuple
 from ..ir.core import Circuit, CircuitBuilder, integer
@@ -293,8 +294,8 @@ class SABRSmileCalibrator:
         strikes: Sequence[float] | np.ndarray,
         market_vols: Sequence[float] | np.ndarray,
         *,
-        beta: float = 0.5,
-        rate: float = 0.0,
+        beta: float,
+        rate: float,
         density_grid_points: int = 81,
     ) -> SABRCalibrationResult:
         """
@@ -556,11 +557,12 @@ class SVILocalVolatilityEngine:
         rate: float = 0.0,
         mc_paths: int = 8000,
         mc_steps: int = 40,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> SSVICalibrationResult:
         """
         Calibrate arbitrage-free SSVI surface and verify Dupire local-vol Monte Carlo repricing.
         """
+        seed = resolve_seed(seed)
         from scipy.optimize import least_squares
 
         if (

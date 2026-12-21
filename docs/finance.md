@@ -45,6 +45,9 @@ These formulations define the numerical problem rather than guaranteeing a speed
 
 ## Portfolio allocation and backtests
 
+Set risk aversion, the lower and upper asset weight bounds and the turnover penalty explicitly. Risk estimation requires a confidence level and a path count. `QuantAlphaSignal` takes `epochs` and `lr` from the caller. The [command-line example](../examples/quant_zero_physics.py) reads a return matrix and a separate configuration file.
+
+
 Pass arithmetic returns of shape `(observations, assets)` in decimal units (for example, `0.01` for 1%) to `QuantPortfolioOptimizer.optimize(returns)`. You can also supply prices or an explicit covariance matrix with expected returns. Configure `cardinality` to fix the number of holdings and set `min_weight` and `max_weight` to bound position sizes.
 
 In `mode="auto"`:
@@ -54,9 +57,14 @@ In `mode="auto"`:
 
 Check `alloc.mode_used` and `alloc.is_quantum_path` to confirm which solver ran. For a direct single-call entry point on fixed-cardinality problems, use `optimize_cardinality_portfolio`.
 
-Call `.backtest(returns, rebalance_every=20, lookback=60)` to fit weights on rolling historical windows and evaluate out-of-sample performance. Position weights drift with realized returns between rebalances. Configure `transaction_cost_bps` and `slippage_bps` for one-way trading costs. Set `periods_per_year` to match your observation frequency when computing annualized statistics.
+Supply the rebalance interval, lookback, transaction costs, slippage, risk-free rate and periods per year to `.backtest(returns, **settings)` to fit weights on rolling historical windows and evaluate out-of-sample performance. Position weights drift with realized returns between rebalances. Configure `transaction_cost_bps` and `slippage_bps` for one-way trading costs. Set `periods_per_year` to match your observation frequency when computing annualized statistics.
 
 ## Tail risk and pricing
+
+`HestonCOSParams` and `RoughBergomiParams` require complete market inputs. Pass rates, dividends, volatility parameters and correlations in consistent units. The rough volatility pricer also accepts individual inputs with either volatility or initial variance.
+
+`HybridQuantumClassicalPricer.estimate_portfolio_tail_risk` accepts the return matrix, weights, confidence and a `QuantumCopulaConfig` covering every asset. The copula uses the pairwise root mean square distance across all observations to scale the supplied bandwidths. Large grids use separable Gaussian factors and tiled data kernels within `max_memory_mb`. The grid still grows exponentially with the product of asset count and qubits per asset.
+
 
 - **`QuantRiskEstimator`**: estimates `var` and `cvar` in loss units with `method="classical"` by default. When given a 2D asset-return matrix, pass `weights` to construct the portfolio series (defaulting to equal weights). Set `method="iqae_simulation"` to include a simulated IQAE estimate in `iqae_cvar` when supported. Inspect `execution_path` to verify the active path.
 - **`QuantumTailRiskEstimator`**: operates on an explicit finite loss distribution and reuses state preparation across cumulative-probability and excess-loss estimates. When the cumulative probability interval straddles the VaR cutoff, it resolves the threshold using the supplied probability weights.

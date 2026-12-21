@@ -133,7 +133,7 @@ class PseudoTelepathyConsensusEngine:
         a_vec, b_vec = outcomes[idx]
         return a_vec, b_vec, (a_vec[c] == b_vec[r])
 
-    def run_consensus_audit(self, seed: int = 42) -> PseudoTelepathyResult:
+    def run_consensus_audit(self, seed: int | None = None) -> PseudoTelepathyResult:
         """Verify Mermin-Peres (9/9), GHZ-Mermin (4/4), no-signaling, and Born collapse."""
         alg_err = self.verify_mp_algebra()
 

@@ -48,7 +48,7 @@ class QuantumMetrologyResult:
 class QuantumMetrologyHeisenbergEngine:
     """Symmetric Dicke-subspace Heisenberg-limit quantum phase sensor & OAT squeezer."""
 
-    def __init__(self, n_spins: int = 12) -> None:
+    def __init__(self, n_spins: int) -> None:
         if n_spins < 4 or (n_spins % 2) != 0:
             raise ValueError("n_spins must be an even integer >= 4.")
         self.N: int = int(n_spins)
@@ -101,7 +101,7 @@ class QuantumMetrologyHeisenbergEngine:
         return xi_r2, qfi_opt
 
     def run_heisenberg_sensing(
-        self, phi_true: float = 0.07, dephasing_gamma: float = 0.2
+        self, phi_true: float, dephasing_gamma: float
     ) -> QuantumMetrologyResult:
         """Compare CSS SQL, GHZ Heisenberg Limit, OAT spin squeezing, & parity Born readout."""
         comm_err = float(np.linalg.norm((self.Jx @ self.Jy - self.Jy @ self.Jx) - 1j * self.Jz))

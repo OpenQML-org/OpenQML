@@ -221,7 +221,7 @@ class NoiseModel:
 @dataclass(frozen=True)
 class TrajectoryConfig:
     n_trajectories: int = 512
-    seed: int | None = 42
+    seed: int | None = None
     antithetic: bool = True
     delta: float = 0.05
     max_memory_mb: float = 512.0

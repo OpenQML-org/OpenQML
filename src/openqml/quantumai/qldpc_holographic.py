@@ -154,11 +154,11 @@ def relay_bp_osd0_decode(
     h_csr: sparse.csr_matrix,
     syndrome: np.ndarray,
     *,
-    p_err: float = 0.01,
+    p_err: float,
     max_iter: int = 40,
-    alpha: float = 0.75,
-    gamma_range: tuple[float, float] = (-0.25, 0.95),
-    seed: int = 0,
+    alpha: float,
+    gamma_range: tuple[float, float],
+    seed: int | None = None,
 ) -> RelayBPDecodeResult:
     """Min-Sum Belief Propagation with Relay-BP disordered memory strengths + OSD-0."""
     if not np.isfinite(p_err) or not (0.0 < p_err < 1.0):

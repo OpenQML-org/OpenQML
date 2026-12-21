@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 from ..ir.core import Circuit, integer
 
@@ -306,8 +307,9 @@ class QuantumNaturalSPSA:
         perturbation: float = 0.05,
         regularization: float = 0.05,
         resamplings: int = 1,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         from ..ir.core import Circuit
 
         if not isinstance(circuit, Circuit):
@@ -1081,9 +1083,10 @@ class QuantumThermalizer:
         *,
         steps: int = 40,
         lr: float = 0.25,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> QuantumThermalizerResult:
         """Minimize Helmholtz free energy via Adam to prepare the Gibbs state exp(-beta H)/Z."""
+        seed = resolve_seed(seed)
         import numpy as np
 
         integer(steps, "steps", 1)
@@ -1258,8 +1261,9 @@ class VariationalQuantumDeflation:
         parameters=None,
         num_states: int = 2,
         betas=None,
-        seed: int = 42,
+        seed: int | None = None,
     ):
+        seed = resolve_seed(seed)
         from ..ir.core import Circuit
 
         if not isinstance(circuit, Circuit):
@@ -1818,9 +1822,10 @@ class QuantumSingularValueTransformation:
         steps: int = 350,
         lr: float = 0.06,
         restarts: int = 3,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> tuple[tuple[float, ...], float]:
         """Synthesize QSP/QSVT phase angles Phi so Re(P(x)) approximates target_fn(x)."""
+        seed = resolve_seed(seed)
         import numpy as np
 
         lo, hi = float(domain[0]), float(domain[1])
@@ -2045,8 +2050,9 @@ class VariationalQuantumLinearSolver:
         steps: int = 80,
         lr: float = 0.08,
         use_bfgs_polish: bool = True,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         from ..errors import ValidationError
         from ..ir.core import Circuit
 

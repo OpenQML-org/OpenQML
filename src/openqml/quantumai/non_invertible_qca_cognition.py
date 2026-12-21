@@ -25,6 +25,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .._random import resolve_seed
+
 
 def _vn_entropy(rho: np.ndarray) -> float:
     ev = np.linalg.eigvalsh(0.5 * (rho + rho.conj().T))
@@ -58,7 +60,8 @@ class NonInvertibleQCAReport:
 class NonInvertibleQCACognitionEngine:
     """Non-invertible Kramers-Wannier categorical symmetry + chiral GNVW-index QCA engine."""
 
-    def __init__(self, lattice_size: int = 6, seed: int = 7) -> None:
+    def __init__(self, lattice_size: int, seed: int | None = None) -> None:
+        seed = resolve_seed(seed)
         if lattice_size < 6 or lattice_size % 2 != 0:
             raise ValueError("lattice_size must be an even integer >= 6.")
         self.L = int(lattice_size)

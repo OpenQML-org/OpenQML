@@ -48,7 +48,7 @@ class QRFRelativityResult:
 class QuantumReferenceFrameEngine:
     """Discrete Z_d 3-system perspective-neutral QRF cognitive observer switcher."""
 
-    def __init__(self, d: int = 6) -> None:
+    def __init__(self, d: int) -> None:
         if d < 2:
             raise ValueError("Cyclic group dimension d must be >= 2.")
         self.d: int = int(d)
@@ -85,8 +85,8 @@ class QuantumReferenceFrameEngine:
 
     def switch_frame_and_collapse(
         self,
-        x_b0: int = 2,
-        seed: int = 42,
+        x_b0: int,
+        seed: int | None = None,
     ) -> QRFRelativityResult:
         """Switch observer frame A -> C, proving entanglement relativity & Dirac invariance."""
         d = self.d

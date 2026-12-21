@@ -21,42 +21,33 @@ Use `list_models()` and `create_model(name)` to inspect or instantiate registere
 ### Drop-in framework layers
 
 ```python
-import torch
-import torch.nn as nn
+from torch import nn
 from openqml import QuantumLinear, QuantumResidualBlock
 
-block = QuantumResidualBlock(8, residual_scale=0.2, seed=42)
-head = QuantumLinear(8, 2, residual=True, seed=42)
 
-model = nn.Sequential(nn.Linear(16, 8), block.to_torch(), head.to_torch())
-logits = model(torch.randn(16, 16))
-logits.sum().backward()
-
-jax_params, jax_apply = block.as_jax()
-flax_module = block.as_flax()
+def build_model(features, *, outputs, seed=None):
+    width = features.shape[-1]
+    return nn.Sequential(
+        QuantumResidualBlock(width, seed=seed).to_torch(),
+        QuantumLinear(width, outputs, seed=seed).to_torch(),
+    )
 ```
 
 ### Tabular estimators and feature maps
 
+Supply `epochs` and `lr` when constructing either tabular estimator. The higher-level `Model` can infer hidden width from input and output dimensions, and circuit width and depth from the feature count. If you omit the learning rate, the model uses the inverse square root of its parameter count. Set a seed to reuse the same initialization.
+
+
 ```python
-import numpy as np
 from openqml import QuantumClassifier, QuantumFeatureMap, QuantumRegressor
 
-rng = np.random.default_rng(42)
-X = rng.normal(size=(80, 4))
-y_cls = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
-y_reg = np.sin(X[:, 0]) + 0.5 * X[:, 1]
 
-clf = QuantumClassifier(in_features=4, n_classes=2, epochs=20, seed=42).fit(X[:60], y_cls[:60])
-reg = QuantumRegressor(in_features=4, epochs=20, seed=42).fit(X[:60], y_reg[:60])
-fmap = QuantumFeatureMap(in_features=4, out_features=6, seed=42)
-K = fmap.fit(X[:20]).kernel_matrix(X[:20])
-
-print(
-    f"Accuracy: {clf.score(X[60:], y_cls[60:]):.3f}, "
-    f"R^2: {reg.score(X[60:], y_reg[60:]):.3f}, "
-    f"K shape: {K.shape}"
-)
+def fit_table(train_x, labels, values, test_x, *, epochs, lr, width, seed=None):
+    settings = dict(epochs=epochs, lr=lr, seed=seed)
+    clf = QuantumClassifier(**settings).fit(train_x, labels)
+    reg = QuantumRegressor(**settings).fit(train_x, values)
+    fmap = QuantumFeatureMap(out_features=width, seed=seed).fit(train_x)
+    return clf, reg, fmap.kernel_matrix(test_x, train_x)
 ```
 
 ## Structured Architectures (`HybridArchitecture`)
@@ -198,8 +189,9 @@ External `QuantumLayer` instances support `gradient_method="batched-shift"` to p
 To plan compute and memory explicitly before training:
 
 ```python
-metadata = architecture.input_metadata(inputs)
-plan = architecture.schedule(metadata=metadata, microbatch_samples=32)
+def plan_training(architecture, inputs, microbatch_samples):
+    metadata = architecture.input_metadata(inputs)
+    return architecture.schedule(metadata=metadata, microbatch_samples=microbatch_samples)
 ```
 
 Integrated trainers build this schedule before each update, accounting for circuit call counts across windows/tokens/edges along with checkpoint recomputation and provider limits. A plan built without `metadata` assumes a bootstrap workload rather than a full-dataset forecast, and forward workspace checks exclude autodiff tapes.

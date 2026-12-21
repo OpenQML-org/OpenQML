@@ -9,6 +9,7 @@ from typing import Literal
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 
 _PAULI_CODE = {"I": 0, "X": 1, "Y": 2, "Z": 3}
@@ -116,8 +117,9 @@ class ShadowEstimatorPlan:
         epsilon: float = 0.1,
         delta: float = 0.05,
         n_mom_blocks: int | None = None,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         if isinstance(observables, (str, bytes, bytearray, Mapping, Set)):
             raise ValidationError(
                 "observables must be an ordered sequence of Pauli strings, not a bare string, "

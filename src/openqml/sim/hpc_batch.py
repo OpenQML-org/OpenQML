@@ -1777,7 +1777,9 @@ class HPCBatchSimulator:
             )
         return counts_list
 
-    def benchmark(self, circuit: Circuit, batch_size: int = 32) -> HPCBenchmarkReport:
+    def benchmark(
+        self, circuit: Circuit, batch_size: int = 32, *, seed: int | None = None
+    ) -> HPCBenchmarkReport:
         """Benchmark batched statevector execution and return HPCBenchmarkReport."""
         _require_circuit(circuit)
         _require_unitary_circuit(circuit)
@@ -1788,7 +1790,7 @@ class HPCBatchSimulator:
         dim = 1 << n
         param_names = sorted(circuit.parameters)
         if param_names:
-            rng = np.random.default_rng(2026)
+            rng = np.random.default_rng(seed)
             bindings_list = [
                 {name: float(rng.uniform(-math.pi, math.pi)) for name in param_names}
                 for _ in range(batch_size)

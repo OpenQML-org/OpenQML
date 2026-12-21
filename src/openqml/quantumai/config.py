@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -31,10 +31,10 @@ class QuantumEncodingConfig:
     """Configuration for pure-quantum character-to-statevector encoding."""
 
     num_qubits: int
+    encoding_layers: int = field(kw_only=True)
     encoding_mode: str = "unitary"
     positional_mode: str = "qrope"
-    encoding_layers: int = 2
-    rope_base: float = 10000.0
+    rope_base: float | None = None
     max_norm: float = 1.0
 
 
@@ -53,7 +53,7 @@ class DirectCollapseConfig:
 class BornDecoderConfig:
     """Configuration for Born-rule / Tight-Frame POVM measurement collapse decoder."""
 
-    readout_layers: int = 2
+    readout_layers: int
     temperature: float = 1.0
     top_k: int = 0
     top_p: float = 1.0

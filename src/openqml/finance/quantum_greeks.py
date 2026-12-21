@@ -33,6 +33,7 @@ from typing import Literal
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError
 from ..ir.core import Circuit, CircuitBuilder
 from .quantum_risk import (
@@ -558,8 +559,8 @@ class QuantumBasketPricer:
         *,
         spots: tuple[float, float],
         sigmas: tuple[float, float],
-        weights: tuple[float, float] = (0.5, 0.5),
-        correlation: float = 0.5,
+        weights: tuple[float, float],
+        correlation: float,
         strike: float,
         maturity: float,
         rate: float,
@@ -1429,12 +1430,12 @@ class QuantumRainbowPricer:
         *,
         spot1: float,
         spot2: float,
-        strike: float = 0.0,
+        strike: float,
         maturity: float,
         rate: float,
         sigma1: float,
         sigma2: float,
-        correlation: float = 0.5,
+        correlation: float,
         option_type: Literal[
             "best_of_call",
             "worst_of_call",
@@ -1620,7 +1621,7 @@ class QuantumAutocallablePricer:
         maturity: float,
         rate: float,
         sigma: float,
-        notional: float = 100.0,
+        notional: float,
     ) -> QuantumAutocallableResult:
         """Price a 2-period Autocallable Snowball note via native {RY, CX} path encoding + IQAE."""
         s0 = _validate_pos(spot, "spot")
@@ -2075,8 +2076,8 @@ class QuantumCreditCVAPricer:
         rate: float,
         sigma: float,
         default_probability: float,
-        recovery_rate: float = 0.4,
-        wrong_way_correlation: float = 0.0,
+        recovery_rate: float,
+        wrong_way_correlation: float,
         option_type: Literal["european_call", "european_put"] = "european_call",
     ) -> QuantumCreditCVAResult:
         """Estimate Unilateral CVA with Wrong-Way Risk via native {RY, CX} + IQAE."""
@@ -2411,9 +2412,9 @@ class QuantumSABRPricer:
         maturity: float,
         rate: float,
         alpha: float,
-        beta: float = 0.5,
-        rho: float = -0.3,
-        nu: float = 0.4,
+        beta: float,
+        rho: float,
+        nu: float,
         option_type: Literal["caplet", "floorlet"] = "caplet",
     ) -> QuantumSABRResult:
         """Price a SABR Caplet or Floorlet via Breeden-Litzenberger smile density + native {RY,
@@ -2924,7 +2925,7 @@ class QuantumVasicekBondPricer:
         epsilon: float = 0.01,
         confidence_alpha: float = 0.05,
         shots_per_round: int = 256,
-        seed: int | None = 42,
+        seed: int | None = None,
     ):
         if (
             isinstance(num_rate_qubits, bool)
@@ -3164,8 +3165,9 @@ class QuantumSwaptionPricer:
         epsilon: float = 0.005,
         alpha: float = 0.05,
         shots_per_round: int = 128,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         if (
             isinstance(num_rate_qubits, bool)
             or not isinstance(num_rate_qubits, int)
@@ -3226,15 +3228,15 @@ class QuantumSwaptionPricer:
     def price(
         self,
         *,
-        r0: float = 0.04,
-        kappa: float = 0.35,
-        theta: float = 0.045,
-        sigma: float = 0.015,
-        option_expiry: float = 1.0,
-        swap_tenor: float = 3.0,
-        payment_freq: int = 2,
+        r0: float,
+        kappa: float,
+        theta: float,
+        sigma: float,
+        option_expiry: float,
+        swap_tenor: float,
+        payment_freq: int,
         strike_rate: float | None = None,
-        notional: float = 100.0,
+        notional: float,
         option_type: str = "payer",
     ) -> QuantumSwaptionResult:
         """Price a European Payer or Receiver Swaption via Jamshidian-Vasicek IQAE."""
@@ -3757,9 +3759,9 @@ class QuantumDupireLocalVolPricer:
         div: float,
         tau: float,
         atm_vol: float,
-        skew: float = -0.10,
-        smile: float = 0.05,
-        term_slope: float = 0.0,
+        skew: float,
+        smile: float,
+        term_slope: float,
     ) -> np.ndarray:
         t_eff = max(float(tau), 1e-3)
         k_eff = np.maximum(np.asarray(strikes, dtype=np.float64), 1e-4 * spot)
@@ -3802,9 +3804,9 @@ class QuantumDupireLocalVolPricer:
         div: float,
         tau: float,
         atm_vol: float,
-        skew: float = -0.10,
-        smile: float = 0.05,
-        term_slope: float = 0.0,
+        skew: float,
+        smile: float,
+        term_slope: float,
     ) -> float:
         """Evaluate Dupire (1994) local volatility at ``(strike, tau)`` from a smooth IV smile."""
         t_eff = max(float(tau), 1e-3)
@@ -3844,10 +3846,10 @@ class QuantumDupireLocalVolPricer:
         rate: float,
         maturity: float,
         atm_vol: float,
-        div: float = 0.0,
-        skew: float = -0.10,
-        smile: float = 0.05,
-        term_slope: float = 0.0,
+        div: float,
+        skew: float,
+        smile: float,
+        term_slope: float,
         option_type: str = "call",
     ) -> QuantumLocalVolResult:
         """Use IQAE to price a European option under calibrated Dupire local volatility."""
@@ -4123,11 +4125,11 @@ class QuantumMultiAssetStressTester:
         self,
         correlation: np.ndarray,
         *,
-        n_scenarios: int = 512,
-        spot_shock_vol: float = 0.08,
-        vol_shock_std: float = 0.03,
-        rate_shock_std: float = 0.005,
-        seed: int = 42,
+        n_scenarios: int,
+        spot_shock_vol: float,
+        vol_shock_std: float,
+        rate_shock_std: float,
+        seed: int | None = None,
     ) -> MultiAssetStressReport:
         n = len(self.specs)
         corr = np.asarray(correlation, dtype=np.float64)
@@ -4522,7 +4524,7 @@ class MultiAssetBasketPricer:
         *,
         option_type: str = "call",
         n_paths: int = 4096,
-        seed: int = 42,
+        seed: int | None = None,
     ) -> BasketOptionResult:
         """
         Price an arithmetic multi-asset basket option via Sobol QMC + Geometric Control Variate.

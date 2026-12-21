@@ -304,7 +304,7 @@ class QuantumStateTransducer:
         inputs: Sequence[str],
         targets: Sequence[str],
         *,
-        iterations: int = 80,
+        iterations: int,
         tolerance: float = 1e-9,
         joint: bool = False,
     ) -> QuantumTransducerTrainReport:

@@ -209,9 +209,9 @@ def test_iqae_cvar_high_confidence_tracks_qmc_and_bounded(confidence: float):
     returns = rng.standard_t(df=3, size=250) * 0.01
     max_obs_loss = float(-returns.min())
 
-    snap = QuantRiskEstimator(confidence=confidence, method="iqae_simulation", seed=7).estimate(
-        returns
-    )
+    snap = QuantRiskEstimator(
+        confidence=confidence, method="iqae_simulation", seed=7, n_paths=2048
+    ).estimate(returns)
     assert snap.execution_path == "iqae_simulation"
     assert snap.iqae_cvar is not None
     assert np.isfinite(snap.iqae_cvar)
@@ -228,9 +228,9 @@ def test_iqae_cvar_high_confidence_tracks_qmc_and_bounded(confidence: float):
 def test_iqae_cvar_edge_cases_constant_and_tiny_tail():
     # Constant returns -> max_excess == 0
     const_returns = np.full(50, -0.01, dtype=np.float64)
-    snap_const = QuantRiskEstimator(confidence=0.95, method="iqae_simulation", seed=42).estimate(
-        const_returns
-    )
+    snap_const = QuantRiskEstimator(
+        confidence=0.95, method="iqae_simulation", seed=42, n_paths=2048
+    ).estimate(const_returns)
     assert snap_const.iqae_cvar is not None
     assert np.isfinite(snap_const.iqae_cvar)
     np.testing.assert_allclose(snap_const.iqae_cvar, snap_const.var, atol=1e-12)
@@ -322,6 +322,9 @@ def test_optimal_execution_convexity_and_nonnegative_schedule():
             permanent_impact=0.01,
             temporary_impact=0.001,
             risk_aversion=1e-6,
+            bid_ask_spread=0.01,
+            lot_size=100.0,
+            max_slice_fraction=0.5,
         )
 
     planner = QuantumOptimalExecutionPlanner(
@@ -332,6 +335,9 @@ def test_optimal_execution_convexity_and_nonnegative_schedule():
         permanent_impact=0.001,
         temporary_impact=0.002,
         risk_aversion=1e-6,
+        bid_ask_spread=0.01,
+        lot_size=100.0,
+        max_slice_fraction=0.5,
     )
     res = planner.solve()
     assert np.all(res.trade_schedule >= -1e-12)
@@ -391,14 +397,21 @@ def test_black_litterman_method_validation_and_dispatch():
     from openqml.finance.quantum_portfolio import QuantumBlackLittermanAllocator
 
     with pytest.raises(ValidationError, match="method"):
-        QuantumBlackLittermanAllocator(method="invalid_solver", cardinality=2, seed=42)
+        QuantumBlackLittermanAllocator(
+            method="invalid_solver",
+            cardinality=2,
+            seed=42,
+            risk_aversion=2.5,
+            tau=0.05,
+            max_weight=0.6,
+        )
 
     cov = np.array([[0.04, 0.01, 0.005], [0.01, 0.05, 0.008], [0.005, 0.008, 0.03]])
     mw = np.array([0.4, 0.3, 0.3])
     for m in ("auto", "warm_start_cvar", "rqaoa"):
-        res = QuantumBlackLittermanAllocator(method=m, cardinality=2, seed=42).allocate(
-            cov, mw, pick_matrix=np.array([[1.0, -1.0, 0.0]]), view_returns=np.array([0.02])
-        )
+        res = QuantumBlackLittermanAllocator(
+            method=m, cardinality=2, seed=42, risk_aversion=2.5, tau=0.05, max_weight=0.6
+        ).allocate(cov, mw, pick_matrix=np.array([[1.0, -1.0, 0.0]]), view_returns=np.array([0.02]))
         assert res.allocation.cardinality == 2
         assert abs(float(np.sum(res.allocation.weights)) - 1.0) < 1e-6
 

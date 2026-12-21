@@ -7,7 +7,7 @@ from itertools import islice, product
 import numpy as np
 
 from .._math import as_ir_circuit
-from ..compute.kernel import get_compute_kernel, memory_budget
+from ..compute.kernel import get_compute_kernel, resolve_memory_budget_bytes
 from ..errors import NumericalError, ResourceError, ValidationError, _as_tuple
 from ..ir.core import integer
 from ..ir.observables import SparsePauliString
@@ -73,9 +73,9 @@ class QuantumStateClassifier:
     """
 
     def __init__(
-        self, circuit=None, *, wires=None, backend: str = "auto", max_memory_mb: float = 256
+        self, circuit=None, *, wires=None, backend: str = "auto", max_memory_mb: float | None = None
     ) -> None:
-        self.max_memory_mb = memory_budget(max_memory_mb)
+        self.max_memory_mb = resolve_memory_budget_bytes(max_memory_mb) / (1 << 20)
         self.circuit = None if circuit is None else as_ir_circuit(circuit)
         self.wires = None
         if wires is not None:

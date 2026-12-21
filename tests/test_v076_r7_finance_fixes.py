@@ -124,7 +124,9 @@ def test_fix1_sabr_pricer_otm_put_call_parity() -> None:
 
 def test_fix2_iqae_cvar_discrete_zero_inflated_losses() -> None:
     r_disc = np.array([0.0] * 96 + [-0.5] * 4, dtype=np.float64)
-    snap = QuantRiskEstimator(confidence=0.95, method="iqae_simulation", seed=42).estimate(r_disc)
+    snap = QuantRiskEstimator(
+        confidence=0.95, method="iqae_simulation", seed=42, n_paths=2048
+    ).estimate(r_disc)
     assert snap.execution_path == "iqae_simulation"
     assert snap.iqae_cvar is not None
     assert 0.34 <= snap.iqae_cvar <= 0.43, f"Unexpected iqae_cvar={snap.iqae_cvar}"
@@ -135,9 +137,9 @@ def test_fix2_iqae_cvar_continuous_high_confidence_still_accurate() -> None:
     rng = np.random.default_rng(123)
     returns = rng.normal(0.0002, 0.015, size=500)
     for conf in (0.95, 0.99):
-        snap = QuantRiskEstimator(confidence=conf, method="iqae_simulation", seed=11).estimate(
-            returns
-        )
+        snap = QuantRiskEstimator(
+            confidence=conf, method="iqae_simulation", seed=11, n_paths=2048
+        ).estimate(returns)
         assert snap.iqae_cvar is not None
         rel_err = abs(snap.iqae_cvar - snap.cvar) / max(abs(snap.cvar), 1e-12)
         assert rel_err < 0.12, f"conf={conf}: iqae={snap.iqae_cvar:.5f} vs qmc={snap.cvar:.5f}"
@@ -276,6 +278,7 @@ def test_fix5_cardinality_support_respects_turnover_and_liquidation_cost() -> No
         max_weight=0.8,
         turnover_penalty=0.05,
         mode="cardinality",
+        min_weight=0.0,
     )
     alloc = opt.optimize(expected_returns=mu, cov=cov, prev_weights=w_prev)
     active = np.flatnonzero(alloc.weights > 1e-6)
@@ -295,6 +298,7 @@ def test_fix5_cardinality_support_switches_when_return_edge_exceeds_turnover() -
         max_weight=0.8,
         turnover_penalty=0.01,
         mode="cardinality",
+        min_weight=0.0,
     )
     alloc = opt.optimize(expected_returns=mu, cov=cov, prev_weights=w_prev)
     assert alloc.weights[4] > 0.4
@@ -349,7 +353,16 @@ def test_fix6_dupire_local_vol_flat_vol_matches_bs_and_put_call_parity() -> None
 def test_fix7_optimal_execution_rejects_discrete_lot_infeasibility() -> None:
     # 3 lots across 2 slices with max_slice_fraction=0.5 -> floor(0.5 * 3) = 1 lot/slice -> 2 < 3
     planner = QuantumOptimalExecutionPlanner(
-        total_shares=300.0, num_slices=2, lot_size=100.0, max_slice_fraction=0.5
+        total_shares=300.0,
+        num_slices=2,
+        lot_size=100.0,
+        max_slice_fraction=0.5,
+        horizon=1.0,
+        volatility=0.02,
+        permanent_impact=2.5e-07,
+        temporary_impact=2.5e-06,
+        bid_ask_spread=0.01,
+        risk_aversion=1e-06,
     )
     with pytest.raises(ValidationError, match="Infeasible discrete lot schedule"):
         planner.solve()
@@ -361,7 +374,12 @@ def test_fix7_optimal_execution_enforces_hard_cap_when_feasible() -> None:
         num_slices=4,
         lot_size=100.0,
         max_slice_fraction=0.3,
-        risk_aversion=1e-2,  # strong urgency to push slices against the cap
+        risk_aversion=1e-2,
+        horizon=1.0,
+        volatility=0.02,
+        permanent_impact=2.5e-07,
+        temporary_impact=2.5e-06,
+        bid_ask_spread=0.01,  # strong urgency to push slices against the cap
     )
     res = planner.solve()
     assert np.isclose(np.sum(res.trade_schedule), 1000.0, atol=1e-9)
@@ -377,7 +395,15 @@ def test_fix7_optimal_execution_enforces_hard_cap_when_feasible() -> None:
 def test_fix8_bond_risk_short_maturity_and_stub_coupon(maturity: float, freq: int) -> None:
     engine = YieldCurveTermStructureEngine()
     nss = NSSParams(0.04, -0.01, 0.005, 0.002, 1.5, 4.0)
-    res = engine.bond_risk_and_key_rate_dv01(nss, maturity=maturity, coupon_rate=0.04, freq=freq)
+    res = engine.bond_risk_and_key_rate_dv01(
+        nss,
+        maturity=maturity,
+        coupon_rate=0.04,
+        freq=freq,
+        face=100.0,
+        key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+        bump_bp=1.0,
+    )
     assert math.isfinite(res["price"]) and res["price"] > 0.0
     assert 0.0 < res["duration"] <= maturity + 1e-12
     assert res["parallel_dv01"] > 0.0
@@ -388,8 +414,32 @@ def test_fix8_bond_risk_validates_maturity_and_freq() -> None:
     engine = YieldCurveTermStructureEngine()
     nss = NSSParams(0.04, -0.01, 0.005, 0.002, 1.5, 4.0)
     with pytest.raises(ValidationError):
-        engine.bond_risk_and_key_rate_dv01(nss, maturity=0.0, freq=2)
+        engine.bond_risk_and_key_rate_dv01(
+            nss,
+            maturity=0.0,
+            freq=2,
+            coupon_rate=0.04,
+            face=100.0,
+            key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+            bump_bp=1.0,
+        )
     with pytest.raises(ValidationError):
-        engine.bond_risk_and_key_rate_dv01(nss, maturity=-1.0, freq=2)
+        engine.bond_risk_and_key_rate_dv01(
+            nss,
+            maturity=-1.0,
+            freq=2,
+            coupon_rate=0.04,
+            face=100.0,
+            key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+            bump_bp=1.0,
+        )
     with pytest.raises(ValidationError):
-        engine.bond_risk_and_key_rate_dv01(nss, maturity=2.0, freq=0)
+        engine.bond_risk_and_key_rate_dv01(
+            nss,
+            maturity=2.0,
+            freq=0,
+            coupon_rate=0.04,
+            face=100.0,
+            key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+            bump_bp=1.0,
+        )

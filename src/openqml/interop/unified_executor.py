@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .._random import resolve_seed
 from ..errors import ValidationError, _require_choice, _require_mapping
 from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, Circuit
 from ..ir.observables import (
@@ -438,7 +439,7 @@ class UnifiedExecutionSession:
         output_order: EndiannessOrder = "big",
         observable_order: EndiannessOrder = "big",
         shots: int = 4096,
-        seed: int | None = 42,
+        seed: int | None = None,
         atol: float = 1e-10,
     ) -> None:
         self.output_order: EndiannessOrder = _validate_order(output_order, name="output_order")
@@ -679,12 +680,13 @@ class UnifiedExecutionSession:
         dialects: Sequence[str] = ("openqml", "openqasm2", "openqasm3", "json_ir"),
         bindings: Mapping[str, float] | None = None,
         shots: int = 4096,
-        seed: int = 42,
+        seed: int | None = None,
         observable_order: EndiannessOrder | None = None,
     ) -> CrossValidationReport:
         """Convert program to target dialects, execute each, and compare fidelity, expectation,
         and TVD.
         """
+        seed = resolve_seed(seed)
         if isinstance(dialects, (str, bytes)) or not isinstance(dialects, Sequence) or not dialects:
             raise ValidationError("dialects must be a non-empty sequence of dialect names.")
         norm_dialects = tuple(_normalize_dialect(d, label="dialect") for d in dialects)

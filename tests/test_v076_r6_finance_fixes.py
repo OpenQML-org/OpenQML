@@ -234,7 +234,7 @@ def test_d3_ou_mle_stationary_accuracy_preserved():
 def test_d4_factor_cvar_infeasible_max_weight_raises():
     """Verify allocate raises ValidationError when N * max_weight < 1."""
     R = np.random.default_rng(0).normal(0.001, 0.01, size=(50, 3))
-    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.25, seed=42)
+    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.25, seed=42, return_weight=0.5)
     with pytest.raises(ValidationError, match="Infeasible max_weight"):
         alloc.allocate(R, max_iter=20)
 
@@ -245,7 +245,7 @@ def test_d4_factor_cvar_exact_on_tied_at_var_distribution():
     R = np.zeros((100, 3), dtype=np.float64)
     R[0, :] = -1.0
 
-    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.6, seed=42)
+    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.6, seed=42, return_weight=0.5)
     res = alloc.allocate(R, max_iter=60)
     assert res.empirical_var == pytest.approx(0.0, abs=1e-12)
     assert res.empirical_cvar == pytest.approx(0.20, rel=1e-12, abs=1e-12)
@@ -261,7 +261,7 @@ def test_d4_factor_cvar_asymmetric_tied_assets_euler_identity():
     R[0, :] = [-0.5, -1.5]
     R[1, :] = [-0.2, -0.8]
 
-    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.8, seed=42)
+    alloc = QuantumFactorCVaRAllocator(alpha=0.95, max_weight=0.8, seed=42, return_weight=0.5)
     res = alloc.allocate(R, max_iter=100)
     port_losses = -(R @ res.weights)
     expected_cvar = res.empirical_var + float(
@@ -389,11 +389,21 @@ def test_d7_american_pde_odd_and_even_n_space_agree():
 
 def test_d8_backtest_drawdown_includes_initial_nav_and_calmar_sign():
     """Verify backtest drawdown accounts for initial NAV 1.0 and never returns +inf on losses."""
-    opt = QuantPortfolioOptimizer(risk_aversion=1.0, seed=42)
+    opt = QuantPortfolioOptimizer(
+        risk_aversion=1.0, seed=42, max_weight=0.35, min_weight=0.0, turnover_penalty=0.01
+    )
 
     # Monotonically losing returns: day-1 drop below 1.0 must produce positive max_drawdown
     neg_rets = np.full((50, 3), -0.01, dtype=np.float64)
-    bt_neg = opt.backtest(neg_rets, lookback=20, rebalance_every=10)
+    bt_neg = opt.backtest(
+        neg_rets,
+        lookback=20,
+        rebalance_every=10,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        risk_free_rate=0.0,
+        periods_per_year=252,
+    )
     expected_dd = 1.0 - float(bt_neg.equity_curve[-1])
     assert bt_neg.max_drawdown == pytest.approx(expected_dd, rel=1e-12)
     assert bt_neg.max_drawdown > 0.2
@@ -403,12 +413,28 @@ def test_d8_backtest_drawdown_includes_initial_nav_and_calmar_sign():
 
     # Strictly positive returns: 0 drawdown, +inf Calmar
     pos_rets = np.full((50, 3), 0.005, dtype=np.float64)
-    bt_pos = opt.backtest(pos_rets, lookback=20, rebalance_every=10)
+    bt_pos = opt.backtest(
+        pos_rets,
+        lookback=20,
+        rebalance_every=10,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        risk_free_rate=0.0,
+        periods_per_year=252,
+    )
     assert bt_pos.max_drawdown == pytest.approx(0.0, abs=1e-12)
     assert bt_pos.calmar == float("inf")
 
     # Zero returns: 0 drawdown, 0 Calmar
     zero_rets = np.zeros((50, 3), dtype=np.float64)
-    bt_zero = opt.backtest(zero_rets, lookback=20, rebalance_every=10)
+    bt_zero = opt.backtest(
+        zero_rets,
+        lookback=20,
+        rebalance_every=10,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        risk_free_rate=0.0,
+        periods_per_year=252,
+    )
     assert bt_zero.max_drawdown == pytest.approx(0.0, abs=1e-12)
     assert bt_zero.calmar == 0.0

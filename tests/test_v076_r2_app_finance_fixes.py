@@ -275,7 +275,14 @@ def test_bug04_erc_rejects_invalid_cov_and_budgets() -> None:
 
 
 def test_bug05_regime_kelly_rejects_non_finite_returns() -> None:
-    alloc = QuantumRegimeKellyAllocator(num_regimes=2, max_em_iters=10, max_opt_iters=30)
+    alloc = QuantumRegimeKellyAllocator(
+        num_regimes=2,
+        max_em_iters=10,
+        max_opt_iters=30,
+        kelly_fraction=0.5,
+        cvar_alpha=0.95,
+        cvar_penalty=1.5,
+    )
     nan_rets = np.array([[0.01, float("nan")]] + [[0.01, 0.02]] * 15)
     inf_rets = np.array([[0.01, float("inf")]] + [[0.01, 0.02]] * 15)
     with pytest.raises(ValidationError):
@@ -291,10 +298,30 @@ def test_bug05_regime_kelly_rejects_non_finite_returns() -> None:
 
 def test_bug06_optimal_execution_rejects_infeasible_schedule() -> None:
     with pytest.raises(ValidationError):
-        QuantumOptimalExecutionPlanner(total_shares=1000, num_slices=2, max_slice_fraction=0.3)
+        QuantumOptimalExecutionPlanner(
+            total_shares=1000,
+            num_slices=2,
+            max_slice_fraction=0.3,
+            horizon=1.0,
+            volatility=0.02,
+            permanent_impact=2.5e-07,
+            temporary_impact=2.5e-06,
+            bid_ask_spread=0.01,
+            risk_aversion=1e-06,
+            lot_size=100.0,
+        )
     # Exact boundary num_slices * max_slice_fraction == 1.0 is feasible
     planner = QuantumOptimalExecutionPlanner(
-        total_shares=1000, num_slices=2, max_slice_fraction=0.5
+        total_shares=1000,
+        num_slices=2,
+        max_slice_fraction=0.5,
+        horizon=1.0,
+        volatility=0.02,
+        permanent_impact=2.5e-07,
+        temporary_impact=2.5e-06,
+        bid_ask_spread=0.01,
+        risk_aversion=1e-06,
+        lot_size=100.0,
     )
     res = planner.solve()
     np.testing.assert_allclose(np.sum(res.trade_schedule), 1000.0, rtol=1e-6)
@@ -323,7 +350,7 @@ def test_bug07_sabr_calibrate_smile_rejects_invalid_quotes(
 ) -> None:
     cal = SABRSmileCalibrator()
     with pytest.raises(ValidationError):
-        cal.calibrate_smile(100.0, 1.0, strikes, vols)
+        cal.calibrate_smile(100.0, 1.0, strikes, vols, beta=0.5, rate=0.0)
 
 
 # ---------------------------------------------------------------------------

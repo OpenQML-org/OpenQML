@@ -11,6 +11,7 @@ from typing import Literal
 import numpy as np
 
 from .._math import softplus as _softplus
+from .._random import resolve_seed
 from ..errors import ValidationError
 
 
@@ -172,7 +173,8 @@ class HamiltonianSSMPlan:
         self.discretization = discretization
         self.damping_floor = _validate_real(damping_floor, "damping_floor", strictly_positive=True)
 
-    def init_params(self, *, seed: int = 0) -> HamiltonianSSMParams:
+    def init_params(self, *, seed: int | None = None) -> HamiltonianSSMParams:
+        seed = resolve_seed(seed)
         rng = np.random.default_rng(_validate_int(seed, "seed", 0))
         scale_m = 1.0 / np.sqrt(self.d_model)
         scale_s = 1.0 / np.sqrt(self.d_state)
@@ -706,8 +708,9 @@ class UnitarySpectralSSMLayer:
         *,
         dt: float = 0.1,
         damping: float = 0.0,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> None:
+        seed = resolve_seed(seed)
         if int(state_dim) < 1 or int(input_dim) < 1 or int(output_dim) < 1:
             raise ValidationError("state_dim, input_dim, and output_dim must be >= 1.")
         self.state_dim = int(state_dim)

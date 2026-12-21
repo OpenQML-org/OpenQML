@@ -147,7 +147,7 @@ class QuantumBatterySuperabsorptionEngine:
         }
 
     def run_supercharging_cycle(
-        self, theta_act: float = 0.1, seed: int = 7
+        self, theta_act: float, seed: int | None = None
     ) -> QuantumBatteryResult:
         """Execute norm-matched supercharging comparison, ergotropy audit, & Born collapse."""
         r_par = self._evolve_charger(self.H_par, np.pi / (2.0 * self.g) * 1.05)

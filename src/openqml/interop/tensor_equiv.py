@@ -996,7 +996,7 @@ def _probe_medium_component(
     non-Clifford components.
     """
     d = 1 << n_comp
-    rng = np.random.default_rng(0 if seed is None else seed)
+    rng = np.random.default_rng(seed)
     vecs = rng.standard_normal((d, n_probes)) + 1.0j * rng.standard_normal((d, n_probes))
     norms = np.linalg.norm(vecs, axis=0, keepdims=True)
     vecs /= norms

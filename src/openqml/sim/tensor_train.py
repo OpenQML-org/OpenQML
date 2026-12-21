@@ -144,7 +144,7 @@ def _randomized_hmt_svd_2d(
     if r >= k_min:
         return _fast_svd_2d(mat)
 
-    gen = np.random.default_rng(0) if rng is None else rng
+    gen = np.random.default_rng([*mat.shape, r]) if rng is None else rng
     dt = _work_dtype(mat.dtype)
     is_complex = bool(np.issubdtype(dt, np.complexfloating))
     a = np.ascontiguousarray(mat, dtype=dt)
@@ -1625,7 +1625,7 @@ def tt_dmrg_ground_state(
     sweeps: int = 4,
     tol: float = 1e-7,
     cutoff: float = 1e-12,
-    seed: int = 0,
+    seed: int | None = None,
     initial_state: TensorTrainState | None = None,
 ) -> DMRGResult:
     """Two-site DMRG variational ground-state optimizer for a TensorTrainOperator (MPO)."""

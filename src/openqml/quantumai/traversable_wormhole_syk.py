@@ -20,6 +20,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .._random import resolve_seed
+
 _I2 = np.eye(2, dtype=np.complex128)
 _X = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
 _Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
@@ -60,7 +62,8 @@ class TraversableWormholeReport:
 class TraversableWormholeSYKEngine:
     """Exact N-Majorana SYK_4 + matrix-free Gao-Jafferis-Wall traversable wormhole engine."""
 
-    def __init__(self, n_majoranas: int = 8, j_coupling: float = 1.0, seed: int = 42) -> None:
+    def __init__(self, n_majoranas: int, j_coupling: float = 1.0, seed: int | None = None) -> None:
+        seed = resolve_seed(seed)
         if n_majoranas < 6 or n_majoranas % 2 != 0:
             raise ValueError("n_majoranas must be an even integer >= 6.")
         self.n_majoranas = int(n_majoranas)

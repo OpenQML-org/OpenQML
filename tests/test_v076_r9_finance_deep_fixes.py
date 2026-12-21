@@ -277,7 +277,13 @@ def test_fix4_bond_key_rate_dv01_rejects_invalid_key_tenors(bad_tenors: tuple[fl
     params = NSSParams(beta0=0.045, beta1=-0.015, beta2=0.01, beta3=0.005, tau1=1.5, tau2=5.0)
     with pytest.raises(ValidationError):
         engine.bond_risk_and_key_rate_dv01(
-            params, maturity=10.0, coupon_rate=0.04, key_tenors=bad_tenors
+            params,
+            maturity=10.0,
+            coupon_rate=0.04,
+            key_tenors=bad_tenors,
+            freq=2,
+            face=100.0,
+            bump_bp=1.0,
         )
 
 
@@ -286,13 +292,19 @@ def test_fix4_bond_key_rate_dv01_valid_single_and_multi_tenors() -> None:
     params = NSSParams(beta0=0.045, beta1=-0.015, beta2=0.01, beta3=0.005, tau1=1.5, tau2=5.0)
 
     res_single = engine.bond_risk_and_key_rate_dv01(
-        params, maturity=10.0, coupon_rate=0.04, key_tenors=(5.0,)
+        params, maturity=10.0, coupon_rate=0.04, key_tenors=(5.0,), freq=2, face=100.0, bump_bp=1.0
     )
     assert np.all(np.isfinite(res_single["key_rate_dv01"]))
     assert res_single["dv01_reconciliation_err"] < 1e-10
 
     res_multi = engine.bond_risk_and_key_rate_dv01(
-        params, maturity=10.0, coupon_rate=0.04, key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0)
+        params,
+        maturity=10.0,
+        coupon_rate=0.04,
+        key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+        freq=2,
+        face=100.0,
+        bump_bp=1.0,
     )
     assert np.all(np.isfinite(res_multi["key_rate_dv01"]))
     assert res_multi["dv01_reconciliation_err"] < 1e-6
@@ -325,7 +337,9 @@ def test_fix4_bond_key_rate_dv01_valid_single_and_multi_tenors() -> None:
 )
 def test_fix5_black_litterman_init_validation(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
-        QuantumBlackLittermanAllocator(**kwargs)  # type: ignore[arg-type]
+        QuantumBlackLittermanAllocator(
+            **(dict(risk_aversion=2.5, tau=0.05, cardinality=3, max_weight=0.6) | kwargs)
+        )  # type: ignore[arg-type]
 
 
 def test_fix5_black_litterman_allocate_validation_and_accuracy() -> None:
@@ -451,6 +465,9 @@ def test_almgren_chriss_high_risk_aversion_no_sinh_overflow() -> None:
         risk_aversion=1.0,
         temporary_impact=1e-6,
         permanent_impact=1e-7,
+        bid_ask_spread=0.01,
+        lot_size=100.0,
+        max_slice_fraction=0.5,
     )
     res = planner.solve()
     assert np.all(np.isfinite(res.continuous_inventory))
@@ -531,7 +548,9 @@ def test_kirk_spread_negative_strikes_and_validation() -> None:
 
 
 def test_black_litterman_rejects_partial_views_and_negative_market_weights() -> None:
-    bl = QuantumBlackLittermanAllocator(risk_aversion=2.5, tau=0.05, cardinality=2, seed=42)
+    bl = QuantumBlackLittermanAllocator(
+        risk_aversion=2.5, tau=0.05, cardinality=2, seed=42, max_weight=0.6
+    )
     cov = np.array([[0.04, 0.01], [0.01, 0.09]])
 
     with pytest.raises(ValidationError):
@@ -561,15 +580,45 @@ def test_nss_params_and_bond_risk_input_validation() -> None:
     eng = YieldCurveTermStructureEngine()
     p_ok = NSSParams(0.04, -0.01, 0.01, 0.01, 1.0, 3.0)
     with pytest.raises(ValidationError):
-        eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate=0.05, maturity=5.0, face=0.0)
-    with pytest.raises(ValidationError):
         eng.bond_risk_and_key_rate_dv01(
-            p_ok, coupon_rate=0.05, maturity=5.0, face=100.0, bump_bp=0.0
+            p_ok,
+            coupon_rate=0.05,
+            maturity=5.0,
+            face=0.0,
+            freq=2,
+            key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+            bump_bp=1.0,
         )
     with pytest.raises(ValidationError):
-        eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate=-0.01, maturity=5.0, face=100.0)
+        eng.bond_risk_and_key_rate_dv01(
+            p_ok,
+            coupon_rate=0.05,
+            maturity=5.0,
+            face=100.0,
+            bump_bp=0.0,
+            freq=2,
+            key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+        )
     with pytest.raises(ValidationError):
-        eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate="0.05", maturity="5.0")  # type: ignore[arg-type]
+        eng.bond_risk_and_key_rate_dv01(
+            p_ok,
+            coupon_rate=-0.01,
+            maturity=5.0,
+            face=100.0,
+            freq=2,
+            key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+            bump_bp=1.0,
+        )
+    with pytest.raises(ValidationError):
+        eng.bond_risk_and_key_rate_dv01(
+            p_ok,
+            coupon_rate="0.05",
+            maturity="5.0",
+            freq=2,
+            face=100.0,
+            key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
+            bump_bp=1.0,
+        )  # type: ignore[arg-type]
 
 
 def test_portfolio_cvar_decomposer_init_validation_and_extreme_tail_grid() -> None:

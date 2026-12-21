@@ -6,6 +6,8 @@ from threading import RLock
 
 import numpy as np
 
+from .._random import resolve_seed
+from .._shape import circuit_dimensions
 from ..compute.kernel import _array_backend, compute_context, get_compute_kernel
 from ..errors import ValidationError, _require_choice
 from ..ir.core import integer
@@ -75,16 +77,17 @@ class Model:
         *,
         task="regression",
         framework=None,
-        hidden_features=16,
-        depth=2,
-        num_qubits=2,
-        quantum_depth=1,
-        lr=1e-3,
-        seed=0,
+        hidden_features=None,
+        depth=None,
+        num_qubits=None,
+        quantum_depth=None,
+        lr=None,
+        seed: int | None = None,
         device=None,
         backend="auto",
         architecture=None,
     ):
+        seed = resolve_seed(seed)
         task_spec = model_task(task)
         if framework is None:
             framework = "jax" if backend == "jax" else "torch"
@@ -109,16 +112,24 @@ class Model:
             if output_features is None
             else integer(output_features, "output_features", 1)
         )
-        self.hidden_features = integer(hidden_features, "hidden_features", 1)
-        self.depth = integer(depth, "depth", 1)
-        self.num_qubits = integer(num_qubits, "num_qubits", 1)
-        self.quantum_depth = integer(quantum_depth, "quantum_depth", 1)
-        if task_spec is not None and self.num_qubits < task_spec.min_qubits:
+        self.hidden_features = (
+            None if hidden_features is None else integer(hidden_features, "hidden_features", 1)
+        )
+        self.depth = None if depth is None else integer(depth, "depth", 1)
+        self.num_qubits = None if num_qubits is None else integer(num_qubits, "num_qubits", 1)
+        self.quantum_depth = (
+            None if quantum_depth is None else integer(quantum_depth, "quantum_depth", 1)
+        )
+        if (
+            task_spec is not None
+            and self.num_qubits is not None
+            and self.num_qubits < task_spec.min_qubits
+        ):
             raise ValidationError(
                 f"Model task {task!r} requires at least {task_spec.min_qubits} qubits."
             )
-        self.lr, self.seed = real(lr), integer(seed, "seed")
-        if self.lr <= 0:
+        self.lr, self.seed = (None if lr is None else real(lr)), integer(seed, "seed")
+        if self.lr is not None and self.lr <= 0:
             raise ValidationError("lr must be positive.")
         if isinstance(device, bool):
             raise ValidationError("device must be a device specification or None.")
@@ -167,6 +178,12 @@ class Model:
         if self.framework == "flax":
             _require("flax", "flax")
         if self.architecture is None:
+            width, depth = circuit_dimensions(features)
+            minimum = self._task.min_qubits if self._task is not None else 1
+            self.num_qubits = self.num_qubits or max(width, minimum)
+            self.quantum_depth = self.quantum_depth or max(1, (self.num_qubits - 1).bit_length())
+            self.hidden_features = self.hidden_features or max(features, outputs)
+            self.depth = self.depth or depth
             if self._task is not None:
                 self._task_plan = self._task.build(
                     dict(
@@ -196,6 +213,8 @@ class Model:
         ):
             raise ValidationError("Data dimensions differ from the supplied architecture.")
         parameters = self.architecture.initial_parameters(self.seed, dtype="float32")
+        if self.lr is None:
+            self.lr = float(1.0 / np.sqrt(sum(value.size for value in parameters.values())))
         self.input_features, self.output_features = features, outputs
         if self.framework == "torch":
             torch = _require("torch", "torch")
@@ -435,7 +454,7 @@ class Model:
         targets,
         *,
         epochs=1,
-        batch_size=32,
+        batch_size=None,
         microbatch_size=None,
         shuffle=False,
         validation_data=None,
@@ -450,7 +469,10 @@ class Model:
         to the best validation epoch. History retains every attempted epoch.
         """
         x, y = _data(inputs, "inputs"), _data(targets, "targets")
-        epochs, size = integer(epochs, "epochs", 1), integer(batch_size, "batch_size", 1)
+        epochs, size = (
+            integer(epochs, "epochs", 1),
+            integer(len(x) if batch_size is None else batch_size, "batch_size", 1),
+        )
         micro = size if microbatch_size is None else integer(microbatch_size, "microbatch_size", 1)
         minimum = real(min_delta)
         if minimum < 0 or type(restore_best) is not bool:

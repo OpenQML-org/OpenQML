@@ -73,20 +73,23 @@ def _extract_tokens(text: str):
 def _token_gate_spec(
     unit: str, num_qubits: int
 ) -> tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...], tuple[tuple[int, float], ...]]:
-    """Deterministic O(1)-wire non-commuting gate angles for a semantic token."""
-    digest = hashlib.blake2b(unit.encode("utf-8"), digest_size=32).digest()
+    """Use the UTF-8 length to size a sparse set of non-commuting rotations."""
+    content = unit.encode("utf-8")
+    digest = hashlib.blake2b(content, digest_size=32).digest()
     seed = int.from_bytes(digest[:8], "little")
     rng = np.random.default_rng(seed)
 
-    k_active = min(3, num_qubits)
+    k_active = min(max(len(content).bit_length(), 1), num_qubits)
+    # Bound the squared rotation norm independently of token length.
+    angle = math.pi / math.sqrt(2 * k_active)
     wires = tuple(int(w) for w in rng.choice(num_qubits, size=k_active, replace=False))
-    ry_vals = tuple(float(v) for v in rng.uniform(-0.95, 0.95, size=k_active))
-    rz_vals = tuple(float(v) for v in rng.uniform(-0.95, 0.95, size=k_active))
+    ry_vals = tuple(float(v) for v in rng.uniform(-angle, angle, size=k_active))
+    rz_vals = tuple(float(v) for v in rng.uniform(-angle, angle, size=k_active))
     bond_acc: dict[int, float] = {}
     if num_qubits >= 2:
         for w in wires:
             bond = w if w < num_qubits - 1 else num_qubits - 2
-            bond_acc[bond] = bond_acc.get(bond, 0.0) + float(rng.uniform(-0.6, 0.6))
+            bond_acc[bond] = bond_acc.get(bond, 0.0) + float(rng.uniform(-angle, angle))
     bonds = tuple(sorted((b, ang) for b, ang in bond_acc.items() if abs(ang) > 1e-12))
     return wires, ry_vals, rz_vals, bonds
 
@@ -170,10 +173,10 @@ class NativeQuantumAIConfig:
     """Configuration for the trainable Native Quantum-State-Weight AI model."""
 
     num_qubits: int
+    born_order: int
+    encoding_layers: int
     max_bond_dim: int | None = None
     svd_tolerance: float = 1e-10
-    born_order: int = 2
-    encoding_layers: int = 2
     max_encoded_tokens: int | None = None
     max_memory_mb: float | None = None
     factorization_device: str = "cpu"
@@ -296,9 +299,7 @@ class NativeQuantumStateAI:
                 if limit is not None and pos >= limit:
                     raise ValidationError("Input exceeds the explicitly configured token budget.")
                 wires, ry_vals, rz_vals, bonds = _token_gate_spec(tok, n)
-                phase = 1.0 + 0.08 * math.sin(0.7 * (pos + 1))
-                for w, ry_a, rz_a in zip(wires, ry_vals, rz_vals, strict=True):
-                    yield w, ry_a * phase, rz_a * phase
+                yield from zip(wires, ry_vals, rz_vals, strict=True)
                 for b, angle in bonds:
                     yield b, angle, None
             return
@@ -308,10 +309,8 @@ class NativeQuantumStateAI:
         )
         if x.size == 0 or not np.all(np.isfinite(x)):
             raise ValidationError("Input vector must be non-empty and finite.")
-        scale = float(np.max(np.abs(x)))
-        if scale:
-            x = x / scale
-            x = x / np.linalg.norm(x)
+        # atan retains magnitude without overflowing for large finite coordinates.
+        x = np.arctan(x)
         # Extra encoding layers consume every feature instead of silently
         # dropping a suffix when the input is longer than the register.
         layers = max(self.config.encoding_layers, (x.size + n - 1) // n)
@@ -319,13 +318,12 @@ class NativeQuantumStateAI:
         for ell in range(layers):
             a = x[(ell * n + indices) % x.size]
             b = x[(ell * n + indices + 1) % x.size]
-            ry = np.pi * np.tanh(1.5 * a + 0.35 * (ell % 5 + 1))
-            rz = np.pi * np.tanh(1.2 * b - 0.25 * (indices % 5))
+            ry = 2 * a / (ell + 1)
+            rz = 2 * b / (ell + 1)
             for q in range(n):
                 yield q, float(ry[q]), float(rz[q])
             for q in range(ell % 2, n - 1, 2):
-                i = (ell * (n - 1) + q) % x.size
-                angle = 0.75 * math.tanh(x[i] * x[(i + 1) % x.size] + 0.2 * (ell % 5 + 1))
+                angle = float(a[q] * b[q] / (ell + 1))
                 yield q, angle, None
 
     @state_factorization
@@ -483,7 +481,7 @@ class NativeQuantumStateAI:
         self, weight_sites: list[np.ndarray], target_psi: list[np.ndarray], step: float
     ) -> list[np.ndarray]:
         """Move normalized MPS |omega> toward |psi> along phase-aligned Fubini-Study direction."""
-        eta = max(0.0, min(0.95, float(step)))
+        eta = max(0.0, min(1.0, float(step)))
         if eta <= 1e-12:
             return weight_sites
         overlap = complex(mps_inner_product(weight_sites, target_psi))
@@ -506,11 +504,11 @@ class NativeQuantumStateAI:
         self, weight_sites: list[np.ndarray], away_psi: list[np.ndarray], step: float
     ) -> list[np.ndarray]:
         """Push normalized MPS |omega> orthogonally away from |psi> to reduce interference."""
-        eta = max(0.0, min(0.85, float(step)))
+        eta = max(0.0, min(1.0, float(step)))
         if eta <= 1e-12:
             return weight_sites
         overlap = complex(mps_inner_product(away_psi, weight_sites))
-        if abs(overlap) <= 1e-10:
+        if abs(overlap) <= 1e-10 or (eta == 1 and abs(overlap) >= 1 - 1e-12):
             return weight_sites
         # For normalized states the norm of w - eta <psi|w> psi is
         # 1 - eta(2-eta)|<psi|w>|², so it cannot vanish for eta < 1.
@@ -542,10 +540,10 @@ class NativeQuantumStateAI:
         self._weights[tgt_idx].sites = self._mps_geodesic_attract(
             self._weights[tgt_idx].sites,
             psi,
-            learning_rate * max(1.0 - p_tgt, 0.2 * (1.0 - fids[tgt_idx])),
+            learning_rate * (1.0 - p_tgt * fids[tgt_idx]),
         )
         for k, w_state in enumerate(self._weights):
-            if k != tgt_idx and probs[k] >= 1e-3:
+            if k != tgt_idx and probs[k] > 0 and repulsion_scale > 0:
                 w_state.sites = self._mps_geodesic_repel(
                     w_state.sites, psi, learning_rate * repulsion_scale * probs[k]
                 )
@@ -556,8 +554,8 @@ class NativeQuantumStateAI:
         user_input: str | Sequence[float] | np.ndarray,
         label: str,
         *,
-        learning_rate: float = 0.25,
-        repulsion_scale: float = 0.5,
+        learning_rate: float,
+        repulsion_scale: float,
     ) -> tuple[float, bool, float]:
         """Execute one online quantum-state weight update on the MPS manifold."""
         self._validate_optimizer(learning_rate, repulsion_scale)
@@ -570,10 +568,10 @@ class NativeQuantumStateAI:
         inputs: Sequence[str | Sequence[float] | np.ndarray],
         labels: Sequence[str],
         *,
-        epochs: int = 8,
-        learning_rate: float = 0.30,
-        repulsion_scale: float = 0.60,
-        lr_decay: float = 0.90,
+        epochs: int,
+        learning_rate: float,
+        repulsion_scale: float,
+        lr_decay: float,
         seed: int | None = None,
     ) -> NativeQuantumTrainReport:
         """Train normalized MPS quantum weight states directly from raw inputs & labels."""
@@ -719,6 +717,7 @@ class NativeQuantumStateAI:
         target = Path(path)
         meta = {
             "format": 2,
+            "encoding": "angular",
             "config": asdict(self.config),
             "weights": [{"label": w.label, "num_sites": len(w.sites)} for w in self._weights],
         }
@@ -752,6 +751,11 @@ class NativeQuantumStateAI:
                     "Cannot load pickled or malformed quantum checkpoint metadata. "
                     "Use trusted_legacy=True only for a trusted old checkpoint."
                 ) from exc
+            if meta.get("encoding") != "angular":
+                raise ValidationError(
+                    "This checkpoint uses an incompatible input encoding. Retrain the prototype "
+                    "model from the original data to use angular encoding."
+                )
             config = dict(meta["config"])
             if factorization_device is not None:
                 config["factorization_device"] = factorization_device

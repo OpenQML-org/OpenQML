@@ -153,9 +153,9 @@ def quantum_global_workspace_ignition(
     rho_init: np.ndarray,
     salience_obs: np.ndarray,
     *,
-    n_modules: int = 2,
+    n_modules: int,
     tau: float = np.pi / 3.0,
-    zz_coupling: float = 0.6,
+    zz_coupling: float,
 ) -> tuple[np.ndarray, list[float]]:
     """Softmax-free Hamiltonian ignition broadcasting salient concept modules into workspace qubit
     0.
@@ -197,8 +197,8 @@ def lindblad_cptp_world_rollout(
     hamiltonian: np.ndarray,
     jump_ops: list[tuple[float, np.ndarray]],
     *,
-    dt: float = 0.2,
-    steps: int = 20,
+    dt: float,
+    steps: int,
     observable: np.ndarray,
 ) -> LindbladRolloutResult:
     """Exact CPTP semigroup rollout via column-stacked GKSL Liouvillian matrix exponential."""

@@ -78,13 +78,23 @@ def test_heston_cos_no_arbitrage_and_put_call_parity(
 )
 def test_heston_cos_rejects_nonfinite_params(bad_kwargs: dict[str, float]) -> None:
     with pytest.raises(ValidationError):
-        HestonCOSPricer(HestonCOSParams(**bad_kwargs))
+        HestonCOSPricer(
+            HestonCOSParams(
+                **(
+                    dict(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0)
+                    | bad_kwargs
+                )
+            )
+        )
 
 
 @pytest.mark.parametrize("bad_l", [0.0, -5.0, float("nan"), float("inf"), True])
 def test_heston_cos_rejects_invalid_truncation_l(bad_l: object) -> None:
     with pytest.raises(ValidationError):
-        HestonCOSPricer(HestonCOSParams(), truncation_l=bad_l)  # type: ignore[arg-type]
+        HestonCOSPricer(
+            HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0),
+            truncation_l=bad_l,
+        )  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -101,7 +111,9 @@ def test_heston_cos_rejects_invalid_truncation_l(bad_l: object) -> None:
 def test_heston_cos_price_rejects_invalid_inputs(
     spot: float, strike: float, maturity: float
 ) -> None:
-    pricer = HestonCOSPricer(HestonCOSParams())
+    pricer = HestonCOSPricer(
+        HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0)
+    )
     with pytest.raises(ValidationError):
         pricer.price(spot, strike, maturity, "call")
 
@@ -123,7 +135,10 @@ def test_heston_cos_price_rejects_invalid_inputs(
 )
 def test_quantum_cva_engine_init_validation(kwargs: dict[str, float]) -> None:
     with pytest.raises(ValidationError):
-        QuantumCVAEngine(HestonCOSParams(), **kwargs)
+        QuantumCVAEngine(
+            HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0),
+            **(dict(counterparty_hazard=0.025, own_hazard=0.01, lgd=0.6, wwr_rho=0.35) | kwargs),
+        )
 
 
 @pytest.mark.parametrize(
@@ -141,13 +156,25 @@ def test_quantum_cva_engine_init_validation(kwargs: dict[str, float]) -> None:
 def test_quantum_cva_engine_compute_cva_validation(
     spot: float, strike: float, maturity: float
 ) -> None:
-    engine = QuantumCVAEngine(HestonCOSParams())
+    engine = QuantumCVAEngine(
+        HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0),
+        counterparty_hazard=0.025,
+        own_hazard=0.01,
+        lgd=0.6,
+        wwr_rho=0.35,
+    )
     with pytest.raises(ValidationError):
         engine.compute_cva(spot, strike, maturity, n_steps=4, n_paths=100)
 
 
 def test_quantum_cva_engine_zero_hazard_valid() -> None:
-    engine = QuantumCVAEngine(HestonCOSParams(), counterparty_hazard=0.0, own_hazard=0.0)
+    engine = QuantumCVAEngine(
+        HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0),
+        counterparty_hazard=0.0,
+        own_hazard=0.0,
+        lgd=0.6,
+        wwr_rho=0.35,
+    )
     res = engine.compute_cva(100.0, 100.0, 1.0, n_steps=4, n_paths=100, seed=7)
     assert res.unilateral_cva == 0.0
     assert res.dva == 0.0

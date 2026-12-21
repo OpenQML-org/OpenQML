@@ -193,13 +193,13 @@ class TestDefect3RegressorFitValidation:
     )
     def test_regressor_fit_rejects_bool_complex_string_targets(self, bad_y) -> None:
         X = np.random.default_rng(0).normal(size=(6, 3))
-        reg = QuantumRegressor(epochs=2, seed=42, circuit_shape=(4, 1))
+        reg = QuantumRegressor(epochs=2, seed=42, circuit_shape=(4, 1), lr=0.05)
         with pytest.raises(ValidationError):
             reg.fit(X, bad_y)
 
     def test_regressor_fit_rejects_mismatched_1d_length(self) -> None:
         X = np.random.default_rng(1).normal(size=(6, 3))
-        reg = QuantumRegressor(epochs=2, seed=42, circuit_shape=(4, 1))
+        reg = QuantumRegressor(epochs=2, seed=42, circuit_shape=(4, 1), lr=0.05)
         with pytest.raises(ValidationError):
             reg.fit(X, np.linspace(0.0, 1.0, 5))
 
@@ -224,7 +224,7 @@ class TestDefect4ClassifierNonContiguousLabels:
         X = rng.normal(size=(len(labels), 3))
         expected_classes = np.unique(labels)
 
-        clf = QuantumClassifier(epochs=3, seed=42, circuit_shape=(4, 1))
+        clf = QuantumClassifier(epochs=3, seed=42, circuit_shape=(4, 1), lr=0.05)
         clf.fit(X, labels)
 
         assert np.array_equal(clf.classes_, expected_classes)
@@ -252,13 +252,13 @@ class TestDefect4ClassifierNonContiguousLabels:
         X = rng.normal(size=(9, 3))
 
         # Explicit n_classes=3 with labels in [0, 2]
-        clf = QuantumClassifier(n_classes=3, epochs=2, seed=42, circuit_shape=(4, 1))
+        clf = QuantumClassifier(n_classes=3, epochs=2, seed=42, circuit_shape=(4, 1), lr=0.05)
         clf.fit(X, np.array([0, 2, 0, 2, 0, 2, 0, 2, 0]))
         assert clf.n_classes_ == 3
         assert clf.predict_proba(X).shape == (9, 3)
 
         # Explicit n_classes=2 with 3 distinct labels raises ValidationError
-        clf2 = QuantumClassifier(n_classes=2, epochs=2, seed=42, circuit_shape=(4, 1))
+        clf2 = QuantumClassifier(n_classes=2, epochs=2, seed=42, circuit_shape=(4, 1), lr=0.05)
         with pytest.raises(ValidationError):
             clf2.fit(X, np.array([0, 1, 2] * 3))
 
@@ -312,7 +312,7 @@ class TestDefect6ScoreShapeSymmetry:
     def test_classifier_score_accepts_column_vector_rejects_arbitrary_2d(self) -> None:
         X = np.random.default_rng(3).normal(size=(6, 2))
         y = np.array([0, 1, 0, 1, 0, 1])
-        clf = QuantumClassifier(epochs=2, seed=42, circuit_shape=(4, 1)).fit(X, y)
+        clf = QuantumClassifier(epochs=2, seed=42, circuit_shape=(4, 1), lr=0.05).fit(X, y)
 
         sc_1d = clf.score(X, y)
         sc_col = clf.score(X, y[:, None])
@@ -332,7 +332,7 @@ class TestDefect6ScoreShapeSymmetry:
         y_2d = y_1d[:, None]
 
         # Fit on 2D (n, 1), score on 1D (n,) and 2D (n, 1)
-        reg_2d = QuantumRegressor(epochs=2, seed=42, circuit_shape=(4, 1)).fit(X, y_2d)
+        reg_2d = QuantumRegressor(epochs=2, seed=42, circuit_shape=(4, 1), lr=0.05).fit(X, y_2d)
         assert reg_2d.predict(X).shape == (10, 1)
         sc_from_1d = reg_2d.score(X, y_1d)
         sc_from_2d = reg_2d.score(X, y_2d)

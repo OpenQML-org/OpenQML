@@ -160,9 +160,15 @@ class CharacterQuantumVocabulary:
 class QuantumPositionalEncoder:
     """Applies quantum-native positional encodings to character statevectors or density matrices."""
 
-    def __init__(self, num_qubits: int, mode: str = "qrope", rope_base: float = 10000.0) -> None:
+    def __init__(
+        self, num_qubits: int, mode: str = "qrope", rope_base: float | None = None
+    ) -> None:
         self.num_qubits = num_qubits
         self.mode = mode
+        if rope_base is None:
+            rope_base = float(num_qubits)
+        if not np.isfinite(rope_base) or rope_base <= 0:
+            raise QuantumAIError("rope_base must be finite and positive.")
         self.rope_base = rope_base
         self.freqs = rope_base ** (-2.0 * np.arange(num_qubits, dtype=np.float64) / num_qubits)
 
