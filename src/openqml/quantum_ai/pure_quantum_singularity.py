@@ -65,14 +65,16 @@ class PureQuantumSingularityReport:
 class PureQuantumSingularityOrganism:
     """19-component Quantum-state Cognitive Organism (HQ-QID)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, genesis: PureQuantumGenesisBrain, n_majoranas: int, lattice_size: int, seed: int
+    ) -> None:
         self.ico_engine = IndefiniteCausalGravityEngine()
-        self.wormhole_engine = TraversableWormholeSYKEngine(n_majoranas=8, seed=42)
+        self.wormhole_engine = TraversableWormholeSYKEngine(n_majoranas=n_majoranas, seed=seed)
         self.fracton_engine = FractonSubsystemMemoryEngine()
         self.tsvf_engine = TwoStateWeakValueEngine()
         self.bio_engine = QuantumBioRadicalPairEngine()
-        self.qca_engine = NonInvertibleQCACognitionEngine(lattice_size=6, seed=7)
-        self.genesis_brain = PureQuantumGenesisBrain(mbqc_qubits=5)
+        self.qca_engine = NonInvertibleQCACognitionEngine(lattice_size=lattice_size, seed=seed)
+        self.genesis_brain = genesis
 
     def synthesize_one_shot(self, semantic_phases: Sequence[float]) -> PureQuantumSingularityReport:
         """Execute all 19 pure-quantum physics pillars and fuse via amplitude interference + Born

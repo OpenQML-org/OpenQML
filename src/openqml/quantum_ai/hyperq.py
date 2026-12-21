@@ -58,8 +58,8 @@ class HyperQIQPCircuitHypernetwork:
     def __init__(
         self,
         cond_dim: int,
-        num_qubits: int = 16,
-        latent_dim: int = 16,
+        num_qubits: int,
+        latent_dim: int,
         chord_stride: int | None = None,
         seed: int = 42,
     ) -> None:

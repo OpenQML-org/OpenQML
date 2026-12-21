@@ -251,7 +251,13 @@ powers use the SDK's concrete gate operation under the matrix-width admission.
 Symbolic rotation parameters remain symbolic when that operation supports it.
 
 `max_operations` and `max_depth` bound expansion, including large powers and
-control widths. `source_options={"max_matrix_qubits": 5}` sets the matrix limit.
+control widths. Dense fallback and synthesis derive their width from the
+active memory budget. The estimate reserves eight complex128 arrays per
+matrix entry, or 128 bytes times 4 to the power of the gate width.
+`max_matrix_qubits` can tighten that limit for one gate. When loading
+serialized IR, `max_matrix_entries` can also restrict the total number of
+entries across gates, nested blocks and Kraus operators. Sparse circuits
+pay for the matrices they contain, independent of the register width.
 Unresolved or nonunitary modifiers raise structured conversion diagnostics.
 Normalized definitions are reused within one conversion. The source SDK may
 allocate its own synthesis workspace. Export then follows the existing IR

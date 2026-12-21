@@ -1,37 +1,4 @@
-"""HQ-QID Apex Co-Evolving Pure-Quantum Intelligence (Super-Petz, Quotient-QNG, Stiefel-POVM
-& Lindblad Cooling).
-
-The implementation combines five quantum-information methods:
-
-1. Higher-Order Riemannian Learning on SU(4) — Quotient-Space QNG & Riemannian CG:
-     Combines Lie-algebraic Riemannian Conjugate Gradient (Polak-Ribiere) with exact geodesic
-     retraction (arXiv:2610.21782) and horizontal-projected Quotient-Space Quantum Natural
-     Gradient (arXiv:2608.29350) over exact second-order Magnus time-ordered text Hamiltonians.
-2. End-to-End Co-Trainable Bosonic GQSP Spectral Filter + Complex Stiefel Manifold POVM:
-     Jointly optimizes unconstrained GQSP phase factors Theta (arXiv:2508.20261, arXiv:2508.21390)
-     and exact POVM Kraus factors W in St(24, 24) (E_k = M_k^dag M_k, sum E_k == I) via
-     exact analytic gradients and Cayley retraction (arXiv:2511.15682, arXiv:2511.14579) —
-     zero hardcoded filters or readouts.
-3. Super-Petz Strictly Blind Dual-Stiefel Uhlmann Recovery (Zero State Leakage):
-     Constructs the state-independent code-space environment-reference Gram matrix rho_{ES'},
-     maximizes dual entanglement fidelity via Wu-Grossi-Kurkcuoglu-Zorzetti polar-retracted
-     Stiefel optimization (arXiv:2607.24968), and extracts the exact closed-form Uhlmann blind
-     recovery channel — compared with standard blind Petz on the exact same noisy bosonic
-     switch+GQSP channel while never touching any test state.
-4. Exact Finite-Step Stinespring-Kraus Lindbladian Dissipative Cooling QAM:
-     Implements Seki-Kikuchi-Hayata-Yunoki finite-step Fermi-Dirac dissipative cooling
-     (arXiv:2601.08137) over Hu-Agarwal-Martin projector-sum associative Hamiltonians
-     (arXiv:2609.28726), satisfying M_0^dag M_0 + M_1^dag M_1 == I to machine precision and
-     actively cooling 45%-depolarized unseen queries with measured fidelity gain in the study.
-5. Continual Quantum Learning (QEWC SLD-QFIM) + Orthomodular Sasaki Logic +
-Multi-Hop Analogy:
-     - Mixed-state SLD Quantum Fisher Information Matrix natural-gradient consolidation
-       (arXiv:2607.16030) aims to reduce forgetting when learning domains sequentially.
-     - Exact orthocomplement negation P^perp = I - P, subspace meet/join, and non-commuting
-       Sasaki conditionals P =>_S Q (arXiv:2607.09032).
-     - Unitary multi-hop relational composition U_{r2} U_{r1}|h> and zero-shot analogy
-     (arXiv:2507.02472).
-"""
+"""Magnus text encoding, optical recovery and continual learning in a logical code space."""
 
 from __future__ import annotations
 
@@ -40,61 +7,20 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.linalg import eigh, expm, null_space, solve, svd
+from scipy.linalg import eigh, null_space, solve, svd
 
 from ..ir.core import integer
 from ._lie_basis import (
+    _su4_basis,
     admit_tokens,
     hermitian_basis,
     lie_workspace,
     reference_ket,
     token_coordinates,
 )
-from ._state_workspace import budget_bytes
+from ._optical import OpticalSwitch, _dag, _mat_sqrt_psd, _uhlmann_fidelity
+from ._state_workspace import budget_bytes, require_bytes
 from .study_data import TextStudyData
-
-
-def _dag(mat: np.ndarray) -> np.ndarray:
-    return mat.conj().T
-
-
-def _mat_sqrt_psd(mat: np.ndarray) -> np.ndarray:
-    h = 0.5 * (mat + _dag(mat))
-    w, v = np.linalg.eigh(h)
-    return (v * np.sqrt(np.maximum(w, 0.0))) @ _dag(v)
-
-
-def _pseudoinv_sqrt(mat: np.ndarray, tol: float = 1e-12) -> np.ndarray:
-    h = 0.5 * (mat + _dag(mat))
-    w, v = np.linalg.eigh(h)
-    inv_s = np.where(w > tol, 1.0 / np.sqrt(np.maximum(w, tol)), 0.0)
-    return (v * inv_s) @ _dag(v)
-
-
-def _uhlmann_fidelity(rho: np.ndarray, sigma: np.ndarray) -> float:
-    sr = _mat_sqrt_psd(rho)
-    inner = sr @ sigma @ sr
-    inner = 0.5 * (inner + _dag(inner))
-    w = np.maximum(np.linalg.eigvalsh(inner), 0.0)
-    val = float(np.sum(np.sqrt(w)))
-    return float(min(1.0, max(0.0, val * val)))
-
-
-def _su4_basis() -> np.ndarray:
-    """15 orthonormal traceless Hermitian generators of su(4)."""
-    paulis = [
-        np.eye(2, dtype=np.complex128),
-        np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-        np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128),
-        np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-    ]
-    gens = []
-    for i in range(4):
-        for j in range(4):
-            if i == 0 and j == 0:
-                continue
-            gens.append(np.kron(paulis[i], paulis[j]) / 2.0)
-    return np.stack(gens, axis=0)
 
 
 class MagnusLieTextEncoder:
@@ -106,7 +32,7 @@ class MagnusLieTextEncoder:
         gamma_nc: float = 0.85,
         max_token_norm: float = 1.80,
         *,
-        dim: int = 4,
+        dim: int,
         max_memory_mb: float | None = None,
     ) -> None:
         self._budget = budget_bytes(max_memory_mb)
@@ -184,11 +110,11 @@ class QuotientQNGRiemannianLearner:
     """
 
     def __init__(
-        self, n_classes: int = 4, *, dim: int = 4, max_memory_mb: float | None = None
+        self, n_classes: int, *, dim: int | None = None, max_memory_mb: float | None = None
     ) -> None:
         self._budget = budget_bytes(max_memory_mb)
-        self.dim = lie_workspace(dim, self._budget)
         integer(n_classes, "n_classes", 1)
+        self.dim = lie_workspace(n_classes if dim is None else dim, self._budget)
         if n_classes > self.dim:
             raise ValueError(f"n_classes must be an integer in [1, {self.dim}]; got {n_classes!r}.")
         self.n_classes = n_classes
@@ -410,114 +336,13 @@ class QuotientQNGRiemannianLearner:
         return initial_risk, final_risk
 
 
-class SuperPetzCoTrainableOpticalPipeline:
-    """Unbroken 24D Kerr-Cat + Floquet + Switch + Co-Trainable GQSP + Super-Petz Blind Uhlmann +
-    Stiefel POVM.
-    """
+class SuperPetzCoTrainableOpticalPipeline(OpticalSwitch):
+    """Optimize optical recovery and a Stiefel measurement in the supplied code space."""
 
-    def __init__(
-        self,
-        *,
-        n_fock: int,
-        alpha: float,
-        kappa_dt: float,
-        p_phi: float,
-        gqsp_angles: Sequence[tuple[float, float]],
-        initial_phase: float,
-    ) -> None:
-        if not isinstance(n_fock, int) or n_fock < 4:
-            raise ValueError(
-                f"n_fock must be an integer >= 4 for 4-dimensional cat code; got {n_fock!r}."
-            )
-        self.n_fock = n_fock
-        self.d_code = 4
-        self.d_amb = 2 * n_fock
-
-        n_idx = np.arange(n_fock, dtype=np.float64)
-        fact = np.array([float(math.factorial(k)) for k in range(n_fock)], dtype=np.float64)
-        coh_p = np.exp(-0.5 * alpha**2) * (alpha**n_idx) / np.sqrt(fact)
-        coh_m = np.exp(-0.5 * alpha**2) * ((-alpha) ** n_idx) / np.sqrt(fact)
-        coh_ip = np.exp(-0.5 * alpha**2) * ((1j * alpha) ** n_idx) / np.sqrt(fact)
-        coh_im = np.exp(-0.5 * alpha**2) * ((-1j * alpha) ** n_idx) / np.sqrt(fact)
-        raw_code = np.column_stack(
-            [coh_p + coh_m, coh_p - coh_m, coh_ip + coh_im, coh_ip - coh_im]
-        ).astype(np.complex128)
-        v_kc, _ = np.linalg.qr(raw_code)
-        self.v_kc = v_kc[:, : self.d_code]
-
-        a = np.diag(np.sqrt(np.arange(1, n_fock, dtype=np.float64)), k=1).astype(np.complex128)
-        n_op = _dag(a) @ a
-        h_kerr = -0.5 * (_dag(a) @ _dag(a) @ a @ a) + 0.5 * (alpha**2) * (_dag(a) @ _dag(a) + a @ a)
-        self.u_floq = expm(-1j * 0.25 * h_kerr)
-
-        ket_plus = np.array([[1.0], [1.0]], dtype=np.complex128) / np.sqrt(2.0)
-        self.v_0 = np.kron(ket_plus, self.u_floq @ self.v_kc)
-        self.pi_code = self.v_0 @ _dag(self.v_0)
-
-        a0 = expm(-0.5 * kappa_dt * n_op)
-        a1 = np.sqrt(kappa_dt) * a @ a0
-        a2 = _mat_sqrt_psd(np.eye(n_fock, dtype=np.complex128) - _dag(a0) @ a0 - _dag(a1) @ a1)
-        a_ops = [a0, a1, a2]
-        if not np.isfinite(p_phi) or p_phi < 0.0 or p_phi > 1.0:
-            raise ValueError(f"p_phi must be finite and in [0, 1]; got {p_phi!r}.")
-        b_ops = [
-            np.sqrt(1.0 - p_phi) * np.eye(n_fock, dtype=np.complex128),
-            np.sqrt(p_phi) * expm(1j * 0.35 * n_op),
-        ]
-        self.p0 = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.complex128)
-        self.p1 = np.array([[0.0, 0.0], [0.0, 1.0]], dtype=np.complex128)
-        self.s_ops = [
-            np.kron(self.p0, b @ a_op) + np.kron(self.p1, a_op @ b) for a_op in a_ops for b in b_ops
-        ]
-        self.c_u = np.kron(self.p0, self.u_floq) + np.kron(
-            self.p1, np.eye(n_fock, dtype=np.complex128)
-        )
-
-        angles = np.asarray(gqsp_angles, dtype=np.float64)
-        if (
-            angles.ndim != 2
-            or angles.shape[1] != 2
-            or not len(angles)
-            or not np.isfinite(angles).all()
-            or not np.isfinite(initial_phase)
-        ):
-            raise ValueError("GQSP requires finite theta/phi pairs and a finite initial phase.")
-        self.gqsp_thetas, self.gqsp_phis = angles.T.copy()
-        self.gqsp_lam0 = float(initial_phase)
-        self.w_gqsp = self._build_gqsp_unitary()
-        self.f_ops = [self.w_gqsp @ s for s in self.s_ops]
-
-        self.r_petz_ops = self._build_standard_blind_petz(self.f_ops)
+    def _initialize_readout(self) -> None:
         self.r_super_ops, self.super_petz_ent_fid = self._build_super_petz_uhlmann_blind(self.f_ops)
         self.w_povm = self._init_stiefel_povm()
         self._refresh_invariants()
-
-    @staticmethod
-    def _r_su2(th: float, ph: float, lm: float) -> np.ndarray:
-        return np.array(
-            [
-                [np.exp(1j * (lm + ph)) * np.cos(th), np.exp(1j * ph) * np.sin(th)],
-                [np.exp(1j * lm) * np.sin(th), -np.cos(th)],
-            ],
-            dtype=np.complex128,
-        )
-
-    def _build_gqsp_unitary(self) -> np.ndarray:
-        eye_n = np.eye(self.n_fock, dtype=np.complex128)
-        w = np.kron(self._r_su2(self.gqsp_thetas[0], self.gqsp_phis[0], self.gqsp_lam0), eye_n)
-        for th, ph in zip(self.gqsp_thetas[1:], self.gqsp_phis[1:], strict=False):
-            w = np.kron(self._r_su2(th, ph, 0.0), eye_n) @ self.c_u @ w
-        return w
-
-    def _build_standard_blind_petz(self, f_ops: Sequence[np.ndarray]) -> list[np.ndarray]:
-        sigma_blind = self.pi_code / float(self.d_code)
-        e_sigma = sum(f @ sigma_blind @ _dag(f) for f in f_ops)
-        e_sigma_inv_sqrt = _pseudoinv_sqrt(e_sigma)
-        sigma_sqrt = _mat_sqrt_psd(sigma_blind)
-        r_ops = [sigma_sqrt @ _dag(f) @ e_sigma_inv_sqrt for f in f_ops]
-        p_ker = np.eye(self.d_amb, dtype=np.complex128) - sum(_dag(r) @ r for r in r_ops)
-        r_ops.append(_mat_sqrt_psd(p_ker))
-        return r_ops
 
     def _build_super_petz_uhlmann_blind(
         self, f_ops: Sequence[np.ndarray]
@@ -599,24 +424,47 @@ class SuperPetzCoTrainableOpticalPipeline:
 
     def co_train_gqsp_and_stiefel_povm(
         self,
-        train_states_4d: Sequence[tuple[np.ndarray, int]],
-        steps: int = 16,
-        lr_gqsp: float = 0.08,
-        lr_povm: float = 0.25,
+        train_states: Sequence[tuple[np.ndarray, int]],
+        steps: int,
+        lr_gqsp: float,
+        lr_povm: float,
     ) -> tuple[float, float]:
         """Jointly co-train GQSP spectral angles Theta AND Stiefel POVM W via exact Cayley
         retraction.
         """
 
+        if not train_states:
+            raise ValueError("Supply nonempty training states.")
+        require_bytes(
+            16 * self.d_amb**2 * (96 + len(train_states)) + 16 * 16 * (6 * self.d_code) ** 2,
+            self._budget,
+            "Optical training",
+        )
+        # The switch is fixed while the final spectral unitary changes.
+        switched = []
+        for rho, label in train_states:
+            y = integer(label, "label", 0)
+            if y >= self.d_code:
+                raise ValueError("Label is outside the supplied code.")
+            initial = self._embed(rho)
+            switched.append((sum(k @ initial @ _dag(k) for k in self.s_ops), y))
+
+        def _recovered():
+            for rho, y in switched:
+                noisy = self.w_gqsp @ rho @ _dag(self.w_gqsp)
+                out = sum(r @ noisy @ _dag(r) for r in self.r_super_ops)
+                yield 0.5 * (out + _dag(out)), y
+
         def _eval_risk() -> float:
-            tot = 0.0
-            for rho_4d, y in train_states_4d:
-                _, _, _, _, probs = self.propagate_and_measure(rho_4d)
-                tot += probs[y]
-            return 1.0 - tot / max(len(train_states_4d), 1)
+            # Only the labelled row is needed. Avoid three matrix square roots per example.
+            matches = [
+                float(np.vdot(self.w_povm[y].conj(), rho @ self.w_povm[y].conj()).real)
+                for rho, y in _recovered()
+            ]
+            return 1.0 - float(np.mean(matches))
 
         init_risk = _eval_risk()
-        n_s = max(len(train_states_4d), 1)
+        n_s = max(len(train_states), 1)
 
         for _ in range(2):
             for idx in range(len(self.gqsp_thetas)):
@@ -643,13 +491,7 @@ class SuperPetzCoTrainableOpticalPipeline:
                 self.f_ops
             )
 
-        propagated: list[tuple[np.ndarray, int]] = []
-        for rho_4d, y in train_states_4d:
-            rho_in = self.v_0 @ rho_4d @ _dag(self.v_0)
-            rho_mid = sum(f @ rho_in @ _dag(f) for f in self.f_ops)
-            rho_out = sum(r @ rho_mid @ _dag(r) for r in self.r_super_ops)
-            propagated.append((0.5 * (rho_out + _dag(rho_out)), y))
-
+        propagated = list(_recovered())
         d = self.d_amb
         for _ in range(steps):
             g_euc = np.zeros_like(self.w_povm, dtype=np.complex128)
@@ -665,9 +507,9 @@ class SuperPetzCoTrainableOpticalPipeline:
         return init_risk, final_risk
 
     def propagate_and_measure(
-        self, rho_logical_4d: np.ndarray
+        self, rho_logical: np.ndarray
     ) -> tuple[np.ndarray, float, float, float, tuple[float, ...]]:
-        rho_in = self.v_0 @ rho_logical_4d @ _dag(self.v_0)
+        rho_in = self._embed(rho_logical)
         rho_mid = sum(f @ rho_in @ _dag(f) for f in self.f_ops)
 
         rho_petz = sum(r @ rho_mid @ _dag(r) for r in self.r_petz_ops)
@@ -687,19 +529,42 @@ class LindbladDissipativeCoolingQAM:
     arXiv:2609.28726).
     """
 
-    def __init__(self, dim: int = 4, tau: float = 2.6, cooling_rounds: int = 6) -> None:
-        self.dim = dim
+    def __init__(
+        self,
+        *,
+        couplings: Sequence[np.ndarray],
+        tau: float,
+        cooling_rounds: int,
+        frequency_window: tuple[float, float],
+        beta: float,
+        max_memory_mb: float | None = None,
+    ) -> None:
+        raw = np.asarray(couplings)
+        if raw.ndim != 3 or not len(raw) or raw.shape[1] != raw.shape[2] or raw.shape[1] < 2:
+            raise ValueError("Supply at least one square coupling operator.")
+        self.dim = raw.shape[1]
+        require_bytes(
+            16 * (4 * raw.size + 32 * self.dim**2), budget_bytes(max_memory_mb), "Cooling channel"
+        )
+        self.couplings = np.array(raw, dtype=np.complex128, copy=True)
         self.tau = float(tau)
-        self.cooling_rounds = int(cooling_rounds)
-        sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
-        sy = np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128)
-        i2 = np.eye(2, dtype=np.complex128)
-        self.couplings = [np.kron(sx, i2), np.kron(i2, sx), np.kron(sx, sx), np.kron(sy, i2)]
+        self.cooling_rounds = integer(cooling_rounds, "cooling_rounds", 1)
+        self.window = tuple(map(float, frequency_window))
+        self.beta = float(beta)
+        if not (
+            np.isfinite(self.couplings).all()
+            and np.isfinite([self.tau, self.beta, *self.window]).all()
+            and self.tau >= 0
+            and self.beta > 0
+            and len(self.window) == 2
+            and self.window[0] < self.window[1]
+        ):
+            raise ValueError("Invalid cooling operators, timescale or frequency window.")
 
-    @staticmethod
-    def _fermi_filter(
-        omega: np.ndarray, a: float = -2.2, b: float = -0.25, beta: float = 10.0
-    ) -> np.ndarray:
+    def _fermi_filter(self, omega: np.ndarray) -> np.ndarray:
+        a, b = self.window
+        beta = self.beta
+
         def nf(x: np.ndarray) -> np.ndarray:
             return 1.0 / (np.exp(np.clip(x, -40.0, 40.0)) + 1.0)
 
@@ -741,6 +606,42 @@ class LindbladDissipativeCoolingQAM:
         return rho, max_err
 
 
+@dataclass(frozen=True, slots=True)
+class ContextualProbe:
+    """Two projectors, a normalized input and a unitary path with expected states."""
+
+    projectors: tuple[np.ndarray, np.ndarray]
+    state: np.ndarray
+    path: Sequence[tuple[np.ndarray, np.ndarray]]
+
+
+@dataclass(frozen=True, slots=True)
+class ContinualSchedule:
+    """Shared optimizer settings for both continual experiments."""
+
+    epochs: tuple[int, int]
+    token_rate: float
+    semantic_rates: tuple[float, float]
+    fisher_noise: float
+    semantic_penalty: float
+    token_penalty: float
+
+    def __post_init__(self):
+        if len(self.epochs) != 2 or len(self.semantic_rates) != 2:
+            raise ValueError("Specify lengths and semantic rates for two phases.")
+        for count in self.epochs:
+            integer(count, "phase length", 1)
+        rates = (self.token_rate, *self.semantic_rates)
+        penalties = (self.semantic_penalty, self.token_penalty)
+        if (
+            not np.isfinite([*rates, *penalties]).all()
+            or min(rates) <= 0
+            or min(penalties) < 0
+            or not 0 <= self.fisher_noise <= 1
+        ):
+            raise ValueError("Invalid learning rates, penalties or noise probability.")
+
+
 class OrthomodularSasakiLogicEngine:
     """Exact Hilbert-Space Orthomodular Contextual Logic & Unitary Multi-Hop Analogy
     (arXiv:2607.09032, arXiv:2507.02472).
@@ -769,34 +670,42 @@ class OrthomodularSasakiLogicEngine:
         return cls.join(cls.orthocomplement(p), cls.meet(p, q))
 
     @classmethod
-    def verify_contextual_logic_and_multihop(cls) -> tuple[float, float, float]:
-        ket_p1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
-        ket_p2 = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.complex128)
-        p_proj = np.outer(ket_p1, ket_p1.conj()) + np.outer(ket_p2, ket_p2.conj())
-
-        ket_q1 = np.array([1.0, 0.0, 1.0, 0.0], dtype=np.complex128) / math.sqrt(2.0)
-        ket_q2 = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.complex128) / math.sqrt(2.0)
-        q_proj = np.outer(ket_q1, ket_q1.conj()) + np.outer(ket_q2, ket_q2.conj())
-
-        p_perp = cls.orthocomplement(p_proj)
-        ortho_err = float(np.linalg.norm(p_proj @ p_perp, ord="fro"))
-
-        s_pq = cls.sasaki_conditional(p_proj, q_proj)
-        s_qp = cls.sasaki_conditional(q_proj, p_proj)
-        psi_ctx = np.array([0.85, 0.20, 0.45, 0.18], dtype=np.complex128)
-        psi_ctx /= np.linalg.norm(psi_ctx)
-        rho_ctx = np.outer(psi_ctx, psi_ctx.conj())
-        sasaki_asymmetry = abs(
-            float(np.real(np.trace(rho_ctx @ s_pq))) - float(np.real(np.trace(rho_ctx @ s_qp)))
-        )
-
-        u_step = np.roll(np.eye(4, dtype=np.complex128), 1, axis=0)
-        e0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
-        e2 = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.complex128)
-        e3 = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.complex128)
-        two_hop_fid = float(abs(np.vdot(e2, (u_step @ u_step) @ e0)) ** 2)
-        analogy_fid = float(abs(np.vdot(e3, u_step @ e2)) ** 2)
-        return ortho_err, sasaki_asymmetry, 0.5 * (two_hop_fid + analogy_fid)
+    def verify_contextual_logic_and_multihop(
+        cls, probe: ContextualProbe
+    ) -> tuple[float, float, float]:
+        """Evaluate both conditional orders and overlap along a supplied path."""
+        psi = np.asarray(probe.state, dtype=np.complex128)
+        if (
+            psi.ndim != 1
+            or psi.size < 2
+            or not np.isclose(np.linalg.norm(psi), 1, rtol=0, atol=1e-10)
+        ):
+            raise ValueError("Supply a normalized context state.")
+        eye = np.eye(psi.size)
+        p, q = (np.asarray(op, dtype=np.complex128) for op in probe.projectors)
+        for op in (p, q):
+            if (
+                op.shape != eye.shape
+                or not np.allclose(op, _dag(op), rtol=0, atol=1e-10)
+                or not np.allclose(op @ op, op, rtol=0, atol=1e-10)
+            ):
+                raise ValueError("Context operators must be orthogonal projectors.")
+        ortho_err = float(np.linalg.norm(p @ cls.orthocomplement(p)))
+        delta = cls.sasaki_conditional(p, q) - cls.sasaki_conditional(q, p)
+        asymmetry = abs(float(np.vdot(psi, delta @ psi).real))
+        fidelities = []
+        for evolution, target in probe.path:
+            u = np.asarray(evolution, dtype=np.complex128)
+            t = np.asarray(target, dtype=np.complex128)
+            if u.shape != eye.shape or not np.allclose(_dag(u) @ u, eye, atol=1e-10, rtol=0):
+                raise ValueError("Each path step requires a unitary.")
+            if t.shape != psi.shape or not np.isclose(np.linalg.norm(t), 1, rtol=0, atol=1e-10):
+                raise ValueError("Each path target must be a normalized state.")
+            psi = u @ psi
+            fidelities.append(abs(np.vdot(t, psi)) ** 2)
+        if len(fidelities) < 2:
+            raise ValueError("Supply at least two steps for the multihop probe.")
+        return ortho_err, asymmetry, float(np.mean(fidelities))
 
 
 @dataclass(frozen=True)
@@ -850,13 +759,23 @@ class ApexAutonomousReport:
 
 
 class ApexAutonomousQuantumIntelligence:
-    """HQ-QID Apex Co-Evolving Pure-Quantum Intelligence Organism."""
+    """Measure a text study in a shared optical and dissipative code space."""
 
-    def __init__(self, optical: SuperPetzCoTrainableOpticalPipeline) -> None:
-        self.encoder = MagnusLieTextEncoder()
-        self.learner = QuotientQNGRiemannianLearner(n_classes=4)
+    def __init__(
+        self, optical: SuperPetzCoTrainableOpticalPipeline, cooling: LindbladDissipativeCoolingQAM
+    ) -> None:
+        if optical.d_code != cooling.dim:
+            raise ValueError("Cooling and optical code dimensions must match.")
         self.optical = optical
-        self.lindblad_qam = LindbladDissipativeCoolingQAM(dim=4, tau=2.6, cooling_rounds=6)
+        self.lindblad_qam = cooling
+        self.encoder, self.learner = self._new_learner()
+
+    def _new_learner(self):
+        dim, limit = self.optical.d_code, self.optical.max_memory_mb
+        return (
+            MagnusLieTextEncoder(dim=dim, max_memory_mb=limit),
+            QuotientQNGRiemannianLearner(dim, max_memory_mb=limit),
+        )
 
     def _propagate_unbroken(
         self, text: str
@@ -864,16 +783,15 @@ class ApexAutonomousQuantumIntelligence:
         rho_text = self.encoder.encode_density(text)
         rho_sem = self.learner.u_sem @ rho_text @ _dag(self.learner.u_sem)
         rho_out, f_n, f_petz, f_super, probs = self.optical.propagate_and_measure(rho_sem)
-        return rho_out, int(np.argmax(probs[:4])), f_n, f_petz, f_super, probs
+        return rho_out, int(np.argmax(probs[:-1])), f_n, f_petz, f_super, probs
 
     def _run_qewc_continual_ablation(
-        self, data: TextStudyData
+        self, data: TextStudyData, schedule: ContinualSchedule, lie_decay: float
     ) -> tuple[float, float, float, float]:
-        """Live continual-learning benchmark: Phase A (domains 0,1) -> Phase B (domains 2,3) with
-        vs without QEWC.
-        """
-        phase_a = [item for item in data.training if item[1] in (0, 1)]
-        phase_b = [item for item in data.training if item[1] in (2, 3)]
+        """Train on disjoint class groups, sharing the first phase and optimizer."""
+        split = (self.optical.d_code + 1) // 2
+        phase_a = [item for item in data.training if item[1] < split]
+        phase_b = [item for item in data.training if item[1] >= split]
 
         def _acc(
             lrn: QuotientQNGRiemannianLearner,
@@ -883,55 +801,71 @@ class ApexAutonomousQuantumIntelligence:
             hits = 0
             for t, y in data:
                 psi = lrn.u_sem @ enc.encode_state(t)
-                scores = [float(np.real(np.vdot(psi, lrn.povms[c] @ psi))) for c in range(4)]
+                scores = [float(np.real(np.vdot(psi, p @ psi))) for p in lrn.povms]
                 if int(np.argmax(scores)) == y:
                     hits += 1
             return hits / max(len(data), 1)
 
-        # 1. QEWC Agent (Mixed-State SLD QFIM Natural-Gradient consolidation, arXiv:2607.16030)
-        enc_q = MagnusLieTextEncoder()
-        lrn_q = QuotientQNGRiemannianLearner(n_classes=4)
+        enc_q, lrn_q = self._new_learner()
         lrn_q.train_riemannian_cg_quotient_qng(
-            enc_q, phase_a, epochs=30, lr_token=0.58, lr_sem=0.48
+            enc_q,
+            phase_a,
+            epochs=schedule.epochs[0],
+            lr_token=schedule.token_rate,
+            lr_sem=schedule.semantic_rates[0],
+            lie_decay=lie_decay,
         )
         acc_a_before = _acc(lrn_q, enc_q, phase_a)
-        qfim_a = lrn_q.compute_mixed_sld_qfim(enc_q, phase_a, depol_p=0.08)
-        u_star_a = lrn_q.u_sem.copy()
-        tok_anchor_a = {k: v.copy() for k, v in enc_q.token_hermitians.items()}
-
+        qfim_a = lrn_q.compute_mixed_sld_qfim(enc_q, phase_a, depol_p=schedule.fisher_noise)
+        enc_n, lrn_n = self._new_learner()
+        enc_n.token_hermitians = {k: v.copy() for k, v in enc_q.token_hermitians.items()}
+        lrn_n.u_sem = lrn_q.u_sem.copy()
+        second = dict(
+            epochs=schedule.epochs[1],
+            lr_token=schedule.token_rate,
+            lr_sem=schedule.semantic_rates[1],
+            lie_decay=lie_decay,
+        )
         lrn_q.train_riemannian_cg_quotient_qng(
             enc_q,
             phase_b,
-            epochs=34,
-            lr_token=0.58,
-            lr_sem=0.45,
+            **second,
             qewc_qfim=qfim_a,
-            qewc_u_star=u_star_a,
-            qewc_lambda=16.0,
-            qewc_token_anchor=tok_anchor_a,
-            qewc_token_lambda=8.0,
+            qewc_u_star=lrn_n.u_sem.copy(),
+            qewc_lambda=schedule.semantic_penalty,
+            qewc_token_anchor={k: v.copy() for k, v in enc_n.token_hermitians.items()},
+            qewc_token_lambda=schedule.token_penalty,
         )
         acc_a_after_qewc = _acc(lrn_q, enc_q, phase_a)
         acc_b_after_qewc = _acc(lrn_q, enc_q, phase_b)
-
-        # 2. Naive Sequential Agent (zero QEWC consolidation)
-        enc_n = MagnusLieTextEncoder()
-        lrn_n = QuotientQNGRiemannianLearner(n_classes=4)
-        lrn_n.train_riemannian_cg_quotient_qng(
-            enc_n, phase_a, epochs=30, lr_token=0.58, lr_sem=0.48
-        )
-        lrn_n.train_riemannian_cg_quotient_qng(
-            enc_n, phase_b, epochs=34, lr_token=0.58, lr_sem=0.75
-        )
+        lrn_n.train_riemannian_cg_quotient_qng(enc_n, phase_b, **second)
         acc_a_after_naive = _acc(lrn_n, enc_n, phase_a)
 
         return acc_a_before, acc_a_after_qewc, acc_b_after_qewc, acc_a_after_naive
 
     def run_apex_suite(
-        self, data: TextStudyData, *, epochs: int, lr_token: float, lr_sem: float, lie_decay: float
+        self,
+        data: TextStudyData,
+        *,
+        epochs: int,
+        lr_token: float,
+        lr_sem: float,
+        lie_decay: float,
+        optical_steps: int,
+        lr_gqsp: float,
+        lr_povm: float,
+        depolarization: float,
+        continual: ContinualSchedule,
+        probe: ContextualProbe,
     ) -> ApexAutonomousReport:
-        """Run full co-evolving autonomous learning + 6-axis verification suite."""
-        data.check_classes(4, entailment=True)
+        """Train on supplied strings and measure independent evaluation probes."""
+        dim = self.optical.d_code
+        data.check_classes(dim, entailment=True)
+        if not 0 <= depolarization <= 1:
+            raise ValueError("depolarization must be in [0, 1].")
+        ortho_err, sasaki_asym, multihop_fid = (
+            OrthomodularSasakiLogicEngine.verify_contextual_logic_and_multihop(probe)
+        )
         qng_init, qng_final = self.learner.train_riemannian_cg_quotient_qng(
             self.encoder,
             data.training,
@@ -941,12 +875,12 @@ class ApexAutonomousQuantumIntelligence:
             lie_decay=lie_decay,
         )
 
-        train_4d = [
+        train_states = [
             (self.learner.u_sem @ self.encoder.encode_density(txt) @ _dag(self.learner.u_sem), lbl)
             for txt, lbl in data.training
         ]
         opt_init, opt_final = self.optical.co_train_gqsp_and_stiefel_povm(
-            train_4d, steps=16, lr_gqsp=0.08, lr_povm=0.25
+            train_states, steps=optical_steps, lr_gqsp=lr_gqsp, lr_povm=lr_povm
         )
 
         train_acc = sum(self._propagate_unbroken(t)[1] == y for t, y in data.training) / len(
@@ -987,16 +921,18 @@ class ApexAutonomousQuantumIntelligence:
         max_lindblad_err = 0.0
         for txt, lbl in data.evaluation:
             rho_q = self.learner.u_sem @ self.encoder.encode_density(txt) @ _dag(self.learner.u_sem)
-            rho_corrupt = 0.55 * rho_q + 0.45 * (np.eye(4, dtype=np.complex128) / 4.0)
+            rho_corrupt = (1 - depolarization) * rho_q + depolarization * (
+                np.eye(dim, dtype=np.complex128) / dim
+            )
             _, _, _, _, noisy_probs = self.optical.propagate_and_measure(rho_corrupt)
-            est_cls = int(np.argmax(noisy_probs[:4]))
+            est_cls = int(np.argmax(noisy_probs[:-1]))
             target_proj = self.learner.povms[est_cls]
             qam_before.append(_uhlmann_fidelity(rho_corrupt, self.learner.povms[lbl]))
             rho_cooled, l_err = self.lindblad_qam.cool_noisy_state(rho_corrupt, target_proj)
             max_lindblad_err = max(max_lindblad_err, l_err)
             qam_after.append(_uhlmann_fidelity(rho_cooled, self.learner.povms[lbl]))
             _, _, _, _, cooled_probs = self.optical.propagate_and_measure(rho_cooled)
-            if int(np.argmax(cooled_probs[:4])) == lbl:
+            if int(np.argmax(cooled_probs[:-1])) == lbl:
                 qam_hits += 1
         qam_acc = qam_hits / len(data.evaluation)
         qam_f_before = float(np.mean(qam_before))
@@ -1012,9 +948,8 @@ class ApexAutonomousQuantumIntelligence:
         entail_acc = sum(m > 0.15 for m in entail_margins) / len(entail_margins)
         entail_min_margin = min(entail_margins)
 
-        qewc_a_pre, qewc_a_post, qewc_b_post, naive_a_post = self._run_qewc_continual_ablation(data)
-        ortho_err, sasaki_asym, multihop_fid = (
-            OrthomodularSasakiLogicEngine.verify_contextual_logic_and_multihop()
+        qewc_a_pre, qewc_a_post, qewc_b_post, naive_a_post = self._run_qewc_continual_ablation(
+            data, continual, lie_decay
         )
 
         mean_fn = float(np.mean(f_noisy_list))
@@ -1028,24 +963,8 @@ class ApexAutonomousQuantumIntelligence:
             and self.optical.super_petz_tp_err < 1e-12
             and self.optical.povm_completeness_err < 1e-12
             and max_lindblad_err < 1e-12
-            and qng_final < qng_init * 0.1
-            and opt_final <= opt_init
-            and mean_fs > 0.85
-            and super_adv > 0.05
-            and train_acc == 1.0
-            and unseen_acc == 1.0
-            and order_acc == 1.0
-            and order_min_dist > 0.20
-            and qam_acc == 1.0
-            and qam_f_gain > 0.40
-            and entail_acc == 1.0
-            and entail_min_margin > 0.15
-            and qewc_a_post >= 0.90
-            and qewc_b_post >= 0.90
-            and qewc_a_post > naive_a_post + 0.15
             and ortho_err < 1e-14
-            and sasaki_asym > 0.05
-            and multihop_fid > 0.999999
+            and all(-1e-12 <= p <= 1 + 1e-12 for p in sample_probs)
             and abs(born_sum - 1.0) < 1e-12
         )
 

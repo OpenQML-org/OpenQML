@@ -1,48 +1,4 @@
-"""HQ-QID Quantum Singularity Autonomous Intelligence Engine.
-
-This module combines simulated quantum-state recovery, encoding, learning,
-memory, and measurement:
-
-1. Deep Super-Petz & Universal Blind AQEC (5-Way Strictly Blind Hierarchy):
-   - Standard Blind Petz + exact QEC-matrix fidelity (Barnum-Knill 2002;
-     Zheng-He-Lee-Jiang PRL 132, 250602, 2024, arXiv:2401.02022)
-   - Gauss-Legendre Rotated / Twirled Petz Map via u = tanh(pi*t/2) quadrature
-     (Junge-Renner-Sutter-Wilde-Winter 2018, arXiv:1509.07127)
-   - Fixed-Code In-Phase & Dual Uhlmann Super-Petz on U(d_E d_L)/U(d_E)
-     (Wu-Grossi-Kurkcuoglu-Zorzetti 2026, arXiv:2607.24968)
-   - Biconvex Stiefel-Manifold Code-Recovery Co-Optimization discovering
-     Knill-Laflamme protected subspaces (eps_KL -> 0, F_e > 0.998) using only
-     the code and noise model (arXiv:2512.18061, arXiv:2604.27042,
-     arXiv:2607.06404)
-
-2. Deep Non-Commutative Quantum Semantic Encoding & Exact Analytical Gradients:
-   - Multi-scale lexical + ordered character n-gram morphological Magnus SU(4)
-     encoder enforcing the Blanes-Casas convergence radius sum ||A_k||_2 < pi
-     (arXiv:2608.29314, arXiv:2610.00329, arXiv:0810.5488)
-   - Exact singularity-free Daleckii-Krein / Loewner sinc Frechet analytical
-     gradient + exact reverse-mode GQSP matrix-product gradient (without finite
-     differences) + Product-Manifold Riemannian Adam on su(4)^V x R^m x St(4d,d)
-     (arXiv:2606.20522, arXiv:2501.08872, arXiv:2511.15682)
-   - BCH word-order sensitivity bound + Quantum Polysemy Luders sequential
-     instrument order-effect witness & disambiguation entropy drop
-     (arXiv:2504.00040, arXiv:2504.13824, arXiv:2604.08604)
-
-3. Deep Quantum Continual Learning via Full SLD-QFIM & Quotient Null-Space QNG:
-   - Exact full P x P Symmetric Logarithmic Derivative Quantum Fisher Information
-     Matrix F_Q(theta) on SU(d) (arXiv:2607.16030, arXiv:2409.09729,
-     arXiv:2511.17228, arXiv:2601.21318, arXiv:2608.29350, arXiv:2506.11330)
-   - 3-task sequential continual benchmark (T1 -> T2 -> T3) comparing Naive
-     Sequential vs Diagonal QEWC vs Full-SLD-QFIM QEWC vs Hybrid Null-Space
-     Projected Riemannian QNG with exact ACC, BWT, FWT, and Forgetting metrics.
-
-4. True Unconditional Multi-Basin CPTP QAM + Pure-Quantum Self-Supervised
-   Contrastive Flow & Holevo Active Curiosity (arXiv:2609.06056, arXiv:2506.19631,
-   arXiv:2408.14272, arXiv:2506.10306, arXiv:2511.13497, arXiv:2508.04486).
-
-5. Learned 3-Qubit Entangling SU(8) Relational Reasoner with Zero-Shot 2-Hop
-   Deduction, Unseen Analogy, and Certified PPT + GME Tripartite Entanglement
-   Witnesses > 0 (arXiv:2605.10317, arXiv:2605.28723, arXiv:2610.08131).
-"""
+"""Co-train a Magnus encoder, signal filter and readout under a supplied recovery map."""
 
 from __future__ import annotations
 
@@ -52,13 +8,14 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.linalg import eigh, expm, polar, solve
-from scipy.special import factorial
+from scipy.special import gammaln
 
 # ---------------------------------------------------------------------------
 # Pure-Quantum Linear-Algebra & Information Primitives
 # ---------------------------------------------------------------------------
 from ..ir.core import integer
-from ._lie_basis import hermitian_basis, lie_workspace, token_coordinates
+from ._lie_basis import hermitian_basis, lie_workspace, reference_ket, token_coordinates
+from ._optical import checked_channel, checked_isometry
 from ._state_workspace import budget_bytes, require_bytes
 from .study_data import RelationStudyData, TextStudyData
 
@@ -166,12 +123,12 @@ def _partial_trace_tripartite(rho: np.ndarray, dims: tuple[int, int, int], keep:
 
 
 # ---------------------------------------------------------------------------
-# PILLAR 1: Deep Super-Petz & Universal Blind AQEC (5-Way Hierarchy)
+# Deep Super-Petz & Universal Blind AQEC (5-Way Hierarchy)
 # ---------------------------------------------------------------------------
 
 
 class BiconvexStiefelBlindQEC:
-    """Comprehensive pure-quantum blind AQEC suite with ZERO test-state leakage:
+    """Recovery maps constructed from an encoding and physical noise operators.
     1. Standard Blind Petz + exact QEC-matrix fidelity F_tilde_opt (Zheng et al. PRL 2024)
     2. Gauss-Legendre Rotated / Twirled Petz Map (Junge-Renner-Sutter-Wilde-Winter 2018)
     3. Fixed-Code In-Phase & Dual Uhlmann Super-Petz on U(d_E d_L)/U(d_E) (Wu et al. 2026)
@@ -181,14 +138,24 @@ class BiconvexStiefelBlindQEC:
 
     def __init__(
         self,
-        d_amb: int = 24,
-        d_logical: int = 4,
-        recovery_rank: int = 6,
-        seed: int = 2026,
+        d_amb: int,
+        d_logical: int,
+        recovery_rank: int | None = None,
+        seed: int | None = None,
+        *,
+        max_memory_mb: float | None = None,
     ) -> None:
-        self.d_amb = d_amb
-        self.d_logical = d_logical
-        self.recovery_rank = recovery_rank
+        self.d_logical = integer(d_logical, "d_logical", 2)
+        self.d_amb = integer(d_amb, "d_amb", self.d_logical)
+        minimum = (self.d_amb + self.d_logical - 1) // self.d_logical
+        self.recovery_rank = (
+            minimum if recovery_rank is None else integer(recovery_rank, "recovery_rank", minimum)
+        )
+        require_bytes(
+            16 * 16 * self.recovery_rank * self.d_amb * self.d_logical,
+            budget_bytes(max_memory_mb),
+            "Stiefel recovery",
+        )
         self.rng = np.random.default_rng(seed)
 
     @staticmethod
@@ -433,7 +400,7 @@ class BiconvexStiefelBlindQEC:
 
 
 # ---------------------------------------------------------------------------
-# PILLAR 2: Deep Non-Commutative Multi-Scale Magnus SU(4) Semantic Encoder
+# Multiscale Magnus encoder
 # ---------------------------------------------------------------------------
 
 
@@ -451,11 +418,11 @@ class MultiscaleMagnusSU4Encoder:
 
     def __init__(
         self,
-        d: int = 4,
-        magnus_gamma: float = 0.65,
-        n_word_buckets: int = 256,
-        n_subword_buckets: int = 128,
-        seed: int = 2026,
+        d: int,
+        n_word_buckets: int,
+        n_subword_buckets: int,
+        magnus_gamma: float,
+        seed: int | None = None,
         *,
         max_memory_mb: float | None = None,
     ) -> None:
@@ -468,6 +435,8 @@ class MultiscaleMagnusSU4Encoder:
             self._budget,
             "Multiscale Lie parameters",
         )
+        if not np.isfinite(magnus_gamma):
+            raise ValueError("magnus_gamma must be finite.")
         self.gamma = magnus_gamma
         self.n_word_buckets = n_word_buckets
         self.n_subword_buckets = n_subword_buckets
@@ -691,26 +660,36 @@ class MultiscaleMagnusSU4Encoder:
 
 
 # ---------------------------------------------------------------------------
-# Exact Analytical Reverse-Mode GQSP Block (ZERO Finite Differences)
+# Reverse-mode GQSP
 # ---------------------------------------------------------------------------
 
 
 class ExactAnalyticGQSPBlock:
     """Unconstrained GQSP SU(2) polynomial spectral filter with exact reverse-mode
-    matrix-product gradients (ZERO finite differences!).
+    matrix-product gradients.
     """
 
-    def __init__(self, degree: int = 3, seed: int = 2026) -> None:
-        self.degree = degree
-        rng = np.random.default_rng(seed)
-        self.angles = np.zeros((degree + 1, 3), dtype=np.float64)
-        self.angles[:, 0] = 0.25 + 0.1 * rng.normal(size=degree + 1)
-        self.angles[:, 1] = 0.15 * rng.normal(size=degree + 1)
-        self.angles[:, 2] = 0.15 * rng.normal(size=degree + 1)
-        self.angles[0, 0] = 0.12
+    def __init__(
+        self, angles: Sequence[tuple[float, float, float]], *, max_memory_mb: float | None = None
+    ) -> None:
+        self._budget = budget_bytes(max_memory_mb)
+        require_bytes(3 * 8 * len(angles) * 6, self._budget, "GQSP angles")
+        raw = np.asarray(angles)
+        if raw.ndim != 2 or raw.shape[1] != 3 or not len(raw) or np.iscomplexobj(raw):
+            raise ValueError("GQSP needs a nonempty matrix of real theta, phi, lambda triples.")
+        self.angles = np.array(raw, dtype=np.float64, copy=True)
+        if not np.isfinite(self.angles).all():
+            raise ValueError("GQSP angles must be finite.")
+        self.degree = len(self.angles) - 1
+
+    def _admit(self, U_sig, copies):
+        if U_sig.ndim != 2 or U_sig.shape[0] != U_sig.shape[1] or not len(U_sig):
+            raise ValueError("Expected a square signal matrix.")
+        require_bytes(64 * U_sig.size * copies, self._budget, "GQSP signal workspace")
+        return len(U_sig)
 
     def filter_operator(self, U_sig: np.ndarray) -> np.ndarray:
-        d = U_sig.shape[0]
+        d = self._admit(U_sig, 10)
         I_d = np.eye(d, dtype=np.complex128)
         A = np.zeros((2 * d, 2 * d), dtype=np.complex128)
         A[:d, :d] = U_sig
@@ -736,7 +715,7 @@ class ExactAnalyticGQSPBlock:
     def forward_and_backward(
         self, U_sig: np.ndarray, cotangent_P: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        d = U_sig.shape[0]
+        d = self._admit(U_sig, 12 + 4 * len(self.angles))
         I_d = np.eye(d, dtype=np.complex128)
         A = np.zeros((2 * d, 2 * d), dtype=np.complex128)
         A[:d, :d] = U_sig
@@ -782,25 +761,16 @@ class ExactAnalyticGQSPBlock:
 
 
 # ---------------------------------------------------------------------------
-# PILLAR 3: Deep Quantum Continual Learning (Full SLD-QFIM + Null-Space QNG)
+# Deep Quantum Continual Learning (Full SLD-QFIM + Null-Space QNG)
 # ---------------------------------------------------------------------------
 
 
 class FullSLDQFIMContinualLearner:
-    """Pure-Quantum 3-Task Continual Learning Benchmark (T1 -> T2 -> T3) on SU(d).
+    """Compare sequential updates with Fisher regularization and projected natural gradients."""
 
-    Implements exact full P x P Symmetric Logarithmic Derivative Quantum Fisher
-    Information Matrix F_Q(theta) via spectral Lie-algebraic pullback
-    (arXiv:2607.16030, arXiv:2409.09729, arXiv:2511.17228, arXiv:2608.29350),
-    and compares head-to-head:
-      1. Naive Sequential Training
-      2. Diagonal QEWC
-      3. Full-SLD-QFIM QEWC
-      4. Hybrid Null-Space Projected Riemannian QNG + Full-QFIM QEWC
-    with exact ACC, BWT, FWT, and Average Forgetting metrics!
-    """
-
-    def __init__(self, d: int = 4, seed: int = 2026, *, max_memory_mb: float | None = None) -> None:
+    def __init__(
+        self, d: int, seed: int | None = None, *, max_memory_mb: float | None = None
+    ) -> None:
         self._budget = budget_bytes(max_memory_mb)
         self.d = lie_workspace(d, self._budget, copies=16)
         self.basis = hermitian_basis(d, normalized=False)
@@ -904,63 +874,54 @@ class FullSLDQFIMContinualLearner:
         forgetting = float(np.mean([np.max(R[j : K - 1, j]) - R[-1, j] for j in range(K - 1)]))
         return {"ACC": acc, "BWT": bwt, "FWT": fwt, "Forgetting": forgetting}
 
-    def run_3task_continual_benchmark(self) -> dict[str, dict[str, float]]:
-        """Runs a genuine 3-task sequential quantum classification stream
-        (T1 -> T2 -> T3) in C^d with shared SU(d) unitary U(theta), where each
-        task maps a distinct pair of noisy quantum states to orthogonal readout
-        projectors (creating genuine parameter interference under naive updates).
-        """
-
-        # 3 tasks with overlapping support in C^d so naive fine-tuning causes real forgetting
-        def _noisy_state(psi: np.ndarray, p_mix: float = 0.08) -> np.ndarray:
-            v = psi / np.linalg.norm(psi)
-            return _herm((1.0 - p_mix) * np.outer(v, v.conj()) + p_mix * np.eye(self.d) / self.d)
-
-        # Task-specific readout projectors (binary task-incremental heads on 2 orthogonal 2D
-        # subspaces)
-        P_top = np.diag((np.arange(self.d) < self.d // 2).astype(np.complex128))
-        P_bot = np.eye(self.d, dtype=np.complex128) - P_top
-
-        # Shared readout head across all 3 domain-incremental tasks (strong interference under
-        # naive updates!)
-        proj_maps = [(P_top, P_bot), (P_top, P_bot), (P_top, P_bot)]
-
-        # Distinct rotated state clusters for each task (6 samples per task)
-        U_t1 = _random_su(self.d, np.random.default_rng(101))
-        U_t2 = _random_su(self.d, np.random.default_rng(202))
-        U_t3 = _random_su(self.d, np.random.default_rng(303))
-
-        tasks: list[list[tuple[np.ndarray, int]]] = []
-        for idx, Ut in enumerate((U_t1, U_t2, U_t3)):
-            rng_t = np.random.default_rng(500 + idx)
-            ds = []
-            for cls in (0, 1):
-                for _ in range(4):
-                    base = np.zeros(self.d, dtype=np.complex128)
-                    if idx == 0:
-                        base[0 if cls == 0 else 1 + (1 % (self.d - 1))] = 1.0
-                    elif idx == 1:
-                        base[0 if cls == 0 else 1] = 1.0
-                    else:
-                        base[0 if cls == 0 else 1 + (2 % (self.d - 1))] = 1.0
-                    pert = 0.14 * (rng_t.normal(size=self.d) + 1j * rng_t.normal(size=self.d))
-                    ds.append((_noisy_state(Ut @ (base + pert)), cls))
-            tasks.append(ds)
-
+    def run_continual_benchmark(
+        self, tasks: Sequence[Sequence[tuple[np.ndarray, int]]], *, task_steps: Sequence[int]
+    ) -> dict[str, dict[str, float]]:
+        """Compare updates on user-supplied binary tasks with a shared projective readout."""
+        count = len(tasks)
+        if count < 2 or count != len(task_steps):
+            raise ValueError("Supply at least two tasks and one step count per task.")
+        require_bytes(
+            8 * (count**2 + (count + 24) * self.P**2) + 16 * sum(map(len, tasks)) * self.d**2,
+            self._budget,
+            "Continual learning",
+        )
+        task_steps = tuple(integer(t, "task_steps", 1) for t in task_steps)
+        checked = []
+        for task in tasks:
+            if not len(task):
+                raise ValueError("A task cannot be empty.")
+            rows = []
+            for matrix, label in task:
+                rho = np.asarray(matrix, dtype=np.complex128)
+                if (
+                    integer(label, "label") > 1
+                    or rho.shape != (self.d, self.d)
+                    or not np.isfinite(rho).all()
+                    or not np.allclose(rho, rho.conj().T, atol=1e-10, rtol=0)
+                    or abs(np.trace(rho) - 1) > 1e-10
+                    or np.linalg.eigvalsh(rho)[0] < -1e-10
+                ):
+                    raise ValueError("Each row needs a normalized density matrix and binary label.")
+                rows.append((rho, label))
+            checked.append(rows)
+        tasks = checked
+        top = np.diag((np.arange(self.d) < self.d // 2).astype(np.complex128))
+        readout = (top, np.eye(self.d) - top)
         theta0 = 0.25 * self.rng.normal(size=self.P)
-        b_init = np.array([self._eval_task(theta0, tasks[j], proj_maps[j]) for j in range(3)])
+        b_init = np.array([self._eval_task(theta0, tasks[j], readout) for j in range(count)])
 
         def _run_method(method: str) -> dict[str, float]:
             theta = theta0.copy()
             prior_thetas: list[np.ndarray] = []
             prior_qfims: list[np.ndarray] = []
-            R = np.zeros((3, 3), dtype=np.float64)
+            R = np.zeros((count, count), dtype=np.float64)
             I_P = np.eye(self.P)
 
-            for k in range(3):
-                steps = 48 if k == 0 else 44
+            for k in range(count):
+                steps = task_steps[k]
                 for _ in range(steps):
-                    _, g_k = self._loss_and_grad(theta, tasks[k], proj_maps[k])
+                    _, g_k = self._loss_and_grad(theta, tasks[k], readout)
                     if method == "naive" or k == 0:
                         theta = theta - 0.28 * g_k
                     elif method == "diag_qewc":
@@ -1002,8 +963,8 @@ class FullSLDQFIMContinualLearner:
 
                 prior_thetas.append(theta.copy())
                 prior_qfims.append(self.full_sld_qfim(theta, tasks[k]))
-                for j in range(3):
-                    R[k, j] = self._eval_task(theta, tasks[j], proj_maps[j])
+                for j in range(count):
+                    R[k, j] = self._eval_task(theta, tasks[j], readout)
 
             return self.compute_cl_metrics(R, b_init)
 
@@ -1016,20 +977,27 @@ class FullSLDQFIMContinualLearner:
 
 
 # ---------------------------------------------------------------------------
-# PILLAR 4: True Unconditional Multi-Basin QAM + SSL Contrastive & Curiosity
+# True Unconditional Multi-Basin QAM + SSL Contrastive & Curiosity
 # ---------------------------------------------------------------------------
 
 
 class UnconditionalMultiBasinQAM:
-    """Single CPTP multi-basin Kraus channel (ZERO intermediate measurement,
-    ZERO classical argmax) + single-generator 3-lobe bosonic Lindbladian.
-    """
+    """A CPTP memory channel with separate basins and a bosonic cooling experiment."""
 
-    def __init__(self, n_patterns: int = 4, basin_dim: int = 3, gamma: float = 0.88) -> None:
-        self.n_patterns = n_patterns
-        self.basin_dim = basin_dim
-        self.block_d = 1 + basin_dim
-        self.dim = n_patterns * self.block_d
+    def __init__(
+        self, n_patterns: int, basin_dim: int, gamma: float, *, max_memory_mb: float | None = None
+    ) -> None:
+        self.n_patterns = integer(n_patterns, "n_patterns", 1)
+        self.basin_dim = integer(basin_dim, "basin_dim", 1)
+        if not 0 <= gamma <= 1:
+            raise ValueError("gamma must be a probability.")
+        self.block_d = 1 + self.basin_dim
+        self.dim = self.n_patterns * self.block_d
+        require_bytes(
+            16 * (self.n_patterns * self.basin_dim + 12) * self.dim**2,
+            budget_bytes(max_memory_mb),
+            "Multi-basin channel",
+        )
         self.gamma = gamma
         self.kraus_ops = self._build_kraus_ops()
 
@@ -1052,32 +1020,30 @@ class UnconditionalMultiBasinQAM:
         return ops
 
     def attractor_state(self, mu: int) -> np.ndarray:
+        if integer(mu, "mu") >= self.n_patterns:
+            raise ValueError("Unknown pattern.")
         psi = np.zeros(self.dim, dtype=np.complex128)
         psi[mu * self.block_d] = 1.0
         return np.outer(psi, psi.conj())
 
-    def embed_logical_with_noise(
-        self, mu: int, noise_weight: float = 0.46, rng: np.random.Generator | None = None
-    ) -> np.ndarray:
-        rng = rng or np.random.default_rng(mu + 77)
-        s_idx = mu * self.block_d
+    def embed_logical_with_noise(self, mu: int, *, noise_weight: float, leak: float) -> np.ndarray:
+        if not (0 <= noise_weight <= 1 and 0 <= leak <= 1 - noise_weight):
+            raise ValueError("Noise and leakage must be nonnegative and sum to at most one.")
         rho_clean = self.attractor_state(mu)
-        rho_basin = np.zeros((self.dim, self.dim), dtype=np.complex128)
-        w = rng.uniform(0.5, 1.5, size=self.basin_dim)
-        w /= np.sum(w)
-        for x in range(1, self.block_d):
-            v = np.zeros(self.dim, dtype=np.complex128)
-            v[s_idx + x] = 1.0
-            rho_basin += w[x - 1] * np.outer(v, v.conj())
-        leak = 0.04
-        rho_leak = np.eye(self.dim, dtype=np.complex128) / self.dim
+        weights = np.zeros(self.dim)
+        start = mu * self.block_d
+        weights[start + 1 : start + self.block_d] = 1 / self.basin_dim
+        rho_basin = np.diag(weights)
+        rho_leak = np.eye(self.dim) / self.dim
         return _herm(
             (1.0 - noise_weight - leak) * rho_clean + noise_weight * rho_basin + leak * rho_leak
         )
 
-    def recall_unconditional(self, rho_unknown: np.ndarray, steps: int = 3) -> np.ndarray:
-        out = rho_unknown.copy()
-        for _ in range(steps):
+    def recall_unconditional(self, rho_unknown: np.ndarray, steps: int) -> np.ndarray:
+        out = np.array(rho_unknown, dtype=np.complex128, copy=True)
+        if out.shape != (self.dim, self.dim):
+            raise ValueError("Expected a density matrix matching the basin dimension.")
+        for _ in range(integer(steps, "steps")):
             nxt = np.zeros_like(out)
             for K in self.kraus_ops:
                 nxt += K @ out @ K.conj().T
@@ -1100,12 +1066,24 @@ class UnconditionalMultiBasinQAM:
 
     @staticmethod
     def bosonic_3lobe_lindblad_demo(
-        n_fock: int = 12, beta: float = 1.5, t: float = 2.5
+        *,
+        n_fock: int,
+        beta: float,
+        t: float,
+        loss_rate: float,
+        noisy_amplitude: complex,
+        max_memory_mb: float | None = None,
     ) -> tuple[float, float, float]:
+        n_fock = integer(n_fock, "n_fock", 2)
+        if not np.isfinite([beta, t, loss_rate, noisy_amplitude]).all() or t < 0 or loss_rate < 0:
+            raise ValueError("Invalid bosonic evolution parameters.")
+        require_bytes(
+            16 * 16 * n_fock**4, budget_bytes(max_memory_mb), "Bosonic Lindblad workspace"
+        )
         a = np.diag(np.sqrt(np.arange(1, n_fock, dtype=np.complex128)), k=1)
         identity = np.eye(n_fock, dtype=np.complex128)
         J3 = np.linalg.matrix_power(a, 3) - (beta**3) * identity
-        J1 = np.sqrt(0.004) * a
+        J1 = np.sqrt(loss_rate) * a
         L = np.zeros((n_fock * n_fock, n_fock * n_fock), dtype=np.complex128)
         for J in (J3, J1):
             JdJ = J.conj().T @ J
@@ -1116,14 +1094,17 @@ class UnconditionalMultiBasinQAM:
 
         def _coh(alpha: complex) -> np.ndarray:
             n = np.arange(n_fock)
-            c = np.exp(-0.5 * abs(alpha) ** 2) * (alpha**n) / np.sqrt(factorial(n))
-            psi = c.astype(np.complex128)
-            psi /= np.linalg.norm(psi)
+            if alpha == 0:
+                psi = reference_ket(n_fock)
+            else:
+                weights = n * np.log(abs(alpha)) - 0.5 * gammaln(n + 1)
+                psi = np.exp(weights - weights.max() + 1j * n * np.angle(alpha))
+                psi /= np.linalg.norm(psi)
             return np.outer(psi, psi.conj())
 
         alpha_lobe = beta * np.exp(1j * 2.0 * np.pi / 3.0)
         rho_target = _coh(alpha_lobe)
-        rho_noisy = _coh(alpha_lobe * 0.48 + 0.45j)
+        rho_noisy = _coh(noisy_amplitude)
         fid_before = _uhlmann_fidelity(rho_noisy, rho_target)
         rho_after = _herm(
             (U_t @ rho_noisy.reshape(-1, order="F")).reshape((n_fock, n_fock), order="F")
@@ -1135,8 +1116,11 @@ class UnconditionalMultiBasinQAM:
 class QuantumSelfSupervisedCuriosityEngine:
     """Pure-Quantum Hilbert-Schmidt Contrastive Flow on SU(d) + Holevo Curiosity."""
 
-    def __init__(self, d: int = 4, seed: int = 2026) -> None:
-        self.d = d
+    def __init__(
+        self, d: int, seed: int | None = None, *, max_memory_mb: float | None = None
+    ) -> None:
+        self.d = integer(d, "d", 2)
+        require_bytes(256 * self.d**2, budget_bytes(max_memory_mb), "Contrastive state space")
         self.rng = np.random.default_rng(seed)
         self.U_ssl = _random_su(d, self.rng)
 
@@ -1195,19 +1179,30 @@ class QuantumSelfSupervisedCuriosityEngine:
 
 
 # ---------------------------------------------------------------------------
-# PILLAR 5: Learned 3-Qubit Entangling SU(8) Relational Reasoner & GME Witness
+# Unitary relational learning & GME Witness
 # ---------------------------------------------------------------------------
 
 
 class EntangledSURelationalReasoner:
-    """Learned 3-qubit (C^8) entangling unitary relational reasoner (ZERO np.roll!)."""
+    """Learn a unitary per relation and a normalized state per entity."""
 
     def __init__(
-        self, n_entities: int = 8, n_relations: int = 3, d: int = 8, seed: int = 2026
+        self,
+        n_entities: int,
+        n_relations: int,
+        d: int | None = None,
+        seed: int | None = None,
+        *,
+        max_memory_mb: float | None = None,
     ) -> None:
-        self.n_entities = n_entities
-        self.n_relations = n_relations
-        self.d = d
+        self.n_entities = integer(n_entities, "n_entities", 1)
+        self.n_relations = integer(n_relations, "n_relations", 1)
+        self.d = d = self.n_entities if d is None else integer(d, "d", 1)
+        require_bytes(
+            256 * (self.n_entities * d + self.n_relations * d * d),
+            budget_bytes(max_memory_mb),
+            "Relation states",
+        )
         self.rng = np.random.default_rng(seed)
         psi = self.rng.normal(size=(n_entities, d)) + 1j * self.rng.normal(size=(n_entities, d))
         self.E = psi / np.linalg.norm(psi, axis=1, keepdims=True)
@@ -1339,7 +1334,7 @@ class SingularityAutonomousReport:
     magnus_analytic_grad_err: float
     unconditional_qam_cptp_err: float
     unconditional_qam_fixed_point_err: float
-    su8_unitarity_err: float
+    relation_unitarity_err: float
 
     # Component 1: 5-way strictly blind QEC + Dual Uhlmann + Knill-Laflamme residual
     blind_noisy_fidelity: float
@@ -1363,7 +1358,7 @@ class SingularityAutonomousReport:
     polysemy_luders_order_witness: float
     polysemy_entropy_drop_bits: float
 
-    # Component 3: 3-Task Full-SLD-QFIM Quantum Continual Learning (ACC / BWT / FWT)
+    # Component 3: Full-SLD-QFIM Quantum Continual Learning (ACC / BWT / FWT)
     qcl_naive_acc: float
     qcl_naive_bwt: float
     qcl_diag_qewc_acc: float
@@ -1387,11 +1382,11 @@ class SingularityAutonomousReport:
     curiosity_redundant_holevo: float
     curiosity_selected_novel: bool
 
-    # Component 5: Learned SU(8) Entangling Relational Reasoning + GME Witness
-    su8_1hop_train_fid_init: float
-    su8_1hop_train_fid_final: float
-    su8_zero_shot_2hop_acc: float
-    su8_zero_shot_analogy_acc: float
+    # Component 5: Unitary relational learning + GME Witness
+    relation_1hop_train_fid_init: float
+    relation_1hop_train_fid_final: float
+    relation_zero_shot_2hop_acc: float
+    relation_zero_shot_analogy_acc: float
     tripartite_min_ppt_witness: float
     tripartite_gme_witness: float
     bvn_sasaki_asymmetry: float
@@ -1400,22 +1395,68 @@ class SingularityAutonomousReport:
 
 
 class QuantumSingularityAutonomous:
-    """End-to-end HQ-QID Pure-Quantum Singularity Autonomous Intelligence."""
+    """Train on text, then evaluate recovery, transfer and relation probes."""
 
-    def __init__(self, n_classes: int = 4, fock_dim: int = 6, seed: int = 2026) -> None:
-        self.d_logical = 4
-        self.n_classes = n_classes
-        self.fock_dim = fock_dim
-        self.d_amb = fock_dim * self.d_logical  # 24D
-        self.rng = np.random.default_rng(seed)
-
-        self.encoder = MultiscaleMagnusSU4Encoder(d=self.d_logical, seed=seed)
-        self._build_ambient_physics(kappa_dt=0.28, dephase_p=0.14)
-
+    def __init__(
+        self,
+        *,
+        code_isometry: np.ndarray,
+        noise_operators: Sequence[np.ndarray],
+        gqsp_angles: Sequence[tuple[float, float, float]],
+        n_classes: int,
+        n_word_buckets: int,
+        n_subword_buckets: int,
+        magnus_gamma: float,
+        basin_dim: int,
+        gamma: float,
+        seed: int,
+        recovery_rank: int | None = None,
+        max_memory_mb: float | None = None,
+    ) -> None:
+        self._budget = budget_bytes(max_memory_mb)
+        self.max_memory_mb = max_memory_mb
+        self.n_classes = n_classes = integer(n_classes, "n_classes", 1)
+        self.V0_fixed = checked_isometry(code_isometry, self._budget)
+        self.d_amb, self.d_logical = self.V0_fixed.shape
+        self.E_noise_list = checked_channel(noise_operators, self.d_amb, self._budget)
+        self.gqsp = ExactAnalyticGQSPBlock(gqsp_angles, max_memory_mb=max_memory_mb)
         self.qec_optimizer = BiconvexStiefelBlindQEC(
-            d_amb=self.d_amb, d_logical=self.d_logical, recovery_rank=6, seed=seed
+            self.d_amb, self.d_logical, recovery_rank, seed, max_memory_mb=max_memory_mb
         )
-        self.V0_fixed = self._build_initial_code_isometry()
+        # Bound the ambient matrices, Petz kernel completions and quadrature,
+        # Fisher pullbacks and memory channel together before creating them.
+        m, n, r = self.d_amb, self.d_logical, len(self.E_noise_list)
+        basin_dim = integer(basin_dim, "basin_dim", 1)
+        buckets = integer(n_word_buckets, "n_word_buckets", 1) + integer(
+            n_subword_buckets, "n_subword_buckets", 1
+        )
+        q = n_classes * (basin_dim + 1)
+        require_bytes(
+            16
+            * (
+                (40 + r) * m * m
+                + (16 * r + 2 * m * n + 16 * self.qec_optimizer.recovery_rank) * m * n
+                + 16 * (r * n) ** 2
+                + 32 * n**4
+                + (16 * buckets + 16 * n_classes + 16 * len(gqsp_angles)) * n * n
+                + (12 + n_classes * basin_dim) * q * q
+            ),
+            self._budget,
+            "Joint recovery and learning workspace",
+        )
+        seed = integer(seed, "seed")
+        self.rng = np.random.default_rng(seed)
+        self.encoder = MultiscaleMagnusSU4Encoder(
+            d=n,
+            seed=seed,
+            n_word_buckets=n_word_buckets,
+            n_subword_buckets=n_subword_buckets,
+            magnus_gamma=magnus_gamma,
+            max_memory_mb=max_memory_mb,
+        )
+        self.qam = UnconditionalMultiBasinQAM(
+            n_patterns=n_classes, basin_dim=basin_dim, gamma=gamma, max_memory_mb=max_memory_mb
+        )
         self.R_std_petz = BiconvexStiefelBlindQEC.standard_blind_petz_kraus(
             self.V0_fixed, self.E_noise_list
         )
@@ -1429,53 +1470,18 @@ class QuantumSingularityAutonomous:
             self.V0_fixed, self.E_noise_list, outer_iters=65
         )
 
-        self.gqsp = ExactAnalyticGQSPBlock(degree=3, seed=seed + 11)
         T_init = self.rng.normal(
             size=(n_classes * self.d_logical, self.d_logical)
         ) + 1j * self.rng.normal(size=(n_classes * self.d_logical, self.d_logical))
         self.T_povm, _ = polar(T_init)
 
-        self.qam = UnconditionalMultiBasinQAM(n_patterns=n_classes, basin_dim=3, gamma=0.88)
-        self.ssl_engine = QuantumSelfSupervisedCuriosityEngine(d=self.d_logical, seed=seed + 23)
-        self.qcl_engine = FullSLDQFIMContinualLearner(d=self.d_logical, seed=seed + 29)
+        self.ssl_engine = QuantumSelfSupervisedCuriosityEngine(
+            d=self.d_logical, seed=seed + 23, max_memory_mb=max_memory_mb
+        )
+        self.qcl_engine = FullSLDQFIMContinualLearner(
+            d=self.d_logical, seed=seed + 29, max_memory_mb=max_memory_mb
+        )
         self._relation_seed = seed + 31
-
-    def _build_initial_code_isometry(self) -> np.ndarray:
-        v_fock = np.zeros((self.fock_dim, 1), dtype=np.complex128)
-        v_fock[2, 0] = 1.0
-        return np.kron(v_fock, np.eye(self.d_logical, dtype=np.complex128))
-
-    def _build_ambient_physics(self, kappa_dt: float, dephase_p: float) -> None:
-        N = self.fock_dim
-        I4 = np.eye(self.d_logical, dtype=np.complex128)
-        IN = np.eye(N, dtype=np.complex128)
-        a = np.diag(np.sqrt(np.arange(1, N, dtype=np.complex128)), k=1)
-        adag = a.conj().T
-
-        H_kerr = -0.35 * (adag @ adag @ a @ a) + 0.22 * (adag @ adag + a @ a)
-        U_kerr = np.kron(expm(-1j * 0.22 * H_kerr), I4)
-
-        eta = float(np.exp(-kappa_dt))
-        A0 = np.diag(np.sqrt(eta ** np.arange(N)))
-        A1 = np.zeros((N, N), dtype=np.complex128)
-        for n in range(1, N):
-            A1[n - 1, n] = np.sqrt(n * (1.0 - eta) * (eta ** (n - 1)))
-        rem = IN - A0.conj().T @ A0 - A1.conj().T @ A1
-        evals, evecs = np.linalg.eigh(_herm(rem))
-        evals = np.clip(evals, 0.0, None)
-        A2 = (evecs * np.sqrt(evals)) @ evecs.conj().T
-
-        Z4 = np.diag([1.0, -1.0, 1.0, -1.0]).astype(np.complex128)
-        p_vec = np.array([0.002 if n == 0 else min(0.42, dephase_p * (n + 0.8)) for n in range(N)])
-        D0 = np.kron(np.diag(np.sqrt(1.0 - p_vec)), I4)
-        D1 = np.kron(np.diag(np.sqrt(p_vec)), Z4)
-
-        E_ops = []
-        for Ak in (A0, A1, A2):
-            A_full = np.kron(Ak, I4)
-            E_ops.append(D0 @ A_full @ U_kerr)
-            E_ops.append(D1 @ A_full @ U_kerr)
-        self.E_noise_list = np.stack(E_ops, axis=0)
 
     def _povm_effects(self) -> list[np.ndarray]:
         return [
@@ -1492,16 +1498,30 @@ class QuantumSingularityAutonomous:
             out += E @ rho_amb @ E.conj().T
         return _herm(out)
 
+    def _logical_channel(self) -> np.ndarray:
+        """Compose the encoding, noise and recovery once for a training run.
+
+        Vectorize density matrices in row-major order. The conjugate transpose
+        of this map propagates a measurement back to the filtered input.
+        """
+        n = self.d_logical
+        choi = np.zeros((n * n, n * n), dtype=np.complex128)
+        for op in self.E_noise_list:
+            rows = (self.R_biconvex @ (op @ self.V0_opt)).reshape(-1, n * n)
+            choi += rows.T @ rows.conj()
+        return choi.reshape(n, n, n, n).transpose(0, 2, 1, 3).reshape(n * n, n * n)
+
     def forward_single_state(
         self, text: str, use_biconvex: bool = True
     ) -> tuple[np.ndarray, np.ndarray]:
         U_txt = self.encoder.encode_unitary(text)
         P_gqsp = self.gqsp.filter_operator(U_txt)
-        psi_0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+        psi_0 = reference_ket(self.d_logical)
         psi_filt = P_gqsp @ psi_0
         nrm = float(np.linalg.norm(psi_filt))
-        if nrm > 1e-12:
-            psi_filt /= nrm
+        if not np.isfinite(nrm) or nrm <= 1e-12:
+            raise ValueError("GQSP postselection has zero or nonfinite probability.")
+        psi_filt /= nrm
         rho_log = np.outer(psi_filt, psi_filt.conj())
 
         V0 = self.V0_opt if use_biconvex else self.V0_fixed
@@ -1515,8 +1535,9 @@ class QuantumSingularityAutonomous:
 
     def verify_analytic_gradients(self, text: str) -> tuple[float, float]:
         U_sig = self.encoder.encode_unitary(text)
-        psi0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
-        E0 = self._povm_effects()[0]
+        psi0 = reference_ket(self.d_logical)
+        effect = self._povm_effects()[0]
+        E0 = (self._logical_channel().conj().T @ effect.ravel()).reshape(effect.shape)
 
         def _gqsp_loss() -> float:
             v = self.gqsp.filter_operator(U_sig) @ psi0
@@ -1546,8 +1567,8 @@ class QuantumSingularityAutonomous:
         active_wb = [wb for wb, _ in self.encoder.encode_unitary_with_cache(text)[1]]
         max_mag_err = 0.0
         orig_w = self.encoder.theta_word.copy()
-        for wb in active_wb[:2]:
-            for a in range(4):
+        for wb in dict.fromkeys(active_wb):
+            for a in range(self.encoder.n_gen):
                 self.encoder.theta_word = orig_w.copy()
                 self.encoder.theta_word[wb, a] += eps
                 vp = self.gqsp.filter_operator(self.encoder.encode_unitary(text)) @ psi0
@@ -1563,12 +1584,24 @@ class QuantumSingularityAutonomous:
     def train_product_manifold_riemannian_adam(
         self,
         dataset: Sequence[tuple[str, int]],
-        epochs: int = 75,
-        lr_enc: float = 0.12,
-        lr_gqsp: float = 0.04,
-        lr_povm: float = 0.14,
+        *,
+        epochs: int,
+        lr_enc: float,
+        lr_gqsp: float,
+        lr_povm: float,
+        lie_decay: float,
     ) -> float:
-        psi0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+        rates = np.array([lr_enc, lr_gqsp, lr_povm, lie_decay], dtype=float)
+        if not np.isfinite(rates).all() or np.min(rates) < 0:
+            raise ValueError("Learning rates and regularization must be finite and nonnegative.")
+        psi0 = reference_ket(self.d_logical)
+        if not len(dataset) or any(
+            integer(label, "label") >= self.n_classes for _, label in dataset
+        ):
+            raise ValueError("Supply training examples with labels covered by the measurement.")
+        epochs = integer(epochs, "epochs", 1)
+        channel = self._logical_channel()
+        adjoint = channel.conj().T
         m_w = np.zeros_like(self.encoder.theta_word)
         v_w = np.zeros_like(self.encoder.theta_word)
         m_s = np.zeros_like(self.encoder.theta_sub)
@@ -1590,25 +1623,28 @@ class QuantumSingularityAutonomous:
             g_s_acc = np.zeros_like(self.encoder.theta_sub)
             g_gq_acc = np.zeros_like(self.gqsp.angles)
             g_T_acc = np.zeros_like(self.T_povm)
+            effects = [(adjoint @ e.ravel()).reshape(e.shape) for e in self._povm_effects()]
 
             for text, label in dataset:
                 U_sig = self.encoder.encode_unitary(text)
                 P_mat = self.gqsp.filter_operator(U_sig)
                 psi_filt = P_mat @ psi0
-                nrm = max(float(np.linalg.norm(psi_filt)), 1e-12)
+                nrm = float(np.linalg.norm(psi_filt))
+                if not np.isfinite(nrm) or nrm <= 1e-12:
+                    raise ValueError("GQSP postselection has zero or nonfinite probability.")
                 psi_u = psi_filt / nrm
                 rho_u = np.outer(psi_u, psi_u.conj())
 
                 Tk = self.T_povm[label * self.d_logical : (label + 1) * self.d_logical, :]
-                Ey = Tk.conj().T @ Tk
-                py = max(float(np.real(np.trace(Ey @ rho_u))), 1e-6)
-                scale = -1.0 / (py * N)
+                recovered = (channel @ rho_u.ravel()).reshape(rho_u.shape)
+                v_ey = effects[label] @ psi_u
+                py = float(np.vdot(psi_u, v_ey).real)
+                scale = -1.0 / (max(py, 1e-12) * N)
 
                 g_T_acc[label * self.d_logical : (label + 1) * self.d_logical, :] += scale * (
-                    Tk @ rho_u
+                    Tk @ recovered
                 )
 
-                v_ey = Ey @ psi_u
                 cot_psi = (scale / nrm) * (v_ey - py * psi_u)
                 cot_P = np.outer(cot_psi, psi0.conj())
                 _, g_ang, g_U = self.gqsp.forward_and_backward(U_sig, cot_P)
@@ -1617,9 +1653,8 @@ class QuantumSingularityAutonomous:
                 g_w_acc += gw
                 g_s_acc += gs
 
-            # Gentle Lie-algebra norm regularization for clean OOD generalization
-            g_w_acc += 0.008 * self.encoder.theta_word
-            g_s_acc += 0.008 * self.encoder.theta_sub
+            g_w_acc += lie_decay * self.encoder.theta_word
+            g_s_acc += lie_decay * self.encoder.theta_sub
 
             m_w = b1 * m_w + (1.0 - b1) * g_w_acc
             v_w = b2 * v_w + (1.0 - b2) * (g_w_acc**2)
@@ -1657,11 +1692,37 @@ class QuantumSingularityAutonomous:
         relations: RelationStudyData,
         *,
         commutator_probe: str,
+        recovery_probes: Sequence[np.ndarray],
+        continual_tasks: Sequence[Sequence[tuple[np.ndarray, int]]],
+        task_steps: Sequence[int],
+        noise_weight: float,
+        leak: float,
+        recall_steps: int,
+        n_fock: int,
+        beta: float,
+        evolution_time: float,
+        loss_rate: float,
+        noisy_amplitude: complex,
+        relation_dim: int | None = None,
+        lr_enc: float,
+        lr_gqsp: float,
+        lr_povm: float,
+        lie_decay: float,
         epochs: int,
         relation_steps: int,
         relation_lr: float,
     ) -> SingularityAutonomousReport:
         data.check_classes(self.n_classes)
+        require_bytes(32 * len(recovery_probes) * self.d_logical, self._budget, "Recovery probes")
+        probes = np.asarray(recovery_probes, dtype=np.complex128)
+        if (
+            probes.ndim != 2
+            or not len(probes)
+            or probes.shape[1] != self.d_logical
+            or not np.isfinite(probes).all()
+            or not np.allclose(np.linalg.norm(probes, axis=1), 1, rtol=0, atol=1e-10)
+        ):
+            raise ValueError("Supply normalized recovery probes in the logical space.")
         if len(commutator_probe.split()) != 2:
             raise ValueError("Supply a two-word commutator probe.")
         groups: list[list[str]] = [[] for _ in range(self.n_classes)]
@@ -1675,7 +1736,10 @@ class QuantumSingularityAutonomous:
         if probe is None:
             raise ValueError("The commutator study requires a multi-word training example.")
         reasoner = EntangledSURelationalReasoner(
-            *relations.dimensions, d=8, seed=self._relation_seed
+            *relations.dimensions,
+            d=relation_dim,
+            seed=self._relation_seed,
+            max_memory_mb=self.max_memory_mb,
         )
         iso_err, tp_err = BiconvexStiefelBlindQEC.verify_constraints(self.V0_opt, self.R_biconvex)
         _, rot_tp_err = BiconvexStiefelBlindQEC.verify_constraints(self.V0_fixed, self.R_rot_petz)
@@ -1687,15 +1751,7 @@ class QuantumSingularityAutonomous:
             self.V0_fixed, self.E_noise_list, n_iters=60
         )
 
-        test_states = [
-            np.outer(v, v.conj())
-            for v in (
-                np.array([1, 0, 0, 0], dtype=np.complex128),
-                np.array([0, 1, 0, 0], dtype=np.complex128),
-                np.array([1, 1j, -1, 1j], dtype=np.complex128) / 2.0,
-                np.array([1, -1, 1, -1], dtype=np.complex128) / 2.0,
-            )
-        ]
+        test_states = (np.outer(v, v.conj()) for v in probes)
         f_noisy, f_petz, f_rot, f_super, f_biconvex = [], [], [], [], []
         for rho_l in test_states:
             rho_amb_fix = self.V0_fixed @ rho_l @ self.V0_fixed.conj().T
@@ -1736,7 +1792,14 @@ class QuantumSingularityAutonomous:
         gqsp_grad_err, magnus_grad_err = self.verify_analytic_gradients(probe)
 
         train_data, ood_data = data.training, data.evaluation
-        train_acc = self.train_product_manifold_riemannian_adam(train_data, epochs=epochs)
+        train_acc = self.train_product_manifold_riemannian_adam(
+            train_data,
+            epochs=epochs,
+            lr_enc=lr_enc,
+            lr_gqsp=lr_gqsp,
+            lr_povm=lr_povm,
+            lie_decay=lie_decay,
+        )
         ood_acc = sum(
             int(np.argmax(self.forward_single_state(t)[1]) == y) for t, y in ood_data
         ) / len(ood_data)
@@ -1751,20 +1814,27 @@ class QuantumSingularityAutonomous:
         min_order_dist = float(min(order_dists))
         poly_bch = self.encoder.polysemy_and_bch_witness(commutator_probe)
 
-        # Component 3: 3-Task Full-SLD-QFIM Continual Learning Benchmark (T1 -> T2 -> T3)
-        qcl_res = self.qcl_engine.run_3task_continual_benchmark()
+        # Component 3: Continual learning on the supplied task stream
+        qcl_res = self.qcl_engine.run_continual_benchmark(continual_tasks, task_steps=task_steps)
 
-        # Component 4: True Unconditional QAM (ZERO argmax!) + SSL + Holevo Curiosity
+        # Component 4: Associative memory, contrastive training and Holevo information
         qam_cptp_err, qam_fp_err = self.qam.verify_cptp_and_fixed_points()
         q_b, q_a = [], []
         for mu in range(self.n_classes):
             tgt = self.qam.attractor_state(mu)
-            nsy = self.qam.embed_logical_with_noise(mu, noise_weight=0.46)
-            rec = self.qam.recall_unconditional(nsy, steps=3)
+            nsy = self.qam.embed_logical_with_noise(mu, noise_weight=noise_weight, leak=leak)
+            rec = self.qam.recall_unconditional(nsy, steps=recall_steps)
             q_b.append(_uhlmann_fidelity(nsy, tgt))
             q_a.append(_uhlmann_fidelity(rec, tgt))
         qam_fid_before, qam_fid_after = float(np.mean(q_b)), float(np.mean(q_a))
-        bos_b, bos_a, _ = UnconditionalMultiBasinQAM.bosonic_3lobe_lindblad_demo()
+        bos_b, bos_a, _ = UnconditionalMultiBasinQAM.bosonic_3lobe_lindblad_demo(
+            n_fock=n_fock,
+            beta=beta,
+            t=evolution_time,
+            loss_rate=loss_rate,
+            noisy_amplitude=noisy_amplitude,
+            max_memory_mb=self.max_memory_mb,
+        )
 
         ssl_anchors, ssl_pos, ssl_neg = [], [], []
         for label, group in enumerate(groups):
@@ -1787,12 +1857,14 @@ class QuantumSingularityAutonomous:
             [cand_redundant, cand_novel], mem_protos
         )
 
-        # Component 5: Learned 3-Qubit Entangling SU(8) Relational Reasoner (ZERO np.roll!)
+        # Component 5: Unitary relational learning
         triples_pos, triples_neg = relations.positive, relations.negative
-        su8_init, su8_final = reasoner.fit_riemannian(
+        relation_init, relation_final = reasoner.fit_riemannian(
             triples_pos, triples_neg, steps=relation_steps, lr_u=relation_lr, lr_e=relation_lr
         )
-        su8_unit_err = float(max(np.linalg.norm(U.conj().T @ U - np.eye(8)) for U in reasoner.U))
+        relation_unit_err = float(
+            max(np.linalg.norm(U.conj().T @ U - np.eye(reasoner.d)) for U in reasoner.U)
+        )
         zero_shot_2hop_queries = relations.multihop
         z2_acc = sum(
             int(reasoner.zero_shot_multihop(h, ch)[0] == tgt)
@@ -1829,7 +1901,7 @@ class QuantumSingularityAutonomous:
             magnus_analytic_grad_err=magnus_grad_err,
             unconditional_qam_cptp_err=qam_cptp_err,
             unconditional_qam_fixed_point_err=qam_fp_err,
-            su8_unitarity_err=su8_unit_err,
+            relation_unitarity_err=relation_unit_err,
             blind_noisy_fidelity=blind_noisy,
             blind_standard_petz_fidelity=blind_petz,
             blind_rotated_petz_fidelity=blind_rot,
@@ -1868,10 +1940,10 @@ class QuantumSingularityAutonomous:
             curiosity_novel_holevo=h_scores[1],
             curiosity_redundant_holevo=h_scores[0],
             curiosity_selected_novel=(best_c_idx == 1),
-            su8_1hop_train_fid_init=su8_init,
-            su8_1hop_train_fid_final=su8_final,
-            su8_zero_shot_2hop_acc=z2_acc,
-            su8_zero_shot_analogy_acc=an_acc,
+            relation_1hop_train_fid_init=relation_init,
+            relation_1hop_train_fid_final=relation_final,
+            relation_zero_shot_2hop_acc=z2_acc,
+            relation_zero_shot_analogy_acc=an_acc,
             tripartite_min_ppt_witness=float(ent_cert["min_ppt_violation"]),
             tripartite_gme_witness=float(ent_cert["gme_witness_violation"]),
             bvn_sasaki_asymmetry=float(sasaki_asym),

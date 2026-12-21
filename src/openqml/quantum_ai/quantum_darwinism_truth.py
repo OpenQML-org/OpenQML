@@ -38,11 +38,13 @@ def uhlmann_fidelity_qd(rho: np.ndarray, sigma: np.ndarray, eps: float = 1e-15) 
     return float(np.clip(np.sum(np.sqrt(em)) ** 2, 0.0, 1.0))
 
 
-def build_controlled_rotations(thetas: np.ndarray, env_dim: int = 2) -> np.ndarray:
+def build_controlled_rotations(thetas: np.ndarray, env_dim: int) -> np.ndarray:
     """Construct hypothesis-conditioned fragment unitaries V_k^(i) of shape (N, d, d_E, d_E)."""
     th = np.asarray(thetas, dtype=np.float64)
     n_frag, d = th.shape
-    d_e = int(env_dim)
+    from ..ir.core import integer
+
+    d_e = integer(env_dim, "env_dim", 2)
     out = np.zeros((n_frag, d, d_e, d_e), dtype=np.complex128)
     # Use distinct Pauli-Y / SU(d_E) generators per hypothesis so orthogonal angles separate cleanly
     for k in range(n_frag):
@@ -70,14 +72,20 @@ def build_controlled_rotations(thetas: np.ndarray, env_dim: int = 2) -> np.ndarr
 class DarwinismConfig:
     """Configuration for Spectrum Broadcast Epistemic Consensus."""
 
-    n_fragments: int = 32
-    env_dim: int = 2
+    n_fragments: int
+    env_dim: int
     delta: float = 0.05
     monitoring_mode: Literal["system", "apparatus"] = "apparatus"
     lambda_discord: float = 4.0
     lambda_coherence: float = 4.0
     rejection_threshold: float = 0.35
     eps: float = 1e-12
+
+    def __post_init__(self):
+        from ..ir.core import integer
+
+        integer(self.n_fragments, "n_fragments", 1)
+        integer(self.env_dim, "env_dim", 2)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,10 +124,14 @@ class SpectrumBroadcastChannel:
     def __init__(
         self,
         unitaries: np.ndarray,
-        config: DarwinismConfig = DarwinismConfig(),
+        config: DarwinismConfig,
     ) -> None:
         self.unitaries = np.asarray(unitaries, dtype=np.complex128)
-        self.n_frag, self.d, self.d_e, _ = self.unitaries.shape
+        self.n_frag, self.d, self.d_e, cols = self.unitaries.shape
+        if self.n_frag != config.n_fragments or self.d_e != cols or self.d_e != config.env_dim:
+            raise ValueError(
+                "Fragment count and local dimensions must match the supplied rotations."
+            )
         self.config = config
         # Pure initial observer state |0>
         self._psi0 = np.zeros(self.d_e, dtype=np.complex128)
@@ -257,7 +269,7 @@ class SpectrumBroadcastChannel:
 class EinselectedHallucinationFilter:
     """Spectrum Broadcast Epistemic Consensus & Pointer-Basis Hallucination Filter."""
 
-    def __init__(self, config: DarwinismConfig = DarwinismConfig()) -> None:
+    def __init__(self, config: DarwinismConfig) -> None:
         self.config = config
 
     def evaluate(

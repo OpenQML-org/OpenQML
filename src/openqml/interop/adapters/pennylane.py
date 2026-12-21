@@ -146,7 +146,7 @@ def from_pennylane(
     expand=True,
     max_depth=64,
     max_operations=100_000,
-    max_matrix_qubits=10,
+    max_matrix_qubits=None,
 ) -> Circuit:
     return _from_pennylane_impl(
         tape,
@@ -167,7 +167,7 @@ def _from_pennylane_impl(
     expand=True,
     max_depth=64,
     max_operations=100_000,
-    max_matrix_qubits=10,
+    max_matrix_qubits=None,
     meas_map=None,
     op_budget=None,
 ) -> Circuit:
@@ -176,7 +176,8 @@ def _from_pennylane_impl(
 
     integer(max_operations, "max_operations")
     integer(max_depth, "max_depth")
-    integer(max_matrix_qubits, "max_matrix_qubits", 1)
+    if max_matrix_qubits is not None:
+        max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)
     qml = dependency("pennylane", "pennylane")
     if not isinstance(tape, qml.tape.QuantumScript):
         raise conversion_error("SOURCE_TYPE", "Expected a PennyLane QuantumScript/QuantumTape.")

@@ -1,40 +1,4 @@
-"""HQ-QID Hyper-Coupled Quantum Continuum (8-Stage Live State-to-State Physical Fusion).
-
-Replaces parallel multi-module execution and late probability combining with a single,
-unbroken 8-stage physical quantum continuum where the LIVE quantum state (|psi> / rho)
-is losslessly transported, transformed, protected, transduced, and interrogated across
-distinct Hilbert spaces via exact isometries (V^dag V = I), non-commuting supermaps,
-CPTP Kraus channels, dynamical stabilizer codes, and bosonic Fock manifolds:
-
-  Stage 1 [C^8 -> C^8 -> C^4]:
-      Collective Quantum Battery ergotropy gate -> GQSP 32x32 spectral threshold filter P(H)
-      -> exact Stiefel isometry V_{8->4} (V V^dag = I_4) compressing purified signal into C^4.
-  Stage 2 [C^4 -> D(C^4)]:
-      Exact coherent Quantum Switch over non-commuting Stage-1 GQSP Hamiltonian U_B and
-      Majorana Ivanov braiding U_A = B_12 B_23 -> live mixed state rho_2 = Tr_c(|Psi_sw><Psi_sw|).
-  Stage 3 [D(C^4) -> D(C^4)]:
-      Kicked-Top chaos-modulated 2-qubit amplitude damping N_gamma on live rho_2 -> exact 4D
-      Barnum-Knill Petz recovery map R_{sigma, N_gamma} -> live recovered state rho_3.
-  Stage 4 [D(C^4) -> D(C^64) -> D(C^4)]:
-      Exact isometric encoding V_ISG (V_ISG^dag V_ISG = I_4) of live rho_3 into the 4D
-      dynamical logical subspace of the 6-qubit K_{3,3} Floquet Honeycomb code -> real Pauli
-      Z_2 fault injection -> projective stabilizer syndrome measurement (IIXXII) & conditional
-      Pauli recovery -> exact decoding to live rho_4 with F(rho_3, rho_4) == 1.0.
-  Stage 5 [D(C^2) -> D(C^30) -> D(C^2)]:
-      Exact DV-to-CV bosonic transduction V_cat (V_cat^dag V_cat = I_2) of live reduced state
-      rho_{4,A} = Tr_B(rho_4) into the N_fock=30 two-photon driven Kerr-Cat manifold ->
-      bias-preserving Z(pi/2) evolution + physical single-photon loss Kraus channel -> decoded
-      bosonic qubit state rho_5, proving exponential bit-flip suppression vs bare Fock qubit.
-  Stage 6 [C^123 -> D(C^4)]:
-      PXP Rydberg blockade many-body scar revival coherence (L=10, dim=123) coupled as an
-      exact dephasing-protected memory channel onto live rho_4 (vs thermalized decay ablation).
-  Stage 7 [D(C^2) -> C^13]:
-      Live coherence phase phi_live = arg(<0|rho_5|1>) interrogated by the N=12 symmetric
-      Dicke GHZ Heisenberg interferometer (F_Q = F_C = 144.0, 12x over SQL).
-  Stage 8 [D(C^4) -> Born Collapse + 5-Way Live Physical Ablation Matrix]:
-      Exact one-shot Born-rule collapse directly on the final live density matrix (sum p_i = 1)
-      accompanied by 5 causal physical ablations verifying each inter-stage coupling.
-"""
+"""Couple a spectral signal to a four-state braid and explicit recovery channels."""
 
 from __future__ import annotations
 
@@ -43,6 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ._state_workspace import require_bytes
 from .bosonic_kerr_cat_reservoir import BosonicKerrCatReservoirEngine
 from .floquet_honeycomb_dynamical_qec import FloquetHoneycombDynamicalQECEngine
 from .quantum_battery_superabsorption import QuantumBatterySuperabsorptionEngine
@@ -75,7 +40,6 @@ class HyperCoupledAblationMatrix:
     petz_fidelity_ablated: float
     petz_fidelity_gain: float
 
-    # Ablation D: 6-Qubit Floquet Honeycomb ISG syndrome decoding enabled vs unprotected Z_2 fault
     floquet_fidelity_coupled: float
     floquet_fidelity_ablated: float
     floquet_fidelity_gain: float
@@ -95,9 +59,9 @@ class HyperCoupledContinuumReport:
     pillar_count: int
 
     # Exact isometry orthogonality checks (all must be < 1e-12)
-    isometry_8to4_err: float
-    isometry_floquet_4to64_err: float
-    isometry_kerr_2to30_err: float
+    spectral_isometry_err: float
+    floquet_isometry_err: float
+    kerr_isometry_err: float
 
     # Stage 1: Battery -> GQSP -> 4D compression
     battery_ergotropy: float
@@ -115,13 +79,11 @@ class HyperCoupledContinuumReport:
     petz_noisy_fidelity: float
     petz_recovered_fidelity: float
 
-    # Stage 4: 6-Qubit Floquet Honeycomb Live State Protection
     floquet_isg_logical_dim: int
     floquet_fault_prob: float
     floquet_unprotected_fidelity: float
     floquet_decoded_fidelity: float
 
-    # Stage 5: DV->CV Kerr-Cat 30D Bosonic Transduction & Gate
     kerr_cat_z_gate_fidelity: float
     kerr_cat_loss_fidelity: float
     kerr_cat_noise_bias: float
@@ -149,59 +111,74 @@ class HyperCoupledContinuumReport:
 class HyperCoupledQuantumContinuum:
     """HQ-QID 8-Stage True State-to-State Hyper-Coupled Quantum Continuum."""
 
-    def __init__(self) -> None:
-        self.battery_engine = QuantumBatterySuperabsorptionEngine(n_qubits=4)
-        self.gqsp_engine = QuantumSingularValueHolonomyEngine(dim=8, gqsp_degree=8)
-        self.chaos_engine = QuantumChaosKrylovEngine(spin_j=120, ising_sites=6)
-        self.floquet_engine = FloquetHoneycombDynamicalQECEngine()
-        self.kerr_cat_engine = BosonicKerrCatReservoirEngine(n_fock=30, kerr=1.0)
-        self.scar_engine = QuantumScarMemoryEngine(chain_length=10)
-        self.metrology_engine = QuantumMetrologyHeisenbergEngine(n_spins=12)
+    def __init__(
+        self,
+        *,
+        floquet: FloquetHoneycombDynamicalQECEngine,
+        battery: QuantumBatterySuperabsorptionEngine,
+        gqsp: QuantumSingularValueHolonomyEngine,
+        chaos: QuantumChaosKrylovEngine,
+        kerr_cat: BosonicKerrCatReservoirEngine,
+        scar: QuantumScarMemoryEngine,
+        metrology: QuantumMetrologyHeisenbergEngine,
+        alpha: float,
+        drive_strength: float,
+        spectral_embedding: np.ndarray | None = None,
+        logical_embedding: np.ndarray | None = None,
+    ) -> None:
+        self.battery_engine = battery
+        self.gqsp_engine = gqsp
+        signal_dim = int(np.count_nonzero(gqsp.spectrum > 0))
+        if spectral_embedding is None:
+            if signal_dim != 4:
+                raise ValueError("Supply a four-column spectral_embedding for the braid.")
+            spectral_embedding = np.eye(signal_dim)
+        em = np.asarray(spectral_embedding, dtype=np.complex128)
+        if em.shape != (signal_dim, 4) or not np.allclose(
+            em.conj().T @ em, np.eye(4), rtol=0, atol=1e-10
+        ):
+            raise ValueError("The spectral embedding must map four states isometrically.")
+        self.spectral_embedding = em.copy()
+        if not np.isfinite([alpha, drive_strength]).all() or alpha <= 0 or drive_strength <= 0:
+            raise ValueError("The cat amplitude and drive must be finite and positive.")
+        self.alpha = alpha
+        self.drive_strength = drive_strength
+        self.chaos_engine = chaos
+        self.floquet_engine = floquet
+        self.kerr_cat_engine = kerr_cat
+        self.scar_engine = scar
+        self.metrology_engine = metrology
 
-        # Precompute exact 64x4 isometric encoder V_ISG for the 6-qubit Floquet Honeycomb ISG
-        self._v_isg_64x4, self._isg_err = self._build_floquet_isg_isometry()
-        self._z2_op = self.floquet_engine.pauli_op("IIZIII")
-        self._x2x3_op = self.floquet_engine.pauli_op("IIXXII")
+        require_bytes(16 * 24 * floquet.dim**2, floquet._budget, "Coupled density matrices")
+        v = floquet.isometry()
+        if logical_embedding is not None:
+            embed = np.asarray(logical_embedding, dtype=np.complex128)
+            if embed.shape != (v.shape[1], 4) or not np.allclose(
+                embed.conj().T @ embed, np.eye(4), atol=1e-10, rtol=0
+            ):
+                raise ValueError(
+                    "The braid requires an isometric embedding of four logical states."
+                )
+            v = v @ embed
+        if v.shape[1] != 4:
+            raise ValueError("Supply a four-column logical_embedding for this braid.")
+        self._floquet_code = v
+        self._isg_err = float(np.linalg.norm(v.conj().T @ v - np.eye(4)))
+        self._fault = floquet.pauli_op(floquet.word("Z", (floquet.z_site,)))
+        self._syndrome = floquet.pauli_op(floquet.word("X", floquet.x_check))
 
-        # Precompute exact 30x2 bosonic Kerr-Cat isometry V_cat (alpha = 2.0)
-        c_even, c_odd, _, _ = self.kerr_cat_engine.extract_cat_manifold(alpha=2.0, detuning=0.0)
+        c_even, c_odd, _, _ = self.kerr_cat_engine.extract_cat_manifold(
+            alpha=self.alpha, detuning=0.0
+        )
         ket_0_cat = (c_even + c_odd) / np.sqrt(2.0)
         ket_1_cat = (c_even - c_odd) / np.sqrt(2.0)
-        self._v_cat_30x2 = np.column_stack([ket_0_cat, ket_1_cat])
+        self._cat_code = np.column_stack([ket_0_cat, ket_1_cat])
         self._kerr_cat_iso_err = float(
             np.linalg.norm(
-                self._v_cat_30x2.conj().T @ self._v_cat_30x2 - np.eye(2, dtype=np.complex128),
+                self._cat_code.conj().T @ self._cat_code - np.eye(2, dtype=np.complex128),
                 ord="fro",
             )
         )
-
-    def _build_floquet_isg_isometry(self) -> tuple[np.ndarray, float]:
-        """Construct exact 64x4 isometry V_ISG spanning the +1 eigenspace of the rank-4 ISG.
-
-        The 4 independent commuting stabilizers at the XX round are:
-          S_1 = XXIIII, S_2 = IIXXII, S_3 = IIIIXX, S_4 = ZZZZZZ (W_Z).
-        Their simultaneous +1 projector P_code = prod_{j=1}^4 (I + S_j)/2 has exact rank 4.
-        """
-        stabs = [
-            self.floquet_engine.pauli_op("XXIIII"),
-            self.floquet_engine.pauli_op("IIXXII"),
-            self.floquet_engine.pauli_op("IIIIXX"),
-            self.floquet_engine.pauli_op("ZZZZZZ"),
-        ]
-        i64 = np.eye(64, dtype=np.complex128)
-        p_code = i64.copy()
-        for s_op in stabs:
-            p_code = p_code @ (0.5 * (i64 + s_op))
-        p_code = 0.5 * (p_code + p_code.conj().T)
-        evals, evecs = np.linalg.eigh(p_code)
-        code_idx = np.where(evals > 0.5)[0]
-        if len(code_idx) != 4:
-            raise RuntimeError(f"Expected 4D Floquet ISG code space, found {len(code_idx)}.")
-        v_isg = evecs[:, code_idx]
-        iso_err = float(
-            np.linalg.norm(v_isg.conj().T @ v_isg - np.eye(4, dtype=np.complex128), ord="fro")
-        )
-        return v_isg, iso_err
 
     @staticmethod
     def _build_majorana_braid_4d() -> np.ndarray:
@@ -228,7 +205,7 @@ class HyperCoupledQuantumContinuum:
     def _apply_bosonic_single_photon_loss(
         self, rho_fock: np.ndarray, kappa_dt: float = 0.02
     ) -> np.ndarray:
-        """Exact first-order CPTP single-photon loss Kraus channel in N_fock=30 space.
+        """Exact first-order CPTP single-photon loss Kraus channel in the supplied Fock space.
 
         K_1 = sqrt(kappa_dt) a, K_0 = sqrt(I - kappa_dt a^dag a) (clamped for high Fock).
         """
@@ -253,49 +230,48 @@ class HyperCoupledQuantumContinuum:
             raise ValueError("Supply a nonempty finite stimulus.")
 
         # =====================================================================
-        # STAGE 1: Quantum Battery Ergotropy -> GQSP 8D Spectral Filter -> V_{8->4} Isometry
         # =====================================================================
         bat_rep = self.battery_engine.run_supercharging_cycle(theta_act=0.1, seed=7)
         w_erg = float(bat_rep.ergotropy_charged)
         erg_phase = float(np.tanh(0.5 * max(w_erg, 0.1)))
 
-        h_8 = self.gqsp_engine.build_semantic_hermitian(vec)
-        u_h = self.gqsp_engine.build_block_encoding(h_8)
-        _, _, _, p_h = self.gqsp_engine.run_gqsp_spectral_filter(h_8, u_h)
+        h_signal = self.gqsp_engine.build_semantic_hermitian(vec)
+        u_h = self.gqsp_engine.build_block_encoding(h_signal)
+        _, _, _, p_h = self.gqsp_engine.run_gqsp_spectral_filter(h_signal, u_h)
 
-        evals_8, evecs_8 = np.linalg.eigh(h_8)
-        low_mask = evals_8 < 0.0
+        eigenvalues, eigenvectors = np.linalg.eigh(h_signal)
+        low_mask = eigenvalues < 0.0
         high_mask = ~low_mask
 
         # Resolve spectral weights from the supplied signal.
-        high_weights = evals_8[high_mask].astype(np.complex128)
+        high_weights = eigenvalues[high_mask].astype(np.complex128)
         high_weights /= np.linalg.norm(high_weights)
         high_phases = np.exp(1j * erg_phase * np.tanh(np.resize(vec, high_weights.size)))
         low_weights = np.ones(np.count_nonzero(low_mask)) / np.sqrt(np.count_nonzero(low_mask))
 
-        coeffs_in = np.zeros(8, dtype=np.complex128)
+        coeffs_in = np.zeros(len(eigenvalues), dtype=np.complex128)
         coeffs_in[low_mask] = low_weights / np.sqrt(2.0)
         coeffs_in[high_mask] = (high_weights * high_phases) / np.sqrt(2.0)
-        psi_in_8 = evecs_8 @ coeffs_in
-        psi_in_8 /= np.linalg.norm(psi_in_8)
+        psi_in = eigenvectors @ coeffs_in
+        psi_in /= np.linalg.norm(psi_in)
 
         # Ablation A baseline (before GQSP filtering): high weight = 0.5000
-        amps_before = evecs_8.conj().T @ psi_in_8
+        amps_before = eigenvectors.conj().T @ psi_in
         high_w_ablated = float(np.sum(np.abs(amps_before[high_mask]) ** 2))
 
-        # Apply exact GQSP filter P(H) to live 8D state
-        psi_raw_8 = p_h @ psi_in_8
-        p_succ_gqsp = float(np.real(np.vdot(psi_raw_8, psi_raw_8)))
-        psi_gqsp_8 = psi_raw_8 / np.sqrt(max(p_succ_gqsp, 1e-15))
-        amps_after = evecs_8.conj().T @ psi_gqsp_8
+        psi_raw = p_h @ psi_in
+        p_succ_gqsp = float(np.real(np.vdot(psi_raw, psi_raw)))
+        psi_gqsp = psi_raw / np.sqrt(max(p_succ_gqsp, 1e-15))
+        amps_after = eigenvectors.conj().T @ psi_gqsp
         high_w_coupled = float(np.sum(np.abs(amps_after[high_mask]) ** 2))
 
-        # Exact Stiefel isometry V_{8->4} = E_high^dag (4 x 8, satisfies V V^dag = I_4)
-        v_8to4 = evecs_8[:, high_mask].conj().T
-        iso_8to4_err = float(
-            np.linalg.norm(v_8to4 @ v_8to4.conj().T - np.eye(4, dtype=np.complex128), ord="fro")
+        v_signal = self.spectral_embedding.conj().T @ eigenvectors[:, high_mask].conj().T
+        signal_iso_err = float(
+            np.linalg.norm(v_signal @ v_signal.conj().T - np.eye(4, dtype=np.complex128), ord="fro")
         )
-        psi_1_4d = v_8to4 @ psi_gqsp_8
+        psi_1_4d = v_signal @ psi_gqsp
+        if np.linalg.norm(psi_1_4d) < 1e-12:
+            raise ValueError("The spectral projection has zero probability.")
         psi_1_4d /= np.linalg.norm(psi_1_4d)
         stage1_norm = float(np.linalg.norm(psi_1_4d))
 
@@ -304,7 +280,7 @@ class HyperCoupledQuantumContinuum:
         # =====================================================================
         u_a = self._build_majorana_braid_4d()
         # Extract 4D effective Hamiltonian in computational basis from the high-signal sector
-        h_4 = h_8[:4, :4]
+        h_4 = h_signal[:4, :4]
         h_4 = 0.5 * (h_4 + h_4.conj().T)
         e4, v4 = np.linalg.eigh(h_4)
         u_b = (v4 * np.exp(-1j * 2.30 * e4)) @ v4.conj().T
@@ -346,61 +322,52 @@ class HyperCoupledQuantumContinuum:
         f_petz = uhlmann_fidelity(rho_2, rho_3)
 
         # =====================================================================
-        # STAGE 4: Live rho_3 -> 6-Qubit Floquet Honeycomb ISG (4->64) -> Z_2 Fault -> Syndrome
         # Decode
         # =====================================================================
-        v_isg = self._v_isg_64x4
-        rho_enc_64 = v_isg @ rho_3 @ v_isg.conj().T
-        rho_enc_64 = 0.5 * (rho_enc_64 + rho_enc_64.conj().T)
+        v_isg = self._floquet_code
+        rho_encoded = v_isg @ rho_3 @ v_isg.conj().T
+        rho_encoded = 0.5 * (rho_encoded + rho_encoded.conj().T)
 
-        # Inject physical Pauli Z_2 fault with probability p_fault = 0.35
         p_fault = 0.35
-        rho_fault_64 = (1.0 - p_fault) * rho_enc_64 + p_fault * (
-            self._z2_op @ rho_enc_64 @ self._z2_op.conj().T
+        rho_fault = (1.0 - p_fault) * rho_encoded + p_fault * (
+            self._fault @ rho_encoded @ self._fault.conj().T
         )
         # Ablation D: Decode directly WITHOUT syndrome correction (unprotected)
-        # Note: Z_2 anticommutes with IIXXII so Z_2 maps code space orthogonally out of V_ISG!
         # Thus unrecovered fault causes exact trace leakage p_fault -> raw overlap (1 - p_fault)
         # rho_3
-        # Computing full 64D Uhlmann fidelity between rho_enc_64 and rho_fault_64 measures exact
         # damage:
-        f_floquet_unprot = uhlmann_fidelity(rho_enc_64, rho_fault_64)
+        f_floquet_unprot = uhlmann_fidelity(rho_encoded, rho_fault)
 
-        # Active Floquet syndrome measurement on stabilizer IIXXII:
-        # P_+ = (I + IIXXII)/2 (no error), P_- = (I - IIXXII)/2 (Z_2 error detected -> apply Z_2)
-        i64 = np.eye(64, dtype=np.complex128)
-        p_plus_syn = 0.5 * (i64 + self._x2x3_op)
-        p_minus_syn = 0.5 * (i64 - self._x2x3_op)
-        rho_syn_plus = p_plus_syn @ rho_fault_64 @ p_plus_syn
-        rho_syn_minus = p_minus_syn @ rho_fault_64 @ p_minus_syn
-        # Apply conditional Pauli Z_2 recovery to the -1 syndrome branch
-        rho_corr_64 = rho_syn_plus + self._z2_op @ rho_syn_minus @ self._z2_op.conj().T
-        rho_corr_64 = 0.5 * (rho_corr_64 + rho_corr_64.conj().T)
+        # Project the measured parity and correct the negative branch.
+        identity_physical = np.eye(self.floquet_engine.dim, dtype=np.complex128)
+        p_plus_syn = 0.5 * (identity_physical + self._syndrome)
+        p_minus_syn = 0.5 * (identity_physical - self._syndrome)
+        rho_syn_plus = p_plus_syn @ rho_fault @ p_plus_syn
+        rho_syn_minus = p_minus_syn @ rho_fault @ p_minus_syn
+        rho_corrected = rho_syn_plus + self._fault @ rho_syn_minus @ self._fault.conj().T
+        rho_corrected = 0.5 * (rho_corrected + rho_corrected.conj().T)
         # Exact isometric decoding back to C^4
-        rho_4 = v_isg.conj().T @ rho_corr_64 @ v_isg
+        rho_4 = v_isg.conj().T @ rho_corrected @ v_isg
         rho_4 = 0.5 * (rho_4 + rho_4.conj().T)
         rho_4 /= max(float(np.real(np.trace(rho_4))), 1e-15)
         f_floquet_dec = uhlmann_fidelity(rho_3, rho_4)
 
         # =====================================================================
-        # STAGE 5: Live rho_{4,A} -> 30D Kerr-Cat Bosonic Isometry -> Z(pi/2) + Single-Photon Loss
         # =====================================================================
         rho_4a = self._partial_trace_qubit_b(rho_4)
-        v_cat = self._v_cat_30x2
-        rho_cat_30 = v_cat @ rho_4a @ v_cat.conj().T
+        v_cat = self._cat_code
+        rho_cat = v_cat @ rho_4a @ v_cat.conj().T
 
-        # Physical bias-preserving Z(pi/2) evolution in 30D Fock space
-        alpha_hi = 2.0
-        eps_z = 0.05
+        alpha_hi = self.alpha
+        eps_z = self.drive_strength
         t_gate = float((np.pi / 2.0) / (4.0 * alpha_hi * eps_z))
         h_drive = self.kerr_cat_engine.kerr_cat_hamiltonian(alpha_hi) + eps_z * (
             self.kerr_cat_engine.a + self.kerr_cat_engine.adag
         )
         ev_d, vec_d = np.linalg.eigh(h_drive)
         u_kc_gate = (vec_d * np.exp(-1j * ev_d * t_gate)) @ vec_d.conj().T
-        rho_cat_gated = u_kc_gate @ rho_cat_30 @ u_kc_gate.conj().T
+        rho_cat_gated = u_kc_gate @ rho_cat @ u_kc_gate.conj().T
 
-        # Compare ideal Z(pi/2) on rho_4a vs 30D Kerr-Cat physical gate
         z_half = np.diag([np.exp(-0.25j * np.pi), np.exp(0.25j * np.pi)])
         rho_4a_ideal_gated = z_half @ rho_4a @ z_half.conj().T
         rho_cat_gated_2d = v_cat.conj().T @ rho_cat_gated @ v_cat
@@ -408,7 +375,6 @@ class HyperCoupledQuantumContinuum:
         rho_cat_gated_2d /= max(float(np.real(np.trace(rho_cat_gated_2d))), 1e-15)
         kc_gate_fid = uhlmann_fidelity(rho_4a_ideal_gated, rho_cat_gated_2d)
 
-        # Apply REAL physical single-photon loss (kappa_dt = 0.02) to live 30D Kerr-Cat state
         kappa_dt = 0.02
         rho_cat_loss_30 = self._apply_bosonic_single_photon_loss(rho_cat_gated, kappa_dt=kappa_dt)
         rho_5 = v_cat.conj().T @ rho_cat_loss_30 @ v_cat
@@ -423,14 +389,14 @@ class HyperCoupledQuantumContinuum:
         cat_bitflip_err = abs(p1_after_cat - p1_before)
 
         # Bare Fock {|0>, |1>} embedding of the exact same live state rho_cat_gated_2d
-        rho_bare_30 = np.zeros((30, 30), dtype=np.complex128)
-        rho_bare_30[:2, :2] = rho_cat_gated_2d
-        rho_bare_loss_30 = self._apply_bosonic_single_photon_loss(rho_bare_30, kappa_dt=kappa_dt)
-        p1_after_bare = float(np.real(rho_bare_loss_30[1, 1]))
+        rho_bare = np.zeros_like(self.kerr_cat_engine.a)
+        rho_bare[:2, :2] = rho_cat_gated_2d
+        rho_bare_loss = self._apply_bosonic_single_photon_loss(rho_bare, kappa_dt=kappa_dt)
+        p1_after_bare = float(np.real(rho_bare_loss[1, 1]))
         bare_bitflip_err = abs(p1_after_bare - p1_before)
         bosonic_supp_ratio = bare_bitflip_err / max(cat_bitflip_err, 1e-15)
 
-        ce, co, _, _ = self.kerr_cat_engine.extract_cat_manifold(alpha=2.0, detuning=0.0)
+        ce, co, _, _ = self.kerr_cat_engine.extract_cat_manifold(alpha=self.alpha, detuning=0.0)
         _, _, kc_noise_bias = self.kerr_cat_engine.compute_single_photon_noise_bias(ce, co)
 
         # =====================================================================
@@ -490,7 +456,7 @@ class HyperCoupledQuantumContinuum:
         )
 
         all_ok = bool(
-            iso_8to4_err < 1e-12
+            signal_iso_err < 1e-12
             and self._isg_err < 1e-12
             and self._kerr_cat_iso_err < 1e-12
             and high_w_coupled > 0.99
@@ -511,9 +477,9 @@ class HyperCoupledQuantumContinuum:
         return HyperCoupledContinuumReport(
             stage_count=8,
             pillar_count=34,
-            isometry_8to4_err=iso_8to4_err,
-            isometry_floquet_4to64_err=self._isg_err,
-            isometry_kerr_2to30_err=self._kerr_cat_iso_err,
+            spectral_isometry_err=signal_iso_err,
+            floquet_isometry_err=self._isg_err,
+            kerr_isometry_err=self._kerr_cat_iso_err,
             battery_ergotropy=w_erg,
             gqsp_postselection_prob=p_succ_gqsp,
             stage1_state_norm=stage1_norm,

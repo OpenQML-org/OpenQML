@@ -45,7 +45,7 @@ class MIPTCriticalResult:
 class MIPTCriticalCognitionEngine:
     """Monitored Haar-random circuit MIPT dynamical QEC & SOC memory-horizon engine."""
 
-    def __init__(self, n_system_qubits: int = 8) -> None:
+    def __init__(self, n_system_qubits: int) -> None:
         if n_system_qubits < 4 or (n_system_qubits % 2) != 0:
             raise ValueError("n_system_qubits must be an even integer >= 4.")
         self.L: int = int(n_system_qubits)

@@ -158,7 +158,7 @@ class QuantumSwitchContextFusion:
       - |->_c branch: 0.5 * [U_A, U_B] |psi> (non-commutative syntactic/causal order signal)
     """
 
-    def __init__(self, hilbert_dim: int = 8) -> None:
+    def __init__(self, hilbert_dim: int) -> None:
         self.dim = int(hilbert_dim)
 
     @staticmethod

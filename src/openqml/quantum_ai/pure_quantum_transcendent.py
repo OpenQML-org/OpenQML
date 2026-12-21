@@ -71,14 +71,16 @@ class PureQuantumTranscendentReport:
 class PureQuantumTranscendentOrganism:
     """25-component Quantum-state Cognitive Organism (HQ-QID)."""
 
-    def __init__(self, qrf_dim: int = 6, mipt_qubits: int = 8) -> None:
+    def __init__(
+        self, qrf_dim: int, mipt_qubits: int, singularity: PureQuantumSingularityOrganism
+    ) -> None:
         self.magic_engine = MagicWignerCognitionEngine()
         self.qrf_engine = QuantumReferenceFrameEngine(d=qrf_dim)
         self.telepathy_engine = PseudoTelepathyConsensusEngine()
         self.gkp_engine = GKPNonGaussianCognitionEngine()
         self.causal_engine = QuantumCausalDoCalculusEngine()
         self.mipt_engine = MIPTCriticalCognitionEngine(n_system_qubits=mipt_qubits)
-        self.singularity_model = PureQuantumSingularityOrganism()
+        self.singularity_model = singularity
 
     def synthesize_one_shot(
         self, semantic_phases: Sequence[float]

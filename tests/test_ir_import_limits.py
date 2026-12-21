@@ -203,3 +203,27 @@ def test_ir_budgets_accept_numpy_integer_configuration():
 def test_json_integer_digit_budget_precedes_decimal_conversion():
     with pytest.raises(ValidationError, match="integer literal.*digit budget"):
         Circuit.from_json('{"num_qubits":' + "9" * 5000 + "}")
+
+
+def test_dense_width_tracks_memory_and_keeps_explicit_limits(monkeypatch):
+    import openqml.compute.kernel as kernel
+    from openqml.interop.adapters._common import check_matrix_width
+    from openqml.ir._serialization import matrix_qubit_budget
+
+    budget = 128 * 4**12
+    monkeypatch.setattr(kernel, "resolve_memory_budget_bytes", lambda: budget)
+    assert matrix_qubit_budget() == 12
+    check_matrix_width(12, None, "op")
+    with pytest.raises(oq.ConversionError):
+        check_matrix_width(12, 11, "op")
+    budget -= 1
+    with pytest.raises(oq.ConversionError):
+        check_matrix_width(12, 14, "op")
+    budget = 128 * 8
+    sparse = Circuit(1024).h(1013)
+    assert Circuit.from_dict(sparse.to_dict()) == sparse
+    matrix = Circuit(1).unitary(np.eye(2), 0).unitary(np.eye(2), 0)
+    assert Circuit.from_dict(matrix.to_dict()) == matrix
+    budget -= 1
+    with pytest.raises(ValidationError, match="max_matrix_entries"):
+        Circuit.from_dict(matrix.to_dict(), max_matrix_entries=10**7)

@@ -1,16 +1,4 @@
-"""qLDPC Bivariate Bicycle Codes & Holographic AdS/CFT HaPPY Bulk-Boundary Memory.
-
-Implements 2025-2026 high-rate fault-tolerant & holographic quantum memory architectures:
-1. Bivariate Bicycle (BB) qLDPC CSS Codes from explicit polynomials
-   with Relay-BP disordered-memory message passing + OSD-0 fallback decoder
-   (Yoder et al., Jun 2025, arXiv:2506.03094; Muller et al., Aug 2025, arXiv:2506.01779;
-    Hillmann et al., Nat. Commun. 2025, arXiv:2406.18655).
-2. Holographic AdS/CFT [[5,1,3]] Perfect-Tensor (HaPPY) Bulk-to-Boundary Semantic Memory,
-   discrete Ryu-Takayanagi / Faulkner-Lewkowycz-Maldacena (FLM) entropy verification, and
-   exact GF(2) entanglement-wedge erasure recovery
-   (Biswas, Preskill, Monroe, Linke, Cao & Noel, Jul 2026, arXiv:2607.12047;
-    Steinberg et al., Apr 2025, arXiv:2504.10386).
-"""
+"""Bivariate bicycle codes, stabilizer isometries and holographic erasure recovery."""
 
 from __future__ import annotations
 
@@ -22,10 +10,8 @@ import numpy as np
 from scipy import sparse
 from scipy.linalg import svdvals
 
-_I2 = np.eye(2, dtype=np.complex128)
-_X = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
-_Z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
-_PAULI = {"I": _I2, "X": _X, "Z": _Z}
+from ..ir.core import integer
+from ._state_workspace import budget_bytes, require_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +38,7 @@ class RelayBPDecodeResult:
 
 @dataclass(frozen=True, slots=True)
 class HolographicFLMResult:
-    """Result of HaPPY [[5,1,3]] bulk-to-boundary RT/FLM entropy & perfection check."""
+    """Entropies across a selected cut of two contracted code tensors."""
 
     is_perfect_tensor: bool
     rt_product_entropy_bits: float
@@ -228,68 +214,149 @@ def relay_bp_osd0_decode(
     )
 
 
-def _kron_pauli(word: str) -> np.ndarray:
-    out = np.array([[1.0 + 0.0j]], dtype=np.complex128)
-    for ch in word:
-        out = np.kron(out, _PAULI[ch])
-    return out
+def build_stabilizer_isometry(
+    generators: Sequence[str], *, max_memory_mb: float | None = None
+) -> np.ndarray:
+    """Return orthonormal columns spanning the common +1 space of signed Pauli words.
+
+    Each orbit of basis states under the X masks contributes at most one
+    vector. Propagating the phases avoids constructing square Pauli matrices.
+    """
+    if (
+        isinstance(generators, str)
+        or not len(generators)
+        or any(not isinstance(w, str) for w in generators)
+    ):
+        raise ValueError("Supply independent, commuting Pauli words.")
+    words = [w[1:] if w.startswith(("-", "+")) else w for w in generators]
+    width = len(words[0])
+    if (
+        not width
+        or len(words) > width
+        or any(len(w) != width or set(w) - set("IXYZ") for w in words)
+    ):
+        raise ValueError("Use equal-width IXYZ words, at most one generator per qubit.")
+    budget = budget_bytes(max_memory_mb)
+    require_bytes(8 * width * len(words), budget, "Stabilizer checks")
+    scale = 2 * width - len(words)
+    if scale >= budget.bit_length():
+        from ..errors import ResourceError
+
+        raise ResourceError("The stabilizer code matrix exceeds the memory budget.")
+    size = 1 << width
+    logical = 1 << (width - len(words))
+    require_bytes(size * (256 + 16 * logical), budget, "Stabilizer isometry")
+    x = np.array([[ch in "XY" for ch in w] for w in words], dtype=np.uint8)
+    z = np.array([[ch in "YZ" for ch in w] for w in words], dtype=np.uint8)
+    if np.any((x @ z.T + z @ x.T) % 2) or gf2_rank(np.hstack([x, z])) != len(words):
+        raise ValueError("Stabilizer generators must commute and be independent.")
+    masks = [
+        (
+            int("".join(map(str, a)), 2),
+            int("".join(map(str, b)), 2),
+            (-1 if g.startswith("-") else 1) * 1j ** g.count("Y"),
+        )
+        for g, a, b in zip(generators, x, z, strict=True)
+    ]
+    result = np.zeros((size, logical), dtype=np.complex128)
+    seen = bytearray(size)
+    col = 0
+    for start in range(size):
+        if seen[start]:
+            continue
+        phases = {start: 1.0 + 0j}
+        queue = [start]
+        seen[start] = 1
+        valid = True
+        while queue:
+            i = queue.pop()
+            for flip, sign, phase in masks:
+                j = i ^ flip
+                value = phases[i] * phase
+                if (sign & i).bit_count() % 2:
+                    value = -value
+                if not seen[j]:
+                    seen[j] = 1
+                    phases[j] = value
+                    queue.append(j)
+                elif phases[j] != value:
+                    valid = False
+        if valid:
+            norm = np.sqrt(len(phases))
+            for j, value in phases.items():
+                result[j, col] = value / norm
+            col += 1
+            if col == logical:
+                break
+    if col != logical:
+        raise ValueError("The generators do not span the requested code.")
+    return result
 
 
-def build_happy_513_tensor() -> np.ndarray:
-    """Construct the rank-6 [[5,1,3]] HaPPY perfect tensor T[alpha, i1..i5]."""
-    gens = ("XZZXI", "IXZZX", "XIXZZ", "ZXIXZ")
-    P = np.eye(32, dtype=np.complex128)
-    for g in gens:
-        P = P @ (0.5 * (np.eye(32) + _kron_pauli(g)))
-    ket0 = P[:, 0]
-    ket0 = ket0 / np.linalg.norm(ket0)
-    ket1 = _kron_pauli("XXXXX") @ ket0
-    return np.stack([ket0, ket1], axis=0).reshape((2, 2, 2, 2, 2, 2))
+def _code_tensor(T):
+    raw = np.asarray(T)
+    if raw.ndim < 3 or min(raw.shape) < 2 or len(set(raw.shape)) != 1 or not np.isfinite(raw).all():
+        raise ValueError("Use a finite tensor with at least three equal-sized legs.")
+    return raw
 
 
-def verify_perfect_tensor(T: np.ndarray, tol: float = 1e-11) -> bool:
-    """Verify (T^{Abar <- A})^dag T^{Abar <- A} = 2^{1-|A|} I for all |A| <= 3."""
-    axes = list(range(6))
-    for k in (1, 2, 3):
-        for A in itertools.combinations(axes, k):
-            Abar = [a for a in axes if a not in A]
-            M = np.transpose(T, Abar + list(A)).reshape(2 ** (6 - k), 2**k)
-            gram = M.conj().T @ M
-            if not np.allclose(gram, (2.0 ** (1 - k)) * np.eye(2**k), atol=tol):
+def verify_perfect_tensor(
+    T: np.ndarray, tol: float = 1e-11, *, max_memory_mb: float | None = None
+) -> bool:
+    """Check maximal mixing of every smaller subsystem of an isometric code tensor."""
+    T = _code_tensor(T)
+    d = T.shape[0]
+    require_bytes(16 * 8 * T.size, budget_bytes(max_memory_mb), "Tensor partitions")
+    axes = tuple(range(T.ndim))
+    for k in range(1, T.ndim // 2 + 1):
+        for side in itertools.combinations(axes, k):
+            others = tuple(i for i in axes if i not in side)
+            M = np.asarray(np.transpose(T, others + side), dtype=np.complex128).reshape(-1, d**k)
+            if not np.allclose(M.conj().T @ M, d ** (1 - k) * np.eye(d**k), atol=tol, rtol=0):
                 return False
     return True
 
 
-def contract_two_pentagon_patch(T: np.ndarray) -> np.ndarray:
-    """Contract two [[5,1,3]] perfect tensors along 1 shared leg: 2 bulk -> 8 boundary qubits."""
-    return np.sqrt(2.0) * np.einsum("aijklm,bmnpqr->abijklnpqr", T, T)
+def contract_code_patch(T: np.ndarray, *, max_memory_mb: float | None = None) -> np.ndarray:
+    """Join the last physical leg to the first physical leg of a second copy."""
+    T = _code_tensor(T)
+    d = T.shape[0]
+    require_bytes(16 * 4 * (T.size // d) ** 2, budget_bytes(max_memory_mb), "Code patch")
+    T = np.asarray(T, dtype=np.complex128)
+    patch = np.tensordot(T, T, axes=(-1, 1))
+    patch *= np.sqrt(d)
+    return np.moveaxis(patch, T.ndim - 1, 1)
 
 
 def boundary_entropy_bits(psi_boundary: np.ndarray, region_a: Sequence[int]) -> float:
-    """Compute von Neumann entropy S(rho_A) in bits via boundary SVD."""
-    n_bnd = psi_boundary.ndim
-    reg = list(region_a)
-    abar = [i for i in range(n_bnd) if i not in reg]
-    M = np.transpose(psi_boundary, reg + abar).reshape(2 ** len(reg), 2 ** len(abar))
-    s = svdvals(M)
-    p = s[s > 1e-15] ** 2
-    return float(-np.sum(p * np.log2(p)))
+    """Compute the entropy of a boundary region by Schmidt decomposition."""
+    state = np.asarray(psi_boundary, dtype=np.complex128)
+    reg = [integer(i, "boundary index") for i in region_a]
+    if len(set(reg)) != len(reg) or any(i >= state.ndim for i in reg):
+        raise ValueError("Invalid boundary region.")
+    other = [i for i in range(state.ndim) if i not in reg]
+    rows = 1
+    for i in reg:
+        rows *= state.shape[i]
+    singular = svdvals(np.transpose(state, reg + other).reshape(rows, -1))
+    total = float(singular @ singular)
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError("The boundary state must have finite nonzero norm.")
+    probs = singular[singular > 0] ** 2 / total
+    probs = probs[probs > 0]
+    return float(-np.sum(probs * np.log2(probs)))
 
 
-def verify_happy_rt_flm() -> HolographicFLMResult:
-    """Verify HaPPY perfection and discrete Ryu-Takayanagi / FLM formula on 2-pentagon patch."""
-    T = build_happy_513_tensor()
-    is_perf = verify_perfect_tensor(T)
-    patch = contract_two_pentagon_patch(T)
-    s_rt = boundary_entropy_bits(patch[0, 0], [0, 1, 2, 3])
-    psi_bell = (patch[0, 0] + patch[1, 1]) / np.sqrt(2.0)
-    s_flm = boundary_entropy_bits(psi_bell, [0, 1, 2, 3])
-    return HolographicFLMResult(
-        is_perfect_tensor=is_perf,
-        rt_product_entropy_bits=s_rt,
-        flm_bell_entropy_bits=s_flm,
-        bulk_entropy_contribution=s_flm - s_rt,
-    )
+def verify_holographic_entropies(
+    T: np.ndarray, region_a: Sequence[int], *, max_memory_mb: float | None = None
+) -> HolographicFLMResult:
+    """Compare a basis product and a maximally entangled pair on the supplied tensor."""
+    is_perf = verify_perfect_tensor(T, max_memory_mb=max_memory_mb)
+    patch = contract_code_patch(T, max_memory_mb=max_memory_mb)
+    s_rt = boundary_entropy_bits(patch[0, 0], region_a)
+    bell = np.trace(patch, axis1=0, axis2=1) / np.sqrt(patch.shape[0])
+    s_flm = boundary_entropy_bits(bell, region_a)
+    return HolographicFLMResult(is_perf, s_rt, s_flm, s_flm - s_rt)
 
 
 def holographic_erasure_decode(
@@ -341,11 +408,11 @@ __all__ = [
     "RelayBPDecodeResult",
     "boundary_entropy_bits",
     "build_bivariate_bicycle_code",
-    "build_happy_513_tensor",
-    "contract_two_pentagon_patch",
+    "build_stabilizer_isometry",
+    "contract_code_patch",
     "gf2_rank",
     "holographic_erasure_decode",
     "relay_bp_osd0_decode",
-    "verify_happy_rt_flm",
+    "verify_holographic_entropies",
     "verify_perfect_tensor",
 ]

@@ -167,15 +167,15 @@ def bound_for_export(circuit, bindings):
 
 
 def check_matrix_width(width, limit, location):
-    from ...ir.core import integer
+    from ...ir._serialization import matrix_qubit_budget
 
-    integer(limit, "max_matrix_qubits", 1)
+    limit = matrix_qubit_budget(limit)
     if width > limit:
         raise conversion_error(
             "MATRIX_RESOURCE_LIMIT",
-            f"Dense matrix fallback needs {width} qubits; configured limit is {limit}.",
+            f"Dense matrix fallback needs {width} qubits. The budget admits {limit}.",
             location,
-            "Decompose into local gates or explicitly increase max_matrix_qubits.",
+            "Decompose into local gates or review memory and matrix width budgets.",
         )
 
 

@@ -224,7 +224,7 @@ def compute_sheaf_inconsistency(
 class KCBSParaconsistentHyperReasoner:
     """KCBS-Contextual Paraconsistent Hypergraph Reasoner on H_ctx (C^3) (+) H_iso."""
 
-    def __init__(self, isolated_dim: int = 2) -> None:
+    def __init__(self, isolated_dim: int) -> None:
         self.kcbs = build_kcbs_pentagram()
         self.ctx_dim = 3
         self.iso_dim = int(isolated_dim)

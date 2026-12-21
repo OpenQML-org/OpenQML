@@ -303,7 +303,7 @@ def from_qiskit(
     expand=True,
     max_operations=100_000,
     max_depth=64,
-    max_matrix_qubits=10,
+    max_matrix_qubits=None,
     classical_inputs=None,
     layout="logical",
     _loop_budget=None,
@@ -314,7 +314,8 @@ def from_qiskit(
 
     integer(max_operations, "max_operations")
     integer(max_depth, "max_depth")
-    integer(max_matrix_qubits, "max_matrix_qubits", 1)
+    if max_matrix_qubits is not None:
+        max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)
     tables = _qiskit_tables()
 
     nested = _loop_budget is not None

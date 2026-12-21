@@ -470,7 +470,7 @@ def cached_sld_qfim(
     return F
 
 
-def encode_unicode_to_packet(text: str, dim: int = 8, *, eta: float = 1e-10) -> QuantumStatePacket:
+def encode_unicode_to_packet(text: str, dim: int, *, eta: float = 1e-10) -> QuantumStatePacket:
     """Encode arbitrary Unicode text (Chinese/English/symbols) into a normalized quantum state
     packet.
     """
@@ -490,8 +490,8 @@ def encode_unicode_to_packet(text: str, dim: int = 8, *, eta: float = 1e-10) -> 
 class UnifiedFusedQuantumBrain:
     """HQ-QID Singularity: End-to-End Fused Physical + Cognitive All-Quantum Brain."""
 
-    dim: int = 8
-    n_classes: int = 4
+    dim: int
+    n_classes: int
     eta: float = 1e-10
     use_domain_adapter: bool = True
     use_spectral_qsp: bool = True

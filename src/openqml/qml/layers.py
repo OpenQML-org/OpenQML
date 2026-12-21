@@ -68,8 +68,8 @@ class _LayerJSON:
         max_bytes=2_000_000,
         max_operations=100_000,
         max_depth=64,
-        max_matrix_qubits=10,
-        max_matrix_entries=1_048_576,
+        max_matrix_qubits=None,
+        max_matrix_entries=None,
         max_register_bits=None,
     ):
         from ..ir._serialization import load_json
@@ -239,8 +239,8 @@ class LayerSpec(_LayerJSON):
         *,
         max_operations=100_000,
         max_depth=64,
-        max_matrix_qubits=10,
-        max_matrix_entries=1_048_576,
+        max_matrix_qubits=None,
+        max_matrix_entries=None,
         max_register_bits=None,
     ):
         integer(max_operations, "max_operations")
@@ -463,8 +463,8 @@ class LayerCheckpoint(_LayerJSON):
         *,
         max_operations=100_000,
         max_depth=64,
-        max_matrix_qubits=10,
-        max_matrix_entries=1_048_576,
+        max_matrix_qubits=None,
+        max_matrix_entries=None,
         max_register_bits=None,
     ):
         fields = {"schema", "version", "spec", "weights", "dtype"}

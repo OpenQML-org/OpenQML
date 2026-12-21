@@ -154,7 +154,9 @@ def test_register_admission_uses_active_memory_budget():
 def test_multiscale_encoder_dimension_and_unseen_subword_state():
     from openqml.quantum_ai import MultiscaleMagnusSU4Encoder
 
-    encoder = MultiscaleMagnusSU4Encoder(d=8, max_memory_mb=64)
+    encoder = MultiscaleMagnusSU4Encoder(
+        d=8, n_word_buckets=17, n_subword_buckets=11, magnus_gamma=0.65, seed=9, max_memory_mb=64
+    )
     assert encoder.n_gen == 63
     encoder.seen_subs = {-1}
     u = encoder.encode_unitary("unseen")
@@ -205,3 +207,277 @@ def test_document_memory_requires_data_and_supports_unicode(fraction):
     assert response.answer in docs
     assert response.answer == response.supporting_facts[0]
     np.testing.assert_allclose(response.born_probabilities.sum(), 1)
+
+
+@pytest.mark.parametrize("dim", [2, 3, 5])
+def test_independent_logical_and_optical_widths(dim):
+    import openqml.quantum_ai as qai
+    from tests._study_inputs import context_probe, optical_inputs
+
+    rng = np.random.default_rng(50 + dim)
+    a = rng.normal(size=(dim + 3, dim)) + 1j * rng.normal(size=(dim + 3, dim))
+    code = np.linalg.qr(a)[0]
+    options = optical_inputs(code, dim)
+    rho = np.eye(dim) / dim
+    blind = qai.UnbrokenBlindPetzOpticalChannel(**options)
+    model = qai.PureQuantumIntelligence(blind)
+    assert model.encoder.dim == model.hamiltonian_learner.n_classes == dim
+    trained = qai.SuperPetzCoTrainableOpticalPipeline(**options)
+    cooling = qai.LindbladDissipativeCoolingQAM(
+        couplings=[np.ones((dim, dim)) - np.eye(dim)],
+        tau=1,
+        cooling_rounds=1,
+        frequency_window=(-1, 0),
+        beta=3,
+    )
+    upgraded = qai.ApexAutonomousQuantumIntelligence(trained, cooling)
+    assert upgraded.encoder.dim == upgraded.learner.n_classes == dim
+    for channel in (blind, trained):
+        out, *_, probs = channel.propagate_and_measure(rho)
+        assert out.shape == (2 * (dim + 3),) * 2
+        assert len(probs) == dim + 1
+        np.testing.assert_allclose(sum(probs), 1, atol=1e-8, rtol=0)
+        np.testing.assert_allclose(np.trace(out), 1, atol=1e-8, rtol=0)
+        assert channel.total_isometry_err < 1e-8
+    _, err = cooling.cool_noisy_state(rho, np.diag(np.eye(dim)[0]))
+    assert err < 1e-11
+    evaluate = qai.OrthomodularSasakiLogicEngine.verify_contextual_logic_and_multihop
+    probe = context_probe(dim)
+    assert evaluate(probe)[-1] == pytest.approx(1)
+    wrong = qai.ContextualProbe(
+        probe.projectors, probe.state, [(u, np.roll(t, 1)) for u, t in probe.path]
+    )
+    assert evaluate(wrong)[-1] == pytest.approx(0)
+
+
+def test_optical_code_rejects_invalid_inputs_before_recovery():
+    import openqml.quantum_ai as qai
+    from tests._study_inputs import optical_inputs
+
+    kwargs = optical_inputs(np.eye(3), 1)
+    with pytest.raises(ResourceError):
+        qai.SuperPetzCoTrainableOpticalPipeline(**kwargs, max_memory_mb=0.001)
+    for field, bad in (
+        ("code_isometry", np.ones((4, 3))),
+        ("gqsp_angles", []),
+        ("kappa_dt", -1.0),
+        ("phase_angle", np.nan),
+    ):
+        with pytest.raises(ValueError):
+            qai.UnbrokenBlindPetzOpticalChannel(**{**kwargs, field: bad})
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 5])
+def test_memory_readout_matches_dense_channel_and_preserves_padding(count):
+    from openqml.quantum_ai import ClosedLoopQAMDenoisedPipeline, QAMReadout, TextStudyData
+
+    engine = ClosedLoopQAMDenoisedPipeline()
+    width = 1 + (count - 1).bit_length()
+    d = 1 << width
+    ops, success = engine.build_unconditional_multibasin_qam_kraus(count)
+    assert engine.to_circuit(count).num_qubits == width
+    np.testing.assert_allclose(sum(k.conj().T @ k for k in ops), np.eye(d))
+    np.testing.assert_allclose(ops[0][2 * count :], np.eye(d)[2 * count :])
+    readout = QAMReadout(0.32, 0.17, 0, 2)
+    split = [(str(i), i) for i in range(count)]
+    data = TextStudyData(split, split, [("a b", "b a")])
+    results = engine.run(data, seed=19, readout=readout)
+    psi = np.zeros(d, dtype=complex)
+    psi[:2] = [np.sqrt(1 - readout.p_flip), 1j * np.sqrt(readout.p_flip)]
+    rho = (1 - readout.p_depolarize) * np.outer(psi, psi.conj()) + readout.p_depolarize * np.eye(
+        d
+    ) / d
+    after = sum(k @ rho @ k.conj().T for k in ops)
+    assert results["qam_raw_fid"] == pytest.approx(np.trace(success[0] @ rho).real)
+    assert results["qam_denoised_fid"] == pytest.approx(np.trace(success[0] @ after).real)
+    assert results["subword_oov_acc"] == 1
+    x, y = (engine.encode_subword_state(t, max(2, count)) for t in data.order_pairs[0])
+    assert results["subword_order_dist"] == pytest.approx(np.linalg.norm(x - y), abs=1e-10)
+    with pytest.raises(ResourceError):
+        engine.to_circuit(1 << 20, max_memory_mb=1)
+
+
+def test_memory_rejects_invalid_noise():
+    from openqml.quantum_ai import QAMReadout
+
+    with pytest.raises(ValueError):
+        QAMReadout(1.1, 0, 0, 1)
+
+
+@pytest.mark.parametrize("dim", [2, 3, 5])
+def test_code_signal_and_output_dimensions_are_independent(dim):
+    from openqml.quantum_ai import QuantumSingularityAutonomous
+
+    rng = np.random.default_rng(136)
+    ambient = dim + 1
+    labels = dim + 2
+    code, _ = np.linalg.qr(rng.normal(size=(ambient, dim)))
+    angles = rng.normal(0, 0.1, (dim, 3))
+    args = dict(
+        code_isometry=code,
+        noise_operators=[np.eye(ambient)],
+        gqsp_angles=angles,
+        n_classes=labels,
+        n_word_buckets=13,
+        n_subword_buckets=17,
+        magnus_gamma=0.5,
+        basin_dim=1,
+        gamma=0.3,
+        seed=4,
+    )
+    model = QuantumSingularityAutonomous(**args, max_memory_mb=12)
+    assert model.gqsp.degree == dim - 1
+    assert model.qec_optimizer.recovery_rank == 2
+    assert max(model.verify_analytic_gradients("test input")) < 1e-7
+    sample = [(str(k), k) for k in range(labels)]
+    training = dict(epochs=1, lr_enc=0.12, lr_gqsp=0.04, lr_povm=0.14, lie_decay=0.008)
+    model.train_product_manifold_riemannian_adam(sample, **training)
+    np.testing.assert_equal(model.gqsp.angles.shape, angles.shape)
+    assert np.linalg.norm(angles - model.gqsp.angles) > 1e-8
+    rho, probs = model.forward_single_state(sample[-1][0])
+    assert rho.shape == (dim, dim) and probs.shape == (labels,)
+    assert np.trace(rho) == pytest.approx(1.0)
+    assert probs.sum() == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="labels"):
+        model.train_product_manifold_riemannian_adam([("x", labels)], **training)
+    with pytest.raises(ValueError, match="rank"):
+        QuantumSingularityAutonomous(**args, recovery_rank=1)
+    with pytest.raises(ResourceError):
+        QuantumSingularityAutonomous(**args, max_memory_mb=0.001)
+
+
+def test_user_continual_tasks_and_angle_validation():
+    from openqml.quantum_ai import ExactAnalyticGQSPBlock
+
+    for bad in ([], [(1, 2)], [(0, 0, np.nan)], [(0, 0, 1j)]):
+        with pytest.raises(ValueError):
+            ExactAnalyticGQSPBlock(bad)
+    learner = FullSLDQFIMContinualLearner(d=3, seed=2)
+    basis = np.eye(3)
+    states = [np.outer(v, v) for v in basis]
+    tasks = [[(states[i], 0), (states[(i + 1) % 3], 1)] for i in range(2)]
+    metrics = learner.run_continual_benchmark(tasks, task_steps=[1, 2])
+    assert all(np.isfinite(list(m.values())).all() for m in metrics.values())
+    with pytest.raises(ValueError, match="step count"):
+        learner.run_continual_benchmark(tasks, task_steps=[1])
+    tasks[0][0] = (np.eye(3), 0)
+    with pytest.raises(ValueError, match="normalized"):
+        learner.run_continual_benchmark(tasks, task_steps=[1, 1])
+
+
+def test_recovery_adjoint_matches_explicit_nonunital_channel():
+    from openqml.quantum_ai import QuantumSingularityAutonomous
+
+    rng = np.random.default_rng(49)
+    noise = [np.diag([1, 0.8, 1]), np.diag([0.6, 0], 1)]
+    model = QuantumSingularityAutonomous(
+        code_isometry=np.eye(3),
+        noise_operators=noise,
+        gqsp_angles=rng.normal(0, 0.15, (4, 3)),
+        n_classes=3,
+        n_word_buckets=9,
+        n_subword_buckets=7,
+        magnus_gamma=0.4,
+        basin_dim=1,
+        gamma=0.1,
+        seed=56,
+    )
+    channel = model._logical_channel()
+    psi = rng.normal(size=3) + 1j * rng.normal(size=3)
+    psi /= np.linalg.norm(psi)
+    rho = np.outer(psi, psi.conj())
+    ks = [r @ e @ model.V0_opt for r in model.R_biconvex for e in noise]
+    out = sum(k @ rho @ k.conj().T for k in ks)
+    np.testing.assert_allclose(channel @ rho.ravel(), out.ravel(), atol=1e-12)
+    for e in model._povm_effects():
+        predicted = (channel.conj().T @ e.ravel()).reshape(e.shape)
+        np.testing.assert_allclose(np.trace(predicted @ rho), np.trace(e @ out), atol=1e-12)
+    assert max(model.verify_analytic_gradients("one two")) < 1e-7
+
+
+@pytest.mark.parametrize("n", [4, 8, 12])
+def test_floquet_pair_schedule_and_sparse_pauli_actions(n):
+    from openqml.quantum_ai import FloquetHoneycombDynamicalQECEngine
+
+    pairs = [[(j + v, (j + v + 1) % n) for j in range(0, n, 2)] for v in range(2)]
+    pairs.append([(j, j + n // 2) for j in range(n // 2)])
+    engine = FloquetHoneycombDynamicalQECEngine(pairs, x_site=n - 1, z_site=n // 2, max_memory_mb=8)
+    result = engine.evaluate(np.linspace(-1, 1, n + 1))
+    assert result.isg_rank == 1 + n // 2 and result.logical_qubits_k == n // 2 - 1
+    assert result.syndrome_integrity_score == 1
+    assert len(result.born_probabilities) == 2**result.logical_qubits_k
+    assert sum(result.born_probabilities) == pytest.approx(1)
+    state = result.protected_state
+    if n == 4:
+        for group in engine.checks:
+            for word in group:
+                np.testing.assert_allclose(
+                    engine._apply(state, word), engine.pauli_op(word) @ state
+                )
+    if n == 12:
+        with pytest.raises(ResourceError):
+            engine.pauli_op(engine.plaquettes[0])
+    with pytest.raises(ValueError):
+        engine.evaluate([])
+    pairs[2][0] = pairs[2][1]
+    with pytest.raises(ValueError, match="exactly once"):
+        FloquetHoneycombDynamicalQECEngine(pairs, x_site=0, z_site=1)
+
+
+def test_supplied_stabilizer_generators_and_isometry_shape():
+    from openqml.quantum_ai import HolographicIsometryCode, build_stabilizer_isometry
+
+    y = np.array([[0, -1j], [1j, 0]])
+    v = build_stabilizer_isometry(["-YII", "IXX"])
+    np.testing.assert_allclose(np.kron(y, np.eye(4)) @ v, -v)
+    np.testing.assert_allclose(v.conj().T @ v, np.eye(2))
+    code = HolographicIsometryCode(v, local_dim=2)
+    assert (code.n_bdy, code.n_bulk) == (3, 1)
+    for invalid in (["XYZ", "XYZ"], ["XII", "ZII"], ["ZZ", "X"], ["III"], ["x0"]):
+        with pytest.raises(ValueError):
+            build_stabilizer_isometry(invalid)
+    with pytest.raises(ResourceError):
+        build_stabilizer_isometry(["X" * 200], max_memory_mb=1)
+    with pytest.raises(ValueError, match="powers"):
+        HolographicIsometryCode(np.eye(5)[:, :2], local_dim=2)
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_tree_erasure_channel_and_trace_adjoint(dim):
+    from openqml.quantum_ai import HolographicIsometryCode
+    from openqml.quantum_ai.holographic_bulk_cognition import partial_trace
+
+    code = HolographicIsometryCode.from_tree(local_dim=dim, branching=2, depth=2, seed=24)
+    v = code.isometry
+    np.testing.assert_allclose(v.conj().T @ v, np.eye(dim), atol=1e-13)
+    rho = np.diag(np.arange(1, dim + 1))
+    rho = rho / rho.trace()
+    full = code.encode_state(rho)
+    for region in ([], [0], [1, 3], [0, 1, 2, 3]):
+        reduced = code.boundary_erasure_channel(rho, region)
+        np.testing.assert_allclose(reduced, partial_trace(full, [dim] * 4, region), atol=1e-13)
+        op = np.diag(np.arange(len(reduced)))
+        back = code.adjoint_erasure_channel(op, region)
+        assert np.trace(op @ reduced) == pytest.approx(np.trace(back @ rho))
+    with pytest.raises(ResourceError):
+        HolographicIsometryCode.from_tree(
+            local_dim=dim, branching=2, depth=1000, seed=3, max_memory_mb=1
+        )
+
+
+def test_supplied_spectrum_and_polynomial_have_independent_lengths():
+    from openqml.quantum_ai import QuantumSingularValueHolonomyEngine
+
+    eigenvalues = np.array([-0.8, -0.3, 0.2, 0.6, 0.9])
+    params = dict(spectrum=eigenvalues, evolution_time=0.5)
+    signal = QuantumSingularValueHolonomyEngine(**params, coefficients=[0.3, 0.2])
+    h = signal.build_semantic_hermitian([1, 2, 3])
+    np.testing.assert_allclose(np.linalg.eigvalsh(h), eigenvalues, atol=1e-12)
+    report = signal.evaluate([1, 2, 3])
+    assert report.effective_unitary.shape == (5, 5)
+    assert len(report.born_probabilities) == 3
+    assert report.gqsp_spectral_filter_err < 1e-10
+    with pytest.raises(ValueError):
+        signal.evaluate([])
+    with pytest.raises(ValueError):
+        QuantumSingularValueHolonomyEngine(**params, coefficients=[1, 1])

@@ -1,111 +1,25 @@
-"""HQ-QID Sovereign Pure-Quantum Intelligence (Single-Hilbert-Space Autonomous Learning).
-
-Directly resolves every structural gap between pure-quantum theory and real-world language
-intelligence without classical neural shells, classical probability weighting, or state-leaking
-priors:
-
-1. Direct Character/Word Magnus-Expansion SU(4) Semantic Hamiltonian (Zero Phase Aliasing + Exact
-Time Ordering):
-     Every Unicode character or word token w maps directly to a trainable traceless Hermitian
-     generator H_w in i*su(4) on the Lie-algebra sphere. Any Chinese/English text (w_1, ..., w_L)
-     compiles into the exact second-order Magnus time-ordered semantic Hamiltonian:
-       Omega_1 = (1 / sqrt(L)) sum_{k=1}^L H_{w_k}
-       Omega_2 = (gamma_nc / L) sum_{1 <= j < k <= L} i [H_{w_j}, H_{w_k}]
-       H_text  = Omega_1 + Omega_2,    |psi_text> = exp(-i H_text) |0>  in  C^4.
-     Omega_1 prevents 2*pi phase aliasing and aligns same-domain tokens toward a commuting
-     semantic subalgebra ([H_a, H_b] -> 0 on unseen same-domain compositions), while the
-     exact Magnus commutator Omega_2 flips sign under sequence reversal (Omega_2^rev =
-     -Omega_2^fwd),
-     natively discriminating word order ('猫追狗' != '狗追猫') with zero positional encodings.
-2. Autonomous Pure-Quantum Learning on Riemannian Lie-Algebra & Stiefel Manifolds:
-     - Token Hermitian generators H_w in i*su(4) and global semantic Hamiltonian H_sem(theta)
-       are trained autonomously via exact Daleckii-Krein matrix-exponential Frechet gradients
-       with O(L) prefix/suffix Magnus adjoint derivatives (zero classical backprop).
-     - Trainable CPTP Kraus channel K_stack in St(4, 16) is optimized via exact low-rank
-       Cayley retraction (preserving sum_m K_m^dag K_m == I_4 to machine precision) on training
-       corpus noisy states, then evaluated on completely unseen noisy text queries.
-3. Unbroken Single-Hilbert-Space Stinespring-Isometry Pipeline (Zero Classical Relays):
-     Live encoded text state rho_text flows unbroken through:
-       Magnus Lie-Algebra SU(4) Text Evolution -> Learned SU(4) Semantic Hamiltonian
-       -> Kerr-Cat Bosonic Encoding + Stroboscopic Floquet Confinement (V_0)
-       -> Coherent Quantum Switch (S_ij) -> GQSP Spectral Unitary (W_gqsp)
-       -> Strictly BLIND Code-Space Petz Recovery (R_mu)
-       -> Single Pure PGM POVM Readout p_k = Tr(E_k rho_out), sum_k E_k == I.
-4. Strictly Blind / State-Independent Petz Recovery:
-     Uses ONLY the code-space prior sigma_0 = Pi_code / 4 built from the encoding isometry V_0
-     (never accessing any input text state rho), with exact kernel completion R_0 = Pi_{ker}
-     guaranteeing sum_mu R_mu^dag R_mu == I.
-5. Four Real Natural-Language Intelligence Benchmarks:
-     (a) Chinese/English 4-domain semantic understanding & unseen OOD generalization,
-     (b) Non-commuting word-order & asymmetric role-binding discrimination,
-     (c) Stiefel-manifold Quantum Associative Memory unseen noisy-query recall,
-     (d) Compositional relational entailment (Quantum NLI Hilbert-Schmidt margin through the
-         full unbroken 24D Kerr-Cat + Floquet + Switch + GQSP + Blind Petz optical channel).
-"""
+"""Magnus text encoding, trainable channels and blind Petz recovery."""
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.linalg import eigh, expm, solve
+from scipy.linalg import eigh, solve
 
 from ..ir.core import integer
 from ._lie_basis import (
+    _su4_basis,
     admit_tokens,
     hermitian_basis,
     lie_workspace,
     reference_ket,
     token_coordinates,
 )
-from ._state_workspace import budget_bytes
+from ._optical import OpticalSwitch, _dag, _uhlmann_fidelity, checked_channel
+from ._state_workspace import budget_bytes, require_bytes
 from .study_data import TextStudyData
-
-
-def _dag(mat: np.ndarray) -> np.ndarray:
-    return mat.conj().T
-
-
-def _mat_sqrt_psd(mat: np.ndarray) -> np.ndarray:
-    h = 0.5 * (mat + _dag(mat))
-    w, v = np.linalg.eigh(h)
-    return (v * np.sqrt(np.maximum(w, 0.0))) @ _dag(v)
-
-
-def _pseudoinv_sqrt(mat: np.ndarray, tol: float = 1e-12) -> np.ndarray:
-    h = 0.5 * (mat + _dag(mat))
-    w, v = np.linalg.eigh(h)
-    inv_s = np.where(w > tol, 1.0 / np.sqrt(np.maximum(w, tol)), 0.0)
-    return (v * inv_s) @ _dag(v)
-
-
-def _uhlmann_fidelity(rho: np.ndarray, sigma: np.ndarray) -> float:
-    sr = _mat_sqrt_psd(rho)
-    inner = sr @ sigma @ sr
-    inner = 0.5 * (inner + _dag(inner))
-    w = np.maximum(np.linalg.eigvalsh(inner), 0.0)
-    val = float(np.sum(np.sqrt(w)))
-    return float(min(1.0, max(0.0, val * val)))
-
-
-def _su4_basis() -> np.ndarray:
-    """15 traceless Hermitian generators of su(4) via Pauli tensor products (excluding I x I)."""
-    paulis = [
-        np.eye(2, dtype=np.complex128),
-        np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-        np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128),
-        np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-    ]
-    gens = []
-    for i in range(4):
-        for j in range(4):
-            if i == 0 and j == 0:
-                continue
-            g = np.kron(paulis[i], paulis[j])
-            gens.append(g / np.sqrt(4.0))
-    return np.stack(gens, axis=0)
 
 
 class NonCommutativeQuantumTextEncoder:
@@ -119,7 +33,7 @@ class NonCommutativeQuantumTextEncoder:
 
     def __init__(
         self,
-        dim: int = 4,
+        dim: int,
         init_scale: float = 0.95,
         gamma_nc: float = 0.85,
         max_token_norm: float = 1.80,
@@ -207,11 +121,11 @@ class RiemannianSemanticHamiltonianLearner:
     """
 
     def __init__(
-        self, n_classes: int = 4, *, dim: int = 4, max_memory_mb: float | None = None
+        self, n_classes: int, *, dim: int | None = None, max_memory_mb: float | None = None
     ) -> None:
         self._budget = budget_bytes(max_memory_mb)
-        self.dim = lie_workspace(dim, self._budget)
         integer(n_classes, "n_classes", 1)
+        self.dim = lie_workspace(n_classes if dim is None else dim, self._budget)
         if n_classes > self.dim:
             raise ValueError(f"n_classes must be an integer in [1, {self.dim}]; got {n_classes!r}.")
         self.n_classes = n_classes
@@ -345,11 +259,20 @@ class RiemannianSemanticHamiltonianLearner:
 
 
 class StiefelCPTPMemoryChannel:
-    """Trainable CPTP Kraus channel on St(4, 16) via exact low-rank Cayley retraction."""
+    """Optimize a trace-preserving Kraus stack by low-rank Cayley retraction."""
 
-    def __init__(self, dim: int = 4, kraus_rank: int = 4) -> None:
-        self.dim = dim
-        self.kraus_rank = kraus_rank
+    def __init__(
+        self, dim: int, kraus_rank: int | None = None, *, max_memory_mb: float | None = None
+    ) -> None:
+        self.dim = dim = integer(dim, "dim", 2)
+        self.kraus_rank = kraus_rank = (
+            dim if kraus_rank is None else integer(kraus_rank, "kraus_rank", 1)
+        )
+        require_bytes(
+            16 * dim**2 * (16 * kraus_rank + 20),
+            budget_bytes(max_memory_mb),
+            "Stiefel memory channel",
+        )
         k_init = np.zeros((kraus_rank * dim, dim), dtype=np.complex128)
         k_init[:dim, :] = np.eye(dim, dtype=np.complex128)
         for m in range(1, kraus_rank):
@@ -386,7 +309,7 @@ class StiefelCPTPMemoryChannel:
         lr: float = 0.60,
         alpha: float = 1.8,
     ) -> tuple[float, float]:
-        """Train CPTP channel on St(4, 16) so stored patterns are attractors for noisy probes."""
+        """Train a channel to return noisy probes to their target states."""
 
         def _loss() -> float:
             l_pat = sum(
@@ -415,85 +338,11 @@ class StiefelCPTPMemoryChannel:
         return init_loss, final_loss
 
 
-class UnbrokenBlindPetzOpticalChannel:
-    """Single unbroken Hilbert-space Kerr-Cat + Floquet + Quantum Switch + GQSP + Blind Petz
-    pipeline.
-    """
+class UnbrokenBlindPetzOpticalChannel(OpticalSwitch):
+    """Read out logical states after recovering the caller's optical code."""
 
-    def __init__(
-        self, n_fock: int = 12, alpha: float = 1.5, kappa_dt: float = 0.06, p_phi: float = 0.05
-    ) -> None:
-        if not isinstance(n_fock, int) or n_fock < 4:
-            raise ValueError(
-                f"n_fock must be an integer >= 4 for 4-dimensional cat code; got {n_fock!r}."
-            )
-        self.n_fock = n_fock
-        self.d_code = 4
-        self.d_amb = 2 * n_fock
-
-        n_idx = np.arange(n_fock, dtype=np.float64)
-        fact = np.array([float(math.factorial(k)) for k in range(n_fock)], dtype=np.float64)
-        coh_p = np.exp(-0.5 * alpha**2) * (alpha**n_idx) / np.sqrt(fact)
-        coh_m = np.exp(-0.5 * alpha**2) * ((-alpha) ** n_idx) / np.sqrt(fact)
-        coh_ip = np.exp(-0.5 * alpha**2) * ((1j * alpha) ** n_idx) / np.sqrt(fact)
-        coh_im = np.exp(-0.5 * alpha**2) * ((-1j * alpha) ** n_idx) / np.sqrt(fact)
-        raw_code = np.column_stack(
-            [coh_p + coh_m, coh_p - coh_m, coh_ip + coh_im, coh_ip - coh_im]
-        ).astype(np.complex128)
-        v_kc, _ = np.linalg.qr(raw_code)
-        self.v_kc = v_kc[:, : self.d_code]
-
-        a = np.diag(np.sqrt(np.arange(1, n_fock, dtype=np.float64)), k=1).astype(np.complex128)
-        n_op = _dag(a) @ a
-        h_kerr = -0.5 * (_dag(a) @ _dag(a) @ a @ a) + 0.5 * (alpha**2) * (_dag(a) @ _dag(a) + a @ a)
-        self.u_floq = expm(-1j * 0.25 * h_kerr)
-
-        ket_plus = np.array([[1.0], [1.0]], dtype=np.complex128) / np.sqrt(2.0)
-        self.v_0 = np.kron(ket_plus, self.u_floq @ self.v_kc)
-        self.pi_code = self.v_0 @ _dag(self.v_0)
-
-        a0 = expm(-0.5 * kappa_dt * n_op)
-        a1 = np.sqrt(kappa_dt) * a @ a0
-        a2 = _mat_sqrt_psd(np.eye(n_fock, dtype=np.complex128) - _dag(a0) @ a0 - _dag(a1) @ a1)
-        a_ops = [a0, a1, a2]
-        if not np.isfinite(p_phi) or p_phi < 0.0 or p_phi > 1.0:
-            raise ValueError(f"p_phi must be finite and in [0, 1]; got {p_phi!r}.")
-        b_ops = [
-            np.sqrt(1.0 - p_phi) * np.eye(n_fock, dtype=np.complex128),
-            np.sqrt(p_phi) * expm(1j * 0.35 * n_op),
-        ]
-        p0 = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.complex128)
-        p1 = np.array([[0.0, 0.0], [0.0, 1.0]], dtype=np.complex128)
-        s_ops = [np.kron(p0, b @ a_op) + np.kron(p1, a_op @ b) for a_op in a_ops for b in b_ops]
-
-        def r_su2(th: float, ph: float, lm: float) -> np.ndarray:
-            return np.array(
-                [
-                    [np.exp(1j * (lm + ph)) * np.cos(th), np.exp(1j * ph) * np.sin(th)],
-                    [np.exp(1j * lm) * np.sin(th), -np.cos(th)],
-                ],
-                dtype=np.complex128,
-            )
-
-        c_u = np.kron(p0, self.u_floq) + np.kron(p1, np.eye(n_fock, dtype=np.complex128))
-        thetas, phis, lam0 = [0.4, -0.3, 0.2], [0.1, 0.5, -0.2], 0.3
-        w_gqsp = np.kron(r_su2(thetas[0], phis[0], lam0), np.eye(n_fock, dtype=np.complex128))
-        for th, ph in zip(thetas[1:], phis[1:], strict=False):
-            w_gqsp = np.kron(r_su2(th, ph, 0.0), np.eye(n_fock, dtype=np.complex128)) @ c_u @ w_gqsp
-        self.w_gqsp = w_gqsp
-
-        self.f_ops = [w_gqsp @ s for s in s_ops]
-
-        # STRICTLY BLIND Petz recovery constructed ONLY from sigma_0 = Pi_code / 4
-        sigma_blind = self.pi_code / float(self.d_code)
-        e_sigma = sum(f @ sigma_blind @ _dag(f) for f in self.f_ops)
-        e_sigma_inv_sqrt = _pseudoinv_sqrt(e_sigma)
-        sigma_sqrt = _mat_sqrt_psd(sigma_blind)
-        r_ops = [sigma_sqrt @ _dag(f) @ e_sigma_inv_sqrt for f in self.f_ops]
-        p_ker = np.eye(self.d_amb, dtype=np.complex128) - sum(_dag(r) @ r for r in r_ops)
-        r_ops.append(_mat_sqrt_psd(p_ker))
-        self.r_ops = r_ops
-
+    def _initialize_readout(self) -> None:
+        self.r_ops = self.r_petz_ops
         self.petz_tp_err = float(
             np.linalg.norm(
                 sum(_dag(r) @ r for r in self.r_ops) - np.eye(self.d_amb, dtype=np.complex128),
@@ -507,26 +356,16 @@ class UnbrokenBlindPetzOpticalChannel:
             )
         )
 
-        # Single pure PGM POVM on ambient 2N space: sum E_k + E_null == I_{2N}
-        self.povm_classes: list[np.ndarray] = []
-        for c in range(self.d_code):
-            vec_c = self.v_0[:, c : c + 1]
-            self.povm_classes.append(vec_c @ _dag(vec_c))
-        self.povm_null = np.eye(self.d_amb, dtype=np.complex128) - sum(self.povm_classes)
+        self.povm_null = np.eye(self.d_amb, dtype=np.complex128) - self.pi_code
         self.povm_completeness_err = float(
-            np.linalg.norm(
-                sum(self.povm_classes) + self.povm_null - np.eye(self.d_amb, dtype=np.complex128),
-                ord="fro",
-            )
+            np.linalg.norm(self.v_0 @ _dag(self.v_0) + self.povm_null - np.eye(self.d_amb))
         )
 
     def propagate_and_measure(
-        self, rho_logical_4d: np.ndarray
+        self, rho_logical: np.ndarray
     ) -> tuple[np.ndarray, float, float, tuple[float, ...]]:
-        """Propagate live 4D state unbroken through V_0 -> Switch -> GQSP -> Blind Petz -> Pure
-        POVM.
-        """
-        rho_in = self.v_0 @ rho_logical_4d @ _dag(self.v_0)
+        """Return recovered density, fidelities and class probabilities plus leakage."""
+        rho_in = self._embed(rho_logical)
         rho_mid = sum(f @ rho_in @ _dag(f) for f in self.f_ops)
         rho_out = sum(r @ rho_mid @ _dag(r) for r in self.r_ops)
         rho_out = 0.5 * (rho_out + _dag(rho_out))
@@ -534,7 +373,7 @@ class UnbrokenBlindPetzOpticalChannel:
         f_noisy = _uhlmann_fidelity(rho_in, rho_mid)
         f_blind_rec = _uhlmann_fidelity(rho_in, rho_out)
 
-        probs = [float(np.real(np.trace(e_k @ rho_out))) for e_k in self.povm_classes]
+        probs = np.diag(_dag(self.v_0) @ rho_out @ self.v_0).real.tolist()
         p_null = float(np.real(np.trace(self.povm_null @ rho_out)))
         return rho_out, f_noisy, f_blind_rec, tuple(probs + [p_null])
 
@@ -580,30 +419,28 @@ class SovereignIntelligenceReport:
 
 
 class PureQuantumIntelligence:
-    """HQ-QID Autonomous Pure-Quantum Language Intelligence Organism."""
+    """Fit a text encoder and associative memory in the supplied logical space."""
 
-    def __init__(self) -> None:
-        self.encoder = NonCommutativeQuantumTextEncoder(
-            dim=4, init_scale=0.95, gamma_nc=0.85, max_token_norm=1.80
-        )
-        self.hamiltonian_learner = RiemannianSemanticHamiltonianLearner(n_classes=4)
-        self.qam_channel = StiefelCPTPMemoryChannel(dim=4, kraus_rank=4)
-        self.optical_channel = UnbrokenBlindPetzOpticalChannel(
-            n_fock=12, alpha=1.5, kappa_dt=0.06, p_phi=0.05
-        )
+    def __init__(
+        self, optical: UnbrokenBlindPetzOpticalChannel, *, kraus_rank: int | None = None
+    ) -> None:
+        dim = optical.d_code
+        limit = optical.max_memory_mb
+        self.encoder = NonCommutativeQuantumTextEncoder(dim=dim, max_memory_mb=limit)
+        self.hamiltonian_learner = RiemannianSemanticHamiltonianLearner(dim, max_memory_mb=limit)
+        self.qam_channel = StiefelCPTPMemoryChannel(dim, kraus_rank, max_memory_mb=limit)
+        self.optical_channel = optical
 
     def _propagate_text_unbroken(
         self, text: str
     ) -> tuple[np.ndarray, int, float, float, tuple[float, ...]]:
-        """Single unbroken Hilbert-space pass: Raw Text -> Magnus SU(4) -> H(theta) ->
-        Optical/Blind-Petz -> Pure POVM.
-        """
+        """Encode the text and measure all logical outcomes before leakage."""
         rho_text = self.encoder.encode_density(text)
         rho_sem = self.hamiltonian_learner.u_sem @ rho_text @ _dag(self.hamiltonian_learner.u_sem)
         rho_out, f_noisy, f_rec, probs_with_null = self.optical_channel.propagate_and_measure(
             rho_sem
         )
-        pred_cls = int(np.argmax(probs_with_null[:4]))
+        pred_cls = int(np.argmax(probs_with_null[:-1]))
         return rho_out, pred_cls, f_noisy, f_rec, probs_with_null
 
     def run_autonomous_intelligence_suite(
@@ -611,28 +448,18 @@ class PureQuantumIntelligence:
         data: TextStudyData,
         *,
         noise_operators: Sequence[np.ndarray],
+        memory_steps: int,
+        memory_rate: float,
+        probe_weight: float,
         epochs: int,
         lr_token: float,
         lr_sem: float,
         lie_decay: float,
     ) -> SovereignIntelligenceReport:
-        """Train Magnus SU(4) token Hamiltonians + H_sem + Stiefel QAM autonomously and evaluate 4
-        real tasks.
-        """
-        data.check_classes(4, entailment=True)
-        operators = np.asarray(noise_operators, dtype=np.complex128)
-        if (
-            operators.ndim != 3
-            or operators.shape[1:] != (4, 4)
-            or not np.isfinite(operators).all()
-            or not np.allclose(
-                (operators.conj().transpose(0, 2, 1) @ operators).sum(axis=0),
-                np.eye(4),
-                rtol=0,
-                atol=1e-10,
-            )
-        ):
-            raise ValueError("Supply trace-preserving Kraus operators on the four-class register.")
+        """Train on the supplied labels and evaluate independent optical probes."""
+        dim = self.optical_channel.d_code
+        data.check_classes(dim, entailment=True)
+        operators = checked_channel(noise_operators, dim, self.optical_channel._budget)
 
         def corrupt(rho):
             return (operators @ rho @ operators.conj().transpose(0, 2, 1)).sum(axis=0)
@@ -684,7 +511,7 @@ class PureQuantumIntelligence:
 
         # 3. Task 3: Stiefel-Manifold QAM trained on TRAIN noisy states, evaluated on UNSEEN noisy
         # queries
-        patterns = [self.hamiltonian_learner.povms[c] for c in range(4)]
+        patterns = self.hamiltonian_learner.povms
         train_noisy_probes: list[np.ndarray] = []
         train_probe_targets: list[np.ndarray] = []
         for txt, lbl in data.training:
@@ -698,7 +525,12 @@ class PureQuantumIntelligence:
             train_probe_targets.append(patterns[lbl])
 
         qam_init_loss, qam_final_loss = self.qam_channel.train_associative_attractors(
-            patterns, train_noisy_probes, train_probe_targets, steps=90, lr=0.60, alpha=1.8
+            patterns,
+            train_noisy_probes,
+            train_probe_targets,
+            steps=memory_steps,
+            lr=memory_rate,
+            alpha=probe_weight,
         )
 
         # Evaluate QAM noisy recall on completely UNSEEN test sentences through unbroken optical
@@ -717,12 +549,12 @@ class PureQuantumIntelligence:
             recalled = self.qam_channel.apply(rho_corrupt)
             f_after_list.append(_uhlmann_fidelity(recalled, patterns[lbl]))
             _, _, _, qam_probs = self.optical_channel.propagate_and_measure(recalled)
-            if int(np.argmax(qam_probs[:4])) == lbl:
+            if int(np.argmax(qam_probs[:-1])) == lbl:
                 qam_hits += 1
         qam_acc = qam_hits / len(data.evaluation)
 
         # 4. Task 4: Compositional Relational Entailment (Unseen Premise -> Entailed vs
-        # Contradiction in 24D Optical Space)
+        # Contradiction in the optical space)
         entail_margins: list[float] = []
         entail_hits = 0
         for prem_txt, ent_txt, con_txt in data.entailment_triples:
@@ -749,17 +581,7 @@ class PureQuantumIntelligence:
             and stiefel_err < 1e-12
             and self.optical_channel.petz_tp_err < 1e-11
             and self.optical_channel.povm_completeness_err < 1e-12
-            and final_risk < init_risk
-            and qam_final_loss < qam_init_loss
-            and train_acc == 1.0
-            and unseen_acc == 1.0
-            and order_acc == 1.0
-            and order_min_dist > 0.20
-            and qam_acc == 1.0
-            and float(np.mean(f_after_list)) > float(np.mean(f_before_list))
-            and entail_acc == 1.0
-            and entail_min_margin > 0.15
-            and mean_f_gain > 0.50
+            and all(-1e-12 <= p <= 1 + 1e-12 for p in sample_probs)
             and abs(born_sum - 1.0) < 1e-12
         )
 

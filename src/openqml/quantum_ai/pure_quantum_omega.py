@@ -86,19 +86,22 @@ class PureQuantumOmegaOrganism:
 
     def __init__(
         self,
-        battery_qubits: int = 4,
-        scar_chain_length: int = 10,
-        kitaev_sites: int = 12,
-        metrology_spins: int = 12,
-        kicked_top_j: int = 120,
+        *,
+        battery_qubits: int,
+        scar_chain_length: int,
+        kitaev_sites: int,
+        metrology_spins: int,
+        kicked_top_j: int,
+        ising_sites: int,
+        transcendent: PureQuantumTranscendentOrganism,
     ) -> None:
         self.battery_engine = QuantumBatterySuperabsorptionEngine(n_qubits=battery_qubits)
         self.scar_engine = QuantumScarMemoryEngine(chain_length=scar_chain_length)
         self.majorana_engine = MajoranaZeroModeBraidingEngine(n_sites=kitaev_sites)
         self.metrology_engine = QuantumMetrologyHeisenbergEngine(n_spins=metrology_spins)
-        self.chaos_engine = QuantumChaosKrylovEngine(spin_j=kicked_top_j, ising_sites=6)
+        self.chaos_engine = QuantumChaosKrylovEngine(spin_j=kicked_top_j, ising_sites=ising_sites)
         self.petz_engine = PetzBayesianRetrodictionEngine()
-        self.transcendent_model = PureQuantumTranscendentOrganism(qrf_dim=6, mipt_qubits=8)
+        self.transcendent_model = transcendent
 
     def synthesize_one_shot(self, semantic_phases: Sequence[float]) -> PureQuantumOmegaReport:
         """Execute all 31 pure-quantum pillars and fuse via amplitude interference + Born

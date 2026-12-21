@@ -96,7 +96,7 @@ class MBQCClusterCognitionEngine:
     computation (F = 1.0 on all 2^|O^c| measurement outcomes).
     """
 
-    def __init__(self, n_qubits: int = 5) -> None:
+    def __init__(self, n_qubits: int) -> None:
         if n_qubits < 3:
             raise ValueError("n_qubits must be >= 3 for MBQC cluster cognition.")
         self.n_qubits = int(n_qubits)

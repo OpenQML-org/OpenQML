@@ -124,7 +124,7 @@ class QuditEntangledSlotDecoder:
     with QuCoWE purity monitoring Tr(rho_s^2) (arXiv:2511.10179).
     """
 
-    def __init__(self, num_slots: int = 3, qudit_dim: int = 4, seed: int = 42) -> None:
+    def __init__(self, num_slots: int, qudit_dim: int, seed: int = 42) -> None:
         if num_slots < 2 or qudit_dim < 2:
             raise ValueError("num_slots >= 2 and qudit_dim >= 2 required.")
         self.num_slots = int(num_slots)

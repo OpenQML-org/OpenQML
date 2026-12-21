@@ -79,9 +79,9 @@ class QuantumEquilibriumPropTrainer:
 
     def __init__(
         self,
-        n_qubits: int = 5,
-        input_sites: Sequence[int] = (0,),
-        output_sites: Sequence[int] = (3, 4),
+        n_qubits: int,
+        input_sites: Sequence[int],
+        output_sites: Sequence[int],
         coupling_j: float = 1.0,
         temperature: float = 0.0,
         seed: int = 42,
@@ -231,7 +231,7 @@ class MonitoredMIPTMemory:
 
     def __init__(
         self,
-        n_qubits: int = 6,
+        n_qubits: int,
         depth: int = 4,
         p_meas: float = 0.16,
         p_forget: float = 0.0,

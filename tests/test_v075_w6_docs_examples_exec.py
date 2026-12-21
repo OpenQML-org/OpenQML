@@ -83,12 +83,15 @@ def test_doc_python_code_block_executes(
 def test_example_script_runs_cleanly(example_path: Path, tmp_path: Path) -> None:
     from dataclasses import asdict
 
-    from tests._study_inputs import closedloop
+    from tests._study_inputs import closedloop, closedloop_readout
 
     args = []
     if example_path.name == "demo_quantum_omega_closedloop.py":
         path = tmp_path / "study.json"
-        path.write_text(json.dumps(asdict(closedloop())), encoding="utf-8")
+        path.write_text(
+            json.dumps(dict(**asdict(closedloop()), readout=asdict(closedloop_readout()))),
+            encoding="utf-8",
+        )
         args = [str(path), "--seed", "21"]
     elif example_path.name == "state_transducer.py":
         path = tmp_path / "training.jsonl"

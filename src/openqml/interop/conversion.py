@@ -1160,7 +1160,7 @@ def _plan_conversion(
             )
         if "max_depth" in source_options:
             integer(source_options["max_depth"], "max_depth")
-        if "max_matrix_qubits" in source_options:
+        if source_options.get("max_matrix_qubits") is not None:
             integer(source_options["max_matrix_qubits"], "max_matrix_qubits", 1)
         if "max_include_depth" in source_options:
             integer(source_options["max_include_depth"], "max_include_depth")

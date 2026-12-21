@@ -32,7 +32,17 @@ from openqml.quantum_ai import (
     robust_classical_shadows_mom,
     zne_extrapolate,
 )
-from tests._study_inputs import classification, closedloop, singularity
+from tests._study_inputs import (
+    classification,
+    closedloop,
+    closedloop_readout,
+    context_probe,
+    cooling,
+    optical_code,
+    optical_inputs,
+    singularity,
+    singularity_parameters,
+)
 
 
 @pytest.mark.parametrize("num_qubits", [1, 3])
@@ -785,15 +795,20 @@ def test_ibm_gross_bb_code_and_relay_bp_osd0_decoding() -> None:
     assert dec.error_weight <= 6
 
 
+def _example_isometry():
+    word = "XZZXI"
+    return qai.build_stabilizer_isometry([word[-i:] + word[:-i] for i in range(4)])
+
+
 def test_holographic_happy_perfect_tensor_rt_flm_and_erasure() -> None:
     """HaPPY [[5,1,3]] tensor is a 6-leg perfect tensor satisfying RT=1 bit, FLM=2 bits, and
     erasure recovery.
     """
-    T = qai.build_happy_513_tensor()
+    T = _example_isometry().T.reshape((2,) * 6)
     assert T.shape == (2, 2, 2, 2, 2, 2)
     assert qai.verify_perfect_tensor(T) is True
 
-    flm = qai.verify_happy_rt_flm()
+    flm = qai.verify_holographic_entropies(T, range(4))
     assert flm.is_perfect_tensor is True
     assert abs(flm.rt_product_entropy_bits - 1.0) < 1e-9
     assert abs(flm.flm_bell_entropy_bits - 2.0) < 1e-9
@@ -1218,7 +1233,7 @@ def test_quantum_state_packet_lazy_cache_and_spherical_bures() -> None:
 
     rng = np.random.default_rng(901)
     d = 8
-    pkt = qai.encode_unicode_to_packet("全量子人工智能深度融合", dim=d)
+    pkt = qai.encode_unicode_to_packet("春江花月夜", dim=d)
     pkt.ensure_spectral()
     assert pkt.eigh_calls == 1
 
@@ -1237,7 +1252,7 @@ def test_quantum_state_packet_lazy_cache_and_spherical_bures() -> None:
     assert min_eig >= pkt.eta / d - 1e-15
 
     # Exact unit-trace Spherical Bures geodesic at t=0.5 (unlike cone geodesic)
-    pkt2 = qai.encode_unicode_to_packet("All-Quantum Singularity Engine", dim=d)
+    pkt2 = qai.encode_unicode_to_packet("Morning light over water", dim=d)
     bures = qai.spherical_bures_geodesic(pkt, pkt2, t=0.5)
     assert bures.trace_error < 1e-12
     assert 0.0 <= bures.fidelity <= 1.0
@@ -1562,7 +1577,7 @@ def test_nystrom_compression_and_apex_cognitive_core() -> None:
 
     brain = qai.UnifiedFusedQuantumBrain(dim=8, n_classes=4)
     apex = qai.ApexQuantumCognitiveCore(brain, compression_threshold_dim=8, max_rank=4, qdp_eps=1.0)
-    pkt = qai.encode_unicode_to_packet("全量子人工智能v10终极形态", dim=8)
+    pkt = qai.encode_unicode_to_packet("星空与远山", dim=8)
     out = apex.infer(pkt)
     assert 0 <= out.base_inference.predicted_class < 4
     assert out.qdp_optimal_p is not None and out.qdp_optimal_p >= 0.0
@@ -1638,7 +1653,7 @@ def test_holographic_bulk_cognition_wedge_and_modular_flow() -> None:
     """HaPPY [[5,1,3]] recovers bulk exactly from any 3-site wedge and obeys exact KMS modular
     flow.
     """
-    code = qai.HolographicIsometryCode(qai.HolographicCodeConfig(code_type="happy_513"))
+    code = qai.HolographicIsometryCode(_example_isometry(), local_dim=2)
     assert np.linalg.norm(code.isometry.conj().T @ code.isometry - np.eye(2), ord="fro") < 1e-13
     rho_bulk = np.array([[0.75, 0.2 - 0.1j], [0.2 + 0.1j, 0.25]], dtype=np.complex128)
     recon = qai.EntanglementWedgeReconstructor(code)
@@ -1658,7 +1673,7 @@ def test_quantum_darwinism_sbs_consensus_and_hallucination_filter() -> None:
     """Ideal CNOT SBS achieves R_delta=N and consensus=1.0; uncoupled hallucinations are strictly
     rejected.
     """
-    cfg = qai.DarwinismConfig(n_fragments=16, monitoring_mode="apparatus")
+    cfg = qai.DarwinismConfig(n_fragments=16, env_dim=2, monitoring_mode="apparatus")
     cnot_th = np.column_stack([np.zeros(16), np.full(16, np.pi)])
     rho_2 = np.array([[0.5, 0.5], [0.5, 0.5]], dtype=np.complex128)
     res = qai.EinselectedHallucinationFilter(cfg).evaluate(rho_2, cnot_th, probe_fragment_size=4)
@@ -1837,13 +1852,39 @@ def test_entanglement_swapping_chsh_tsirelson_and_werner_closure() -> None:
     assert np.isclose(float(np.sum(rep.nonlocal_born_probs)), 1.0, atol=1e-12)
 
 
+def _genesis():
+    core = qai.GenesisAutopoieticCore(qai.SupermapConfig(d_in=3, d_out=3, d_mem=2), seed=42)
+    return qai.PureQuantumGenesisBrain(mbqc_qubits=5, core=core)
+
+
+def _singular():
+    return qai.PureQuantumSingularityOrganism(
+        genesis=_genesis(), n_majoranas=8, lattice_size=6, seed=42
+    )
+
+
+def _transcendent():
+    return qai.PureQuantumTranscendentOrganism(qrf_dim=6, mipt_qubits=8, singularity=_singular())
+
+
+def _omega():
+    return qai.PureQuantumOmegaOrganism(
+        battery_qubits=4,
+        scar_chain_length=10,
+        kitaev_sites=12,
+        metrology_spins=12,
+        kicked_top_j=120,
+        ising_sites=6,
+        transcendent=_transcendent(),
+    )
+
+
 def test_pure_quantum_genesis_brain_unified_invariants() -> None:
     """Verify unified 13-component HQ-QID PureQuantumGenesisBrain passes all physics
     invariants.
     """
-    from openqml.quantum_ai import PureQuantumGenesisBrain
 
-    brain = PureQuantumGenesisBrain(mbqc_qubits=5)
+    brain = _genesis()
     rep = brain.think_one_shot(np.arange(4) / 4)
     assert rep.all_invariants_passed is True
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
@@ -1962,9 +2003,8 @@ def test_pure_quantum_singularity_19_pillar_organism() -> None:
     """Verify unified 19-component HQ-QID PureQuantumSingularityOrganism passes all
     invariants.
     """
-    from openqml.quantum_ai import PureQuantumSingularityOrganism
 
-    rep = PureQuantumSingularityOrganism().synthesize_one_shot(np.arange(4) / 4)
+    rep = _singular().synthesize_one_shot(np.arange(4) / 4)
     assert rep.all_invariants_passed is True
     assert all(rep.invariants_passed.values())
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
@@ -2090,9 +2130,8 @@ def test_pure_quantum_transcendent_25_pillar_organism() -> None:
     """Verify unified 25-component HQ-QID PureQuantumTranscendentOrganism passes all
     invariants.
     """
-    from openqml.quantum_ai import PureQuantumTranscendentOrganism
 
-    rep = PureQuantumTranscendentOrganism().synthesize_one_shot(np.arange(4) / 4)
+    rep = _transcendent().synthesize_one_shot(np.arange(4) / 4)
     assert rep.all_invariants_passed is True
     assert all(rep.invariants_passed.values())
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
@@ -2200,9 +2239,8 @@ def test_universal_petz_recovery_and_bayesian_retrodiction() -> None:
 
 def test_pure_quantum_omega_31_pillar_organism() -> None:
     """Verify unified 31-component HQ-QID PureQuantumOmegaOrganism passes all invariants."""
-    from openqml.quantum_ai import PureQuantumOmegaOrganism
 
-    rep = PureQuantumOmegaOrganism().synthesize_one_shot(np.arange(4) / 4)
+    rep = _omega().synthesize_one_shot(np.arange(4) / 4)
     assert rep.all_invariants_passed is True
     assert all(rep.invariants_passed.values())
     assert np.isclose(rep.unified_born_sum, 1.0, atol=1e-12)
@@ -2210,10 +2248,9 @@ def test_pure_quantum_omega_31_pillar_organism() -> None:
 
 def test_gqsp_qsvt_block_encoding_spectral_holonomy() -> None:
     """Verify Component 32: Block-Encoding, QSVT Chebyshev T_1..T_4, and GQSP spectral filtering."""
-    from openqml.quantum_ai import QuantumSingularValueHolonomyEngine
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
-    rep = QuantumSingularValueHolonomyEngine(dim=8, gqsp_degree=8).evaluate(stim)
+    rep = _spectral_filter().evaluate(stim)
     assert rep.block_encoding_unitarity_err < 1e-12
     assert rep.block_encoding_extraction_err < 1e-12
     assert rep.qsvt_chebyshev_max_err < 1e-12
@@ -2243,23 +2280,55 @@ def test_kerr_cat_bosonic_exponential_noise_bias() -> None:
     assert np.isclose(sum(rep.born_probabilities), 1.0, atol=1e-12)
 
 
+def _floquet():
+    return qai.FloquetHoneycombDynamicalQECEngine(
+        [[(0, 1), (2, 3), (4, 5)], [(1, 2), (3, 4), (5, 0)], [(0, 3), (1, 4), (2, 5)]],
+        x_site=0,
+        z_site=2,
+    )
+
+
+def _spectral_filter():
+    from openqml.quantum_ai import QuantumSingularValueHolonomyEngine
+
+    positive = np.linspace(0.38, 0.82, 4)
+    theta = np.pi * (np.arange(256) + 0.5) / 256
+    target = 0.88 / (1 + np.exp(-8.5 * (np.cos(theta) - 0.06)))
+    coeffs = (2 / len(theta)) * (np.cos(np.outer(np.arange(9), theta)) @ target)
+    coeffs[0] /= 2
+    coeffs *= min(1, 0.92 / np.max(np.abs(np.fft.fft(coeffs, 2048))))
+    return QuantumSingularValueHolonomyEngine(
+        spectrum=np.r_[-positive[::-1], positive],
+        coefficients=coeffs,
+        evolution_time=1.15,
+        effective_basis=np.eye(8)[:, :4],
+    )
+
+
+def _continuum_inputs():
+    return dict(
+        floquet=_floquet(),
+        gqsp=_spectral_filter(),
+        kerr_cat=qai.BosonicKerrCatReservoirEngine(n_fock=30, kerr=1.0),
+    )
+
+
 def test_floquet_honeycomb_dynamical_qec_isg() -> None:
     """Check the six-qubit Floquet code stabilizer rank and deterministic syndromes."""
-    from openqml.quantum_ai import FloquetHoneycombDynamicalQECEngine
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54]
-    rep = FloquetHoneycombDynamicalQECEngine().evaluate(stim)
+    rep = _floquet().evaluate(stim)
     assert rep.max_commutator_norm < 1e-12
     assert rep.plaquette_product_err < 1e-12
     assert rep.isg_rank == 4
     assert rep.logical_qubits_k == 2
     assert rep.syndrome_integrity_score == 1.0
-    assert abs(rep.x0_fault_delta_wx) < 1e-10
-    assert rep.x0_fault_delta_wy == -1.0
-    assert rep.x0_fault_delta_wz == -1.0
-    assert rep.z2_fault_delta_x2x3 == -1.0
-    assert rep.z2_fault_delta_wx == -1.0
-    assert rep.z2_fault_delta_wy == -1.0
+    assert abs(rep.x_fault_delta_wx) < 1e-10
+    assert rep.x_fault_delta_wy == -1.0
+    assert rep.x_fault_delta_wz == -1.0
+    assert rep.z_fault_delta_pair == -1.0
+    assert rep.z_fault_delta_wx == -1.0
+    assert rep.z_fault_delta_wy == -1.0
     assert np.isclose(sum(rep.born_probabilities), 1.0, atol=1e-12)
 
 
@@ -2270,7 +2339,9 @@ def test_sovereign_quantum_continuum_34_pillar_deep_coupling() -> None:
     from openqml.quantum_ai import SovereignQuantumContinuum
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
-    rep = SovereignQuantumContinuum().deliberate(stim, initial_state=np.eye(4)[-1])
+    rep = SovereignQuantumContinuum(omega=_omega(), **_continuum_inputs()).deliberate(
+        stim, initial_state=np.eye(4)[-1]
+    )
     assert rep.pillar_count == 34
     assert rep.physical_invariants_passed is True
     dc = rep.deep_coupling
@@ -2291,14 +2362,22 @@ def test_hyper_coupled_8_stage_state_to_state_continuum() -> None:
     from openqml.quantum_ai import HyperCoupledQuantumContinuum
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
-    rep = HyperCoupledQuantumContinuum().run_continuum(stim)
+    rep = HyperCoupledQuantumContinuum(
+        alpha=2.0,
+        drive_strength=0.05,
+        battery=qai.QuantumBatterySuperabsorptionEngine(n_qubits=4),
+        chaos=qai.QuantumChaosKrylovEngine(spin_j=120, ising_sites=6),
+        scar=qai.QuantumScarMemoryEngine(chain_length=10),
+        metrology=qai.QuantumMetrologyHeisenbergEngine(n_spins=12),
+        **_continuum_inputs(),
+    ).run_continuum(stim)
     assert rep.stage_count == 8
     assert rep.pillar_count == 34
     assert rep.all_couplings_verified is True
     # Exact isometric embeddings across Hilbert spaces
-    assert rep.isometry_8to4_err < 1e-12
-    assert rep.isometry_floquet_4to64_err < 1e-12
-    assert rep.isometry_kerr_2to30_err < 1e-12
+    assert rep.spectral_isometry_err < 1e-12
+    assert rep.floquet_isometry_err < 1e-12
+    assert rep.kerr_isometry_err < 1e-12
     # 5-way causal ablation assertions
     ab = rep.ablations
     assert ab.gqsp_high_weight_coupled > 0.99 and ab.gqsp_high_weight_ablated < 0.55
@@ -2321,9 +2400,16 @@ def test_sovereign_pure_quantum_intelligence() -> None:
 
     shift = np.roll(np.eye(4), 1, axis=0)
     noise = expm(0.25 * (shift - shift.T))
-    rep = PureQuantumIntelligence().run_autonomous_intelligence_suite(
+    # A single zero-angle signal gate is a Z disturbance on the switch.
+    settings = optical_inputs(optical_code(), 42)
+    settings["gqsp_angles"] = np.zeros((1, 2))
+    optical = qai.UnbrokenBlindPetzOpticalChannel(**settings)
+    rep = PureQuantumIntelligence(optical).run_autonomous_intelligence_suite(
         classification(),
         noise_operators=[noise],
+        memory_steps=90,
+        memory_rate=0.6,
+        probe_weight=1.8,
         epochs=50,
         lr_token=0.65,
         lr_sem=0.45,
@@ -2360,16 +2446,19 @@ def test_apex_autonomous_coevolving_intelligence() -> None:
     from openqml.quantum_ai import ApexAutonomousQuantumIntelligence
     from openqml.quantum_ai.quantum_apex_autonomous import SuperPetzCoTrainableOpticalPipeline
 
-    optical = SuperPetzCoTrainableOpticalPipeline(
-        n_fock=12,
-        alpha=1.5,
-        kappa_dt=0.06,
-        p_phi=0.05,
-        gqsp_angles=np.random.default_rng(42).normal(scale=0.3, size=(3, 2)),
-        initial_phase=0.0,
-    )
-    rep = ApexAutonomousQuantumIntelligence(optical).run_apex_suite(
-        classification(), epochs=50, lr_token=0.64, lr_sem=0.48, lie_decay=0.90
+    optical = SuperPetzCoTrainableOpticalPipeline(**optical_inputs(optical_code(), 42))
+    rep = ApexAutonomousQuantumIntelligence(optical, cooling()).run_apex_suite(
+        classification(),
+        epochs=50,
+        lr_token=0.64,
+        lr_sem=0.48,
+        lie_decay=0.90,
+        optical_steps=16,
+        lr_gqsp=0.08,
+        lr_povm=0.25,
+        depolarization=0.45,
+        continual=qai.ContinualSchedule((30, 34), 0.58, (0.48, 0.75), 0.08, 16.0, 8.0),
+        probe=context_probe(4),
     )
     assert rep.all_invariants_passed is True
     assert rep.total_stinespring_isometry_err < 1e-12
@@ -2402,8 +2491,15 @@ def test_singularity_autonomous_intelligence() -> None:
 
     data, relations = singularity()
     probe = " ".join(data.order_pairs[0][0].split()[::4])
-    rep = QuantumSingularityAutonomous().run_full_singularity_benchmark(
-        data, relations, commutator_probe=probe, epochs=75, relation_steps=360, relation_lr=0.38
+    setup, analysis = singularity_parameters(len(data.domain_names))
+    rep = QuantumSingularityAutonomous(**setup).run_full_singularity_benchmark(
+        data,
+        relations,
+        commutator_probe=probe,
+        epochs=75,
+        relation_steps=360,
+        relation_lr=0.38,
+        **analysis,
     )
     # Manifold & exact analytical gradient invariants
     assert rep.biconvex_code_isometry_err < 1e-12
@@ -2414,7 +2510,7 @@ def test_singularity_autonomous_intelligence() -> None:
     assert rep.magnus_analytic_grad_err < 1e-8
     assert rep.unconditional_qam_cptp_err < 1e-12
     assert rep.unconditional_qam_fixed_point_err < 1e-12
-    assert rep.su8_unitarity_err < 1e-12
+    assert rep.relation_unitarity_err < 1e-12
 
     # Component 1: 5-way strictly blind QEC + Knill-Laflamme residual collapse
     assert rep.blind_standard_petz_fidelity > rep.blind_noisy_fidelity + 0.25
@@ -2449,9 +2545,9 @@ def test_singularity_autonomous_intelligence() -> None:
     assert rep.curiosity_novel_holevo > rep.curiosity_redundant_holevo + 0.30
 
     # Component 5: Learned SU(8) relational reasoning + certified tripartite entanglement witness
-    assert rep.su8_1hop_train_fid_final > 0.99
-    assert rep.su8_zero_shot_2hop_acc == 1.0
-    assert rep.su8_zero_shot_analogy_acc == 1.0
+    assert rep.relation_1hop_train_fid_final > 0.99
+    assert rep.relation_zero_shot_2hop_acc == 1.0
+    assert rep.relation_zero_shot_analogy_acc == 1.0
     assert rep.tripartite_min_ppt_witness > 0.30
     assert rep.tripartite_gme_witness > 0.15
     assert rep.entailment_accuracy == 1.0
@@ -2461,7 +2557,9 @@ def test_singularity_autonomous_intelligence() -> None:
 def test_omega_closedloop_intelligence():
     from openqml.quantum_ai import QuantumOmegaClosedLoop
 
-    rep = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(closedloop(), seed=21)
+    rep = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(
+        closedloop(), seed=21, readout=closedloop_readout()
+    )
     metrics = json.loads(json.dumps(rep.to_dict(), allow_nan=False))
     assert metrics["ssl_ood_pretrained_acc"] == rep.ssl_ood_pretrained_acc
 
@@ -2510,9 +2608,11 @@ def test_native_cpu_matches_numpy():
         for study in (native.petz_kl, native.qcl_su8, native.ssl_active, native.qam_oov)
     )
     expected = qai.QuantumOmegaClosedLoop(backend="numpy").run_full_closedloop_benchmark(
-        closedloop(), seed=21
+        closedloop(), seed=21, readout=closedloop_readout()
     )
-    actual = native.run_full_closedloop_benchmark(closedloop(), seed=21)
+    actual = native.run_full_closedloop_benchmark(
+        closedloop(), seed=21, readout=closedloop_readout()
+    )
     np.testing.assert_allclose(astuple(actual), astuple(expected), atol=2e-8, rtol=0.0)
 
 

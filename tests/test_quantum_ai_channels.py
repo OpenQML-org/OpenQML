@@ -43,7 +43,7 @@ def test_petz_circuit_preserves_a_prior_with_ill_conditioned_channel_output():
 
 
 def test_qam_circuit_keeps_only_the_coherence_of_undisturbed_basins():
-    block = QuantumOmegaClosedLoop().qam_oov.to_circuit()
+    block = QuantumOmegaClosedLoop().qam_oov.to_circuit(4)
     prefix = oq.Circuit(4).h(3).x(1).ry(oq.Parameter("theta"), 2)
     circuit = prefix.compose(block, qubits=(3, 0, 2))
     densities = oq.density_matrix(circuit, {"theta": np.array([0.0, np.pi])})

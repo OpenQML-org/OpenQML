@@ -8,6 +8,23 @@ from ..errors import ValidationError
 DEFAULT_CIRCUIT_DEPTH = 128
 
 
+def matrix_entry_budget(limit=None):
+    """Allow space for decoded complex entries, copies and validation work arrays."""
+    from ..compute.kernel import resolve_memory_budget_bytes
+    from .core import integer
+
+    capacity = resolve_memory_budget_bytes() // (8 * 16)
+    return capacity if limit is None else min(capacity, integer(limit, "max_matrix_entries"))
+
+
+def matrix_qubit_budget(limit=None):
+    """A dense gate on n wires needs 4**n entries."""
+    from .core import integer
+
+    capacity = max(0, (matrix_entry_budget().bit_length() - 1) // 2)
+    return capacity if limit is None else min(capacity, integer(limit, "max_matrix_qubits", 1))
+
+
 def register_bit_budget(max_register_bits=None):
     """Derive a conservative register-storage limit from the active memory policy."""
     from ..compute.kernel import resolve_memory_budget_bytes
@@ -95,8 +112,11 @@ def check_ir_payload(
 
     max_operations = integer(max_operations, "max_operations")
     max_depth = integer(max_depth, "max_depth")
-    max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits")
-    max_matrix_entries = integer(max_matrix_entries, "max_matrix_entries")
+    if max_matrix_qubits is not None:
+        max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits")
+    if max_matrix_entries is not None:
+        max_matrix_entries = integer(max_matrix_entries, "max_matrix_entries")
+    entry_limit = None
     # Sparse IR stores only declared widths and active indices, not one
     # object per register bit. A caller may still impose an explicit limit.
     effective_register_bits = (
@@ -138,15 +158,17 @@ def check_ir_payload(
                     raise ValidationError(f"Kraus payload must be a JSON array at {location}.")
                 matrices.extend(op["kraus"])
             if matrices:
-                if len(op["qubits"]) > max_matrix_qubits:
+                if max_matrix_qubits is not None and len(op["qubits"]) > max_matrix_qubits:
                     fail("max_matrix_qubits", location)
                 # Check the aggregate before walking entries or decoding complex numbers.
-                remaining = max_matrix_entries - matrix_entries
+                if entry_limit is None:
+                    entry_limit = matrix_entry_budget(max_matrix_entries)
+                remaining = entry_limit - matrix_entries
                 if remaining < 1 or 2 * len(op["qubits"]) >= remaining.bit_length():
                     fail("max_matrix_entries", location)
                 dimension = 2 ** len(op["qubits"])
                 matrix_entries += len(matrices) * dimension**2
-                if matrix_entries > max_matrix_entries:
+                if matrix_entries > entry_limit:
                     fail("max_matrix_entries", location)
                 for matrix in matrices:
                     if (

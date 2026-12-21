@@ -86,7 +86,7 @@ class QuantumProgram:
         max_operations=100_000,
         max_register_bits=None,
         max_depth=64,
-        max_matrix_qubits=10,
+        max_matrix_qubits=None,
         max_include_depth=16,
     ):
         from ..ir.core import integer
@@ -95,7 +95,8 @@ class QuantumProgram:
 
         integer(max_operations, "max_operations", 1)
         integer(max_depth, "max_depth")
-        integer(max_matrix_qubits, "max_matrix_qubits", 1)
+        if max_matrix_qubits is not None:
+            max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)
         source = clean_source(source, max_source_bytes)
         version = validate_header(source, version)
         source = expand_includes(

@@ -95,7 +95,7 @@ def _reduced_density_matrix(psi: np.ndarray, n_qubits: int, keep: list[int]) -> 
 class PXPQuantumScarMemory:
     """Non-thermalizing PXP Quantum Many-Body Scar memory simulator."""
 
-    def __init__(self, n_qubits: int = 8, pbc: bool = True) -> None:
+    def __init__(self, n_qubits: int, pbc: bool = True) -> None:
         if n_qubits < 4 or n_qubits % 2 != 0:
             raise ValueError("n_qubits must be an even integer >= 4.")
         self.n_qubits = int(n_qubits)
@@ -148,7 +148,7 @@ class FloquetDTCReservoir:
 
     def __init__(
         self,
-        n_qubits: int = 6,
+        n_qubits: int,
         g: float = 0.48 * np.pi,
         phi: np.ndarray | None = None,
         h: np.ndarray | None = None,
@@ -317,7 +317,7 @@ def compute_exact_dla_dim(
     return len(basis)
 
 
-def audit_z2_gauge_equivariance(n_sites: int = 2, seed: int = 7) -> GaugeEquivarianceResult:
+def audit_z2_gauge_equivariance(n_sites: int, seed: int = 7) -> GaugeEquivarianceResult:
     """Project random local generators onto the Z_2 Gauss-law commutant & audit DLA dim."""
     n_qubits = 2 * n_sites
     dim = 1 << n_qubits

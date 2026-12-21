@@ -73,7 +73,7 @@ class IsometricQuantumMERATree:
     wide and energy/loss gradients are provably immune to barren plateaus as L grows.
     """
 
-    def __init__(self, num_sites: int, bond_dim: int = 2, seed: int = 42) -> None:
+    def __init__(self, num_sites: int, bond_dim: int, seed: int = 42) -> None:
         if num_sites < 2 or (num_sites & (num_sites - 1)) != 0:
             raise ValueError("num_sites must be a power of 2 >= 2.")
         if bond_dim < 2:

@@ -206,7 +206,7 @@ def from_cirq(
     *,
     qubit_order=None,
     measurement_map=None,
-    max_matrix_qubits=10,
+    max_matrix_qubits=None,
     max_operations=100_000,
     max_depth=64,
     max_condition_bits=10,
@@ -215,7 +215,8 @@ def from_cirq(
     from ...ir.core import integer
     from ._common import check_matrix_width
 
-    integer(max_matrix_qubits, "max_matrix_qubits", 1)
+    if max_matrix_qubits is not None:
+        max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)
     integer(max_operations, "max_operations")
     integer(max_depth, "max_depth")
     integer(max_condition_bits, "max_condition_bits")

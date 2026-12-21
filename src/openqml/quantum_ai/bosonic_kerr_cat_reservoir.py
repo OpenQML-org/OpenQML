@@ -52,7 +52,7 @@ class KerrCatBosonicReport:
 class BosonicKerrCatReservoirEngine:
     """Exact Fock-space Two-Photon Driven Kerr-Cat Bosonic Qubit engine."""
 
-    def __init__(self, n_fock: int = 30, kerr: float = 1.0) -> None:
+    def __init__(self, n_fock: int, kerr: float = 1.0) -> None:
         if n_fock < 16:
             raise ValueError("n_fock must be >= 16 to resolve alpha=2.0 cat states accurately.")
         self.n_fock = int(n_fock)

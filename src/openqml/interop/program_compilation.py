@@ -15,6 +15,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from ..errors import ConversionError, MissingDependencyError, conversion_error
+from ..ir._serialization import matrix_qubit_budget
 from ..ir.core import integer
 
 _TWO_PI = 2.0 * math.pi
@@ -970,7 +971,7 @@ def _native_export(
                 result.append(operation, instruction.qubits, instruction.clbits)
             else:
                 if operation.name == "unitary" and (
-                    operation.num_qubits > max_matrix_qubits
+                    operation.num_qubits > matrix_qubit_budget(max_matrix_qubits)
                     or 3 * operation.num_qubits * 4**operation.num_qubits > max_operations - work
                 ):
                     raise conversion_error(
@@ -1531,7 +1532,7 @@ def compile_program(
     max_depth=64,
     max_source_bytes=2_000_000,
     max_output_bytes=2_000_000,
-    max_matrix_qubits=5,
+    max_matrix_qubits=None,
 ):
     """Compile a captured program, retaining supported native dynamic structure.
 
@@ -1548,9 +1549,10 @@ def compile_program(
         ("max_operations", max_operations),
         ("max_source_bytes", max_source_bytes),
         ("max_output_bytes", max_output_bytes),
-        ("max_matrix_qubits", max_matrix_qubits),
     ):
         integer(value_, name, 1)
+    if max_matrix_qubits is not None:
+        max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)
     integer(max_depth, "max_depth")
     if not isinstance(strategy, str) or strategy not in {"auto", "native", "ir"}:
         raise conversion_error("PROGRAM_STRATEGY", "strategy must be auto, native or ir.")
@@ -1565,12 +1567,13 @@ def compile_program(
             integer(import_options.get("max_operations", max_operations), "max_operations", 1),
         )
         max_depth = min(max_depth, integer(import_options.get("max_depth", max_depth), "max_depth"))
-        max_matrix_qubits = min(
-            max_matrix_qubits,
-            integer(
-                import_options.get("max_matrix_qubits", max_matrix_qubits), "max_matrix_qubits", 1
-            ),
-        )
+        if import_options.get("max_matrix_qubits") is not None:
+            captured_width = integer(import_options["max_matrix_qubits"], "max_matrix_qubits", 1)
+            max_matrix_qubits = (
+                captured_width
+                if max_matrix_qubits is None
+                else min(max_matrix_qubits, captured_width)
+            )
         source = value.framework
         value = value.native
     if source is None:
@@ -1632,10 +1635,12 @@ def compile_program(
     def portable(*, builtin=False):
         options = {}
         if source in {"openqasm2", "openqasm3"}:
-            options.update(max_source_bytes=max_source_bytes, max_matrix_qubits=max_matrix_qubits)
+            options.update(max_source_bytes=max_source_bytes)
+            if max_matrix_qubits is not None:
+                options["max_matrix_qubits"] = max_matrix_qubits
             if builtin:
                 options["parser"] = "builtin"
-        elif source == "qiskit":
+        elif source == "qiskit" and max_matrix_qubits is not None:
             options["max_matrix_qubits"] = max_matrix_qubits
         result = convert(
             captured if captured is not None else value,

@@ -169,7 +169,7 @@ class ApexQuantumCognitiveCore:
         self,
         brain: UnifiedFusedQuantumBrain,
         *,
-        compression_threshold_dim: int = 16,
+        compression_threshold_dim: int,
         max_rank: int = 8,
         trace_tol: float = 1e-4,
         qdp_eps: float | None = None,

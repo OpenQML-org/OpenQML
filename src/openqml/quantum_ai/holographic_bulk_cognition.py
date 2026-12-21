@@ -1,13 +1,4 @@
-"""HQ-QID Genesis — Holographic AdS/CFT Bulk-Boundary Cognition & Modular-Flow Abstraction.
-
-Implements Entanglement-Wedge Semantic Reconstruction & Modular-Flow Concept Abstraction:
-- Exact HaPPY [[5, 1, 3]] perfect-tensor holographic code and Haar-isometric RTN trees.
-- Exact Petz & Twirled Petz entanglement-wedge erasure recovery certifying the JRSWW bound
-  F(rho_bulk, R(N_A(rho_bulk))) >= exp(-Delta D).
-- Discrete Ryu-Takayanagi / Quantum Extremal Surface (QES) entropy analysis.
-- Tomita-Takesaki modular flow sigma_s(O_A) = exp(-i s K_A) O_A exp(+i s K_A) with exact KMS
-  analyticity and zero-frequency centralizer concept abstraction without classical autoencoders.
-"""
+"""Boundary erasure, recovery, minimal cuts and modular flow for isometric codes."""
 
 from __future__ import annotations
 
@@ -16,6 +7,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
+
+from ..errors import ResourceError
+from ..ir.core import integer
+from ._optical import checked_isometry
+from ._state_workspace import budget_bytes, require_bytes
 
 ArrayC = np.ndarray
 ArrayF = np.ndarray
@@ -85,58 +81,12 @@ def uhlmann_fidelity(rho: ArrayC, tau: ArrayC) -> float:
     return float(np.clip(np.sum(np.sqrt(evals)) ** 2, 0.0, 1.0))
 
 
-def _happy_513_isometry() -> ArrayC:
-    """Exact 32x2 isometry of the [[5,1,3]] perfect-tensor pentagon stabilizer code."""
-    i2 = np.eye(2, dtype=np.complex128)
-    x = np.array([[0, 1], [1, 0]], dtype=np.complex128)
-    z = np.array([[1, 0], [0, -1]], dtype=np.complex128)
-    paulis = {"I": i2, "X": x, "Z": z}
-
-    def _op(word: str) -> ArrayC:
-        m = paulis[word[0]]
-        for ch in word[1:]:
-            m = np.kron(m, paulis[ch])
-        return m
-
-    gens = [_op("XZZXI"), _op("IXZZX"), _op("XIXZZ"), _op("ZXIXZ")]
-    proj = np.eye(32, dtype=np.complex128)
-    for g in gens:
-        proj = proj @ (0.5 * (np.eye(32, dtype=np.complex128) + g))
-    z_log = _op("ZZZZZ")
-    # Simultaneous eigenstates of proj (eigenvalue 1) and z_log (+1 -> |0_L>, -1 -> |1_L>)
-    p0 = _herm(proj @ (0.5 * (np.eye(32) + z_log)) @ proj)
-    p1 = _herm(proj @ (0.5 * (np.eye(32) - z_log)) @ proj)
-    e0, v0 = np.linalg.eigh(p0)
-    e1, v1 = np.linalg.eigh(p1)
-    ket0 = v0[:, int(np.argmax(e0))]
-    ket1 = v1[:, int(np.argmax(e1))]
-    # Enforce X_L |0_L> = |1_L> phase alignment
-    x_log = _op("XXXXX")
-    ket1 = x_log @ ket0
-    ket0 = ket0 / np.linalg.norm(ket0)
-    ket1 = ket1 / np.linalg.norm(ket1)
-    return np.column_stack([ket0, ket1])
-
-
 def _haar_isometry(d_out: int, d_in: int, rng: np.random.Generator) -> ArrayC:
     z = rng.standard_normal((d_out, d_in)) + 1j * rng.standard_normal((d_out, d_in))
     q, r = np.linalg.qr(z, mode="reduced")
     diag_r = np.diag(r)
     phases = np.where(np.abs(diag_r) > 1e-15, diag_r / np.abs(diag_r), 1.0)
     return q * phases[None, :]
-
-
-@dataclass(frozen=True, slots=True)
-class HolographicCodeConfig:
-    """Configuration for exact HaPPY [[5,1,3]] or Haar-random isometric RTN codes."""
-
-    code_type: Literal["happy_513", "haar_rtn_tree"] = "happy_513"
-    local_dim: int = 2
-    num_boundary_sites: int = 5
-    num_bulk_sites: int = 1
-    tree_branching: int = 2
-    tree_depth: int = 2
-    seed: int = 42
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,45 +128,71 @@ class ModularSpectralDecomposition:
 
 
 class HolographicIsometryCode:
-    """Constructs exact HaPPY [[5,1,3]] or Haar-random isometric tensor-network codes."""
+    """An isometry from logical sites to boundary sites with a shared local dimension."""
 
-    def __init__(self, config: HolographicCodeConfig = HolographicCodeConfig()) -> None:
-        self.config = config
-        self._rng = np.random.default_rng(config.seed)
-        if config.code_type == "happy_513":
-            self.n_bdy = 5
-            self.n_bulk = 1
-            self.local_dim = 2
-            self._V = _happy_513_isometry()
-            self._edges = [(0, j + 1, 2) for j in range(5)]
-        else:
-            b = int(config.tree_branching)
-            depth = int(config.tree_depth)
-            d = int(config.local_dim)
-            self.local_dim = d
-            self.n_bdy = b**depth
-            self.n_bulk = 1
-            # Compose radial isometric tree layers
-            v = _haar_isometry(d**b, d, self._rng)
-            cur_sites = b
-            edges: list[tuple[int, int, int]] = [(0, j + 1, d) for j in range(b)]
-            node_id = b + 1
-            for _ in range(1, depth):
-                layer_ops = [_haar_isometry(d**b, d, self._rng) for _ in range(cur_sites)]
-                layer = layer_ops[0]
-                for op in layer_ops[1:]:
-                    layer = np.kron(layer, op)
-                v = layer @ v
-                parent_start = node_id - cur_sites
-                for p_off in range(cur_sites):
-                    for _c in range(b):
-                        edges.append((parent_start + p_off, node_id, d))
-                        node_id += 1
-                cur_sites *= b
-            self._V = v
-            self._edges = edges
+    def __init__(
+        self, isometry: ArrayC, *, local_dim: int, max_memory_mb: float | None = None
+    ) -> None:
+        self.local_dim = d = integer(local_dim, "local_dim", 2)
+        self._budget = budget_bytes(max_memory_mb)
+        self._V = checked_isometry(isometry, self._budget)
+        self._V.flags.writeable = False
         self.d_bdy, self.d_bulk = self._V.shape
-        self._proj = _herm(self._V @ self._V.conj().T)
+
+        def sites(size):
+            n = 0
+            while size > 1:
+                size, remainder = divmod(size, d)
+                if remainder:
+                    raise ValueError("Both code dimensions must be powers of local_dim.")
+                n += 1
+            return n
+
+        self.n_bdy = sites(self.d_bdy)
+        self.n_bulk = sites(self.d_bulk)
+        self._edges = [(0, j + 1, d) for j in range(self.n_bdy)]
+
+    @classmethod
+    def from_tree(
+        cls,
+        *,
+        local_dim: int,
+        branching: int,
+        depth: int,
+        seed: int,
+        max_memory_mb: float | None = None,
+    ):
+        """Compose independent Haar isometries on a regular tree."""
+        d = integer(local_dim, "local_dim", 2)
+        b = integer(branching, "branching", 2)
+        depth = integer(depth, "depth", 1)
+        budget = budget_bytes(max_memory_mb)
+        count = 1
+        for _ in range(depth):
+            count *= b
+            if count >= budget.bit_length():
+                raise ResourceError("The tree isometry exceeds the memory budget.")
+        require_bytes(16 * 10 * d ** (count + 1), budget, "Tree isometry")
+        rng = np.random.default_rng(seed)
+        v = np.eye(d, dtype=np.complex128)
+        edges = []
+        parents = range(1)
+        for _ in range(depth):
+            children = range(parents.stop, parents.stop + b * len(parents))
+            # Apply each local isometry to a single site without building
+            # the Kronecker product of an entire tree level.
+            for pos, node in enumerate(parents):
+                op = _haar_isometry(d**b, d, rng)
+                v = (
+                    (v.reshape(d ** (pos * b), d, -1).transpose(0, 2, 1) @ op.T)
+                    .transpose(0, 2, 1)
+                    .reshape(-1, d)
+                )
+                edges.extend((node, children[pos * b + j], d) for j in range(b))
+            parents = children
+        code = cls(v, local_dim=d, max_memory_mb=max_memory_mb)
+        code._edges = edges
+        return code
 
     @property
     def isometry(self) -> ArrayC:
@@ -224,7 +200,8 @@ class HolographicIsometryCode:
 
     @property
     def code_projector(self) -> ArrayC:
-        return self._proj
+        require_bytes(16 * 5 * self.d_bdy**2, self._budget, "Code projector")
+        return _herm(self._V @ self._V.conj().T)
 
     @property
     def graph_edges(self) -> list[tuple[int, int, int]]:
@@ -232,6 +209,7 @@ class HolographicIsometryCode:
 
     def encode_state(self, rho_bulk: ArrayC) -> ArrayC:
         """Map bulk density matrix rho_bulk -> V rho_bulk V^dagger."""
+        require_bytes(16 * 5 * self.d_bdy**2, self._budget, "Full boundary state")
         return _herm(self._V @ rho_bulk @ self._V.conj().T)
 
     def abstract_to_bulk(self, rho_bdy: ArrayC) -> tuple[ArrayC, float]:
@@ -242,30 +220,30 @@ class HolographicIsometryCode:
             return np.eye(self.d_bulk, dtype=np.complex128) / float(self.d_bulk), 0.0
         return raw / prob, prob
 
+    def _erasure_blocks(self, region):
+        keep = sorted(integer(i, "boundary index") for i in region)
+        if len(set(keep)) != len(keep) or any(i >= self.n_bdy for i in keep):
+            raise ValueError("Invalid boundary region.")
+        other = [i for i in range(self.n_bdy) if i not in keep]
+        rows = self.local_dim ** len(keep)
+        require_bytes(16 * (6 * self._V.size + 8 * rows**2), self._budget, "Erasure channel")
+        # Build the row permutation without needing one array axis per wire.
+        order = np.arange(self.d_bdy, dtype=np.intp)
+        source = np.zeros_like(order)
+        for i in reversed(other + keep):
+            source += (order % self.local_dim) * self.local_dim ** (self.n_bdy - 1 - i)
+            order //= self.local_dim
+        return self._V[source].reshape(-1, rows, self.d_bulk)
+
     def boundary_erasure_channel(self, rho_bulk: ArrayC, region_A: Sequence[int]) -> ArrayC:
-        """Compute N_A(rho_bulk) = Tr_{A_bar}(V rho_bulk V^dagger)."""
-        rho_bdy = self.encode_state(rho_bulk)
-        dims = [self.local_dim] * self.n_bdy
-        return partial_trace(rho_bdy, dims, keep=region_A)
+        """Trace discarded legs by contracting the isometry one block at a time."""
+        ops = self._erasure_blocks(region_A)
+        return _herm(np.einsum("kal,kbl->ab", ops @ rho_bulk, ops.conj()))
 
     def adjoint_erasure_channel(self, op_A: ArrayC, region_A: Sequence[int]) -> ArrayC:
-        """Compute N_A^dagger(op_A) = V^dagger (op_A otimes I_{A_bar}) V."""
-        keep = sorted(int(i) for i in region_A)
-        erased = [i for i in range(self.n_bdy) if i not in keep]
-        d = self.local_dim
-        d_a = d ** len(keep)
-        d_bar = d ** len(erased)
-        # Embed op_A on keep axes and identity on erased axes
-        op_full = np.kron(op_A.reshape(d_a, d_a), np.eye(d_bar, dtype=np.complex128))
-        perm = keep + erased
-        inv_perm = [0] * self.n_bdy
-        for pos, site in enumerate(perm):
-            inv_perm[site] = pos
-        shape_t = [d] * (2 * self.n_bdy)
-        t = op_full.reshape(*shape_t)
-        axes = inv_perm + [i + self.n_bdy for i in inv_perm]
-        op_reordered = np.transpose(t, axes).reshape(self.d_bdy, self.d_bdy)
-        return self._V.conj().T @ op_reordered @ self._V
+        """Apply the trace adjoint to a Hermitian observable on the retained region."""
+        ops = self._erasure_blocks(region_A)
+        return _herm(np.einsum("kal,kam->lm", ops.conj(), op_A @ ops))
 
 
 class EntanglementWedgeReconstructor:
@@ -503,7 +481,6 @@ class ModularFlowConceptExtractor:
 
 
 __all__ = [
-    "HolographicCodeConfig",
     "WedgeRecoveryReport",
     "QESAnalysisResult",
     "ModularSpectralDecomposition",

@@ -4,18 +4,22 @@ import argparse
 import json
 from pathlib import Path
 
-from openqml.quantum_ai import QuantumOmegaClosedLoop, TextStudyData
+from openqml.quantum_ai import QAMReadout, QuantumOmegaClosedLoop, TextStudyData
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "data", type=Path, help="UTF-8 JSON with training, evaluation and order_pairs"
+        "data", type=Path, help="UTF-8 JSON with training, evaluation, order_pairs and readout"
     )
     parser.add_argument("--seed", type=int, required=True)
     args = parser.parse_args()
-    data = TextStudyData(**json.loads(args.data.read_text(encoding="utf-8")))
-    report = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(data, seed=args.seed)
+    raw = json.loads(args.data.read_text(encoding="utf-8"))
+    readout = QAMReadout(**raw.pop("readout"))
+    data = TextStudyData(**raw)
+    report = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(
+        data, seed=args.seed, readout=readout
+    )
 
     print("Channel recovery")
     print(

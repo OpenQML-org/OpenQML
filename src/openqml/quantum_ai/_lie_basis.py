@@ -70,3 +70,20 @@ def admit_tokens(encoder, count: int, copies: int = 8) -> None:
         encoder._budget,
         "Dense token states",
     )
+
+
+def _su4_basis() -> np.ndarray:
+    """15 orthonormal traceless Hermitian generators of su(4)."""
+    paulis = [
+        np.eye(2, dtype=np.complex128),
+        np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
+        np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128),
+        np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
+    ]
+    gens = []
+    for i in range(4):
+        for j in range(4):
+            if i == 0 and j == 0:
+                continue
+            gens.append(np.kron(paulis[i], paulis[j]) / 2.0)
+    return np.stack(gens, axis=0)

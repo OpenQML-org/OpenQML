@@ -1,19 +1,4 @@
-"""Component 34: 6-Qubit Floquet Honeycomb Dynamical QEC & ISG Automorphism Engine.
-
-Implements a Hastings-Haah dynamical Floquet code on the
-6-qubit K_{3,3} honeycomb-torus graph (dim = 64):
-1. Period-3 two-body check schedule:
-     Round r % 3 == 0 (XX checks): XXIIII, IIXXII, IIIIXX
-     Round r % 3 == 1 (YY checks): IYYIII, IIIYYI, YIIIIY
-     Round r % 3 == 2 (ZZ checks): ZIIZII, IZIIZI, IIZIIZ
-2. Global plaquette stabilizers W_X = X^{otimes 6}, W_Y = Y^{otimes 6}, W_Z = Z^{otimes 6}
-   commuting with all 9 two-body checks ([M_e, W_alpha] = 0) and obeying W_X W_Y W_Z = -I.
-3. Exact Born-rule projective state evolution across rounds r = 0..3 forming a rank-4
-   Instantaneous Stabilizer Group (ISG) encoding k = 2 dynamical logical qubits.
-4. Deterministic single-qubit Pauli error syndrome detection:
-     - X_0 fault flips <W_Y> and <W_Z> (delta = -1 each) while preserving <W_X>.
-     - Z_2 fault flips <X_2 X_3> and both <W_X>, <W_Y> deterministically.
-"""
+"""Floquet parity checks on a supplied three-colour matching schedule."""
 
 from __future__ import annotations
 
@@ -22,10 +7,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..errors import ResourceError
+from ..ir.core import integer
+from ._state_workspace import budget_bytes, require_bytes
+from .qldpc_holographic import build_stabilizer_isometry, gf2_rank
+
 
 @dataclass(frozen=True)
 class FloquetHoneycombReport:
-    """Quantitative verification report for 6-Qubit Floquet Honeycomb Dynamical QEC."""
+    """Plaquette observables and fault responses at the selected sites."""
 
     n_qubits: int
     hilbert_dim: int
@@ -34,177 +24,181 @@ class FloquetHoneycombReport:
     isg_rank: int
     logical_qubits_k: int
     round_plaquette_expectations: tuple[tuple[float, float, float], ...]
-    x0_fault_delta_wx: float
-    x0_fault_delta_wy: float
-    x0_fault_delta_wz: float
-    z2_fault_delta_x2x3: float
-    z2_fault_delta_wx: float
-    z2_fault_delta_wy: float
+    x_site: int
+    z_site: int
+    x_fault_delta_wx: float
+    x_fault_delta_wy: float
+    x_fault_delta_wz: float
+    z_fault_delta_pair: float
+    z_fault_delta_wx: float
+    z_fault_delta_wy: float
     syndrome_integrity_score: float
     born_probabilities: tuple[float, ...]
     protected_state: np.ndarray
 
 
 class FloquetHoneycombDynamicalQECEngine:
-    """Exact 6-qubit K_{3,3} period-3 Floquet Honeycomb Dynamical QEC engine."""
+    """Project X, Y and Z pair matchings, then return to the X matching.
 
-    SCHEDULE: tuple[tuple[str, ...], ...] = (
-        ("XXIIII", "IIXXII", "IIIIXX"),
-        ("IYYIII", "IIIYYI", "YIIIIY"),
-        ("ZIIZII", "IZIIZI", "IIZIIZ"),
-    )
+    Each matching partitions the sites into pairs. The parity of the last
+    X pair follows from the measured global Z and the other pair parities.
+    """
 
-    def __init__(self) -> None:
-        self.n_qubits = 6
-        self.dim = 1 << self.n_qubits
+    def __init__(
+        self,
+        matchings: Sequence[Sequence[tuple[int, int]]],
+        *,
+        x_site: int,
+        z_site: int,
+        max_memory_mb: float | None = None,
+    ) -> None:
+        if len(matchings) != 3:
+            raise ValueError("Supply one matching per Pauli axis in X, Y, Z order.")
+        self.n_qubits = n = 2 * len(matchings[0])
+        if n < 4:
+            raise ValueError("At least two pairs are needed to encode a logical qubit.")
+        self.max_memory_mb = max_memory_mb
+        self._budget = budget_bytes(max_memory_mb)
+        if n >= self._budget.bit_length():
+            raise ResourceError("The Floquet state exceeds the memory budget.")
+        self.dim = 1 << n
+        require_bytes(256 * self.dim, self._budget, "Floquet state and parity work arrays")
+        self.matchings = tuple(
+            tuple((integer(i, "site"), integer(j, "site")) for i, j in pairs) for pairs in matchings
+        )
+        for pairs in self.matchings:
+            if sorted(i for pair in pairs for i in pair) != list(range(n)):
+                raise ValueError("Each matching must cover every site exactly once.")
+        self.x_site = integer(x_site, "x_site")
+        self.z_site = integer(z_site, "z_site")
+        if max(self.x_site, self.z_site) >= n:
+            raise ValueError("A fault site lies outside the supplied register.")
+        self.x_check = next(pair for pair in self.matchings[0] if self.z_site in pair)
         self._pauli = {
             "I": np.eye(2, dtype=np.complex128),
-            "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-            "Y": np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128),
-            "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
+            "X": np.array([[0, 1], [1, 0]], dtype=np.complex128),
+            "Y": np.array([[0, -1j], [1j, 0]], dtype=np.complex128),
+            "Z": np.diag([1.0, -1.0]).astype(np.complex128),
         }
-        self.wx = self.pauli_op("XXXXXX")
-        self.wy = self.pauli_op("YYYYYY")
-        self.wz = self.pauli_op("ZZZZZZ")
-        self.checks: list[list[np.ndarray]] = [
-            [self.pauli_op(lbl) for lbl in rnd] for rnd in self.SCHEDULE
-        ]
+        self.checks = tuple(
+            tuple(self.word(axis, pair) for pair in pairs)
+            for axis, pairs in zip("XYZ", self.matchings, strict=True)
+        )
+        self.plaquettes = tuple(axis * n for axis in "XYZ")
+        self.generators = (*self.checks[0], self.plaquettes[2])
+        symp = np.array(
+            [[ch in "XY" for ch in word] + [ch in "ZY" for ch in word] for word in self.generators],
+            dtype=np.uint8,
+        )
+        self.isg_rank = gf2_rank(symp)
+        self._indices = np.arange(self.dim, dtype=np.intp)
+
+    def word(self, axis, sites):
+        return "".join(axis if i in sites else "I" for i in range(self.n_qubits))
+
+    def isometry(self):
+        return build_stabilizer_isometry(self.generators, max_memory_mb=self.max_memory_mb)
 
     def pauli_op(self, label: str) -> np.ndarray:
-        """Build exact 64x64 tensor-product Pauli operator from a 6-char string."""
-        op = np.array([[1.0]], dtype=np.complex128)
+        """Materialize an operator only when a density-matrix consumer requests it."""
+        if len(label) != self.n_qubits or set(label) - set(self._pauli):
+            raise ValueError("Expected one Pauli symbol per site.")
+        require_bytes(16 * 4 * self.dim**2, self._budget, "Dense Pauli operator")
+        op = np.ones((1, 1), dtype=np.complex128)
         for ch in label:
             op = np.kron(op, self._pauli[ch])
         return op
 
-    @staticmethod
-    def _project_check(
-        psi: np.ndarray, check_op: np.ndarray, outcome: int = 1
-    ) -> tuple[np.ndarray, float]:
-        """Apply exact Born projective measurement P_{outcome} = (I + outcome * M) / 2."""
-        psi_proj = 0.5 * (psi + float(outcome) * (check_op @ psi))
-        prob = float(np.real(np.vdot(psi_proj, psi_proj)))
-        if prob < 1e-14:
-            # Fallback to opposite eigenbranch if chosen outcome has zero Born weight
-            psi_proj = 0.5 * (psi - float(outcome) * (check_op @ psi))
-            prob = float(np.real(np.vdot(psi_proj, psi_proj)))
-        return psi_proj / np.sqrt(max(prob, 1e-15)), prob
+    def _apply(self, psi, word):
+        flip = 0
+        parity = np.zeros(self.dim, dtype=np.int8)
+        for j, ch in enumerate(reversed(word)):
+            if ch in "XY":
+                flip |= 1 << j
+            if ch in "YZ":
+                parity ^= ((self._indices >> j) & 1).astype(np.int8)
+        out = np.empty_like(psi, dtype=np.complex128)
+        out[self._indices ^ flip] = psi * ((1 - 2 * parity) * (1j ** word.count("Y")))
+        return out
 
-    def _plaquette_exps(self, psi: np.ndarray) -> tuple[float, float, float]:
-        ex = float(np.real(np.vdot(psi, self.wx @ psi)))
-        ey = float(np.real(np.vdot(psi, self.wy @ psi)))
-        ez = float(np.real(np.vdot(psi, self.wz @ psi)))
-        return ex, ey, ez
+    def _plaquette_exps(self, psi):
+        return tuple(float(np.vdot(psi, self._apply(psi, word)).real) for word in self.plaquettes)
 
     def verify_algebra(self) -> tuple[float, float]:
-        """Verify [M_e, W_alpha] = 0 for all 9 checks and W_X W_Y W_Z = -I."""
-        max_comm = 0.0
-        for rnd in self.checks:
-            for m_op in rnd:
-                for w_op in (self.wx, self.wy, self.wz):
-                    comm = m_op @ w_op - w_op @ m_op
-                    norm = float(np.linalg.norm(comm, ord="fro"))
-                    if norm > max_comm:
-                        max_comm = norm
-        prod_err = float(
-            np.linalg.norm(
-                self.wx @ self.wy @ self.wz + np.eye(self.dim, dtype=np.complex128),
-                ord="fro",
-            )
+        """Use Pauli anticommutation parity and the local product XYZ."""
+        anticommutes = any(
+            sum(a != "I" and a != b for a, b in zip(check, word, strict=True)) % 2
+            for group in self.checks
+            for check in group
+            for word in self.plaquettes
         )
-        return max_comm, prod_err
+        prod = self._pauli["X"] @ self._pauli["Y"] @ self._pauli["Z"]
+        delta = np.linalg.norm(prod - 1j * self._pauli["I"])
+        return float(2 * np.sqrt(self.dim) * anticommutes), float(delta)
 
     def evaluate(self, stimulus: Sequence[float]) -> FloquetHoneycombReport:
-        """Run 4 Floquet rounds (r=0..3), verify rank-4 ISG, and test X_0 / Z_2 syndrome
-        detection.
-        """
         max_comm, prod_err = self.verify_algebra()
-
-        # Prepare stimulus-modulated initial product state on 6 qubits
         vec = np.asarray(stimulus, dtype=np.float64).ravel()
-        if vec.size == 0:
-            vec = np.linspace(0.2, 0.9, 6)
-        angles = np.resize(vec, self.n_qubits)
-        psi = np.array([1.0], dtype=np.complex128)
-        for idx, ang in enumerate(angles):
-            th = 0.35 + 0.25 * np.tanh(float(ang)) + 0.07 * idx
-            q_state = np.array([np.cos(th), np.sin(th) * np.exp(0.3j * idx)], dtype=np.complex128)
-            psi = np.kron(psi, q_state)
-        psi = psi / np.linalg.norm(psi)
-
-        # Evolve through r = 0, 1, 2, 3 projecting into +1 outcome of each round's 3 checks
-        # Note: after r = 0 (XX), r = 1 (YY), r = 2 (ZZ), W_X W_Y W_Z = -I is enforced
-        # automatically!
-        # Let's track plaquette expectations after each round.
-        round_exps: list[tuple[float, float, float]] = []
-        for r in range(4):
-            rnd_checks = self.checks[r % 3]
-            for m_op in rnd_checks:
-                psi, _ = self._project_check(psi, m_op, outcome=1)
+        if not vec.size or not np.isfinite(vec).all():
+            raise ValueError("Supply finite, nonempty rotation angles.")
+        # Accumulate all supplied rotations even if there are more than n.
+        angles = np.bincount(
+            np.arange(vec.size) % self.n_qubits, weights=vec, minlength=self.n_qubits
+        )
+        psi = np.ones(1, dtype=np.complex128)
+        for theta in angles:
+            psi = np.kron(psi, [np.cos(theta / 2), np.sin(theta / 2)])
+        round_exps = []
+        for group in (*self.checks, self.checks[0]):
+            for word in group:
+                other = self._apply(psi, word)
+                projected = psi + other
+                if np.linalg.norm(projected) < 1e-12:
+                    projected = psi - other
+                psi = projected / np.linalg.norm(projected)
             round_exps.append(self._plaquette_exps(psi))
 
-        # At r = 3 (XX round), ISG is generated by {XXIIII, IIXXII, IIIIXX, W_Z} -> rank = 4, k = 6
-        # - 4 = 2.
-        # Verify exact stabilizer eigenvalues of the 4 independent ISG generators:
-        # XXIIII, IIXXII, IIIIXX (all +1), plus W_Z (whose eigenvalue is +/-1; W_X = product of XX
-        # checks = +1,
-        # W_Y = -W_X W_Z = -W_Z).
-        # Let's check exact GF(2) stabilizer rank of {XXIIII, IIXXII, IIIIXX, W_Z}:
-        # Binary symplectic matrix rows (X_0..X_5 | Z_0..Z_5):
-        symp = np.array(
-            [
-                [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],  # XXIIII
-                [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],  # IIXXII
-                [0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0],  # IIIIXX
-                [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],  # ZZZZZZ (W_Z)
-            ],
-            dtype=np.int64,
-        )
-        # Exact rank over R (matches GF(2) here since rows have disjoint support)
-        isg_rank = int(np.linalg.matrix_rank(symp))
+        isg_rank = self.isg_rank
         k_logical = self.n_qubits - isg_rank
-
-        # Baseline plaquette & check expectations on protected state psi
-        wx0, wy0, wz0 = self._plaquette_exps(psi)
-        x2x3_op = self.pauli_op("IIXXII")
-        x2x3_0 = float(np.real(np.vdot(psi, x2x3_op @ psi)))
-
-        # Fault test 1: Single-qubit X_0 error -> anticommutes with W_Y and W_Z, commutes with W_X
-        x0_op = self.pauli_op("XIIIII")
-        psi_x0 = x0_op @ psi
-        wx_x0, wy_x0, wz_x0 = self._plaquette_exps(psi_x0)
+        wx0, wy0, wz0 = round_exps[-1]
+        x_check = self.word("X", self.x_check)
+        pair_0 = float(np.vdot(psi, self._apply(psi, x_check)).real)
+        psi_x = self._apply(psi, self.word("X", (self.x_site,)))
+        wx_xfault, wy_xfault, wz_xfault = self._plaquette_exps(psi_x)
         # Normalized sign flip delta: (after * before) gives -1.0 for deterministic flip, +1.0 for
         # invariant
-        d_wx_x0 = float(wx_x0 - wx0)
+        d_wx_xfault = float(wx_xfault - wx0)
         # Express as exact flip indicator: -1.0 if flipped, 0.0 if unchanged
-        flip_wy_x0 = -1.0 if (wy0 * wy_x0 < -0.5) else 0.0
-        flip_wz_x0 = -1.0 if (wz0 * wz_x0 < -0.5) else 0.0
+        flip_wy_xfault = -1.0 if (wy0 * wy_xfault < -0.5) else 0.0
+        flip_wz_xfault = -1.0 if (wz0 * wz_xfault < -0.5) else 0.0
 
-        # Fault test 2: Single-qubit Z_2 error -> anticommutes with IIXXII, W_X, and W_Y
-        z2_op = self.pauli_op("IIZIII")
-        psi_z2 = z2_op @ psi
-        wx_z2, wy_z2, _ = self._plaquette_exps(psi_z2)
-        x2x3_z2 = float(np.real(np.vdot(psi_z2, x2x3_op @ psi_z2)))
-        flip_x2x3_z2 = -1.0 if (x2x3_0 * x2x3_z2 < -0.5) else 0.0
-        flip_wx_z2 = -1.0 if (wx0 * wx_z2 < -0.5) else 0.0
-        flip_wy_z2 = -1.0 if (wy0 * wy_z2 < -0.5) else 0.0
+        psi_z = self._apply(psi, self.word("Z", (self.z_site,)))
+        wx_zfault, wy_zfault, _ = self._plaquette_exps(psi_z)
+        pair_zfault = float(np.real(np.vdot(psi_z, self._apply(psi_z, x_check))))
+        flip_pair_zfault = -1.0 if (pair_0 * pair_zfault < -0.5) else 0.0
+        flip_wx_zfault = -1.0 if (wx0 * wx_zfault < -0.5) else 0.0
+        flip_wy_zfault = -1.0 if (wy0 * wy_zfault < -0.5) else 0.0
 
         # Deterministic syndrome integrity score (1.0 when all 5 flips fire and W_X stays invariant
-        # under X_0)
+        # under the X fault)
         checks_passed = (
-            (abs(d_wx_x0) < 1e-10)
-            and (flip_wy_x0 == -1.0)
-            and (flip_wz_x0 == -1.0)
-            and (flip_x2x3_z2 == -1.0)
-            and (flip_wx_z2 == -1.0)
-            and (flip_wy_z2 == -1.0)
+            (abs(d_wx_xfault) < 1e-10)
+            and (flip_wy_xfault == -1.0)
+            and (flip_wz_xfault == -1.0)
+            and (flip_pair_zfault == -1.0)
+            and (flip_wx_zfault == -1.0)
+            and (flip_wy_zfault == -1.0)
         )
         integrity = 1.0 if checks_passed else 0.0
 
-        # Exact Born-rule readout over the 4 logical computational sectors (grouped from 64 basis
-        # states)
-        probs_64 = np.abs(psi) ** 2
-        born_4 = tuple(float(np.sum(probs_64[i * 16 : (i + 1) * 16])) for i in range(4))
+        sectors = np.zeros(self.dim, dtype=np.intp)
+        for i, j in self.matchings[0][:-1]:
+            parity = (
+                (self._indices >> (self.n_qubits - 1 - i))
+                ^ (self._indices >> (self.n_qubits - 1 - j))
+            ) & 1
+            sectors = (sectors << 1) | parity
+        probs = np.bincount(sectors, weights=np.abs(psi) ** 2, minlength=1 << k_logical)
 
         return FloquetHoneycombReport(
             n_qubits=self.n_qubits,
@@ -214,13 +208,15 @@ class FloquetHoneycombDynamicalQECEngine:
             isg_rank=isg_rank,
             logical_qubits_k=k_logical,
             round_plaquette_expectations=tuple(round_exps),
-            x0_fault_delta_wx=d_wx_x0,
-            x0_fault_delta_wy=flip_wy_x0,
-            x0_fault_delta_wz=flip_wz_x0,
-            z2_fault_delta_x2x3=flip_x2x3_z2,
-            z2_fault_delta_wx=flip_wx_z2,
-            z2_fault_delta_wy=flip_wy_z2,
+            x_site=self.x_site,
+            z_site=self.z_site,
+            x_fault_delta_wx=d_wx_xfault,
+            x_fault_delta_wy=flip_wy_xfault,
+            x_fault_delta_wz=flip_wz_xfault,
+            z_fault_delta_pair=flip_pair_zfault,
+            z_fault_delta_wx=flip_wx_zfault,
+            z_fault_delta_wy=flip_wy_zfault,
             syndrome_integrity_score=integrity,
-            born_probabilities=born_4,
+            born_probabilities=tuple(map(float, probs)),
             protected_state=psi,
         )

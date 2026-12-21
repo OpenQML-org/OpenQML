@@ -1,36 +1,4 @@
-"""HQ-QID Sovereign Quantum Continuum (34-component Deep State-Level Physical Coupling).
-
-Moves decisively beyond late Born-probability averaging into a true closed-loop,
-multi-physics state-level / Hamiltonian-level / supermap-level coupling architecture
-unifying all 34 pure-quantum-physics-native pillars on exact Hilbert-space unitary,
-CPTP, and Born-rule dynamics:
-
-- Stage 1 (Thermodynamic Battery -> Topological Majorana Braiding -> Excited State Seed):
-    Collective Quantum Battery ergotropy W_erg gates the exact non-Abelian Ivanov
-    Majorana braiding operator B_12 B_23 acting on the 4D parity-protected excited state |psi_0>.
-- Stage 2 (True Physical Quantum Switch Supermap over Engine Unitaries):
-    Extracts two genuinely non-commuting 4D physical unitaries directly from Stage 1
-    Majorana braiding (U_A = B_12 B_23) and Component 32 GQSP/QSVT semantic Hamiltonian
-    evolution (U_B = U_eff^2 = exp(-i 2 t H_sem)) and places them inside an exact coherent
-    Quantum Switch:
-      |Psi_sw> = (|0>_c x U_B U_A |psi> + |1>_c x U_A U_B |psi>) / sqrt(2).
-    Hadamard control readout verifies P(c = -) = (1/4) ||[U_A, U_B]|psi>||^2 > 0
-    (and identically 0.0 for the commuting control ablation [U_A, U_B] = 0).
-- Stage 3 (Switch Density Matrix -> Chaos-Modulated Amplitude Damping -> Exact 4D Petz Recovery ->
-MIPT):
-    Traces out the control qubit to obtain the 4x4 mixed state rho_sw = Tr_c(|Psi_sw><Psi_sw|),
-    passes rho_sw through 2-qubit amplitude damping N_gamma (with damping rate gamma modulated
-    by the Kicked Top Floquet chaos spectral transition delta), and applies exact Barnum-Knill
-    Petz recovery R_{sigma, N_gamma} using the regularized switch-subspace prior
-      sigma = (1 - lam) Pi_sw / rank(Pi_sw) + lam I_4 / 4.
-    Verifies strict Uhlmann fidelity restoration F(rho_sw, rho_rec) > F(rho_sw, rho_noisy),
-    then feeds the recovered state purity into the MIPT critical memory-horizon controller.
-- Stage 4 (Heisenberg Metrology + Kerr-Cat Bosonic Bias + Floquet QEC + Unified Born Collapse):
-    Interrogates the recovered state across all 34 components, cross-verifies Component 33
-    (Kerr-Cat exponential noise bias > 10^7) and Component 34 (6-qubit Floquet Honeycomb
-    dynamical QEC), runs an explicit uncoupled-vs-coupled ablation proving physical state-level
-    coupling gain, and executes exact one-shot Born-rule collapse (sum p_i = 1.0).
-"""
+"""Combine an optical signal, a Floquet readout and the supplied quantum dynamics."""
 
 from __future__ import annotations
 
@@ -173,11 +141,20 @@ def _exact_petz_recovery(
 class SovereignQuantumContinuum:
     """HQ-QID 34-component Deep State-Level Coupled Pure-Quantum AI."""
 
-    def __init__(self) -> None:
-        self.omega = PureQuantumOmegaOrganism()
-        self.gqsp_engine = QuantumSingularValueHolonomyEngine(dim=8, gqsp_degree=8)
-        self.kerr_cat_engine = BosonicKerrCatReservoirEngine(n_fock=30, kerr=1.0)
-        self.floquet_qec_engine = FloquetHoneycombDynamicalQECEngine()
+    def __init__(
+        self,
+        *,
+        omega: PureQuantumOmegaOrganism,
+        gqsp: QuantumSingularValueHolonomyEngine,
+        kerr_cat: BosonicKerrCatReservoirEngine,
+        floquet: FloquetHoneycombDynamicalQECEngine,
+    ) -> None:
+        if gqsp.basis.shape[1] != 4:
+            raise ValueError("The braid needs a four-column effective_basis.")
+        self.omega = omega
+        self.gqsp_engine = gqsp
+        self.kerr_cat_engine = kerr_cat
+        self.floquet_qec_engine = floquet
 
     @staticmethod
     def _build_majorana_braid_unitaries_4d() -> tuple[np.ndarray, np.ndarray]:
@@ -220,7 +197,7 @@ class SovereignQuantumContinuum:
         # --- STAGE 2: Exact Coherent Quantum Switch over (U_A = Majorana Braid, U_B = GQSP
         # Hamiltonian) ---
         u_a = u_braid
-        u_b_base = gqsp_rep.effective_unitary_4d
+        u_b_base = gqsp_rep.effective_unitary
         u_b = u_b_base @ u_b_base  # exp(-i 2.30 H_sem) for strong non-commuting causal interference
         comm_ab = u_a @ u_b - u_b @ u_a
         comm_norm = float(np.linalg.norm(comm_ab, ord="fro"))
@@ -319,15 +296,15 @@ class SovereignQuantumContinuum:
         p_gqsp = np.asarray(gqsp_rep.born_probabilities, dtype=np.float64)
         p_floquet = np.asarray(floquet_rep.born_probabilities, dtype=np.float64)
         if p_gqsp.size != 4:
-            p_gqsp = np.resize(p_gqsp, 4)
+            p_gqsp = np.bincount(np.arange(p_gqsp.size) % 4, weights=p_gqsp, minlength=4)
         if p_floquet.size != 4:
-            p_floquet = np.resize(p_floquet, 4)
+            p_floquet = np.bincount(np.arange(p_floquet.size) % 4, weights=p_floquet, minlength=4)
 
         weights = np.sqrt(np.maximum(p_gqsp, 1e-9) * np.maximum(p_floquet, 1e-9))
         born_raw = diag_rec * weights
         born_sum = float(np.sum(born_raw))
         if born_sum <= 1e-15:
-            born_probs = np.full(4, 0.25, dtype=np.float64)
+            raise ValueError("The coupled measurement has zero support.")
         else:
             born_probs = born_raw / born_sum
 
@@ -343,7 +320,7 @@ class SovereignQuantumContinuum:
             and kerr_rep.noise_bias_high > 1e6
             and kerr_rep.z_gate_fidelity > 0.999
             and floquet_rep.max_commutator_norm < 1e-12
-            and floquet_rep.isg_rank == 4
+            and floquet_rep.isg_rank == len(self.floquet_qec_engine.generators)
             and floquet_rep.syndrome_integrity_score == 1.0
             and coupling.switch_control_p_minus > 1e-3
             and coupling.switch_p_minus_abs_err < 1e-12

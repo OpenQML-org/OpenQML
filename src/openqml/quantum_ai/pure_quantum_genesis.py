@@ -62,13 +62,13 @@ class PureQuantumGenesisBrain:
     Born-rule collapse — completely free of classical neural shells.
     """
 
-    def __init__(self, mbqc_qubits: int = 5) -> None:
+    def __init__(self, mbqc_qubits: int, core: GenesisAutopoieticCore) -> None:
         self.mbqc_engine = MBQCClusterCognitionEngine(n_qubits=mbqc_qubits)
         self.adiabatic_engine = AdiabaticInstantonReasoningEngine()
         self.zeno_engine = QuantumZenoSteeringEngine()
         self.holonomic_memory = HolonomicWilczekZeeMemory()
         self.swapping_web = EntanglementSwappingWeb()
-        self.genesis_core = GenesisAutopoieticCore()
+        self.genesis_core = core
 
     def think_one_shot(
         self,

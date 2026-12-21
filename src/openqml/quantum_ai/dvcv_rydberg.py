@@ -59,7 +59,7 @@ class HybridDVCVSemanticEncoder:
     non-Gaussian Self-Kerr gates, and finite-energy GKP |0_GKP> preparation.
     """
 
-    def __init__(self, n_fock: int = 24) -> None:
+    def __init__(self, n_fock: int) -> None:
         if n_fock < 4:
             raise ValueError("n_fock must be >= 4.")
         self.n_fock = int(n_fock)

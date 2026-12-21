@@ -145,7 +145,7 @@ class FeedbackQRCAndTDQELM:
 
     def __init__(
         self,
-        num_qubits: int = 5,
+        num_qubits: int,
         *,
         j_coupling: float = 1.0,
         hx: float = 1.05,

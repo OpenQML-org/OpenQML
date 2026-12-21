@@ -191,7 +191,6 @@ from .higher_order_qlogic import quantum_relation_compose as quantum_relation_co
 from .holographic_bulk_cognition import (
     EntanglementWedgeReconstructor as EntanglementWedgeReconstructor,
 )
-from .holographic_bulk_cognition import HolographicCodeConfig as HolographicCodeConfig
 from .holographic_bulk_cognition import HolographicIsometryCode as HolographicIsometryCode
 from .holographic_bulk_cognition import ModularFlowConceptExtractor as ModularFlowConceptExtractor
 from .holographic_bulk_cognition import ModularSpectralDecomposition as ModularSpectralDecomposition
@@ -346,12 +345,12 @@ from .qldpc_holographic import HolographicFLMResult as HolographicFLMResult
 from .qldpc_holographic import RelayBPDecodeResult as RelayBPDecodeResult
 from .qldpc_holographic import boundary_entropy_bits as boundary_entropy_bits
 from .qldpc_holographic import build_bivariate_bicycle_code as build_bivariate_bicycle_code
-from .qldpc_holographic import build_happy_513_tensor as build_happy_513_tensor
-from .qldpc_holographic import contract_two_pentagon_patch as contract_two_pentagon_patch
+from .qldpc_holographic import build_stabilizer_isometry as build_stabilizer_isometry
+from .qldpc_holographic import contract_code_patch as contract_code_patch
 from .qldpc_holographic import gf2_rank as gf2_rank
 from .qldpc_holographic import holographic_erasure_decode as holographic_erasure_decode
 from .qldpc_holographic import relay_bp_osd0_decode as relay_bp_osd0_decode
-from .qldpc_holographic import verify_happy_rt_flm as verify_happy_rt_flm
+from .qldpc_holographic import verify_holographic_entropies as verify_holographic_entropies
 from .qldpc_holographic import verify_perfect_tensor as verify_perfect_tensor
 from .qot_bottleneck import EntropicQOTResult as EntropicQOTResult
 from .qot_bottleneck import LindbladBKMResult as LindbladBKMResult
@@ -374,6 +373,8 @@ from .quantum_apex_autonomous import (
     ApexAutonomousQuantumIntelligence as ApexAutonomousQuantumIntelligence,
 )
 from .quantum_apex_autonomous import ApexAutonomousReport as ApexAutonomousReport
+from .quantum_apex_autonomous import ContextualProbe as ContextualProbe
+from .quantum_apex_autonomous import ContinualSchedule as ContinualSchedule
 from .quantum_apex_autonomous import (
     LindbladDissipativeCoolingQAM as LindbladDissipativeCoolingQAM,
 )
@@ -460,6 +461,7 @@ from .quantum_omega_closedloop import (
     ClosedLoopQuantumSSLAndActiveEngine as ClosedLoopQuantumSSLAndActiveEngine,
 )
 from .quantum_omega_closedloop import OmegaClosedLoopReport as OmegaClosedLoopReport
+from .quantum_omega_closedloop import QAMReadout as QAMReadout
 from .quantum_omega_closedloop import QuantumOmegaClosedLoop as QuantumOmegaClosedLoop
 from .quantum_omega_closedloop import (
     ZeroForgettingSU8ContinualEngine as ZeroForgettingSU8ContinualEngine,

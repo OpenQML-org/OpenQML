@@ -266,9 +266,11 @@ influence those wires. The memory budget applies to the modeled work arrays.
 
 ## HQ-QID closed-loop studies
 
-`QuantumOmegaClosedLoop` runs four studies on inputs it constructs with the
-specified seed. The combined run returns an `OmegaClosedLoopReport`. Call
-`.run(seed=…)` on an individual study to get just that study's metrics.
+`QuantumOmegaClosedLoop` combines three numerical studies with a text and
+readout study. The three numerical studies generate states from the supplied
+seed and keep the physical systems listed below. The text study takes your
+labelled splits and noise parameters. To run it on its own, use
+`engine.qam_oov.run(data, readout=readout, seed=seed)`.
 [Source](../src/openqml/quantum_ai/quantum_omega_closedloop.py)
 
 | Study | Model and task | Report fields to inspect |
@@ -276,33 +278,119 @@ specified seed. The combined run returns an `OmegaClosedLoopReport`. Call
 | Channel recovery (`petz_kl`) | Fit a rotated Petz map for a two-qubit channel with coherent drift, biased amplitude damping, and dephasing. The fit uses a fixed prior and projects the recovery operators with a polar decomposition. The photon-loss study alternates recovery and code-isometry updates in an 11-level Fock space. | `blind_polar_petz_fid` for mean fidelity on separately sampled input states, `bosonic_kl_after` for the Knill–Laflamme residual, and `bosonic_cptp_err` for trace preservation. |
 | Continual learning (`qcl_su8`) | Train a three-qubit SU(8) model with 99 parameters on four binary tasks in sequence. The update uses a spectral projection of the symmetric logarithmic derivative quantum Fisher information matrix (SLD-QFIM) and replay anchored to earlier states and readouts. | `su8_hybrid_qfish_acc` for final mean accuracy and `su8_hybrid_qfish_bwt` for backward transfer. |
 | Few-shot transfer and active learning (`ssl_active`) | Learn a subspace from unlabeled state pairs with a regularized Hilbert–Schmidt eigenproblem. Classify new states using Bures–Wasserstein distances to class barycenters with two labels per class. The separate active-learning study scores its pool using leverage, marginal Holevo information, and quantum Fisher information. | `ssl_ood_pretrained_acc` for transfer accuracy and `active_final_acc` for accuracy after five active queries in the simulated pool. |
-| Associative memory and subword readout (`qam_oov`) | Apply a fixed Kraus channel before reading out noisy states. The subword encoder multiplies SU(4) transformations in character-group order, and compares held-out word variants with class prototypes by Bures–Wasserstein distance. | `qam_denoised_fid` and `qam_denoised_acc` for the readout study. `subword_oov_acc` measures held-out words, and `subword_order_dist` measures the Frobenius distance between two orderings. |
+| Associative memory and subword readout (`qam_oov`) | Reset the noise bit in each occupied basin. The subword encoder uses ordered SU(d) transformations, with d equal to the class count or two for a single class. Pure-state overlaps give the same nearest neighbours as Bures distance. | `qam_denoised_fid` and `qam_denoised_acc` for the readout study. `subword_oov_acc` measures held-out words, and `subword_order_dist` measures the Frobenius distance between two orderings. |
 
 ```python
-from openqml.quantum_ai import QuantumOmegaClosedLoop, TextStudyData
+from openqml.quantum_ai import QAMReadout, QuantumOmegaClosedLoop, TextStudyData
 
 
-def evaluate(training, evaluation, order_pairs, seed):
+def evaluate(training, evaluation, order_pairs, noise, seed):
     data = TextStudyData(training, evaluation, order_pairs)
-    return QuantumOmegaClosedLoop().run_full_closedloop_benchmark(data, seed=seed)
+    return QuantumOmegaClosedLoop().run_full_closedloop_benchmark(
+        data, seed=seed, readout=QAMReadout(**noise)
+    )
 ```
 
 The JSON file for `examples/demo_quantum_omega_closedloop.py` uses
 `training` and `evaluation` arrays of text and integer-label pairs, plus
 `order_pairs` containing two strings each. Labels start at zero.
-The four-class optical studies also require `entailment_triples`.
-The singularity experiment takes a separate `RelationStudyData` object
-with positive and negative training edges, evaluation paths and analogies.
-The number of entities and relations follows the supplied graph.
+Include a `readout` object with `p_flip`, `p_depolarize`, `readout_std`
+and `trials_per_class`. The two probabilities must be in [0, 1]. Each trial
+uses the same readout noise for both measurements. The register has one
+noise bit and enough label bits to address the training classes. Extra
+basis states pass through unchanged. The success projectors omit noise
+and unused outcomes, so their probabilities can sum to less than one.
 
 Use `report.to_dict()` for JSON output. To fit your own data with the same
 backend, create the classifier with `engine.ssl_active.classifier(circuit, wires=(1,))`.
-The numerical studies generate states from the seed. The text study uses your data.
 
 Accuracy fields are fractions. Backward transfer is the mean change in
 earlier-task accuracy between learning each task and finishing the sequence.
 A negative value indicates a drop. Report values describe the generated
 states, tasks, and noise for the chosen seed.
+
+### Optical and continual studies
+
+A complex `code_isometry` with orthonormal columns specifies the physical
+and logical spaces. For the optical switch, each row represents a Fock level
+and each column a class. Supply `alpha`, `duration`, `kappa_dt`, `p_phi`,
+`phase_angle`, a nonempty sequence of `(theta, phi)` pairs in `gqsp_angles`,
+and `initial_phase`. Both suites use `TextStudyData` with `entailment_triples`.
+
+- Construct `PureQuantumIntelligence` with an `UnbrokenBlindPetzOpticalChannel`.
+  Pass the logical Kraus operators, memory and training parameters to
+  `run_autonomous_intelligence_suite`. The operators must preserve trace.
+- Construct `ApexAutonomousQuantumIntelligence` with a
+  `SuperPetzCoTrainableOpticalPipeline` and a `LindbladDissipativeCoolingQAM`
+  of matching dimension. Pass a `ContinualSchedule` for both training phases
+  and a `ContextualProbe` with a state, projectors and expected intermediate
+  states to `run_apex_suite`. Both optimizers see the same phase schedule.
+- In both reports, `all_invariants_passed` checks numerical constraints such
+  as trace preservation and probability normalization. Inspect accuracy,
+  risk and recovery metrics separately for your data and channel.
+
+`QuantumSingularityAutonomous` accepts a physical code matrix and physical
+Kraus operators. Its logical dimension, signal degree, minimum recovery rank
+and class count are independent. Specify the number of classes, lexical and
+subword bucket counts, Magnus coefficient, basin size, damping probability
+and seed. The rows of `gqsp_angles` are `(theta, phi, lambda)` triples. A
+matrix of length L gives a degree L − 1 filter. During training, the adjoint
+of the composed noise and recovery channel propagates the measurement
+gradient to the input encoder.
+
+For the combined benchmark supply normalized logical probes, the bosonic
+evolution settings, `RelationStudyData` and a sequence of binary tasks.
+Each task contains pairs of density matrices and labels. Provide at least
+two tasks and a positive step count per task. For the contrastive study,
+include at least three classes and two training examples per class.
+Graph dimensions follow the edge data unless `relation_dim` overrides
+the state dimension. Relational metrics now use the `relation_` prefix.
+
+### Supply an error-correcting code
+
+Pass your own encoding matrix or derive it from independent commuting
+Pauli generators. Each word contains one symbol per site and can start
+with a sign. The matrix columns span the simultaneous +1 eigenspace
+of the signed operators. The holographic model infers site counts from
+the matrix dimensions and the local dimension.
+
+```python
+from openqml.quantum_ai import HolographicIsometryCode, build_stabilizer_isometry
+
+
+def reduced_state(generators, logical_state, region, memory_mb):
+    matrix = build_stabilizer_isometry(generators, max_memory_mb=memory_mb)
+    code = HolographicIsometryCode(matrix, local_dim=2, max_memory_mb=memory_mb)
+    return code.boundary_erasure_channel(logical_state, region)
+```
+
+`HolographicIsometryCode.from_tree` accepts `local_dim`, `branching`, `depth`
+and `seed`. To compare product and entangled inputs on two copies of your
+code tensor, pass the tensor and the retained sites to
+`verify_holographic_entropies`. Put the logical axis first.
+
+For `FloquetHoneycombDynamicalQECEngine`, pass three ordered groups of
+site pairs, one each for X, Y and Z. Every group must cover all sites
+exactly once. Select `x_site` and `z_site` for the fault probes. The returned
+logical probabilities group computational outcomes by pair parity.
+`evaluate` updates a state vector. Materializing a full matrix with
+`pauli_op` needs a separate, larger allocation.
+
+For `QuantumSingularValueHolonomyEngine`, supply a nonzero real spectrum
+with both signs in the interval [−1, 1], a polynomial coefficient vector in
+ascending order and an evolution time. The spectrum determines the signal
+dimension. The coefficient count determines the degree. Leave a margin
+below unit modulus on the unit circle for numerical factorization. The
+engine computes signal rotations once and reuses them. An optional
+`effective_basis` with orthonormal columns specifies the subspace for
+unitary evolution. `SovereignQuantumContinuum` requires four columns
+for its braid.
+
+The composite experiments take initialized components. The four-state
+Majorana braid in `HyperCoupledQuantumContinuum` needs a four-column
+isometry whenever the signal or logical space has more than four states.
+Use `spectral_embedding` and `logical_embedding` for those maps. Spaces
+with fewer than four states cannot carry that braid.
 
 ## Choose a backend
 
@@ -379,8 +467,9 @@ print(rho.trace().real)
 The encoder includes the position and current angles in the circuit. Call
 `to_circuit` again after changing the parameters. Omit `sigma` for the
 two-wire noise channel alone. Set `t` with `sigma` for a rotated Petz map.
-`engine.qam_oov.to_circuit()` returns the three-wire associative memory
-channel. Use `compose(block, qubits=(3, 0, 2))` to place it on chosen wires
+`engine.qam_oov.to_circuit(n_classes)` returns the associative memory
+channel. For four classes it has three wires. Use
+`compose(block, qubits=(3, 0, 2))` to place that block on chosen wires
 of a larger circuit. Both channels use Kraus operators and yield density
 matrices.
 

@@ -16,10 +16,13 @@ import numpy as np
 
 from ..errors import ValidationError
 from ..ir import Circuit
+from ..ir.core import integer
 from ..ir.parameters import real
 from ._classifier import QuantumStateClassifier
+from ._lie_basis import _su4_basis, hermitian_basis, lie_workspace, token_coordinates
 from ._native_dense import DenseQuantumKernels, adjoint, trace
 from ._native_dense import hermitian as _hermitianize
+from ._state_workspace import budget_bytes, require_bytes
 from .study_data import TextStudyData
 
 
@@ -959,63 +962,74 @@ class ClosedLoopQuantumSSLAndActiveEngine(_ClosedLoopStudy):
 
 
 # ---------------------------------------------------------------------------
-# Component 4: Closed-Loop QAM-Denoised Readout & Subword SU(4) OOV Encoding
+# Component 4: Associative memory and subword encoding
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class QAMReadout:
+    """Noise probabilities, readout standard deviation and independent trials per label."""
+
+    p_flip: float
+    p_depolarize: float
+    readout_std: float
+    trials_per_class: int
+
+    def __post_init__(self):
+        if not (0 <= real(self.p_flip) <= 1 and 0 <= real(self.p_depolarize) <= 1):
+            raise ValidationError("Readout channel probabilities must lie in [0, 1].")
+        if real(self.readout_std) < 0:
+            raise ValidationError("Readout standard deviation must be nonnegative.")
+        integer(self.trials_per_class, "trials_per_class", 1)
 
 
 class ClosedLoopQAMDenoisedPipeline(_ClosedLoopStudy):
     """Study associative memory denoising and subword encoding on simulated states."""
 
-    def to_circuit(self) -> Circuit:
-        """Return the unconditional QAM channel with basin bits 0 and 1 and noise bit 2."""
-        kraus, _ = self.build_unconditional_multibasin_qam_kraus()
-        return Circuit(3).channel(kraus, 0, 1, 2)
+    def to_circuit(self, n_classes: int, *, max_memory_mb: float | None = None) -> Circuit:
+        """Use a low-order noise bit and leave unused basis states unchanged."""
+        kraus, _ = self.build_unconditional_multibasin_qam_kraus(
+            n_classes, max_memory_mb=max_memory_mb
+        )
+        width = (kraus[0].shape[0] - 1).bit_length()
+        return Circuit(width).channel(kraus, *range(width))
 
     @staticmethod
-    def build_unconditional_multibasin_qam_kraus() -> tuple[list[np.ndarray], list[np.ndarray]]:
-        """4-basin CPTP Quantum Associative Memory on 3 qubits (d = 8)."""
-        d = 8
-        kraus: list[np.ndarray] = []
-        k0 = np.zeros((d, d), dtype=np.complex128)
-        for c in range(4):
-            k0[2 * c, 2 * c] = 1.0
-        kraus.append(k0)
-        for c in range(4):
-            kc = np.zeros((d, d), dtype=np.complex128)
-            kc[2 * c, 2 * c + 1] = 1.0
-            kraus.append(kc)
-        povms: list[np.ndarray] = []
-        for c in range(4):
-            pi_c = np.zeros((d, d), dtype=np.complex128)
-            pi_c[2 * c, 2 * c] = 1.0
-            povms.append(pi_c)
+    def build_unconditional_multibasin_qam_kraus(
+        n_classes: int, *, max_memory_mb: float | None = None
+    ) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        """Build the reset channel and one success projector per label."""
+        count = integer(n_classes, "n_classes", 1)
+        d = 2 << (count - 1).bit_length()
+        require_bytes(
+            16 * (6 * count + 10) * d * d, budget_bytes(max_memory_mb), "Associative memory channel"
+        )
+        keep = np.eye(d, dtype=np.complex128)
+        kraus = [keep]
+        povms = []
+        for c in range(count):
+            idx = 2 * c
+            keep[idx + 1, idx + 1] = 0
+            jump = np.zeros_like(keep)
+            jump[idx, idx + 1] = 1
+            kraus.append(jump)
+            success = np.zeros_like(keep)
+            success[idx, idx] = 1
+            povms.append(success)
         return kraus, povms
 
-    @staticmethod
-    def _ngram_su4_hamiltonian(ngram: str) -> np.ndarray:
-        """Deterministic traceless Hermitian 4x4 generator for a character n-gram."""
-        paulis = _make_pauli_dict()
-        basis = []
-        for a in ("I", "X", "Y", "Z"):
-            for b in ("I", "X", "Y", "Z"):
-                if a == "I" and b == "I":
-                    continue
-                basis.append(np.kron(paulis[a], paulis[b]))
-        h_val = 2166136261
-        for ch in ngram.encode("utf-8"):
-            h_val = ((h_val ^ ch) * 16777619) & 0xFFFFFFFF
-        rng = np.random.default_rng(h_val)
-        coeffs = rng.normal(0.0, 1.0, size=15)
-        coeffs /= np.linalg.norm(coeffs)
-        h_mat = sum(c * g for c, g in zip(coeffs, basis, strict=False))
-        return _hermitianize(h_mat)
+    def encode_subword_state(
+        self, phrase: str, dim: int, *, max_memory_mb: float | None = None
+    ) -> np.ndarray:
+        """Encode a phrase as a density matrix using a path-ordered SU(d) product."""
+        psi = self._kernels.host(self._encode_subwords([phrase], dim, budget_bytes(max_memory_mb)))[
+            0
+        ]
+        return np.outer(psi, psi.conj())
 
-    def encode_subword_su4_state(self, phrase: str) -> np.ndarray:
-        """Encode a phrase as a density matrix using a path-ordered SU(4) product."""
-        return self._kernels.host(self._encode_subwords([phrase]))[0]
-
-    def _encode_subwords(self, phrases: Sequence[str]):
+    def _encode_subwords(self, phrases: Sequence[str], dim: int, budget: int):
         k = self._kernels
+        dim = lie_workspace(dim, budget)
         paths = [
             [
                 (word[i : i + 3], 0.55 * math.exp(-0.55 * i))
@@ -1025,63 +1039,101 @@ class ClosedLoopQAMDenoisedPipeline(_ClosedLoopStudy):
             for phrase in phrases
         ]
         length = max(map(len, paths))
-        psi = k.xp.broadcast_to(k.eye(4)[:, :1], (len(paths), 4, 1))
+        n = len(paths)
+        require_bytes(
+            16 * (dim**4 * 2 + (10 * max(length, 1) + 4) * n * dim**2),
+            budget,
+            "Subword state preparation",
+        )
+        basis = 2 * _su4_basis() if dim == 4 else hermitian_basis(dim, normalized=False)
+        psi = k.xp.broadcast_to(k.eye(dim)[:, :1], (n, dim, 1))
         if length:
-            hamiltonians = np.zeros((len(paths), length, 4, 4), dtype=np.complex128)
-            # Unused steps have a zero Hamiltonian and therefore an identity gate.
+            hamiltonians = np.zeros((n, length, dim, dim), dtype=np.complex128)
+            cache = {}
             for row, path in enumerate(paths):
                 for step, (ngram, angle) in enumerate(path):
-                    hamiltonians[row, step] = angle * self._ngram_su4_hamiltonian(ngram)
+                    if ngram not in cache:
+                        if dim == 4:
+                            # Preserve the two-qubit Pauli coordinates.
+                            h = 2166136261
+                            for ch in ngram.encode("utf-8"):
+                                h = ((h ^ ch) * 16777619) & 0xFFFFFFFF
+                            coeffs = np.random.default_rng(h).normal(size=len(basis))
+                            coeffs /= np.linalg.norm(coeffs)
+                        else:
+                            coeffs = token_coordinates(ngram, len(basis))
+                        cache[ngram] = (coeffs @ basis.reshape(len(basis), -1)).reshape(dim, dim)
+                    hamiltonians[row, step] = angle * cache[ngram]
             values, vectors = k.xp.linalg.eigh(k.array(hamiltonians))
             gates = k.matmul(vectors * k.xp.exp(-1j * values)[..., None, :], adjoint(vectors))
             for step in range(length):
                 psi = k.matmul(gates[:, step], psi)
-        return k.matmul(psi, adjoint(psi))
+        return psi[..., 0]
 
-    def run(self, data: TextStudyData, *, seed: int) -> dict[str, float]:
+    def run(
+        self,
+        data: TextStudyData,
+        *,
+        readout: QAMReadout,
+        seed: int,
+        max_memory_mb: float | None = None,
+    ) -> dict[str, float]:
         rng = np.random.default_rng(seed)
-
         k = self._kernels
-        qam_ops, povm_ops = self.build_unconditional_multibasin_qam_kraus()
-        qam_kraus, povms = k.array(np.stack(qam_ops)), k.array(np.stack(povm_ops))
-        qam_cptp_err = _cptp_error(k, qam_kraus)
+        budget = budget_bytes(max_memory_mb)
+        count = len(data.domain_names)
+        d = 2 << (count - 1).bit_length()
+        n_trials = count * int(readout.trials_per_class)
+        require_bytes(
+            16 * (12 * count + 12) * d * d + 64 * n_trials * count,
+            budget,
+            "Associative memory readout",
+        )
+        qam_ops, _ = self.build_unconditional_multibasin_qam_kraus(
+            count, max_memory_mb=max_memory_mb
+        )
+        qam_cptp_err = _cptp_error(k, k.array(np.stack(qam_ops)))
+        del qam_ops
+        p_flip, p_dep = readout.p_flip, readout.p_depolarize
+        labels = np.arange(n_trials) % count
+        # The success projectors are diagonal. Under the reset channel their
+        # adjoints sum both populations in each occupied basin. Coherences
+        # never enter the trace, so no batch of dense noisy states is needed.
+        populations = np.full((n_trials, count, 2), p_dep / d)
+        populations[np.arange(n_trials), labels] += (1 - p_dep) * np.array([1 - p_flip, p_flip])
+        noise = rng.normal(0.0, readout.readout_std, (n_trials, count))
 
-        p_flip, p_dep = 0.72, 0.08
-        n_trials = 80
-        labels = np.arange(n_trials) % 4
-        densities = []
-        raw_noise, qam_noise = [], []
-        offset = p_dep * np.eye(8) / 8.0
-        for cls in labels:
-            phi = rng.uniform(0.0, 2.0 * math.pi)
-            coh = np.zeros(8, dtype=np.complex128)
-            coh[2 * cls] = math.sqrt(1.0 - p_flip)
-            coh[2 * cls + 1] = math.sqrt(p_flip) * np.exp(1j * phi)
-            densities.append((1.0 - p_dep) * np.outer(coh, coh.conj()) + offset)
-            raw_noise.append(rng.normal(0.0, 0.14, size=4))
-            qam_noise.append(rng.normal(0.0, 0.14, size=4))
-        noisy = k.array(np.stack(densities))
-        denoised = k.kraus(noisy, qam_kraus)
-
-        def readout(states, noise):
-            probs = k.host(k.born(states, povms))
+        def measure(probs, noise, labels):
             fidelity = probs[np.arange(n_trials), labels].mean()
             accuracy = ((probs + noise).argmax(axis=1) == labels).mean()
             return float(accuracy), float(fidelity)
 
-        raw_acc, raw_fid = readout(noisy, np.stack(raw_noise))
-        qam_acc, qam_fid = readout(denoised, np.stack(qam_noise))
+        raw_acc, raw_fid = measure(populations[:, :, 0], noise, labels)
+        qam_acc, qam_fid = measure(populations.sum(axis=-1), noise, labels)
+        del populations, noise, labels
 
-        # --- Part 4B: Subword SU(4) Magnus OOV Morphological Generalization ---
         training, labels = zip(*data.training, strict=True)
         queries, expected_labels = zip(*data.evaluation, strict=True)
-        prototypes = self._encode_subwords(training)
-        rho_test = self._encode_subwords(queries)
-        distances = k.host(k.bures_distances(rho_test, prototypes))
-        pred = np.asarray(labels)[distances.argmin(axis=1)]
+        dim = max(2, count)
+        probes = [t for pair in data.order_pairs for t in pair]
+        size = len(training) + len(queries) + len(probes)
+        state_bytes = 16 * size * dim
+        require_bytes(4 * state_bytes + 48 * len(training), budget, "Subword readout")
+        states = self._encode_subwords([*training, *queries, *probes], dim, budget)
+        prototypes = states[: len(training)]
+        rho_test = states[len(training) : len(training) + len(queries)]
+        pairs = states[-len(probes) :]
+        # On pure states the squared Bures distance is 2 - 2 |<x|y>|.
+        # Block the query axis to avoid a full query-by-training matrix.
+        chunk = max(1, (budget - 4 * state_bytes) // (48 * len(training)))
+        nearest = []
+        for start in range(0, len(queries), chunk):
+            overlaps = k.matmul(rho_test[start : start + chunk], adjoint(prototypes))
+            nearest.extend(k.host(k.xp.abs(overlaps).argmax(axis=1)))
+        pred = np.asarray(labels)[nearest]
         oov_acc = float(np.mean(pred == expected_labels))
-        pairs = self._encode_subwords([t for pair in data.order_pairs for t in pair])
-        order_dist = float(k.xp.linalg.norm(pairs[::2] - pairs[1::2], axis=(-2, -1)).mean())
+        overlaps = k.xp.abs((pairs[::2].conj() * pairs[1::2]).sum(axis=-1))
+        order_dist = float(k.xp.sqrt(k.xp.clip(2.0 - 2.0 * overlaps**2, 0.0, None)).mean())
 
         return {
             "qam_cptp_err": qam_cptp_err,
@@ -1171,10 +1223,15 @@ class QuantumOmegaClosedLoop:
         return self.petz_kl.backend
 
     def run_full_closedloop_benchmark(
-        self, data: TextStudyData, *, seed: int
+        self,
+        data: TextStudyData,
+        *,
+        readout: QAMReadout,
+        seed: int,
+        max_memory_mb: float | None = None,
     ) -> OmegaClosedLoopReport:
         p1 = self.petz_kl.run(seed=seed)
         p2 = self.qcl_su8.run(seed=seed)
         p3 = self.ssl_active.run(seed=seed)
-        p4 = self.qam_oov.run(data, seed=seed)
+        p4 = self.qam_oov.run(data, seed=seed, readout=readout, max_memory_mb=max_memory_mb)
         return OmegaClosedLoopReport(**p1, **p2, **p3, **p4)

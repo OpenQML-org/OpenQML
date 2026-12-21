@@ -40,16 +40,16 @@ def _partial_trace_2(mat: np.ndarray, d_a: int, d_b: int, trace_out: str) -> np.
 class SupermapConfig:
     """Configuration for the Higher-Order Quantum Supermap Autopoietic Self-Evolver."""
 
-    d_in: int = 3
-    d_out: int = 3
-    d_mem: int = 2
+    d_in: int
+    d_out: int
+    d_mem: int
     alpha_clip: float = 1e-4
     beta_clip: float = 1.0
     eta_bw: float = 0.6
     gamma_ergotropy: float = 0.15
     lambda_dla: float = 0.02
     lambda_entropy: float = 0.01
-    max_dla_dim: int = 32
+    max_dla_dim: int | None = None
     rank_tol: float = 1e-7
 
 
@@ -225,8 +225,10 @@ class LieGeneratorPool:
         evals, evecs = np.linalg.eigh(_herm(h))
         return (evecs * np.exp(-1j * evals)) @ evecs.conj().T
 
-    def compute_dla_dimension(self, max_dim: int = 32, tol: float = 1e-9) -> int:
+    def compute_dla_dimension(self, max_dim: int | None = None, tol: float = 1e-9) -> int:
         """Gram-Schmidt commutator closure dim(Lie({i G_j}))."""
+        if max_dim is None:
+            max_dim = self.generators[0].shape[0] ** 2 if self.generators else 0
         basis: list[np.ndarray] = []
 
         def _try_add(mat: np.ndarray) -> bool:
@@ -378,7 +380,7 @@ class GenesisAutopoieticCore:
 
     def __init__(
         self,
-        config: SupermapConfig = SupermapConfig(),
+        config: SupermapConfig,
         h0: np.ndarray | None = None,
         seed: int = 42,
     ) -> None:

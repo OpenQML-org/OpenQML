@@ -1888,8 +1888,8 @@ class Circuit(_CircuitGates):
         *,
         max_operations=100_000,
         max_depth=DEFAULT_CIRCUIT_DEPTH,
-        max_matrix_qubits=10,
-        max_matrix_entries=1_048_576,
+        max_matrix_qubits=None,
+        max_matrix_entries=None,
         max_register_bits=None,
     ) -> Circuit:
         from ._serialization import check_ir_payload
@@ -2038,8 +2038,8 @@ class Circuit(_CircuitGates):
         max_bytes=8_000_000,
         max_operations=100_000,
         max_depth=DEFAULT_CIRCUIT_DEPTH,
-        max_matrix_qubits=10,
-        max_matrix_entries=1_048_576,
+        max_matrix_qubits=None,
+        max_matrix_entries=None,
         max_register_bits=None,
     ) -> Circuit:
         from ._serialization import load_json
