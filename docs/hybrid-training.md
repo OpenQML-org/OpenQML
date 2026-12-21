@@ -1,206 +1,114 @@
 # Native hybrid quantum-classical training
 
-Hybrid training in OpenQML operates within the machine learning framework's
-own loss and optimization loop. PyTorch and Flax modules, and functional JAX
-layers, expose quantum and classical computations through trainable
-parameters. On supported local paths, gradients propagate through quantum
-readouts to both circuit parameters and the features produced by upstream
-layers. Available transformations, precision and memory requirements depend
-on the selected backend.
+Hybrid training in OpenQML runs inside your deep learning framework's own loss and optimization loop. PyTorch and Flax modules as well as functional JAX layers expose quantum and classical parameters directly. On supported local paths, gradients flow through quantum readouts to both circuit weights and upstream layer features. Supported transforms and precision depend on the selected backend.
 
-Begin with the [layer examples](deep-learning.md#neural-network-layers).
-For unitary layers using tensor networks with truncation, this guide
-describes optional bounds for individual decisions and gradient calculations.
-If you use an external executor, consult [runtime dispatch](runtime.md#cost-aware-training)
-for shifted submissions and readout costs.
+Start with the [layer examples](deep-learning.md#neural-network-layers). For external hardware execution and shifted gradient costs, see [runtime dispatch](runtime.md#cost-aware-training).
 
-## Truncation bounds on decisions and weight gradients
+## Truncation bounds on decisions and gradients
 
-For one concrete input, `layer.certify_class(inputs, head=W, bias=b)`
-checks the winner of an affine classifier on the layer's declared expectations.
-Rows of $W$ are classes and columns are readouts. Omitting the head uses the
-readouts directly as class scores. Common Pauli coefficients cancel before
-simulation. The return value exposes the candidate, a margin interval against
-each rival, and a `label` only when every rival's upper score is strictly below
-the candidate's. Ties and overlapping bounds return `label=None`.
+For unitary layers backed by truncated tensor networks, OpenQML can certify individual classification decisions and weight gradients.
 
-`layer.certified_vjp(inputs, cotangents, absolute_error=e)` contracts a fixed
-output cotangent with the Jacobian at the input and current weights. Functional
-JAX layers take an explicit `weights=` vector. Saved `LayerCheckpoint` objects
-expose both methods directly. A `LayerSpec` accepts named bindings. A prepared
-`ReadoutPlan` reuses its causal cone across repeated parameter points.
+### Decision certification (`certify_class`)
 
-The shift engine combines the weighted readouts, removes inactive gates and
-uses each gate occurrence's shift rule with its local angle derivative. For
-parameter $k$, shifted value coefficients $a_{ki}$ and certified readout errors
-$b_i$, the resulting gradient error is at most $\sum_i |a_{ki}| b_i$.
-The report contains the parameter order, values, absolute bounds and the
-number of shifted evaluations. The default raises if any coordinate exceeds
-the requested tolerance. These calls use concrete NumPy MPS execution outside
-framework transforms. Gradients describe the underlying unitary expectation
-at a single point with the supplied cotangent. [Wierichs et al., Quantum](https://doi.org/10.22331/q-2022-03-30-677)
+`layer.certify_class(inputs, head=W, bias=b)` checks the winning class of an affine classifier applied to the layer's declared expectations. Rows of `W` correspond to classes and columns correspond to readouts (omitting `head` scores the readouts directly). Common Pauli terms cancel before simulation. The result reports the top candidate and a margin interval against each rival. It populates `label` only when every rival's upper score lies strictly below the candidate's lower score; ties or overlapping bounds return `label=None`.
+
+### Certified vector-Jacobian products (`certified_vjp`)
+
+`layer.certified_vjp(inputs, cotangents, absolute_error=1e-3)` contracts an output cotangent with the Jacobian at the current input and weights. Functional JAX layers take an explicit `weights` vector. Saved `LayerCheckpoint` objects expose both certification methods directly. A `LayerSpec` accepts named parameter bindings. A prepared `ReadoutPlan` reuses its causal cone across repeated parameter evaluations.
+
+The shift engine combines weighted readouts and prunes inactive gates before applying each gate's parameter-shift rule with its local angle derivative. For parameter `k` with shift coefficients `a_ki` and certified readout errors `b_i`, the total gradient error is bounded by `sum_i |a_ki| * b_i`. The report returns parameter order and gradient values alongside absolute bounds and shifted evaluation counts. By default it raises if any coordinate exceeds the tolerance. These certified calls run on concrete NumPy MPS execution outside framework transforms. See [Wierichs et al., Quantum](https://doi.org/10.22331/q-2022-03-30-677).
 
 ## External data and bounded prediction
 
-`Model.fit` and `Model.evaluate` accept NumPy arrays and disk-backed `np.memmap`
-views. They scan all observations for finite values and check that floating-point
-classification labels represent integers. The temporary buffers use at most
-8 MiB and follow any lower shared memory limit. `shuffle=False` keeps batches
-contiguous. `shuffle=True` permutes the row indices and gathers each batch.
-The model, optimizer, framework allocator and activations have separate costs.
-This interface does not make a dense input representation sparse.
+`Model.fit` and `Model.evaluate` accept both in-memory NumPy arrays and disk-backed `np.memmap` views. Before training, they scan inputs for finite values and verify that floating-point classification labels represent integers. Temporary scan buffers stay within 8 MiB (or any lower configured memory ceiling):
 
-`model.iter_predict(inputs, batch_size=256)` yields NumPy batches so you can
-write or aggregate predictions incrementally. Set `output="probabilities"`
-for class probabilities. A one-dimensional input
-keeps a length-one batch axis. Each batch is validated when consumed, so a
-later invalid batch can raise after earlier results have been used. Kernel
-scopes, Torch training mode and gradient mode are restored before yielding.
-Inputs and weights must remain stable while the iterator is active; concurrent
-training on the same model is not supported by this interface.
+- `shuffle=False` streams contiguous batches.
+- `shuffle=True` permutes row indices and gathers each batch.
 
-Supply your own observations. Keep training and validation data separate when
-fitting preprocessing or selecting a model.
+Model weights and optimizer state along with framework activations carry separate memory costs. This path does not convert dense inputs into sparse storage.
 
-| API | Training contract |
+`model.iter_predict(inputs, batch_size=256)` yields NumPy batches incrementally so you can write or aggregate outputs without holding all predictions in memory. Pass `output="probabilities"` for class probabilities. One-dimensional inputs retain a batch axis of length 1. Each batch validates on consumption so a malformed later batch can raise after earlier batches have yielded. Kernel scopes and PyTorch train/grad modes restore before each yield. Keep inputs and weights unchanged while iterating; concurrent training on the same model is unsupported.
+
+Always supply your own data and keep training and validation splits separate when fitting preprocessing or selecting models.
+
+## Hybrid training APIs
+
+| API | Contract |
 | --- | --- |
-| `oq.torch.IQPQuantumLayer` / `oq.jax.IQPQuantumLayer` | Trainable local quantum readouts, with leading input/weight dimensions broadcast |
-| `oq.torch.HyperQuantumAdapter` / `oq.jax.HyperQuantumAdapter` | Per-input circuit hypernetwork, low-rank encoder and residual output preserving `(..., features)` |
-| `oq.flax.IQPQuantumLayer` / `oq.flax.HyperQuantumAdapter` | Linen parameter ownership and standard Optax-compatible variable trees |
-| `QuantumLayer.identity_blocks(...)` | Paired forward/inverse initialization with independently trainable RZZ entanglers |
-| `HyperQuantumAdapter.metric_product(...)` | Exact prepared-state metric pullback on encoder coordinates, using native JVP/VJP |
-| `HyperQuantumAdapter.natural_gradient(...)` | Damped, matrix-free encoder solve with a freshly checked residual |
-| Existing `QuantumLayer(..., execution_method="auto")` | Exact factor execution when dense admission fails and the circuit's quantum/classical components fit |
+| `oq.torch.IQPQuantumLayer` / `oq.jax.IQPQuantumLayer` | Trainable local quantum readouts with broadcast leading input and weight axes |
+| `oq.torch.HyperQuantumAdapter` / `oq.jax.HyperQuantumAdapter` | Per-input circuit hypernetwork with low-rank encoder and residual output preserving `(*batch_dims, features)` |
+| `oq.flax.IQPQuantumLayer` / `oq.flax.HyperQuantumAdapter` | Flax Linen parameter ownership with standard Optax-compatible variable trees |
+| `QuantumLayer.identity_blocks` | Paired forward-inverse initialization with independently trainable RZZ entanglers |
+| `HyperQuantumAdapter.metric_product` | Exact prepared-state metric pullback on encoder coordinates via native JVP and VJP |
+| `HyperQuantumAdapter.natural_gradient` | Damped matrix-free encoder solve with a recomputed residual check |
+| `QuantumLayer` (`execution_method="auto"`) | Exact factor execution when dense admission fails and circuit components fit individually |
 
 ## Circuit hypernetworks and exact sparse readouts
 
-The adapter uses a two-body IQP readout family. A hypernetwork generates
-circuit coordinates per input, and a learned residual branch feeds the
-readouts back into the feature tensor. Local readouts and their gradients use
-the framework's tensor operations.
-[Circuit hypernetworks for quantum-augmented diffusion language models](https://arxiv.org/html/2609.24657v1)
+`HyperQuantumAdapter` uses a two-body IQP readout family. A classical hypernetwork predicts circuit coordinates per input and a learned residual branch projects the readouts back into the feature tensor. Readouts and gradients run directly as native tensor operations. See [Circuit hypernetworks for quantum-augmented diffusion language models](https://arxiv.org/html/2609.24657v1).
 
-The prepared circuit is
-`C = H^n exp[-i/2 (sum(alpha_q Z_q) + sum(omega_e Z_i Z_j))] H^n`.
-For a local axis `psi=(sin(polar)cos(azimuth), sin(polar)sin(azimuth), cos(polar))`,
-the exact zero-state expectation is
+The prepared circuit is:
 
-`z_q = (psi_z cos(alpha_q) - psi_y sin(alpha_q)) product_{e incident q} cos(omega_e)`.
+```text
+C = H^n * exp(-i / 2 * (sum(alpha_q * Z_q) + sum(omega_e * Z_i * Z_j))) * H^n
+```
 
-`IQPGraph` stores a simple graph: duplicate/reversed duplicate edges and self
-loops are rejected. The default ring/chord graph has degree at most four.
-Degree buckets gather each incidence once, without a padded `n * max_degree`
-matrix. Both graph construction and readout work scale with vertices/edges;
-state vectors, shot sampling and coefficient truncation are absent. Numerical
-roundoff remains. The family excludes noncommuting interiors, higher-body
-generators and general output distributions. `graph.circuit()` exports the
-prepared state as ordinary IR; readout axes remain an explicit output contract.
+For a local Bloch axis `psi = (sin(polar) * cos(azimuth), sin(polar) * sin(azimuth), cos(polar))`, the exact zero-state expectation is:
 
-`graph.prepare_z_pairs(pairs)` prepares exact computational-basis correlations
-for pairs of distinct wires. Omitting `pairs` selects the graph edges. Call
-`plan.evaluate(coordinates, backend="torch")` or select NumPy or JAX. The
-last axis follows the requested pair order. Holding the two measured spins
-fixed turns the sum over their exterior neighbors into products of cosines.
-A shared neighbor contributes its sum or difference of edge angles, while the
-edge between the two measured spins cancels. For this two-body family the
-work per pair grows with its incident edges. Polar and azimuth coordinates
-only affect the separate local-axis readout.
+```text
+z_q = (psi_z * cos(alpha_q) - psi_y * sin(alpha_q)) * prod_{e incident q} cos(omega_e)
+```
 
-The hypernetwork maps an input through a rank-limited code, emits bounded
-single-site/coupling angles and spherical measurement axes, evaluates the exact
-readouts, then projects them into a learned residual. Residual scaling starts
-small and nonzero, allowing encoder/quantum-coordinate gradients on the first
-step. A frozen classical backbone is caller controlled. Native Adam/SGD or
-Optax can update the complete hybrid model without a second training runtime.
+`IQPGraph` enforces a simple graph by rejecting self loops and duplicate edges. The default ring-and-chord graph has maximum degree 4. Degree buckets gather each incidence once without allocating a padded `n * max_degree` matrix. Both graph construction and readout evaluation scale with vertices and edges without statevectors or shot sampling (only floating-point roundoff remains). Noncommuting interiors and higher-body generators are outside this family. `graph.circuit()` exports the prepared state to standard OpenQML IR while readout axes stay an explicit output contract.
 
-Under the paper's independent uniform-angle and uniform-sphere reference
-initialization, coordinate-gradient variance is `1/(3 * 2**degree(q))`.
-`graph.to_dict()` labels these assumptions explicitly. This is not a theorem
-about an arbitrary task loss, a learned hypernetwork distribution or the whole
-training trajectory. Dense connectivity can still suppress gradients.
+### Exact pairwise Z correlations
 
-## Prepared-state geometry without quantum-state buffers
+`graph.prepare_z_pairs(pairs)` builds exact computational-basis correlations for distinct wire pairs (defaulting to the graph edges). Evaluate with `plan.evaluate(coordinates, backend="torch")` or select NumPy or JAX. The trailing axis matches the requested pair order. Holding the two measured spins fixed collapses exterior neighbors into cosine products; shared neighbors contribute angle sums or differences while the direct edge between the two spins cancels. Work per pair scales with incident edges.
 
-The IQP generators are distinct commuting X/XX Pauli words in the register
-basis. In the zero input state, their means and distinct pair covariances vanish.
-The real Fubini-Study metric on `(alpha, omega)` is consequently `I/4` for all
-coordinates. If the encoder emits these coordinates with Jacobian `J_b` on
-input row `b`, its exact pullback is
+### Hypernetwork training and gradient variance
 
-`G_encoder = sum_b J_b.T J_b / (4 * B)`.
+The hypernetwork encodes each input through a rank-limited bottleneck and outputs bounded single-site angles and coupling angles plus spherical readout axes. Residual scaling initializes small and nonzero so encoder gradients flow on step 1. Freezing a classical backbone is caller-controlled. Standard Adam or SGD or Optax updates the full hybrid model in one loop.
 
-Native JVP followed by VJP applies this matrix without materializing it. Torch
-vectors use the names/shapes of `adapter.encoder.named_parameters()`. JAX
-vectors use the keys/shapes of `parameters["encoder"]`. Measurement-axis,
-residual-projection and scaling parameters are outside this prepared-state
-geometry. This is not the Fisher metric of the entire classical task model.
-Ordinary joint optimizers remain available independently.
+Under independent uniform-angle and uniform-sphere reference initialization, coordinate-gradient variance equals `1 / (3 * 2**degree(q))` (recorded explicitly in `graph.to_dict()`). This reference identity does not bound arbitrary task losses or learned hypernetwork distributions; high graph degree can still suppress gradients.
 
-`natural_gradient` solves `(G + damping I) d = gradient`. The damping,
-tolerance and iteration budget are static controls. All budgeted products are
-executed using convergence masks; JAX uses a static `lax.fori_loop` to avoid
-unrolling a separate trace per iteration. There is no per-iteration host/device
-synchronization or hidden dense inverse. The returned direction, convergence
-flag, logical iteration count, actual product count and recomputed residual are
-native tensors/arrays. The convergence flag reports whether the requested
-residual tolerance was reached within the iteration budget.
-Autodiff retention and parameter/coordinate buffers still consume memory.
+## Prepared-state geometry without state buffers
 
-The state metric follows [Quantum Natural Gradient, Quantum 4, 269
-(2020)](https://arxiv.org/abs/1909.02108). OpenQML specializes it to constant IQP
-covariance and a native encoder pullback. Select damping and compare held-out
-loss under the same training budget when choosing between this optimizer and
-Adam or SGD.
+The IQP generators are distinct commuting X and XX Pauli words in the register basis. On the zero state, their means and distinct-pair covariances vanish so the real Fubini-Study metric on `(alpha, omega)` is `I / 4`. Given encoder Jacobian `J_b` on batch row `b`, the exact metric pullback onto encoder parameters is:
 
-## Initialization and general noisy layers
+```text
+G_encoder = sum_b (J_b^T * J_b) / (4 * B)
+```
 
-Paired initialization follows [Grant et al., Quantum 3, 214
-(2019)](https://arxiv.org/abs/1903.05076). Every block has separate forward and
-reverse parameters initialized to opposite values. Its variational action
-therefore starts at identity while encoding remains active. Local RY/RZ and
-trainable RZZ gates retain an entangling family after parameter updates.
-[Identity-Paired Progressive Depth Training](https://arxiv.org/html/2607.16800v1)
-(July 2026) identifies permanent expressivity saturation from canceling fixed
-CNOT rings. OpenQML uses independently trainable RZZ blocks and explicit depth
-schedules to retain active entanglers as training progresses.
-Initialization recipes are applied by the named constructors; checkpoints
-preserve actual learned values in the existing source-parameter order.
+Native JVP followed by VJP applies `G_encoder` without materializing it. PyTorch vectors align with `adapter.encoder.named_parameters()`; JAX vectors align with `parameters["encoder"]`. Measurement axes and residual projection weights lie outside this prepared-state metric. This pullback is not the full classical task Fisher matrix.
 
-General `QuantumLayer` simulation retains the existing gate/noise/control IR.
-If dense admission fails in automatic mode, native component execution joins
-quantum operands, classical writers/readers and both feedback arms, then
-executes admitted exact factors. It supports Torch/JAX higher derivatives and
-batched bindings. Explicit limits remain enforced. Checkpointed dense execution
-does not silently change algorithms. A large connected factor can still exceed
-memory; this path does not make arbitrary dense simulation polynomial.
+`natural_gradient` solves `(G + damping * I) * d = gradient` using static damping and tolerance controls with a fixed iteration budget. All budgeted products execute through convergence masks (JAX uses `lax.fori_loop` to avoid unrolling per iteration) with zero per-iteration host synchronization or dense inversion. The return value provides native tensors for:
+
+- Update direction
+- Convergence flag
+- Logical iteration count
+- Actual matrix-vector product count
+- Recomputed residual
+
+Autodiff tapes and coordinate buffers still consume device memory. This specialization builds on [Quantum Natural Gradient, Quantum 4, 269 (2020)](https://arxiv.org/abs/1909.02108). Compare held-out loss under equal training budgets when choosing between this solver and Adam or SGD.
+
+## Initialization and noisy layers
+
+Paired initialization follows [Grant et al., Quantum 3, 214 (2019)](https://arxiv.org/abs/1903.05076). Each block allocates separate forward and reverse parameters initialized to opposite signs so variational action starts at identity while data encoding stays active. Local RY/RZ gates paired with independently trainable RZZ gates retain active entanglement as parameters update. [Identity-Paired Progressive Depth Training (2026)](https://arxiv.org/html/2607.16800v1) shows that fixed canceling CNOT rings cause permanent expressivity saturation; OpenQML avoids this by using trainable RZZ blocks and explicit depth schedules. Checkpoints always save actual learned values in source-parameter order.
+
+General `QuantumLayer` execution preserves the full gate and noise IR. When dense admission fails under `execution_method="auto"`, native component execution groups connected quantum operands and classical feedback arms and evaluates admitted exact factors. This path supports higher derivatives and batched bindings in PyTorch and JAX while respecting explicit memory limits. Checkpointed dense runs never silently switch algorithms. A single large entangled component can still exceed memory.
 
 ## Framework and verification boundaries
 
-The modules preserve leading batch and token axes, parameter device placement,
-and native differentiation. Torch stores IQP readout indices as static device
-buffers. The trigonometric calculations run in float32 for low-precision Torch
-inputs, and retain float64 when requested. Enable JAX x64 before creating
-float64 parameters. When using chunked readouts, account separately for
-optimizer state, framework allocator reserves, and saved backward activations.
+Hybrid modules preserve leading batch and token axes along with device placement and native autodiff. PyTorch stores IQP readout indices as static device buffers. Trigonometric ops run in `float32` for low-precision PyTorch inputs and preserve `float64` when requested (enable JAX `x64` before creating `float64` parameters). With chunked readouts, budget separately for optimizer state and saved backward activations.
 
-`tests/test_hybrid_training.py` checks small independent dense references,
-gradients/Hessians including zero cosine factors, large structured readouts
-without dense allocation, ordinary joint training, native metric products and
-damped solves, initialization identities, feedback derivatives, checkpoint
-topology, chunk equivalence, Torch compile/func transforms and JAX JIT/vmap/Optax.
-CUDA tests execute when hardware is available. Measure throughput on the target
-device with the intended architecture, precision, batch size and execution path.
+`tests/test_hybrid_training.py` verifies small dense references and higher-order derivatives alongside structured large-scale readouts and native metric solves plus compiled PyTorch and JAX execution. Benchmark throughput on your target device with your actual precision and batch size.
 
-## Joint AdamW and Quantum Natural Muon
+## Joint AdamW and Quantum Natural Muon (`hybrid_qnm`)
 
-`hybrid_qnm` owns a complete Torch module. Classical parameters use AdamW;
-active weights of native `QuantumLayer` modules use the stateful
-distance-aware quantum Fisher method. Unitary circuits retain pure-state
-geometry; noisy or dynamic circuits use regularized final-density SLD geometry.
-`fisher_options={"state_damping": 1e-4, "max_branches": 256}` configures that
-path. See [density-state geometry](native-geometry.md#density-state-fisher-geometry)
-for its marginal-state convention and resource costs. After constructing a model
-with a quantum submodule named `quantum` containing four active weights:
+`hybrid_qnm` optimizes a complete PyTorch module. Classical parameters update with AdamW while active weights of native `QuantumLayer` submodules update with the stateful distance-aware quantum Fisher method:
+
+- Unitary circuits use pure-state geometry.
+- Noisy or dynamic circuits use regularized final-density SLD geometry configured via `fisher_options={"state_damping": 1e-4, "max_branches": 256}`. See [density-state geometry](native-geometry.md#density-state-fisher-geometry).
 
 ```python
 import torch
@@ -259,48 +167,21 @@ trainer.save("training.pt")
 optimizer.close()
 ```
 
-Only layer calls participating in backward contribute geometry. Unused forward
-passes and inference do not enter the empirical metric. Feature snapshots span
-all participating calls and microbatches until `step` or `zero_grad`; their
-memory is admitted against layer and shared compute budgets. Do not mutate
-inputs between forward and backward. This metric uses uniform mass per captured
-feature row, independently of loss weighting; repeated uses contribute repeated
-rows. Classical layers influence the loss gradient but their full cross-block
-Fisher information is not computed.
+### Geometry and DDP semantics
 
-For `DistributedDataParallel`, construct the optimizer with the wrapped model.
-Block-shape keys follow its module names, such as `module.quantum`. Metric-vector
-products are reduced with each rank's actual feature-row count. The same global
-Fisher system is solved on each rank, without gathering a dense metric.
-`HybridTrainer` also weights the objective by global sample count, including
-unequal rank sizes. Ranks must execute the same optimizer groups and collectives.
-This path uses simulator state derivatives, not finite-shot hardware geometry.
-
-Trainable quantum weights must use float32 or float64. `HybridTrainer` can use AMP
-for the surrounding model, and its existing finite-gradient checks apply before
-either optimizer updates. Quantum groups receive no AdamW weight decay; each
-group's `lr` supports ordinary schedulers and zero-rate freezing. Spectral shapes
-must cover active circuit coordinates in `weight_parameters` order. With no
-shape mapping, each quantum vector uses a single-row block, retaining natural
-momentum without nontrivial polar redistribution.
-
-`trainer.state_dict()` and its save/load helpers retain classical moments,
-quantum momentum, initial coordinates, trajectory distance, counters, scheduler
-and random state. Restore into the same circuit and optimizer configuration;
-identity is checked before trainer model mutation. Call `optimizer.close()`
-when replacing it to remove its hooks. Capturable, differentiable, fused and
-maximizing optimizer steps are outside this integration.
+- Only forward calls participating in backward contribute to the empirical metric. Unused calls and inference passes are excluded.
+- Captured feature snapshots span all participating microbatches until `step()` or `zero_grad()` and are admitted against shared compute budgets. Do not mutate inputs in place between forward and backward.
+- Every captured feature row carries uniform mass independent of loss weighting. Classical layers shape the loss gradient without computing cross-block classical Fisher terms.
+- With `DistributedDataParallel`, pass the wrapped model to `hybrid_qnm` and key `block_shapes` by wrapped module names (for example, `"module.quantum"`). Metric-vector products reduce across ranks by actual row count so each rank solves the same global Fisher system without gathering a dense matrix. `HybridTrainer` weights objectives by global sample count even across unequal rank batch sizes. All ranks must execute the same optimizer groups and collectives.
+- Trainable quantum weights must be `float32` or `float64`. `HybridTrainer` supports AMP on surrounding classical layers and enforces finite-gradient checks before any parameter update. Quantum groups skip AdamW weight decay while supporting learning-rate schedulers and zero-rate freezing.
+- Spectral block shapes must cover active coordinates in `weight_parameters` order (omitting `block_shapes` uses a single-row block retaining natural momentum without polar redistribution).
+- `trainer.state_dict()` and `.save` / `.load` persist classical moments and quantum momentum along with trajectory distance and RNG state. Restore into a matching circuit and optimizer topology. Call `optimizer.close()` to remove hooks when replacing an optimizer. Capturable and fused or maximizing PyTorch optimizer options are outside this integration.
 
 ## Validation and early stopping
 
-For a classifier with a Born readout, `predict_proba` returns the circuit's
-distribution and training uses the likelihood of the observed class.
-Probabilities at zero use a finite log floor. For inference, convolution accepts
-a single channels-last image or sequence. Attention and quantum memory also
-accept a single `[time, features]` sequence. `iter_predict` retains its batch axis.
+For Born-readout classifiers, `predict_proba` returns the circuit distribution and training maximizes observed-class likelihood with a finite log floor at zero probability. During inference, convolution accepts a single channels-last image or sequence; attention and quantum memory accept a single `[time, features]` sequence; `iter_predict` always preserves the batch axis.
 
-The high-level `Model` interface provides a held-out loss monitor for Torch,
-JAX and Flax:
+The high-level `Model` wrapper provides held-out validation monitoring across PyTorch and JAX/Flax:
 
 ```python
 import openqml as oq
@@ -312,24 +193,14 @@ model.fit(x[:4], y[:4], validation_data=(x[4:], y[4:]), epochs=50, patience=5)
 print(model.best_epoch, model.evaluate(x[4:], y[4:]))
 ```
 
-`min_delta` sets the required loss reduction. `restore_best=True` restores the
-complete selected training state when `patience` is set: parameters, optimizer,
-counters and random state. All attempted epochs remain in `history`; each
-validation entry includes `val_loss`. Checkpoints retain history and selection
-positions. Repeated `fit` calls resume the selected optimizer state and start a
-new monitoring window. For quantum-classical financial workflows, see [`openqml.finance`](finance.md).
+`min_delta` sets the minimum required loss drop. With `restore_best=True` and `patience` enabled, early stopping restores the full best-epoch state (parameters and optimizer state plus counters and RNG). Every attempted epoch remains in `history` with `val_loss` recorded. Repeated `fit` calls preserve optimizer state while starting a new monitoring window. For financial workflows, see [`openqml.finance`](finance.md).
 
-## Wide-range optimization
+## Wide-range numerical stability
 
-Training norms and quantum/classical gradient diagnostics retain finite values
-without first squaring unscaled gradients. JAX uses native scaled reductions;
-CPU Torch float32 leaves use float64 accumulation, and other Torch leaves use
-scaled reductions. Torch clipping groups gradient tensors by dtype for native
-foreach updates. Finite large gradients can be clipped and applied, while
-nonfinite losses or gradients still reject the optimizer step.
+Gradient norm diagnostics avoid overflow by using scaled reductions rather than squaring raw gradients directly:
 
-Native natural-gradient CG normalizes its right-hand side, retains the existing
-absolute/relative stopping contract, and reports the fresh residual in original
-gradient units. The method uses matrix products without materializing a dense
-metric or moving arrays to the host. The scaled sum-of-squares construction is
-consistent with [LAPACK safe scaling](https://www.netlib.org/lapack/explore-html/d8/d76/group__lassq.html).
+- JAX uses native scaled reductions.
+- CPU PyTorch `float32` leaves accumulate in `float64`; other PyTorch leaves use scaled reductions.
+- PyTorch gradient clipping groups tensors by dtype for native foreach updates. Large finite gradients clip cleanly while nonfinite losses or gradients skip the optimizer step.
+
+Native natural-gradient CG normalizes its right-hand side and reports the recomputed residual in original gradient units without materializing a dense metric or copying arrays to the host. The scaled sum-of-squares algorithm matches [LAPACK safe scaling](https://www.netlib.org/lapack/explore-html/d8/d76/group__lassq.html).
