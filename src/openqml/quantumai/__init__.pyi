@@ -54,6 +54,7 @@ from .bures_qfim_eftqc import bures_natural_gradient_step as bures_natural_gradi
 from .bures_qfim_eftqc import compute_sld_qfim_and_uhlmann as compute_sld_qfim_and_uhlmann
 from .bures_qfim_eftqc import estimate_eftqc_resources as estimate_eftqc_resources
 from .bures_qfim_eftqc import magic_sparsity_penalty as magic_sparsity_penalty
+from .channel_readout import QuantumChannelReadout as QuantumChannelReadout
 from .config import BarrenPlateauReport as BarrenPlateauReport
 from .config import BornDecoderConfig as BornDecoderConfig
 from .config import CharacterQuantumState as CharacterQuantumState
@@ -166,9 +167,9 @@ from .fpaa_causal import fpaa_direct_collapse as fpaa_direct_collapse
 from .fpaa_causal import fpaa_phase_angles as fpaa_phase_angles
 from .fracton_subsystem_memory import FractonMemoryReport as FractonMemoryReport
 from .fracton_subsystem_memory import FractonSubsystemMemoryEngine as FractonSubsystemMemoryEngine
-from .full_quantum_ai import FullQuantumAI as FullQuantumAI
-from .full_quantum_ai import FullQuantumAIConfig as FullQuantumAIConfig
-from .full_quantum_ai import FullQuantumAnswer as FullQuantumAnswer
+from .full_quantumai import FullQuantumAI as FullQuantumAI
+from .full_quantumai import FullQuantumAIConfig as FullQuantumAIConfig
+from .full_quantumai import FullQuantumAnswer as FullQuantumAnswer
 from .genesis_autopoietic_core import BuresWassersteinEngine as BuresWassersteinEngine
 from .genesis_autopoietic_core import ChoiSupermap as ChoiSupermap
 from .genesis_autopoietic_core import EvolutionReport as EvolutionReport
@@ -261,11 +262,11 @@ from .mera_pt_symmetry import PTSymmetricEPAmplifier as PTSymmetricEPAmplifier
 from .mera_pt_symmetry import skew_hermitian_unitary as skew_hermitian_unitary
 from .mipt_critical_cognition import MIPTCriticalCognitionEngine as MIPTCriticalCognitionEngine
 from .mipt_critical_cognition import MIPTCriticalResult as MIPTCriticalResult
-from .native_quantum_ai import NativeQuantumAIConfig as NativeQuantumAIConfig
-from .native_quantum_ai import NativeQuantumPrediction as NativeQuantumPrediction
-from .native_quantum_ai import NativeQuantumStateAI as NativeQuantumStateAI
-from .native_quantum_ai import NativeQuantumTrainReport as NativeQuantumTrainReport
-from .native_quantum_ai import QuantumWeightState as QuantumWeightState
+from .native_quantumai import NativeQuantumAIConfig as NativeQuantumAIConfig
+from .native_quantumai import NativeQuantumPrediction as NativeQuantumPrediction
+from .native_quantumai import NativeQuantumStateAI as NativeQuantumStateAI
+from .native_quantumai import NativeQuantumTrainReport as NativeQuantumTrainReport
+from .native_quantumai import QuantumWeightState as QuantumWeightState
 from .non_hermitian_ep_reasoning import EP3AnomalySensor as EP3AnomalySensor
 from .non_hermitian_ep_reasoning import EP3DetectionResult as EP3DetectionResult
 from .non_hermitian_ep_reasoning import HatanoNelsonInferenceChain as HatanoNelsonInferenceChain

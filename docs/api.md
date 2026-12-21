@@ -1,7 +1,7 @@
 # Python API
 
 The main `openqml` namespace exposes the model, finance, circuit and
-execution APIs used throughout the library. The `openqml.quantum_ai` namespace
+execution APIs used throughout the library. The `openqml.quantumai` namespace
 also contains the research-specific state encoders, measurements, channel
 recovery and learning components. Optional training frameworks and quantum
 SDKs are loaded when their integrations are requested, so you can use the
@@ -63,14 +63,16 @@ solver selection, and specialist pricing interfaces.
 ## Quantum AI research APIs
 
 The standard installation includes SciPy. Access the following interfaces
-through `openqml.quantum_ai`.
+through `openqml.quantumai`.
 
 | Symbol | Input and result |
 | --- | --- |
 | `NativeQuantumAIConfig(num_qubits, max_bond_dim=None, max_memory_mb=None, factorization_device="cpu")` | Configure the shared MPS input encoder, optional rank cap and memory budget. |
-| `QuantumStateTransducer(QuantumTransducerConfig(bond_dim=...))` | Learn shared amplitudes with `.fit(inputs, targets)`. Use `.condition_state(sites)` for entangled inputs, `.generate(query)` for whole-register measurements and `.fidelity(query, target)` for exact probabilities. |
+| `QuantumStateTransducer(QuantumTransducerConfig(bond_dim=...))` | Learn shared amplitudes with `.fit(inputs, targets)`. Use `.condition_state(sites)` for entangled inputs, `.generate(query)` for whole-register measurements and `.fidelity(query, target)` for exact probabilities. Set `joint=True` on `.fit` and `.log_fidelity` to include projection success. |
 | `QuantumStateSequenceAI(config)` | Fit input/target text pairs with `.fit(inputs, targets)` or `.train_step(query, target)`. `.condition(query)` returns the normalized output MPS and log projection probability; `.generate(query, seed=...)` samples a whole output sequence. Save/load normalized joint-state checkpoints with `.save_quantum_weights(path)` and `.load_quantum_weights(path)`. |
 | `NativeQuantumStateAI(config)` | Fit normalized class-prototype quantum states with `.fit(inputs, labels)`, score with `.predict(input)`, and inspect or save the learned MPS tensors. |
+| `QuantumChannelReadout(classifier, *, unitaries, kraus)` | Compile a fitted classifier's measurement through ordered evolution and Petz recovery. Use `.measure(output, wires=...)` for a conditional MPS or `.probabilities(state)` for a vector or density matrix. |
+| `QuantumSequenceOutput.reduced_density(wires, *, max_memory_mb=None)` | Trace out other sites in the MPS and return a density matrix in the requested wire order. |
 | `QuantumStateClassifier(circuit=None, *, wires=None, backend="auto", max_memory_mb=256)` | Fit states or parameter rows with `.fit(X, y)`. Use `.predict(X)` for labels, `.score(X, y)` for accuracy and `.transform(X)` for squared Bures distances in `classes_` order. |
 | `hardware_efficient_layer_spec(num_qubits, layers=1, *, input_layers=0, observables=None, max_operations=100_000)` | Return a `LayerSpec` for the same angle order as `export_to_openqml_circuit`. The first `input_layers` take features and the rest take weights. |
 | `build_stabilizer_isometry(generators)`, `HolographicIsometryCode(matrix, local_dim=...)` | Supply signed Pauli checks or an orthonormal encoding matrix. See [code inputs](quantum-ai.md#supply-an-error-correcting-code). |
@@ -201,7 +203,7 @@ canonical implementations.
 | `sim` | Dense/structured simulation, measurement, mitigation and execution plans |
 | `autodiff` | Differentiation, checked compilation, geometry and optimization |
 | `qml` | Neural layers, hybrid architectures, supervised training and framework interfaces |
-| `quantum_ai` | Research on state encoding, measurements, quantum learning, and channel recovery |
+| `quantumai` | Research on state encoding, measurements, quantum learning, and channel recovery |
 | `interop` | Conversion, semantics, SDK adapters and provider primitives |
 | `runtime` | Scheduling, backend capabilities, costs, configuration and job recovery |
 | `finance` | Portfolio allocation, backtests, risk estimation, pricing, and scenario generation |

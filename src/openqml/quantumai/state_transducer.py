@@ -23,7 +23,7 @@ from ..ir.core import integer
 from ..sim._mps import mps_inner_product
 from ._state_transfer import frame_block, sequence_loss, split_register
 from ._state_workspace import budget_bytes, require_bytes, state_bytes, state_factorization
-from .native_quantum_ai import QuantumWeightState
+from .native_quantumai import QuantumWeightState
 from .state_sequence import QuantumSequenceOutput, _basis_state, _sample_register
 
 
@@ -144,7 +144,7 @@ def _orbits(shape, config):
     return first, inv.ravel(), np.sqrt(multiplicity)
 
 
-def _optimize(state, pairs, iterations, tolerance, orbits):
+def _optimize(state, pairs, iterations, tolerance, orbits, joint):
     """Differentiate exact whole-string log likelihood on the complex unit sphere."""
     history = []
     current = 0.0
@@ -169,7 +169,7 @@ def _optimize(state, pairs, iterations, tolerance, orbits):
         unit = raw / norm
         w = expand(unit)
         g = np.zeros_like(w)
-        current = math.fsum(sequence_loss(w, x, y, g) for x, y in pairs) / len(pairs)
+        current = math.fsum(sequence_loss(w, x, y, g, joint=joint) for x, y in pairs) / len(pairs)
         if not history:
             history.append(current)
         # Pull back through normalization, removing the radial component.
@@ -292,8 +292,11 @@ class QuantumStateTransducer:
         *,
         iterations: int = 80,
         tolerance: float = 1e-9,
+        joint: bool = False,
     ) -> QuantumTransducerTrainReport:
-        """Fit complete strings without teacher forcing, keeping only the shared state."""
+        """Fit whole strings. With joint=True include projection success in the likelihood."""
+        if type(joint) is not bool:
+            raise ValidationError("joint must be a boolean.")
         iterations = integer(iterations, "iterations", 1)
         if not math.isfinite(tolerance) or tolerance <= 0:
             raise ValidationError("tolerance must be finite and positive.")
@@ -339,7 +342,12 @@ class QuantumStateTransducer:
         pairs = []
         for x, y in zip(inputs, targets, strict=True):
             steps = max(1, len(x) + extra)
-            pairs.append((_codes(x, in_map, steps), _codes(y, out_map, steps)))
+            pairs.append(
+                (
+                    np.asarray(_codes(x, in_map, steps), dtype=np.int64),
+                    np.asarray(_codes(y, out_map, steps), dtype=np.int64),
+                )
+            )
         if self._state is not None and self._state.shape == shape:
             initial = self._state.copy()
         else:
@@ -351,7 +359,7 @@ class QuantumStateTransducer:
                 initial[: old.shape[0], : old.shape[1]] = old
                 initial /= np.linalg.norm(initial)
         trained, losses, nit, converged = _optimize(
-            initial, pairs, iterations, tolerance, _orbits(shape, self.config)
+            initial, pairs, iterations, tolerance, _orbits(shape, self.config), joint
         )
         self._install(trained, source, dest, extra)
         return QuantumTransducerTrainReport(
@@ -372,8 +380,37 @@ class QuantumStateTransducer:
         require_bytes(self._resident() + 384 * k * len(codes), self._budget, "Input basis MPS")
         return _basis_state([(c >> j) & 1 for c in codes for j in reversed(range(k))])
 
-    def log_fidelity(self, query: str, target: str) -> float:
-        """Log conditional Born probability, without materializing any output register."""
+    def transfer_instrument(self, symbol: str | None, *, first: bool) -> np.ndarray:
+        """Local Kraus operators for blank, output symbols in order, and failure.
+
+        Use None for an input padding site. Interior links project onto a
+        normalized Bell state. Summing all outcomes gives a CPTP channel.
+        """
+        state = self._trained()
+        if type(first) is not bool:
+            raise ValidationError("first must be a boolean.")
+        if symbol is not None and (not isinstance(symbol, str) or symbol not in self._in_map):
+            raise ValidationError("Provide one trained input symbol or None for padding.")
+        cell = state[0 if symbol is None else self._in_map[symbol]]
+        d = self._bond
+        require_bytes(
+            self._resident() + 16 * (len(cell) + 12) * d**2, self._budget, "Transfer instrument"
+        )
+        ops = np.empty((len(cell) + 1, d, d), dtype=np.complex128)
+        np.divide(cell.swapaxes(1, 2), 1 if first else math.sqrt(d), out=ops[:-1])
+        residual = np.eye(d, dtype=np.complex128)
+        for op in ops[:-1]:
+            residual -= op.conj().T @ op
+        values, vectors = np.linalg.eigh(residual)
+        if values[0] < -1e-10:
+            raise NumericalError("Transfer outcomes exceed unit probability.")
+        ops[-1] = (vectors * np.sqrt(np.maximum(values, 0))) @ vectors.conj().T
+        return ops
+
+    def log_fidelity(self, query: str, target: str, *, joint: bool = False) -> float:
+        """Log Born probability, optionally including all input and bond projections."""
+        if type(joint) is not bool:
+            raise ValidationError("joint must be a boolean.")
         codes = self._encode(query)
         _check_text(target)
         if len(target) > len(codes) or any(c not in self._out_map for c in target):
@@ -382,10 +419,10 @@ class QuantumStateTransducer:
         require_bytes(
             self._resident() + 64 * len(codes) + 12 * w[0].nbytes, self._budget, "Transfer fidelity"
         )
-        return -sequence_loss(w, codes, _codes(target, self._out_map, len(codes)))
+        return -sequence_loss(w, codes, _codes(target, self._out_map, len(codes)), joint=joint)
 
-    def fidelity(self, query: str, target: str) -> float:
-        return math.exp(self.log_fidelity(query, target))
+    def fidelity(self, query: str, target: str, *, joint: bool = False) -> float:
+        return math.exp(self.log_fidelity(query, target, joint=joint))
 
     def _readout_budget(self, steps: int, input_rank: int, resident: int):
         # During binary factorization each QR site uses no more entries
@@ -429,7 +466,7 @@ class QuantumStateTransducer:
             carry /= scale
         output[-1] = output[-1] * carry.item()
         output.reverse()
-        return QuantumSequenceOutput(output, min(0.0, log_mass))
+        return QuantumSequenceOutput(output, min(0.0, log_mass), self._budget - self._resident())
 
     def condition(self, query: str) -> QuantumSequenceOutput:
         """Contract the sparse basis input, returning a right-canonical output MPS."""

@@ -849,6 +849,10 @@ def from_cirq(
 
 
 def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_depth=64):
+    return _to_cirq(circuit, bindings, max_operations=max_operations, max_depth=max_depth)
+
+
+def _to_cirq(circuit, bindings=None, *, max_operations=100_000, max_depth=64, density=False):
     from ...ir.compiler import _check_circuit_limits, decompose
 
     _check_circuit_limits(circuit, max_operations=max_operations, max_depth=max_depth)
@@ -860,6 +864,9 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
     if diagnostics:
         raise ConversionError(diagnostics)
     circuit = decompose(circuit, max_operations=max_operations, max_depth=max_depth)
+
+    if density:
+        circuit = circuit.with_global_phase(0)
 
     if circuit.has_runtime_control:
         from ._cirq_loops import repeat_forms
@@ -1038,8 +1045,12 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
             else:
                 expr = op.params[0]
                 has_params = bool(expr.parameters)
+                # A round-trip angle correction changes the moment count. A
+                # noisy density simulator applies noise after each moment, so
+                # it must use the same native gate for every parameter shift.
                 if (
-                    not has_params
+                    not density
+                    and not has_params
                     and name in ("p", "rxx", "ryy", "rzz")
                     and (expr.constant / pi_val) * pi_val != expr.constant
                 ):

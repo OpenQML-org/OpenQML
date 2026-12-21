@@ -76,12 +76,12 @@ jobs:
         python -c "from openqml.sim import _cpu_kernels;
         from openqml.sim._mps import _MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C;
         import openqml as oq; import numpy as np; import sys;
-        from openqml.quantum_ai import NativeQuantumStateAI, NativeQuantumAIConfig;
+        from openqml.quantumai import NativeQuantumStateAI, NativeQuantumAIConfig;
         circuit = oq.Circuit(10).h(0).cx(0, 9);
         model = NativeQuantumStateAI(NativeQuantumAIConfig(num_qubits=128));
         sites = model.encode_input('quantum state');
         from openqml.sim._mps import mps_inner_product;
-        valid = (all(callable(f) for f in (_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C))
+        valid = (all(callable(f) for f in (_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _cpu_kernels.state_transfer_loss, _cpu_kernels.born_readout))
         and np.allclose(oq.statevector(circuit, backend='numpy')[[0, 513]], 2 ** -.5)
         and np.isclose(mps_inner_product(sites, sites), 1));
         sys.exit(0 if valid else 'Native wheel smoke test failed.')"

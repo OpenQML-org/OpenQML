@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from openqml.errors import ResourceError
-from openqml.quantum_ai import (
+from openqml.errors import ResourceError, ValidationError
+from openqml.quantumai import (
     FullQuantumAI,
     FullQuantumAIConfig,
     FullSLDQFIMContinualLearner,
@@ -14,7 +14,7 @@ from openqml.quantum_ai import (
     QuotientQNGRiemannianLearner,
     RiemannianSemanticHamiltonianLearner,
 )
-from openqml.quantum_ai.full_quantum_ai import _diagonal_gibbs
+from openqml.quantumai.full_quantumai import _diagonal_gibbs
 from openqml.sim._mps import mps_inner_product
 
 
@@ -152,7 +152,7 @@ def test_register_admission_uses_active_memory_budget():
 
 
 def test_multiscale_encoder_dimension_and_unseen_subword_state():
-    from openqml.quantum_ai import MultiscaleMagnusSU4Encoder
+    from openqml.quantumai import MultiscaleMagnusSU4Encoder
 
     encoder = MultiscaleMagnusSU4Encoder(
         d=8, n_word_buckets=17, n_subword_buckets=11, magnus_gamma=0.65, seed=9, max_memory_mb=64
@@ -167,7 +167,7 @@ def test_multiscale_encoder_dimension_and_unseen_subword_state():
 
 
 def test_center_entropy_uses_only_entangled_component():
-    from openqml.quantum_ai.native_quantum_ai import _mps_center_entropy_bits
+    from openqml.quantumai.native_quantumai import _mps_center_entropy_bits
 
     ket = np.array([1, 0], dtype=np.complex128).reshape(1, 2, 1)
     left = np.eye(2, dtype=np.complex128).reshape(1, 2, 2) / np.sqrt(2)
@@ -181,7 +181,7 @@ def test_center_entropy_uses_only_entangled_component():
 
 
 def test_normalized_retrieval_keeps_relative_subnormal_overlaps():
-    from openqml.quantum_ai.full_quantum_ai import _normalized_overlaps
+    from openqml.quantumai.full_quantumai import _normalized_overlaps
 
     zero = np.array([1, 0], complex).reshape(1, 2, 1)
     one = zero[:, ::-1, :].copy()
@@ -211,7 +211,7 @@ def test_document_memory_requires_data_and_supports_unicode(fraction):
 
 @pytest.mark.parametrize("dim", [2, 3, 5])
 def test_independent_logical_and_optical_widths(dim):
-    import openqml.quantum_ai as qai
+    import openqml.quantumai as qai
     from tests._study_inputs import context_probe, optical_inputs
 
     rng = np.random.default_rng(50 + dim)
@@ -251,7 +251,7 @@ def test_independent_logical_and_optical_widths(dim):
 
 
 def test_optical_code_rejects_invalid_inputs_before_recovery():
-    import openqml.quantum_ai as qai
+    import openqml.quantumai as qai
     from tests._study_inputs import optical_inputs
 
     kwargs = optical_inputs(np.eye(3), 1)
@@ -269,7 +269,7 @@ def test_optical_code_rejects_invalid_inputs_before_recovery():
 
 @pytest.mark.parametrize("count", [1, 2, 3, 5])
 def test_memory_readout_matches_dense_channel_and_preserves_padding(count):
-    from openqml.quantum_ai import ClosedLoopQAMDenoisedPipeline, QAMReadout, TextStudyData
+    from openqml.quantumai import ClosedLoopQAMDenoisedPipeline, QAMReadout, TextStudyData
 
     engine = ClosedLoopQAMDenoisedPipeline()
     width = 1 + (count - 1).bit_length()
@@ -298,15 +298,15 @@ def test_memory_readout_matches_dense_channel_and_preserves_padding(count):
 
 
 def test_memory_rejects_invalid_noise():
-    from openqml.quantum_ai import QAMReadout
+    from openqml.quantumai import QAMReadout
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError, match="probabilities"):
         QAMReadout(1.1, 0, 0, 1)
 
 
 @pytest.mark.parametrize("dim", [2, 3, 5])
 def test_code_signal_and_output_dimensions_are_independent(dim):
-    from openqml.quantum_ai import QuantumSingularityAutonomous
+    from openqml.quantumai import QuantumSingularityAutonomous
 
     rng = np.random.default_rng(136)
     ambient = dim + 1
@@ -340,14 +340,14 @@ def test_code_signal_and_output_dimensions_are_independent(dim):
     assert probs.sum() == pytest.approx(1.0)
     with pytest.raises(ValueError, match="labels"):
         model.train_product_manifold_riemannian_adam([("x", labels)], **training)
-    with pytest.raises(ValueError, match="rank"):
+    with pytest.raises(ValidationError, match="recovery_rank"):
         QuantumSingularityAutonomous(**args, recovery_rank=1)
     with pytest.raises(ResourceError):
         QuantumSingularityAutonomous(**args, max_memory_mb=0.001)
 
 
 def test_user_continual_tasks_and_angle_validation():
-    from openqml.quantum_ai import ExactAnalyticGQSPBlock
+    from openqml.quantumai import ExactAnalyticGQSPBlock
 
     for bad in ([], [(1, 2)], [(0, 0, np.nan)], [(0, 0, 1j)]):
         with pytest.raises(ValueError):
@@ -366,7 +366,7 @@ def test_user_continual_tasks_and_angle_validation():
 
 
 def test_recovery_adjoint_matches_explicit_nonunital_channel():
-    from openqml.quantum_ai import QuantumSingularityAutonomous
+    from openqml.quantumai import QuantumSingularityAutonomous
 
     rng = np.random.default_rng(49)
     noise = [np.diag([1, 0.8, 1]), np.diag([0.6, 0], 1)]
@@ -397,7 +397,7 @@ def test_recovery_adjoint_matches_explicit_nonunital_channel():
 
 @pytest.mark.parametrize("n", [4, 8, 12])
 def test_floquet_pair_schedule_and_sparse_pauli_actions(n):
-    from openqml.quantum_ai import FloquetHoneycombDynamicalQECEngine
+    from openqml.quantumai import FloquetHoneycombDynamicalQECEngine
 
     pairs = [[(j + v, (j + v + 1) % n) for j in range(0, n, 2)] for v in range(2)]
     pairs.append([(j, j + n // 2) for j in range(n // 2)])
@@ -425,7 +425,7 @@ def test_floquet_pair_schedule_and_sparse_pauli_actions(n):
 
 
 def test_supplied_stabilizer_generators_and_isometry_shape():
-    from openqml.quantum_ai import HolographicIsometryCode, build_stabilizer_isometry
+    from openqml.quantumai import HolographicIsometryCode, build_stabilizer_isometry
 
     y = np.array([[0, -1j], [1j, 0]])
     v = build_stabilizer_isometry(["-YII", "IXX"])
@@ -444,8 +444,8 @@ def test_supplied_stabilizer_generators_and_isometry_shape():
 
 @pytest.mark.parametrize("dim", [2, 3])
 def test_tree_erasure_channel_and_trace_adjoint(dim):
-    from openqml.quantum_ai import HolographicIsometryCode
-    from openqml.quantum_ai.holographic_bulk_cognition import partial_trace
+    from openqml.quantumai import HolographicIsometryCode
+    from openqml.quantumai.holographic_bulk_cognition import partial_trace
 
     code = HolographicIsometryCode.from_tree(local_dim=dim, branching=2, depth=2, seed=24)
     v = code.isometry
@@ -466,7 +466,7 @@ def test_tree_erasure_channel_and_trace_adjoint(dim):
 
 
 def test_supplied_spectrum_and_polynomial_have_independent_lengths():
-    from openqml.quantum_ai import QuantumSingularValueHolonomyEngine
+    from openqml.quantumai import QuantumSingularValueHolonomyEngine
 
     eigenvalues = np.array([-0.8, -0.3, 0.2, 0.6, 0.9])
     params = dict(spectrum=eigenvalues, evolution_time=0.5)

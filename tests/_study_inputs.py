@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from openqml.quantum_ai import RelationStudyData, TextStudyData
+from openqml.quantumai import RelationStudyData, TextStudyData
 
 
 def _words(seed, count=6):
@@ -55,7 +55,7 @@ def singularity():
 
 
 def closedloop_readout():
-    from openqml.quantum_ai import QAMReadout
+    from openqml.quantumai import QAMReadout
 
     return QAMReadout(0.72, 0.08, 0.14, 20)
 
@@ -95,7 +95,7 @@ def optical_code():
 
 
 def cooling():
-    from openqml.quantum_ai import LindbladDissipativeCoolingQAM
+    from openqml.quantumai import LindbladDissipativeCoolingQAM
 
     i = np.eye(2)
     x = i[::-1, :]
@@ -110,7 +110,7 @@ def cooling():
 
 
 def context_probe(dim):
-    from openqml.quantum_ai import ContextualProbe
+    from openqml.quantumai import ContextualProbe
 
     eye = np.eye(dim)
     p = np.outer(eye[0], eye[0])
@@ -123,7 +123,7 @@ def context_probe(dim):
 def singularity_parameters(d):
     from scipy.linalg import expm
 
-    from openqml.quantum_ai.quantum_singularity_autonomous import _random_su
+    from openqml.quantumai.quantum_singularity_autonomous import _random_su
 
     n = 6
     levels = np.arange(n)

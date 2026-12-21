@@ -137,7 +137,18 @@ class DenseQuantumKernels:
         return hermitian(terms.sum(axis=-3))
 
     def born(self, states, effects):
+        """Born probabilities for density operators and Hermitian effects."""
         dim = states.shape[-1]
+        if hasattr(self._cpu, "born_readout") and min(states.size, effects.size) <= 8 * dim**2:
+            batch = np.require(states, dtype=np.complex128, requirements=["C", "A"]).reshape(
+                -1, dim, dim
+            )
+            povm = np.require(effects, dtype=np.complex128, requirements=["C", "A"]).reshape(
+                -1, dim, dim
+            )
+            out = np.empty((len(batch), len(povm)), dtype=np.float64)
+            self._cpu.born_readout(batch, povm, out)
+            return out
         return self.matmul(
             states.reshape(-1, dim * dim),
             effects.swapaxes(-1, -2).reshape(-1, dim * dim).T,

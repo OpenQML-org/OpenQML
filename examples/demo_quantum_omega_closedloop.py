@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from openqml.quantum_ai import QAMReadout, QuantumOmegaClosedLoop, TextStudyData
+from openqml.quantumai import QAMReadout, QuantumOmegaClosedLoop, TextStudyData
 
 
 def main() -> None:

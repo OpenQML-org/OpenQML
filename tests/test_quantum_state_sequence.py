@@ -7,7 +7,7 @@ import pytest
 
 import openqml as oq
 from openqml.errors import ResourceError, ValidationError
-from openqml.quantum_ai.primitives import (
+from openqml.quantumai.primitives import (
     apply_cnot_to_state,
     apply_rzz_to_state,
     apply_single_qubit_gate_to_state,
@@ -109,7 +109,7 @@ def test_log_overlap_survives_beyond_float_range(monkeypatch):
 
 
 def test_dense_primitives_match_reference_without_rank_dependent_axes(monkeypatch):
-    import openqml.quantum_ai.primitives as primitives
+    import openqml.quantumai.primitives as primitives
 
     monkeypatch.setattr(primitives, "_ck", None)
     rng = np.random.default_rng(330)
@@ -138,8 +138,8 @@ def test_dense_primitives_match_reference_without_rank_dependent_axes(monkeypatc
 
 
 def test_encoder_matches_exported_unitary_small_width():
-    from openqml.quantum_ai.native_quantum_ai import _ry_mat, _rz_mat
-    from openqml.quantum_ai.primitives import apply_rzz_to_state, apply_single_qubit_gate_to_state
+    from openqml.quantumai.native_quantumai import _ry_mat, _rz_mat
+    from openqml.quantumai.primitives import apply_rzz_to_state, apply_single_qubit_gate_to_state
 
     model = oq.NativeQuantumStateAI(
         oq.NativeQuantumAIConfig(num_qubits=7, svd_tolerance=0, max_memory_mb=32)

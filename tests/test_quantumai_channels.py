@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
-from openqml.quantum_ai import QuantumOmegaClosedLoop
+from openqml.quantumai import QuantumOmegaClosedLoop
 
 
 @pytest.mark.parametrize("backend", ["numpy", "cpu"])

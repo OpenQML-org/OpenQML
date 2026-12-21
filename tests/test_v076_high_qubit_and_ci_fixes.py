@@ -355,7 +355,7 @@ def test_qco_differentiable_qubo_table_budget_guards_n25():
 def test_rydberg_hamiltonian_budget_guards_n25():
     """build_rydberg_hamiltonian accounts for O(n * 2^n) CSR non-zeros at n=25."""
     from openqml.errors import ResourceError
-    from openqml.quantum_ai.dvcv_rydberg import build_rydberg_hamiltonian
+    from openqml.quantumai.dvcv_rydberg import build_rydberg_hamiltonian
 
     coords = np.column_stack([np.arange(25, dtype=np.float64) * 5.0, np.zeros(25)])
     detunings = np.ones(25, dtype=np.float64)
@@ -429,17 +429,17 @@ def test_equivariant_sn_uses_dynamic_host_budget():
     assert len(tw.terms) == 25
 
 
-def test_quantum_ai_tail_modules_guard_exponential_allocations():
-    """Tail quantum_ai modules with 4^n or 16^n matrices raise ResourceError cleanly."""
+def test_quantumai_tail_modules_guard_exponential_allocations():
+    """Tail quantumai modules with 4^n or 16^n matrices raise ResourceError cleanly."""
     from openqml.errors import ResourceError
-    from openqml.quantum_ai.higher_order_qlogic import quantum_abductive_synthesis
-    from openqml.quantum_ai.iit_world_model_verifiable import (
+    from openqml.quantumai.higher_order_qlogic import quantum_abductive_synthesis
+    from openqml.quantumai.iit_world_model_verifiable import (
         quantum_global_workspace_ignition,
         quantum_iit_phi,
     )
-    from openqml.quantum_ai.magic_reservoir import FeedbackQRCAndTDQELM
-    from openqml.quantum_ai.scar_dtc_equivariant import permutation_matrix, su2_swap_generator
-    from openqml.quantum_ai.zero_shot_barycenter_qirm import build_su2_commutant_basis
+    from openqml.quantumai.magic_reservoir import FeedbackQRCAndTDQELM
+    from openqml.quantumai.scar_dtc_equivariant import permutation_matrix, su2_swap_generator
+    from openqml.quantumai.zero_shot_barycenter_qirm import build_su2_commutant_basis
 
     with pytest.raises(ResourceError):
         quantum_iit_phi(np.eye(2, dtype=np.complex128), n_qubits=20)

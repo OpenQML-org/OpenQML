@@ -1,6 +1,6 @@
 """HQ-QID Singularity — Unified End-to-End Fused All-Quantum Intelligence Engine.
 
-Fuses all physical and cognitive layers of ``openqml.quantum_ai`` over a single
+Fuses all physical and cognitive layers of ``openqml.quantumai`` over a single
 zero-drift ``QuantumStatePacket`` carrying a lazy spectral cache ``(rho, U, lam, dirty, eta)``:
 
 - Stage 1 (Perception & DisCoCirc Language): Per-character Unicode quantum state encoding

@@ -169,6 +169,7 @@ class QuantumStateClassifier:
         if not bool(k.xp.isfinite(prototypes).all()):
             raise NumericalError("Non-finite Bures prototype.")
         self.classes_ = classes
+        self._priors = counts / len(states)
         self._centers = prototypes
         return self
 

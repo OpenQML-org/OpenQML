@@ -53,11 +53,11 @@ from . import program_compilation as program_compilation
 from . import providers as providers
 from . import qml as qml
 from . import quantum_activations as quantum_activations
-from . import quantum_ai as quantum_ai
 from . import quantum_cells as quantum_cells
 from . import quantum_channels as quantum_channels
 from . import quantum_generative as quantum_generative
 from . import quantum_measurement as quantum_measurement
+from . import quantumai as quantumai
 from . import quickstart as quickstart
 from . import readout as readout
 from . import recovery as recovery
@@ -477,13 +477,14 @@ from .qml.unified_hybrid import FlaxQuantumLayer as FlaxQuantumLayer
 from .qml.unified_hybrid import TorchQuantumLayer as TorchQuantumLayer
 from .qml.unified_hybrid import UnifiedHybridLayer as UnifiedHybridLayer
 from .qml.unified_hybrid import jax_quantum_apply as jax_quantum_apply
-from .quantum_ai import CharacterQuantumEncoder as CharacterQuantumEncoder
-from .quantum_ai import CharacterQuantumVocabulary as CharacterQuantumVocabulary
-from .quantum_ai import OmegaClosedLoopReport as OmegaClosedLoopReport
-from .quantum_ai import QuantumEncodingConfig as QuantumEncodingConfig
-from .quantum_ai import QuantumOmegaClosedLoop as QuantumOmegaClosedLoop
-from .quantum_ai import QuantumStateClassifier as QuantumStateClassifier
-from .quantum_ai import hardware_efficient_layer_spec as hardware_efficient_layer_spec
+from .quantumai import CharacterQuantumEncoder as CharacterQuantumEncoder
+from .quantumai import CharacterQuantumVocabulary as CharacterQuantumVocabulary
+from .quantumai import OmegaClosedLoopReport as OmegaClosedLoopReport
+from .quantumai import QuantumChannelReadout as QuantumChannelReadout
+from .quantumai import QuantumEncodingConfig as QuantumEncodingConfig
+from .quantumai import QuantumOmegaClosedLoop as QuantumOmegaClosedLoop
+from .quantumai import QuantumStateClassifier as QuantumStateClassifier
+from .quantumai import hardware_efficient_layer_spec as hardware_efficient_layer_spec
 from .quickstart import AutoConfig as AutoConfig
 from .quickstart import QuickstartReport as QuickstartReport
 from .quickstart import embed_hybrid_layer as embed_hybrid_layer
@@ -699,15 +700,15 @@ from .qml.mps_layer import jax_mps_layer as jax_mps_layer
 from .qml.mps_layer import (
     mps_layer_forward as mps_layer_forward,
 )
-from .quantum_ai import NativeQuantumAIConfig as NativeQuantumAIConfig
-from .quantum_ai import NativeQuantumPrediction as NativeQuantumPrediction
-from .quantum_ai import NativeQuantumStateAI as NativeQuantumStateAI
-from .quantum_ai import NativeQuantumTrainReport as NativeQuantumTrainReport
-from .quantum_ai import QuantumSequenceConfig as QuantumSequenceConfig
-from .quantum_ai import QuantumSequenceOutput as QuantumSequenceOutput
-from .quantum_ai import QuantumSequenceTrainReport as QuantumSequenceTrainReport
-from .quantum_ai import QuantumStateSequenceAI as QuantumStateSequenceAI
-from .quantum_ai import QuantumStateTransducer as QuantumStateTransducer
-from .quantum_ai import QuantumTransducerConfig as QuantumTransducerConfig
-from .quantum_ai import QuantumTransducerTrainReport as QuantumTransducerTrainReport
-from .quantum_ai import QuantumWeightState as QuantumWeightState
+from .quantumai import NativeQuantumAIConfig as NativeQuantumAIConfig
+from .quantumai import NativeQuantumPrediction as NativeQuantumPrediction
+from .quantumai import NativeQuantumStateAI as NativeQuantumStateAI
+from .quantumai import NativeQuantumTrainReport as NativeQuantumTrainReport
+from .quantumai import QuantumSequenceConfig as QuantumSequenceConfig
+from .quantumai import QuantumSequenceOutput as QuantumSequenceOutput
+from .quantumai import QuantumSequenceTrainReport as QuantumSequenceTrainReport
+from .quantumai import QuantumStateSequenceAI as QuantumStateSequenceAI
+from .quantumai import QuantumStateTransducer as QuantumStateTransducer
+from .quantumai import QuantumTransducerConfig as QuantumTransducerConfig
+from .quantumai import QuantumTransducerTrainReport as QuantumTransducerTrainReport
+from .quantumai import QuantumWeightState as QuantumWeightState

@@ -1,4 +1,4 @@
-"""Zero-Classical-Softmax Born-Rule POVM Decoder for ``openqml.quantum_ai``.
+"""Zero-Classical-Softmax Born-Rule POVM Decoder for ``openqml.quantumai``.
 
 Inspired by Gogus (Oct 2026, arXiv:2610.12806) and Quantum Gibbs Decoding
 (arXiv:2610.03566):

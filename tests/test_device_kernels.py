@@ -394,7 +394,7 @@ def test_wide_diagonal_run_preserves_native_gradients(precision):
                 pytest.fail("Numerical results differ.")
 
 
-def test_quantum_ai_small_complex_matmul_handles_strided_rectangular_batches():
+def test_quantumai_small_complex_matmul_handles_strided_rectangular_batches():
     torch, device = _runtime()
     from openqml.sim._triton_kernels import launch_small_complex_matmul
 
@@ -405,7 +405,7 @@ def test_quantum_ai_small_complex_matmul_handles_strided_rectangular_batches():
     )
 
 
-def test_quantum_ai_closed_loop_on_physical_cuda():
+def test_quantumai_closed_loop_on_physical_cuda():
     torch, device = _runtime()
     if device != "cuda":
         pytest.skip("The full HQ-QID study requires a physical CUDA device.")
@@ -413,7 +413,7 @@ def test_quantum_ai_closed_loop_on_physical_cuda():
 
     import numpy as np
 
-    from openqml.quantum_ai import QuantumOmegaClosedLoop
+    from openqml.quantumai import QuantumOmegaClosedLoop
 
     engine = QuantumOmegaClosedLoop(backend="cuda")
     assert engine.backend == "cuda"

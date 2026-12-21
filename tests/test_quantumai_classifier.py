@@ -7,8 +7,8 @@ import openqml as oq
 
 
 def test_encoder_and_state_classification_use_the_public_namespace():
-    assert oq.QuantumStateClassifier is oq.quantum_ai.QuantumStateClassifier
-    assert oq.QuantumOmegaClosedLoop is oq.quantum_ai.QuantumOmegaClosedLoop
+    assert oq.QuantumStateClassifier is oq.quantumai.QuantumStateClassifier
+    assert oq.QuantumOmegaClosedLoop is oq.quantumai.QuantumOmegaClosedLoop
     vocab = oq.CharacterQuantumVocabulary().fit_texts(["量子"])
     for mode in ("qrac", "unitary"):
         config = oq.QuantumEncodingConfig(2, mode, "none")
@@ -85,7 +85,7 @@ def test_state_classifier_rejects_invalid_batches_and_labels():
     with pytest.raises(oq.ValidationError):
         oq.QuantumStateClassifier(oq.Circuit(1).rx(oq.Parameter("x"), 0)).fit([[0, 1]], [1])
     with pytest.raises(ValueError) as caught:
-        oq.quantum_ai.optimal_dqi_jacobi_weights(3, 4)
+        oq.quantumai.optimal_dqi_jacobi_weights(3, 4)
     assert isinstance(caught.value, oq.ValidationError)
     assert caught.value.code == "INVALID_DQI_DEGREE"
 

@@ -12,7 +12,7 @@ from openqml.interop.hybrid_bridge import UniversalHybridBridge
 from openqml.interop.qldpc import BivariateBicycleCode
 from openqml.interop.transpile import BackendTarget
 from openqml.qml.kernels import BuresWassersteinOTLayer
-from openqml.quantum_ai.dqi_diffusion import DQIDirectCollapseSolver
+from openqml.quantumai.dqi_diffusion import DQIDirectCollapseSolver
 
 
 def test_legacy_answer_metadata_is_discarded(tmp_path):

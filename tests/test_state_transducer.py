@@ -14,7 +14,7 @@ from openqml import (
     QuantumTransducerConfig,
 )
 from openqml.errors import ResourceError, ValidationError
-from openqml.quantum_ai._state_transfer import sequence_loss
+from openqml.quantumai._state_transfer import sequence_loss
 from openqml.sim._mps import _mps_add, mps_inner_product
 
 
@@ -188,7 +188,7 @@ def test_joint_register_grows_with_utf8_and_rolls_back(tmp_path):
 
 
 def test_batched_measurement_preserves_seeded_joint_draws():
-    from openqml.quantum_ai.state_sequence import _sample_register
+    from openqml.quantumai.state_sequence import _sample_register
 
     model = QuantumStateTransducer(QuantumTransducerConfig(3, seed=64, max_memory_mb=1))
     words = _binary(3)

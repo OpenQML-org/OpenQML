@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
-from openqml import quantum_ai as qai
+from openqml import quantumai as qai
 
 
 @pytest.mark.parametrize("mode", ["unitary", "qrac", "amplitude", "reuploading"])

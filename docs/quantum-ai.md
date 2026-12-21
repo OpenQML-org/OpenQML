@@ -8,6 +8,66 @@ answers or trained checkpoints.
 
 [Python API](api.md#quantum-ai-research-apis)
 
+## Channels and joint measurement
+
+OpenQML represents inputs and learned weights as statevectors or density
+matrices. Ordered operators can fail to commute, so the simulator preserves
+their order. A complete set of Kraus outcomes defines a completely positive,
+trace-preserving (CPTP) channel. Conditioning on one outcome requires
+normalization and can have a small success probability. The sequence models
+share a quantum state across a whole mapping. They use neither attention
+nor autoregressive token prediction.
+
+For a conditional output, `reduced_density(wires)` traces out every other
+site of the matrix product state (MPS). The first wire supplied is the most
+significant bit. The returned matrix stores correlations and off-diagonal
+coherences. Keeping $k$ wires requires $4^k$ matrix entries, even for an MPS
+with small bonds. The memory check includes the bond environments.
+
+`QuantumStateClassifier.fit` estimates regularized Bures barycenters
+$\rho_c$ for the supplied classes. Their empirical proportions $p_c$ define
+the reference state $\sigma=\sum_c p_c\rho_c$. The square-root measurement
+uses effects $E_c=\sigma^{-1/2}p_c\rho_c\sigma^{-1/2}$ on its support.
+Outside this support, the effects split the identity according to $p_c$.
+
+`QuantumChannelReadout` takes ordered unitaries and noise Kraus operators.
+For the composed channel $\mathcal N$ with Kraus operators $K_j$, its Petz
+recovery has operators
+$R_j=\sqrt{\sigma} K_j^\dagger \mathcal N(\sigma)^{-1/2}$.
+Inverse powers act on the support. The complementary outcome prepares
+$\sigma$, preserving trace for states outside that support. Recovery
+returns the reference state from its image. Lossy channels can still erase
+information about other inputs.
+
+The simulator pulls the measurement back through recovery and evolution
+once, then evaluates the Born rule for each input,
+
+$$
+P(c|x)=\mathrm{Tr}\left[\rho_x\,\mathcal N^*
+  \big(\mathcal R_\sigma^*(E_c)\big)\right].
+$$
+
+The following function takes a trained sequence model, labeled calibration
+queries and a channel supplied by the caller. It measures the selected
+output wires together. A refit of the classifier requires a new readout.
+
+```python
+from openqml.quantumai import QuantumChannelReadout, QuantumStateClassifier
+
+
+def calibrated_measurement(model, queries, labels, wires, unitaries, kraus, query, budget_mb):
+    states = [model.condition(x).reduced_density(wires) for x in queries]
+    classifier = QuantumStateClassifier(max_memory_mb=budget_mb).fit(states, labels)
+    readout = QuantumChannelReadout(classifier, unitaries=unitaries, kraus=kraus)
+    output = model.condition(query)
+    return readout.classes_, readout.measure(output, wires=wires)
+```
+
+`evolve` and `recover` expose the intermediate density matrices for inspection.
+`effects` and `compiled_effects` give the original and pulled-back POVMs.
+The C99 backend evaluates the real Hilbert–Schmidt product of Hermitian
+matrices directly from interleaved buffers for small batches.
+
 ## Shared state transducer
 
 `QuantumStateTransducer` uses one normalized complex state $W_{x,y,l,r}$
@@ -59,6 +119,24 @@ state. The checkpoint stores amplitudes, symbol encodings and configuration.
 string probability and `sample` draws independent measurements. The reported
 projection probability can be very small even for a confident conditional
 prediction. These are simulated measurements.
+
+By default, training maximizes the conditional probability of a target.
+With `fit(inputs, targets, joint=True)` the objective includes the success
+of the input and bond projections. For each pair the loss is
+$-\log |a_x(y)|^2$. The same flag on `log_fidelity` and `fidelity` selects
+that joint probability. The log form remains useful when the probability
+underflows. `transfer_instrument(symbol, first=...)` gives the local Kraus
+operators in the order blank, output alphabet, failure. Use `None` for a
+padded input. Summing every outcome preserves trace. The joint event
+excludes failure, invalid padding and a nonzero final boundary.
+
+The CPU extension fuses rescaling, propagation and reverse differentiation.
+For length $L$, bond dimension $D$ and output alphabet size $S$ including
+padding, conditional training takes $O(LSD^3)$ arithmetic and stores
+$O(LD^2)$ forward environments. The joint objective follows a single
+amplitude path in $O(LD^2)$ arithmetic and stores $O(LD)$ amplitudes.
+Scoring uses two rolling frames. Larger matrix products use NumPy and BLAS.
+A source installation can run both losses without the extension.
 
 With `exchangeable_symbols`, the caller declares a group of interchangeable
 characters. Simultaneous relabeling of input, output and virtual registers
@@ -271,7 +349,7 @@ readout study. The three numerical studies generate states from the supplied
 seed and keep the physical systems listed below. The text study takes your
 labelled splits and noise parameters. To run it on its own, use
 `engine.qam_oov.run(data, readout=readout, seed=seed)`.
-[Source](../src/openqml/quantum_ai/quantum_omega_closedloop.py)
+[Source](../src/openqml/quantumai/quantum_omega_closedloop.py)
 
 | Study | Model and task | Report fields to inspect |
 | --- | --- | --- |
@@ -281,7 +359,7 @@ labelled splits and noise parameters. To run it on its own, use
 | Associative memory and subword readout (`qam_oov`) | Reset the noise bit in each occupied basin. The subword encoder uses ordered SU(d) transformations, with d equal to the class count or two for a single class. Pure-state overlaps give the same nearest neighbours as Bures distance. | `qam_denoised_fid` and `qam_denoised_acc` for the readout study. `subword_oov_acc` measures held-out words, and `subword_order_dist` measures the Frobenius distance between two orderings. |
 
 ```python
-from openqml.quantum_ai import QAMReadout, QuantumOmegaClosedLoop, TextStudyData
+from openqml.quantumai import QAMReadout, QuantumOmegaClosedLoop, TextStudyData
 
 
 def evaluate(training, evaluation, order_pairs, noise, seed):
@@ -355,7 +433,7 @@ of the signed operators. The holographic model infers site counts from
 the matrix dimensions and the local dimension.
 
 ```python
-from openqml.quantum_ai import HolographicIsometryCode, build_stabilizer_isometry
+from openqml.quantumai import HolographicIsometryCode, build_stabilizer_isometry
 
 
 def reduced_state(generators, logical_state, region, memory_mb):

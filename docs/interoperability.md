@@ -155,12 +155,12 @@ parameter values.
 ## Quantum AI circuit export
 
 `export_to_openqml_circuit` builds the rotation and CNOT-ring ansatz from
-`openqml.quantum_ai` in the same IR used by `convert` and `statevector`.
+`openqml.quantumai` in the same IR used by `convert` and `statevector`.
 
 ```python
 import numpy as np
 import openqml as oq
-from openqml.quantum_ai import export_to_openqml_circuit
+from openqml.quantumai import export_to_openqml_circuit
 
 angles = np.array([[[0.0, 0.3, 0.0], [0.1, 0.4, 0.2]]])
 circuit = export_to_openqml_circuit(angles, num_qubits=2)

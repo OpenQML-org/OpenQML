@@ -5,7 +5,7 @@
 
 OpenQML is an open-source Python library for quantum AI, quantum-classical hybrid deep learning, quantitative finance, and cross-framework quantum programming.
 
-The core package depends only on NumPy, SciPy, `packaging`, and `psutil`, backed by a C99 CPU extension in supported binary distributions and optional Triton CUDA / NVIDIA cuQuantum execution. All top-level symbols are lazily loaded from nine subpackages (`quantum_ai`, `qml`, `autodiff`, `finance`, `ir`, `interop`, `sim`, `compute`, `runtime`), so importing `openqml` stays lightweight even when optional SDKs are installed.
+The core package depends only on NumPy, SciPy, `packaging`, and `psutil`, backed by a C99 CPU extension in supported binary distributions and optional Triton CUDA / NVIDIA cuQuantum execution. All top-level symbols are lazily loaded from nine subpackages (`quantumai`, `qml`, `autodiff`, `finance`, `ir`, `interop`, `sim`, `compute`, `runtime`), so importing `openqml` stays lightweight even when optional SDKs are installed.
 
 ## Installation
 
@@ -50,7 +50,7 @@ Inspect your local environment, native C99 kernels, and available backends:
 python -m openqml doctor --table
 ```
 
-## 1. Quantum AI (`openqml.quantum_ai`)
+## 1. Quantum AI (`openqml.quantumai`)
 
 `QuantumStateTransducer` learns string transformations from paired examples.
 It encodes input characters as quantum basis states, shares a normalized
@@ -63,13 +63,19 @@ inputs. Its UTF-8 output register grows with the training targets unless a
 width is supplied. `NativeQuantumStateAI` learns a quantum prototype for
 each class. All three start without training examples or answers.
 
+`QuantumChannelReadout` learns its measurement from the Bures prototypes of
+a fitted classifier. It combines ordered unitary evolution, a CPTP noise
+channel and Petz recovery into one joint POVM. The Born probabilities can be
+evaluated on selected wires of either sequence model. See
+[channels and joint measurement](docs/quantum-ai.md#channels-and-joint-measurement).
+
 These models simulate quantum states on classical hardware. Tensor storage
 depends on the alphabet, entanglement, and register widths. Dense states
 can grow exponentially. The memory policy estimates the working space
 before allocating large tensors. Simulation results do not establish a
 hardware speedup or general language ability.
 
-Key components in `openqml.quantum_ai`:
+Key components in `openqml.quantumai`:
 
 - **Encoders, classifiers, and readouts**: `QuantumStateClassifier` classifies labeled statevectors, density matrices, or parameterized circuit outputs (`oq.QuantumStateClassifier().fit(X, y)`). `CharacterQuantumEncoder`, `CharacterQuantumVocabulary`, and `BornRulePOVMDecoder` handle sequence-ordered symbol encoding and POVM decoding, while `export_to_openqml_circuit` converts parameterized layers back into standard `openqml.Circuit` objects.
 - **Channels, recovery, and open-system dynamics**: `apply_cptp_channel`, `apply_kraus_ensemble`, `petz_recovery_map`, `petz_self_heal`, `lindblad_cptp_world_rollout`, and `lchs_nonunitary_evolve` implement trace-preserving evolution, Petz recovery, and non-unitary dynamics.

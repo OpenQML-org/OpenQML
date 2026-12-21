@@ -631,14 +631,13 @@ class CirqDensityBackend:
             raise ValidationError(
                 "Cirq simulate() selects a measurement trajectory; use numpy for exact branches."
             )
-        from ..ir.compiler import decompose
-        from .adapters.cirq import to_cirq
+        from .adapters.cirq import _to_cirq
 
         engine = self._engine([circuit], options)
         import cirq
 
         return engine.simulate(
-            to_cirq(decompose(circuit).with_global_phase(0)),
+            _to_cirq(circuit, density=True),
             qubit_order=cirq.LineQubit.range(circuit.num_qubits),
         ).final_density_matrix
 
@@ -667,10 +666,9 @@ class CirqDensityBackend:
                     _expectations_from_density(rho, observables, c.num_qubits, _TensorOps())
                 )
             return np.asarray(rows)
-        from ..ir.compiler import decompose
         from ..sim.dense import _TensorOps
         from ..sim.density import _expectations_from_density
-        from .adapters.cirq import to_cirq
+        from .adapters.cirq import _to_cirq
 
         engine = self._engine(circuits, options)
         import cirq
@@ -678,7 +676,7 @@ class CirqDensityBackend:
         rows = []
         for circuit in circuits:
             rho = engine.simulate(
-                to_cirq(decompose(circuit).with_global_phase(0)),
+                _to_cirq(circuit, density=True),
                 qubit_order=cirq.LineQubit.range(circuit.num_qubits),
             ).final_density_matrix
             rows.append(
@@ -687,10 +685,9 @@ class CirqDensityBackend:
         return np.asarray(rows)
 
     def sample_batch(self, circuits, shots, *, options):
-        from ..ir.compiler import decompose
         from ..runtime._validation import validate_shots
         from .adapters._cirq_control import remap_storage_block
-        from .adapters.cirq import to_cirq
+        from .adapters.cirq import _to_cirq
 
         shots = validate_shots(shots)
         if not circuits:
@@ -739,7 +736,7 @@ class CirqDensityBackend:
                     operations.append(Operation("measure", (q,), clbits=(q,)))
                     events.append((f"c{q}", q))
             portable = replace(circuit, operations=tuple(operations), num_clbits=len(events))
-            native = to_cirq(decompose(portable).with_global_phase(0))
+            native = _to_cirq(portable, density=True)
             result = engine.run(native, repetitions=shots)
             width = circuit.num_clbits if circuit.has_measurements else circuit.num_qubits
             bits = np.zeros((shots, width), dtype=np.uint8)

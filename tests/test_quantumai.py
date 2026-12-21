@@ -1,4 +1,4 @@
-"""Numerical and integration tests for ``openqml.quantum_ai``."""
+"""Numerical and integration tests for ``openqml.quantumai``."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import json
 import numpy as np
 import pytest
 
-from openqml import quantum_ai as qai
+from openqml import quantumai as qai
 from openqml import statevector
-from openqml.quantum_ai import (
+from openqml.quantumai import (
     BornDecoderConfig,
     BornRulePOVMDecoder,
     CharacterQuantumEncoder,
@@ -217,7 +217,7 @@ def test_robust_shadows_zne_and_povm_rem() -> None:
 def test_quantum_entangled_dam_and_exact_qsbp() -> None:
     """Verify single-shot entangled dimer DAM retrieval, CPTP Kraus completeness,
     and exact 1-step QSBP marginal covariance PSD."""
-    from openqml.quantum_ai import QuantumEntangledDAM, exact_qsbp_gaussian_bridge
+    from openqml.quantumai import QuantumEntangledDAM, exact_qsbp_gaussian_bridge
 
     singlet = np.array([0.0, 1.0, -1.0, 0.0], dtype=np.complex128) / np.sqrt(2.0)
     m1 = np.kron(singlet, singlet)
@@ -255,7 +255,7 @@ def test_quantum_entangled_dam_and_exact_qsbp() -> None:
 def test_ctqw_multihop_norm_preservation_and_qudit_slot_decoder() -> None:
     """Verify Chebyshev CTQW preserves Frobenius norm (zero oversmoothing) and
     SU(d) qudit decoder produces normalized slot probabilities & valid purities."""
-    from openqml.quantum_ai import CTQWMultiHopReasoner, QuditEntangledSlotDecoder
+    from openqml.quantumai import CTQWMultiHopReasoner, QuditEntangledSlotDecoder
 
     adj = np.zeros((6, 6), dtype=np.float64)
     for i in range(6):
@@ -280,7 +280,7 @@ def test_ctqw_multihop_norm_preservation_and_qudit_slot_decoder() -> None:
 def test_sld_qfim_bures_natural_grad_and_lie_algebraic_flow() -> None:
     """Verify mixed-state SLD-QFIM symmetry, Uhlmann antisymmetry, Bures step,
     and exact unitarity of su(d) Lie-algebraic unitary flow."""
-    from openqml.quantum_ai import (
+    from openqml.quantumai import (
         LieAlgebraicUnitaryFlow,
         bures_natural_gradient_step,
         compute_sld_qfim_and_uhlmann,
@@ -307,7 +307,7 @@ def test_sld_qfim_bures_natural_grad_and_lie_algebraic_flow() -> None:
 
 def test_early_ftqc_pauli_frame_and_resource_inputs() -> None:
     """Verify symplectic Pauli-frame Clifford conjugation rules and magic sparsity penalty."""
-    from openqml.quantum_ai import (
+    from openqml.quantumai import (
         EarlyFTQCProfile,
         PauliFrameTracker,
         estimate_eftqc_resources,
@@ -340,7 +340,7 @@ def test_early_ftqc_pauli_frame_and_resource_inputs() -> None:
 def test_cmf_constant_depth_fanout_exact_equivalence() -> None:
     """Verify O(1)-depth MCM+FF fan-out matches exact unitary reference to 1e-12
     across multiple random ancilla outcomes (zero post-selection)."""
-    from openqml.quantum_ai import cmf_constant_depth_fanout, exact_fanout_reference
+    from openqml.quantumai import cmf_constant_depth_fanout, exact_fanout_reference
 
     rng = np.random.default_rng(99)
     n_sys = 4
@@ -365,7 +365,7 @@ def test_cmf_constant_depth_fanout_exact_equivalence() -> None:
 def test_quantum_switch_anticommutator_and_commutator_separation() -> None:
     """Verify Quantum Switch extracts zero commutator for commuting unitaries and
     strictly positive commutator for non-commuting context unitaries."""
-    from openqml.quantum_ai import QuantumSwitchContextFusion
+    from openqml.quantumai import QuantumSwitchContextFusion
 
     rng = np.random.default_rng(17)
     sw = QuantumSwitchContextFusion(hilbert_dim=4)
@@ -385,7 +385,7 @@ def test_quantum_switch_anticommutator_and_commutator_separation() -> None:
 def test_exact_fwht_m2_magic_and_pauli_complexity() -> None:
     """Verify M_2 SRE = 0 for Clifford/GHZ & maximally mixed states,
     M_2(|T>^n) = n * log2(4/3) <= product ceiling, and M_2(Haar) > 0."""
-    from openqml.quantum_ai import (
+    from openqml.quantumai import (
         audit_quantum_magic,
         exact_m2_mixed_fwht,
         exact_m2_pure_fwht,
@@ -414,7 +414,7 @@ def test_exact_fwht_m2_magic_and_pauli_complexity() -> None:
 def test_fpaa_monotonic_collapse_and_active_inference() -> None:
     """Verify YLC/QSVT FPAA satisfies P_final >= 1 - eps^2 without over-rotation,
     and Hilbert-space Active Inference picks the higher-information-gain observable."""
-    from openqml.quantum_ai import (
+    from openqml.quantumai import (
         QuantumActiveCausalReasoner,
         ancilla_doubling_collapse,
         fpaa_direct_collapse,
@@ -442,7 +442,7 @@ def test_fpaa_monotonic_collapse_and_active_inference() -> None:
 
 def test_feedback_qrc_and_td_qelm_closed_form() -> None:
     """Verify Feedback-QRC temporal shape and non-AR TD-QELM closed-form ridge fit."""
-    from openqml.quantum_ai import FeedbackQRCAndTDQELM
+    from openqml.quantumai import FeedbackQRCAndTDQELM
 
     rng = np.random.default_rng(11)
     qrc = FeedbackQRCAndTDQELM(num_qubits=4)
@@ -1762,7 +1762,7 @@ def test_genesis_autopoietic_supermap_core() -> None:
 
 def test_mbqc_cluster_gflow_and_gme_witnesses() -> None:
     """Verify exact graph-state stabilizers, GME witnesses, and F=1.0 across all 2^4 branches."""
-    from openqml.quantum_ai import MBQCClusterCognitionEngine
+    from openqml.quantumai import MBQCClusterCognitionEngine
 
     engine = MBQCClusterCognitionEngine(n_qubits=5)
     rep = engine.infer_from_semantic_phases([0.35, 1.15, 0.72, 1.48])
@@ -1778,7 +1778,7 @@ def test_mbqc_cluster_gflow_and_gme_witnesses() -> None:
 
 def test_adiabatic_agp_counterdiabatic_and_instanton_tunneling() -> None:
     """Verify exact AGP counterdiabatic shortcut (F -> 1.0) and double-well instanton tunneling."""
-    from openqml.quantum_ai import AdiabaticInstantonReasoningEngine
+    from openqml.quantumai import AdiabaticInstantonReasoningEngine
 
     engine = AdiabaticInstantonReasoningEngine()
     z = np.diag([1.0, -1.0])
@@ -1803,7 +1803,7 @@ def test_adiabatic_agp_counterdiabatic_and_instanton_tunneling() -> None:
 
 def test_quantum_zeno_gate_free_steering_and_aze_escape() -> None:
     """Verify QZE freezing, QZS subspace dynamics, gate-free geodesic steering, and AZE speedup."""
-    from openqml.quantum_ai import QuantumZenoSteeringEngine
+    from openqml.quantumai import QuantumZenoSteeringEngine
 
     engine = QuantumZenoSteeringEngine()
     rep = engine.run_full_zeno_steering()
@@ -1821,7 +1821,7 @@ def test_wilczek_zee_holonomic_memory_and_jitter_invariance() -> None:
     """Verify E_D === 0 dark subspace, Wilczek-Zee Wilson loop, timing-jitter invariance, and U(2)
     non-commutativity.
     """
-    from openqml.quantum_ai import HolonomicWilczekZeeMemory
+    from openqml.quantumai import HolonomicWilczekZeeMemory
 
     mem = HolonomicWilczekZeeMemory()
     rep = mem.run_holonomic_memory_verification(omega=250.0)
@@ -1838,7 +1838,7 @@ def test_entanglement_swapping_chsh_tsirelson_and_werner_closure() -> None:
     """Verify 4-qubit BSM swapping (C=1, S=2*sqrt(2)), N-hop Werner closure p^N, and BBPSSW
     distillation.
     """
-    from openqml.quantum_ai import EntanglementSwappingWeb
+    from openqml.quantumai import EntanglementSwappingWeb
 
     web = EntanglementSwappingWeb()
     rep = web.run_swapping_web(n_hops=3, per_hop_p=0.92)
@@ -1898,7 +1898,7 @@ def test_pure_quantum_genesis_brain_unified_invariants() -> None:
 
 def test_indefinite_causal_order_ocb_and_switch_witness() -> None:
     """Verify exact OCB violation p_succ=(2+sqrt(2))/4 > 0.75 and certified Switch witness < 0."""
-    from openqml.quantum_ai import IndefiniteCausalGravityEngine
+    from openqml.quantumai import IndefiniteCausalGravityEngine
 
     rep = IndefiniteCausalGravityEngine().run_acausal_cognition()
     assert rep.ocb_min_eigenvalue >= -1e-12
@@ -1917,7 +1917,7 @@ def test_syk4_scrambling_and_traversable_wormhole_teleportation() -> None:
     """Verify exact Majorana Clifford algebra, TFD boost invariance, OTOC decay, and wormhole F >
     2/3.
     """
-    from openqml.quantum_ai import TraversableWormholeSYKEngine
+    from openqml.quantumai import TraversableWormholeSYKEngine
 
     rep = TraversableWormholeSYKEngine(n_majoranas=8, seed=42).run_wormhole_teleportation()
     assert rep.clifford_algebra_error < 1e-12
@@ -1934,7 +1934,7 @@ def test_xcube_fracton_gsd_immobility_and_planon_readout() -> None:
     """Verify X-Cube k=6L-3 GSD, exact [A_c,B_v]=0, fracton immobility barrier, and Born axiom
     readout.
     """
-    from openqml.quantum_ai import FractonSubsystemMemoryEngine
+    from openqml.quantumai import FractonSubsystemMemoryEngine
 
     rep = FractonSubsystemMemoryEngine().run_fracton_memory(axiom_bits=(1, 0, 1, 1))
     assert rep.gsd_exact_6L_minus_3 is True
@@ -1952,7 +1952,7 @@ def test_tsvf_aav_weak_values_cheshire_cat_and_pigeonhole() -> None:
     """Verify AAV weak value > 10 matching FFT pointer, exact Cheshire Cat, and Quantum
     Pigeonhole.
     """
-    from openqml.quantum_ai import TwoStateWeakValueEngine
+    from openqml.quantumai import TwoStateWeakValueEngine
 
     rep = TwoStateWeakValueEngine().run_tsvf_cognition(eps=0.05)
     assert rep.aav_weak_value > 19.0
@@ -1969,7 +1969,7 @@ def test_quantum_bio_radical_pair_and_fmo_enaqt_router() -> None:
     """Verify Haberkorn magnetic compass anisotropy > 0.05, non-monotonic FMO ENAQT, and
     Y-router.
     """
-    from openqml.quantum_ai import QuantumBioRadicalPairEngine
+    from openqml.quantumai import QuantumBioRadicalPairEngine
 
     rep = QuantumBioRadicalPairEngine().run_quantum_bio_enaqt()
     assert rep.rpm_compass_anisotropy > 0.20
@@ -1984,7 +1984,7 @@ def test_non_invertible_kw_symmetry_and_chiral_gnvw_qca() -> None:
     """Verify exact D^dag D = I + eta, [D, H_Ising(1)] = 0, and local-circuit-invariant GNVW =
     +1.0.
     """
-    from openqml.quantum_ai import NonInvertibleQCACognitionEngine
+    from openqml.quantumai import NonInvertibleQCACognitionEngine
 
     rep = NonInvertibleQCACognitionEngine(lattice_size=6, seed=7).run_categorical_qca_cognition()
     assert rep.kw_fusion_error < 1e-12
@@ -2014,7 +2014,7 @@ def test_qutrit_wigner_negativity_and_mana() -> None:
     """Verify qutrit (d=3) Wigner frame axioms, Strange/Norrell mana = log2(5/3), Clifford
     invariance, & depol monotonicity.
     """
-    from openqml.quantum_ai import MagicWignerCognitionEngine
+    from openqml.quantumai import MagicWignerCognitionEngine
 
     rep = MagicWignerCognitionEngine().cognitive_interference_collapse(np.arange(4) / 4, seed=42)
     assert rep.frame_trace_err < 1e-12
@@ -2037,7 +2037,7 @@ def test_quantum_reference_frame_entanglement_relativity() -> None:
     """Verify Z_6 perspective-neutral constraint, S_A(B:C)=0 -> S_C(A:B)=log2(6), & Dirac
     observable covariance.
     """
-    from openqml.quantum_ai import QuantumReferenceFrameEngine
+    from openqml.quantumai import QuantumReferenceFrameEngine
 
     rep = QuantumReferenceFrameEngine(d=6).switch_frame_and_collapse(x_b0=2, seed=42)
     assert rep.constraint_err < 1e-12
@@ -2057,7 +2057,7 @@ def test_pseudotelepathy_mermin_peres_and_ghz() -> None:
     """Verify Mermin-Peres P_win = 1.0 (> 8/9), GHZ-Mermin P_win = 1.0 (> 0.75), no-signaling, &
     9/9 Born consensus.
     """
-    from openqml.quantum_ai import PseudoTelepathyConsensusEngine
+    from openqml.quantumai import PseudoTelepathyConsensusEngine
 
     rep = PseudoTelepathyConsensusEngine().run_consensus_audit(seed=42)
     assert rep.mp_algebra_err < 1e-12
@@ -2075,7 +2075,7 @@ def test_cv_gkp_qec_and_non_gaussian_cubic_phase() -> None:
     """Verify CV GKP orthogonality, modular shift QEC fidelity > 0.99, & cubic-phase Wigner
     negativity.
     """
-    from openqml.quantum_ai import GKPNonGaussianCognitionEngine
+    from openqml.quantumai import GKPNonGaussianCognitionEngine
 
     rep = GKPNonGaussianCognitionEngine().run_phase_space_cycle(
         delta_q=0.35, r_squeeze=0.70, cubic_gamma=0.12
@@ -2096,7 +2096,7 @@ def test_quantum_causal_do_calculus_and_coherent_intervention() -> None:
     """Verify QSCM separation of classical CC, entangled CC (S(A|B)=-1), direct cause, & coherent
     vs incoherent do.
     """
-    from openqml.quantum_ai import QuantumCausalDoCalculusEngine
+    from openqml.quantumai import QuantumCausalDoCalculusEngine
 
     rep = QuantumCausalDoCalculusEngine().run_causal_do_calculus(theta=np.pi / 2.0)
     assert rep.classical_common_cause.label == "classical_common_cause"
@@ -2117,7 +2117,7 @@ def test_mipt_dynamical_qec_and_soc_horizon() -> None:
     """Verify MIPT volume-law QEC (p=0.02) vs area-law purification (p=0.45) and SOC critical
     relaxation.
     """
-    from openqml.quantum_ai import MIPTCriticalCognitionEngine
+    from openqml.quantumai import MIPTCriticalCognitionEngine
 
     rep = MIPTCriticalCognitionEngine(n_system_qubits=8).run_mipt_audit(depth=14, batch=16, seed=42)
     assert rep.volume_law_s_ancilla > 0.50
@@ -2141,7 +2141,7 @@ def test_quantum_battery_superabsorption_and_ergotropy() -> None:
     """Verify norm-matched collective LMG/GHZ supercharging power advantage & spectral-sorting
     ergotropy.
     """
-    from openqml.quantum_ai import QuantumBatterySuperabsorptionEngine
+    from openqml.quantumai import QuantumBatterySuperabsorptionEngine
 
     rep = QuantumBatterySuperabsorptionEngine(n_qubits=4).run_supercharging_cycle()
     assert np.isclose(rep.norm_par, rep.norm_lmg, atol=1e-12)
@@ -2160,7 +2160,7 @@ def test_quantum_battery_superabsorption_and_ergotropy() -> None:
 
 def test_pxp_quantum_many_body_scars_eth_violation() -> None:
     """Verify PXP Fibonacci subspace (L=10 -> dim=123), |Z_2> revival F > 0.65 vs thermal decay."""
-    from openqml.quantum_ai import QuantumScarMemoryEngine
+    from openqml.quantumai import QuantumScarMemoryEngine
 
     rep = QuantumScarMemoryEngine(chain_length=10).run_scar_revival_audit()
     assert rep.fibonacci_dim == 123
@@ -2175,7 +2175,7 @@ def test_kitaev_majorana_zero_modes_and_ising_braiding() -> None:
     """Verify Kitaev topological edge modes (E0 < 1e-4) vs trivial gap (E0 > 0.9) & Ivanov
     braiding.
     """
-    from openqml.quantum_ai import MajoranaZeroModeBraidingEngine
+    from openqml.quantumai import MajoranaZeroModeBraidingEngine
 
     rep = MajoranaZeroModeBraidingEngine(n_sites=12).run_majorana_braiding_audit()
     assert rep.topo_zero_energy < 1e-4
@@ -2191,7 +2191,7 @@ def test_kitaev_majorana_zero_modes_and_ising_braiding() -> None:
 
 def test_quantum_metrology_heisenberg_limit_and_oat() -> None:
     """Verify SQL F_Q=N, Heisenberg Limit F_Q=N^2, OAT Wineland xi_R^2 < 0.35, & parity F_C=N^2."""
-    from openqml.quantum_ai import QuantumMetrologyHeisenbergEngine
+    from openqml.quantumai import QuantumMetrologyHeisenbergEngine
 
     rep = QuantumMetrologyHeisenbergEngine(n_spins=12).run_heisenberg_sensing()
     assert rep.su2_commutator_err < 1e-12
@@ -2207,7 +2207,7 @@ def test_quantum_metrology_heisenberg_limit_and_oat() -> None:
 
 def test_quantum_kicked_top_chaos_and_krylov_complexity() -> None:
     """Verify QKT regular-to-chaotic <r> transition & Lanczos Krylov chaotic spreading."""
-    from openqml.quantum_ai import QuantumChaosKrylovEngine
+    from openqml.quantumai import QuantumChaosKrylovEngine
 
     rep = QuantumChaosKrylovEngine(spin_j=120, ising_sites=6).run_chaos_krylov_audit()
     assert rep.qkt_unitarity_err_regular < 1e-12
@@ -2223,7 +2223,7 @@ def test_universal_petz_recovery_and_bayesian_retrodiction() -> None:
     """Verify Petz CPTP, fixed-point recovery, DPI, JRSWW bound, & functorial Bayesian
     retrodiction.
     """
-    from openqml.quantum_ai import PetzBayesianRetrodictionEngine
+    from openqml.quantumai import PetzBayesianRetrodictionEngine
 
     rep = PetzBayesianRetrodictionEngine().run_petz_retrodiction_audit()
     assert rep.tp_err < 1e-12
@@ -2266,7 +2266,7 @@ def test_kerr_cat_bosonic_exponential_noise_bias() -> None:
     """Verify Component 33: Two-Photon Kerr-Cat exponential noise bias (>10^7) & bias-preserving
     Z(pi/2).
     """
-    from openqml.quantum_ai import BosonicKerrCatReservoirEngine
+    from openqml.quantumai import BosonicKerrCatReservoirEngine
 
     stim = [0.72, -0.45, 0.88, 0.31]
     rep = BosonicKerrCatReservoirEngine(n_fock=30, kerr=1.0).evaluate(stim)
@@ -2289,7 +2289,7 @@ def _floquet():
 
 
 def _spectral_filter():
-    from openqml.quantum_ai import QuantumSingularValueHolonomyEngine
+    from openqml.quantumai import QuantumSingularValueHolonomyEngine
 
     positive = np.linspace(0.38, 0.82, 4)
     theta = np.pi * (np.arange(256) + 0.5) / 256
@@ -2336,7 +2336,7 @@ def test_sovereign_quantum_continuum_34_pillar_deep_coupling() -> None:
     """Verify HQ-QID 34-component 4-stage deep state-level coupling + ablation + Born
     collapse.
     """
-    from openqml.quantum_ai import SovereignQuantumContinuum
+    from openqml.quantumai import SovereignQuantumContinuum
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
     rep = SovereignQuantumContinuum(omega=_omega(), **_continuum_inputs()).deliberate(
@@ -2359,7 +2359,7 @@ def test_hyper_coupled_8_stage_state_to_state_continuum() -> None:
     """Verify HQ-QID 8-stage live state-to-state isometric continuum & 5-way causal
     ablations.
     """
-    from openqml.quantum_ai import HyperCoupledQuantumContinuum
+    from openqml.quantumai import HyperCoupledQuantumContinuum
 
     stim = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
     rep = HyperCoupledQuantumContinuum(
@@ -2396,7 +2396,7 @@ def test_sovereign_pure_quantum_intelligence() -> None:
     """
     from scipy.linalg import expm
 
-    from openqml.quantum_ai import PureQuantumIntelligence
+    from openqml.quantumai import PureQuantumIntelligence
 
     shift = np.roll(np.eye(4), 1, axis=0)
     noise = expm(0.25 * (shift - shift.T))
@@ -2443,8 +2443,8 @@ def test_apex_autonomous_coevolving_intelligence() -> None:
     """Verify HQ-QID Quotient-QNG, Co-Trained GQSP+POVM, Super-Petz, Lindblad QAM, QEWC &
     Sasaki logic.
     """
-    from openqml.quantum_ai import ApexAutonomousQuantumIntelligence
-    from openqml.quantum_ai.quantum_apex_autonomous import SuperPetzCoTrainableOpticalPipeline
+    from openqml.quantumai import ApexAutonomousQuantumIntelligence
+    from openqml.quantumai.quantum_apex_autonomous import SuperPetzCoTrainableOpticalPipeline
 
     optical = SuperPetzCoTrainableOpticalPipeline(**optical_inputs(optical_code(), 42))
     rep = ApexAutonomousQuantumIntelligence(optical, cooling()).run_apex_suite(
@@ -2487,7 +2487,7 @@ def test_singularity_autonomous_intelligence() -> None:
     3-Task Full-SLD-QFIM QCL, Unconditional CPTP QAM, SSL+Holevo Curiosity, and Learned SU(8)
     Reasoning.
     """
-    from openqml.quantum_ai import QuantumSingularityAutonomous
+    from openqml.quantumai import QuantumSingularityAutonomous
 
     data, relations = singularity()
     probe = " ".join(data.order_pairs[0][0].split()[::4])
@@ -2555,7 +2555,7 @@ def test_singularity_autonomous_intelligence() -> None:
 
 
 def test_omega_closedloop_intelligence():
-    from openqml.quantum_ai import QuantumOmegaClosedLoop
+    from openqml.quantumai import QuantumOmegaClosedLoop
 
     rep = QuantumOmegaClosedLoop().run_full_closedloop_benchmark(
         closedloop(), seed=21, readout=closedloop_readout()

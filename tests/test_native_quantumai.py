@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from openqml.quantum_ai import (
+from openqml.quantumai import (
     NativeQuantumAIConfig,
     NativeQuantumStateAI,
 )
 
 
-def test_native_quantum_ai_text_training_and_quantum_weight_norms(tmp_path):
+def test_native_quantumai_text_training_and_quantum_weight_norms(tmp_path):
     """Train on multilingual text, verify loss drops, 100% accuracy, and unit-norm MPS weights."""
     cfg = NativeQuantumAIConfig(num_qubits=12, max_bond_dim=12, born_order=2)
     model = NativeQuantumStateAI(cfg)
@@ -69,7 +69,7 @@ def test_native_quantum_ai_text_training_and_quantum_weight_norms(tmp_path):
     assert abs(f_new - f_old) < 1e-12
 
 
-def test_native_quantum_ai_vector_training_and_online_step():
+def test_native_quantumai_vector_training_and_online_step():
     """Train directly on continuous vectors with Riemannian MPS weight updates."""
     rng = np.random.default_rng(7)
     x_a = rng.normal(loc=1.5, scale=0.25, size=(6, 8))
@@ -93,7 +93,7 @@ def test_native_quantum_ai_vector_training_and_online_step():
     assert "cluster_zero" in model.labels
 
 
-def test_native_quantum_ai_high_qubit_100q_end_to_end():
+def test_native_quantumai_high_qubit_100q_end_to_end():
     """Verify end-to-end training & inference at n=100 qubits (no hardcoded qubit cap)."""
     model = NativeQuantumStateAI(
         NativeQuantumAIConfig(num_qubits=100, max_bond_dim=8, born_order=2)

@@ -1185,6 +1185,7 @@ static OPENQML_AVX512_TARGET void avx512_apply_2q_lo1_blocks(
     const Complex *matrix, int par_blocks
 )
 {
+    (void)par_blocks;
     const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
     __m512d mr[16], mis[16];
     for (int k = 0; k < 16; k++) {
@@ -1291,6 +1292,7 @@ static OPENQML_AVX512_TARGET void avx512_apply_2q_lo2_blocks(
     const Complex *matrix, int par_blocks
 )
 {
+    (void)par_blocks;
     const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
     __m512d mr[16], mis[16];
     for (int k = 0; k < 16; k++) {
@@ -1543,6 +1545,7 @@ static OPENQML_AVX512_TARGET void avx512_apply_3q_lo_blocks(
     const size_t offsets[8], const Complex *matrix, int par_blocks
 )
 {
+    (void)par_blocks;
     const double *src = (const double *)(const void *)state;
     double *dst = (double *)(void *)output;
     const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
@@ -1641,6 +1644,7 @@ static OPENQML_AVX512_TARGET void avx512_apply_4q_lo_blocks(
     const size_t offsets[16], const Complex *matrix, int par_blocks
 )
 {
+    (void)par_blocks;
     double *sp = (double *)(void *)state;
     const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
     __m512d mr[256], mis[256];
@@ -9215,6 +9219,8 @@ static PyObject *execute_gate_tape(PyObject *self, PyObject *args)
         const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
 #else
         const int par_rows = 0;
+        const int par_inner = 0;
+        (void)par_inner;
 #endif
         if (par_rows) {
 #ifdef _OPENMP
@@ -15757,7 +15763,13 @@ static PyObject *combinadic_rank_mw(PyObject *self, PyObject *args)
     return res_bytes;
 }
 
+#include "_state_transfer.h"
+
 static PyMethodDef methods[] = {
+    {"born_readout", born_readout, METH_VARARGS,
+     "Evaluate a grid of Born probabilities for Hermitian effects."},
+    {"state_transfer_loss", state_transfer_loss, METH_VARARGS,
+     "Contract a shared quantum state and accumulate its exact log-loss gradient."},
     {"small_complex_matmul", small_complex_matmul, METH_VARARGS,
      "Multiply batches of small complex128 matrices with an optional shared operand."},
     {"apply_two_qubit_batch", apply_two_qubit_batch, METH_VARARGS,

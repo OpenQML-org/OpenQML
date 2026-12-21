@@ -9,6 +9,11 @@ import numpy as np
 from ..errors import NumericalError
 from ..sim._mps import _mps_qr
 
+try:
+    from ..sim._cpu_kernels import state_transfer_loss as _native_loss
+except ImportError:
+    _native_loss = None
+
 
 def _positive(value: float) -> float:
     if not math.isfinite(value) or value <= 0:
@@ -16,7 +21,64 @@ def _positive(value: float) -> float:
     return value
 
 
-def sequence_loss(
+def sequence_loss(state, inputs, targets, grad=None, *, joint=False) -> float:
+    """Use the fused CPU sweep for small cell products and BLAS for large ones."""
+    if (
+        _native_loss is not None
+        and (state.shape[-1] ** 2 if joint else state.shape[1] * state.shape[-1] ** 3) <= 8192
+        and state.dtype == np.complex128
+        and state.flags.c_contiguous
+        and state.flags.aligned
+        and (grad is None or (grad.flags.c_contiguous and grad.flags.aligned))
+    ):
+        loss = _native_loss(
+            state,
+            np.ascontiguousarray(inputs, dtype=np.int64),
+            np.ascontiguousarray(targets, dtype=np.int64),
+            grad,
+            joint,
+        )
+        if math.isnan(loss):
+            raise NumericalError("Zero or non-finite support in the quantum transfer chain.")
+        return loss
+    if joint:
+        return _joint_loss_numpy(state, inputs, targets, grad)
+    return _sequence_loss_numpy(state, inputs, targets, grad)
+
+
+def _joint_loss_numpy(state, inputs, targets, grad=None):
+    """Negative log probability including projection outcomes, in O(L D²) work."""
+    d = state.shape[-1]
+    edge = np.zeros(d, dtype=np.complex128)
+    edge[0] = 1.0
+    prefix = edge
+    loss = max(0, len(inputs) - 1) * math.log(d)
+    tape = []
+    for x, y in zip(inputs, targets, strict=True):
+        if grad is not None:
+            tape.append(prefix)
+        prefix = prefix @ state[x, y]
+        scale = float(np.linalg.norm(prefix))
+        if grad is None and scale == 0:
+            return math.inf
+        loss -= 2 * math.log(_positive(scale))
+        prefix /= scale
+    amp = float(abs(prefix[0]))
+    if grad is None and amp == 0:
+        return math.inf
+    loss -= 2 * math.log(_positive(amp))
+    suffix = edge
+    for pos in reversed(range(len(tape))):
+        x, y = inputs[pos], targets[pos]
+        nxt = state[x, y] @ suffix
+        dot = tape[pos] @ nxt
+        _positive(float(abs(dot)))
+        grad[x, y] -= 2 * (np.outer(tape[pos], suffix) / dot).conj()
+        suffix = nxt / _positive(float(np.linalg.norm(nxt)))
+    return max(0.0, loss)
+
+
+def _sequence_loss_numpy(
     state: np.ndarray, inputs: list[int], targets: list[int], grad: np.ndarray | None = None
 ) -> float:
     """Return -log P(targets | inputs) and optionally accumulate its real gradient.

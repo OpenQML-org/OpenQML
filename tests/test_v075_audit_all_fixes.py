@@ -264,17 +264,24 @@ def test_runtime_fallback_logs_debug_instead_of_silent_pass(
 ) -> None:
     from openqml.runtime import backends, scheduler
 
+    cpu = object()
+
+    def load_backend(name):
+        if name == "cpu":
+            return cpu
+        raise RuntimeError("mock gpu init fail")
+
     caplog.set_level(logging.DEBUG)
     with (
         mock.patch(
             "openqml.runtime.environment.hardware_summary", return_value={"gpu_detected": True}
         ),
-        mock.patch.object(
-            backends, "get_backend", side_effect=[RuntimeError("mock gpu init fail"), object()]
-        ),
+        mock.patch.object(backends, "get_backend", side_effect=load_backend) as load,
     ):
-        backends.auto_select_backend(prefer_gpu=True, fallback="cpu")
-    assert any("GPU backend initialization failed" in rec.message for rec in caplog.records)
+        assert backends.auto_select_backend(prefer_gpu=True, fallback="cpu") is cpu
+    assert load.call_args_list == [mock.call(name) for name in ("cuquantum", "gpu", "cpu")]
+    for name in ("cuquantum", "gpu"):
+        assert f"GPU backend {name!r} initialization failed: mock gpu init fail" in caplog.text
 
     fake_cuda = types.SimpleNamespace(
         is_available=lambda: True,

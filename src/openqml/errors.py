@@ -67,7 +67,7 @@ def _rebuild_openqml_error(cls, args, hint, code):
     return cls(*args, hint=hint, code=code)
 
 
-class ValidationError(OpenQMLError, ValueError):
+class ValidationError(OpenQMLError):
     """Invalid input shape, configuration, parameters, or runtime options."""
 
 

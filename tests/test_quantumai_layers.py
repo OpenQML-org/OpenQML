@@ -4,11 +4,11 @@ import numpy as np
 import pytest
 
 import openqml as oq
-from openqml import quantum_ai as qai
+from openqml import quantumai as qai
 
 
 @pytest.mark.parametrize("n", [1, 3])
-def test_quantum_ai_angles_survive_checkpoint_and_freezing(n):
+def test_quantumai_angles_survive_checkpoint_and_freezing(n):
     angles = np.random.default_rng(7).normal(size=(2, n, 3))
     spec = oq.hardware_efficient_layer_spec(n, layers=2)
     checkpoint = oq.LayerCheckpoint(spec, angles.ravel())
@@ -22,7 +22,7 @@ def test_quantum_ai_angles_survive_checkpoint_and_freezing(n):
     )
 
 
-def test_quantum_ai_custom_outputs_and_construction_limits():
+def test_quantumai_custom_outputs_and_construction_limits():
     assert oq.hardware_efficient_layer_spec is qai.hardware_efficient_layer_spec
     outputs = (oq.PauliString("YX"),)
     spec = oq.hardware_efficient_layer_spec(
@@ -37,7 +37,7 @@ def test_quantum_ai_custom_outputs_and_construction_limits():
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax"])
-def test_quantum_ai_framework_gradients_match_native_adjoint(framework):
+def test_quantumai_framework_gradients_match_native_adjoint(framework):
     spec = oq.hardware_efficient_layer_spec(2, layers=2, input_layers=1)
     angles = np.linspace(0.2, 1.4, 12)
     features = angles[:6]

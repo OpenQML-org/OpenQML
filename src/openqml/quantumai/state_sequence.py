@@ -11,13 +11,13 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import ValidationError, _as_tuple
 from ..ir.core import integer
 from ..sim._mps import _move_center, mps_inner_product, mps_log_inner_product
 from ._state_workspace import (
@@ -27,7 +27,7 @@ from ._state_workspace import (
     state_bytes,
     state_factorization,
 )
-from .native_quantum_ai import NativeQuantumAIConfig, NativeQuantumStateAI, QuantumWeightState
+from .native_quantumai import NativeQuantumAIConfig, NativeQuantumStateAI, QuantumWeightState
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +50,70 @@ class QuantumSequenceOutput:
 
     sites: list[np.ndarray]
     log_success_probability: float
+    _budget: int | None = field(default=None, repr=False, compare=False)
+
+    def reduced_density(
+        self, wires: Sequence[int], *, max_memory_mb: float | None = None
+    ) -> np.ndarray:
+        """Trace out unselected sites, with the first requested wire most significant."""
+        budget = budget_bytes(max_memory_mb)
+        if self._budget is not None:
+            budget = min(budget, self._budget)
+        if isinstance(wires, (set, frozenset)):
+            raise ValidationError("Provide an ordered sequence of wires.")
+        selection = tuple(
+            integer(i, "wire", 0)
+            for i in _as_tuple(wires, "wires", max_items=budget.bit_length() // 2)
+        )
+        keep = set(selection)
+        if not keep or len(keep) != len(selection) or max(keep) >= len(self.sites):
+            raise ValidationError("Select distinct, nonempty wires within the output register.")
+        resident = state_bytes(self.sites)
+        dim = 1 << len(keep)
+        require_bytes(resident + 64 * dim**2, budget, "Joint density")
+        env = np.ones((1, 1, 1, 1), dtype=np.complex128)
+        for i, site in enumerate(self.sites):
+            if site.ndim != 3 or site.shape[:2] != (env.shape[-1], 2) or not site.shape[2]:
+                raise ValidationError("Invalid MPS bond or physical dimension.")
+            size, _, left, _ = env.shape
+            right = site.shape[2]
+            width = 2 * size if i in keep else size
+            require_bytes(
+                resident
+                + env.nbytes
+                + 16 * ((width * right) ** 2 + size**2 * right * (left + right) + 2 * left * right),
+                budget,
+                "Joint density",
+            )
+            a, b = site[:, 0], site[:, 1]
+            if i in keep:
+                # Retain both bra and ket indices of this wire, including coherence.
+                nxt = np.empty((width, width, right, right), dtype=np.complex128)
+                for ket, op in enumerate((a, b)):
+                    half = op.T @ env
+                    nxt[ket::2, 0::2] = half @ a.conj()
+                    nxt[ket::2, 1::2] = half @ b.conj()
+                    del half
+                env = nxt
+                del nxt
+            else:
+                traced = a.T @ env @ a.conj()
+                traced += b.T @ env @ b.conj()
+                env = traced
+                del traced
+        if env.shape[-1] != 1:
+            raise ValidationError("The output MPS must have an open right boundary.")
+        rho = env[:, :, 0, 0]
+        if selection != tuple(sorted(keep)):
+            ordered = np.arange(dim)
+            indices = np.zeros_like(ordered)
+            for wire in sorted(keep):
+                indices = 2 * indices + ((ordered >> (len(keep) - 1 - selection.index(wire))) & 1)
+            rho = rho[np.ix_(indices, indices)]
+        mass = np.trace(rho).real
+        if not math.isfinite(mass) or mass <= 0:
+            raise ValidationError("Output state must have positive finite norm.")
+        return (rho + rho.conj().T) / (2 * mass)
 
     @property
     def success_probability(self) -> float:
@@ -207,7 +271,9 @@ class QuantumStateSequenceAI:
         output, log_mass = self._project(self._encode(query))
         if not output:
             raise ValidationError("Input has zero support in the learned joint quantum state.")
-        return QuantumSequenceOutput([s.copy() for s in output], log_mass)
+        return QuantumSequenceOutput(
+            [s.copy() for s in output], log_mass, self._budget - state_bytes(self._sites)
+        )
 
     def output_state(self, query) -> list[np.ndarray]:
         """Return a detached, normalized conditional output MPS."""

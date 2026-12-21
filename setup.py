@@ -189,6 +189,7 @@ extensions = (
         Extension(
             "openqml.sim._cpu_kernels",
             ["src/openqml/sim/_cpu_kernels.c"],
+            depends=["src/openqml/sim/_state_transfer.h"],
             define_macros=[("Py_LIMITED_API", "0x030B0000")] if stable_abi else [],
             py_limited_api=stable_abi,
             optional=not require_native,

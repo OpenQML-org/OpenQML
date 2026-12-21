@@ -1,5 +1,6 @@
 include README.md LICENSE
 include src/openqml/sim/_cpu_kernels.c
+include src/openqml/sim/_state_transfer.h
 exclude CONTRIBUTING.md GOVERNANCE.md SECURITY.md CODE_OF_CONDUCT.md
 prune tests
 prune docs

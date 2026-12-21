@@ -27,7 +27,7 @@ from ..sim._mps import (
 )
 from ._state_workspace import budget_bytes, require_bytes, state_bytes, state_factorization
 from .associative_flow import QuantumEntangledDAM
-from .native_quantum_ai import _TOKEN_RE
+from .native_quantumai import _TOKEN_RE
 from .qsvt_lchs import GQSPFitResult, fit_gqsp_angles, gqsvt_apply_operator
 
 _PAULI_Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
