@@ -1,106 +1,51 @@
 # Native quantum geometry
 
-Quantum geometry describes how changes to parameters affect quantum states.
-`QuantumMetricPlan` works with the Fubini–Study metric for pure unitary
-states. For density matrices resulting from channels, measurement or
-reset, `quantum_fisher` prepares a `QuantumFisherPlan`. Both expose
-metric-vector products, damped natural-gradient directions and spectral
-updates with supported native PyTorch or JAX tensors.
+Quantum geometry measures how parameter updates change prepared quantum states. `QuantumMetricPlan` computes the Fubini-Study metric for pure unitary states. `quantum_fisher` builds a `QuantumFisherPlan` for mixed density matrices produced by noise channels or measurements and resets. Both plans expose matrix-free metric-vector products and damped natural-gradient solves plus spectral updates on native PyTorch and JAX tensors.
 
-Bind parameters in the order declared by the plan. Use scalar bindings or
-a shared sample axis, optionally with sample weights. Each solve prepares
-the inputs once and batches state evolution over its samples. For the
-explicit SLD-QFIM in HQ-QID's continual-learning study, see
-[Quantum AI](quantum-ai.md#hq-qid-closed-loop-studies).
+Bind parameters in the exact order declared by the plan using scalar bindings or a shared sample axis (with optional sample weights). Each solve prepares inputs once and batches state evolution across samples. For the explicit SLD-QFIM used in HQ-QID continual-learning studies, see [Quantum AI](quantum-ai.md#hq-qid-closed-loop-studies).
 
-| Method | Result |
+| Method | Output |
 | --- | --- |
-| `native_matvec(bindings, vector, backend="torch")` | Exact real Fubini–Study metric times a vector |
-| `native_natural_gradient(bindings, gradient, backend="torch", ...)` | Native direction and a true damped-system residual certificate |
-| `spectral_step(bindings, gradient, block_shapes=..., ...)` | Bounded spectral-natural displacement and the original CG certificate |
-| `DistanceAwareQNM(plan, block_shapes, ...).step(...)` | Stateful quantum Fisher momentum, active polar mixing and a trajectory-dependent displacement bound |
+| `native_matvec(bindings, vector, backend="torch")` | Exact real Fubini-Study metric times `vector` |
+| `native_natural_gradient(bindings, gradient, backend="torch", damping=1e-2)` | Native update direction with a damped-system residual certificate |
+| `spectral_step(bindings, gradient, block_shapes=((1, 2),), backend="torch")` | Bounded spectral-natural displacement with the original CG certificate |
+| `DistanceAwareQNM(plan, block_shapes).step(bindings, gradient, state=state, backend="torch")` | Stateful quantum Fisher momentum with active polar mixing and a trajectory displacement bound |
 
-`preconditioner_rank=r` enables a bounded Nyström preconditioner for NumPy,
-PyTorch and JAX natural-gradient solves and the distance-aware optimizer.
-For $p$ coordinates, $r$ deterministic orthonormal cosine probes form
-$Y=F\Omega$ and $W=\Omega^T Y$. A regularized rank-space solve applies the
-inverse of the damped low-rank approximation during conjugate gradient.
-The additional storage is $O(pr+r^2)$. A rank of zero runs ordinary CG.
-The reported metric product count includes the $r$ setup products and the
-fresh residual check against the full damped system. The gain depends on the
-metric spectrum, probe overlap and requested accuracy. [Frangella, Tropp and Udell, SIAM Journal on Matrix Analysis and Applications](https://doi.org/10.1137/21M1466244)
+## Pure-state metric and Nyström preconditioning
 
-The metric is `G = Re(J* (I - |psi><psi|) J)`, with quantum Fisher information
-`F = 4G`. Forward and reverse native differentiation evaluate `Gv` without a
-parameter-by-parameter metric matrix. Real and imaginary state coordinates
-share the same JVP/VJP convention in Torch and JAX. Projecting the radial and
-phase tangents removes global-phase gauge directions. Independent circuit
-factors contribute additive metrics, including reused and nonlinear parameters.
-This is simulator geometry for unitary pure states; it does not estimate a
-hardware QFIM from finite-shot QPU measurements.
+The pure-state metric is `G = Re(J* (I - |psi><psi|) J)` with quantum Fisher information `F = 4 * G`. Forward and reverse native autodiff compute `G * v` directly without materializing a parameter-by-parameter matrix. Real and imaginary state coordinates share the same JVP/VJP convention in PyTorch and JAX. Projecting out radial and phase tangents removes global-phase gauge directions. Independent circuit factors contribute additive metrics even with reused or nonlinear parameter expressions. This path computes exact simulator geometry rather than finite-shot QPU hardware estimation.
 
-With PyTorch and JAX, bindings, gradients, metric products, and directions stay
-on their device and retain the differentiation graph. Pure-state storage
-scales exponentially with the largest connected factor. The workspace estimate
-covers primal, JVP, and VJP states for the visible sample batch. Set separate
-budgets for compiler buffers, allocator pools, hidden transform batch axes,
-and autodiff tapes.
+With PyTorch and JAX, bindings and directions stay on device inside the differentiation graph. Pure-state storage scales exponentially with the largest connected circuit factor. Workspace estimates cover primal and JVP/VJP states for the active sample batch while compiler buffers and allocator pools plus autodiff tapes carry separate overhead.
+
+### Bounded Nyström preconditioner
+
+Pass `preconditioner_rank=r` to enable a bounded Nyström preconditioner for natural-gradient solves and `DistanceAwareQNM` across NumPy and PyTorch or JAX. For `p` parameters, `r` deterministic orthonormal cosine probes compute `Y = F * Omega` and `W = Omega^T * Y`. A regularized rank-space solve applies the damped low-rank inverse inside conjugate gradient (CG) with `O(p * r + r^2)` extra memory. Setting `preconditioner_rank=0` runs unpreconditioned CG.
+
+Reported metric-product counts include the `r` setup products and the final residual check against the full damped system. Speedups depend on the metric spectrum and target tolerance. See [Frangella, Tropp and Udell, SIAM Journal on Matrix Analysis and Applications](https://doi.org/10.1137/21M1466244).
 
 ## Density-state Fisher geometry
 
-`quantum_fisher(circuit, parameters=None, state_damping=1e-4, ...)` prepares a
-`QuantumFisherPlan` for noise channels, resets, measurements and classical
-feedback. It exposes the same native product, natural-gradient and spectral
-interfaces. `LayerSpec.fisher_plan(...)` selects its ordered weight coordinates.
-Classical record bookkeeping is compiled once into an immutable density
-register program and reused across native products and optimizer steps.
+`quantum_fisher(circuit, parameters=None, state_damping=1e-4)` prepares a `QuantumFisherPlan` for circuits containing noise channels or measurements and classical feedback. It exposes the same native metric-product and spectral interfaces as `QuantumMetricPlan`. `LayerSpec.fisher_plan(state_damping=1e-4)` selects the layer's ordered weight coordinates. Classical record bookkeeping compiles once into an immutable density register program and reuses it across solver calls.
 
-For each independent connected factor, the plan solves
-`(rho L + L rho)/2 + state_damping*L = d_rho` and pulls `L` back through the
-density-state Jacobian. Parameter reuse adds contributions in shared coordinates.
-Positive state damping defines a regularized SLD metric; its zero-damping
-limit is the factor's quantum Fisher information. Regularization is applied
-factor by factor, rather than to a single assembled product density.
+For each independent connected factor, the plan solves the regularized Sylvester equation:
 
-The Sylvester factorization uses an implicit derivative of its defining linear
-equation. It avoids differentiating eigenvectors at repeated eigenvalues,
-including the maximally mixed state. Torch and JAX retain native first and
-higher derivatives; state and metric work stays on the selected device.
-Full-graph compilation of native Torch JVP geometry requires Torch 2.4 or later.
-Torch 2.2 uses eager native transforms.
-`state_damping` regularizes the density equation, while `damping` regularizes
-the outer parameter-space natural-gradient solve. They are separate controls.
+```text
+(rho * L + L * rho) / 2 + state_damping * L = d_rho
+```
 
-Final density states marginalize classical measurement records. The metric
-therefore describes that quantum marginal, including lost information after a
-measurement or reset. It excludes information available only in recorded
-outcomes. Density storage is exponential as `4**q` in the largest connected
-factor and Sylvester factorization is cubic in its state dimension. Branch,
-sample and memory admission still apply; no parameter-by-parameter metric is
-materialized. `to_dict()` reports the selected scope and factor workspace.
+It then pulls `L` back through the density-state Jacobian. Shared parameters accumulate additively across coordinates. Positive `state_damping` yields a regularized SLD metric whose zero-damping limit recovers the factor's quantum Fisher information. Regularization applies per factor rather than on one assembled product density.
 
-`DistanceAwareQNM` accepts either geometry plan. Pure-state plans retain
-`F=4*Re(QGT)`; density plans supply their regularized SLD metric directly.
-Optimizer state includes the density damping in its identity and rejects
-checkpoints from a different geometry configuration.
+An implicit linear-equation derivative differentiates through the Sylvester solve without differentiating eigenvectors at repeated eigenvalues (including maximally mixed states). PyTorch and JAX preserve first and higher native derivatives on device. Full-graph compilation of native PyTorch JVP geometry requires PyTorch 2.4 or later (PyTorch 2.2 runs eager native transforms). Keep in mind that `state_damping` regularizes the density equation while `damping` regularizes the outer parameter-space natural-gradient solve.
+
+Final density states marginalize classical measurement records so the metric describes that quantum marginal (excluding classical information held only in recorded outcomes). Storage scales as `4**q` in the largest connected factor and Sylvester factorization scales cubically in state dimension. Call `plan.to_dict()` to inspect factor scope and workspace estimates.
+
+`DistanceAwareQNM` accepts either plan type: pure-state plans use `F = 4 * Re(QGT)` while density plans supply their regularized SLD metric directly. Optimizer checkpoints record `state_damping` in their identity signature and reject mismatched geometry configurations.
 
 ## Streamed empirical geometry
 
-Pass `sample_chunk_size` to `native_matvec`, `native_natural_gradient` or
-`spectral_step`. The same option is available on `DistanceAwareQNM` and through
-`hybrid_qnm(..., quantum_options={"sample_chunk_size": 32})`.
+Pass `sample_chunk_size=32` to `native_matvec` or `native_natural_gradient` or `spectral_step` (also supported on `DistanceAwareQNM` and via `hybrid_qnm(model, quantum_options={"sample_chunk_size": 32})`).
 
-Each product accumulates sample blocks using the original globally normalized
-weights. It computes the full empirical metric, including its parameter and
-sample-weight derivatives. CG reuses staged bindings and masses across its
-products. JAX uses a rematerialized scan; Torch processes native tensor blocks.
-JAX padding repeats a valid final input with zero additional probability mass.
-
-The primal state/JVP/VJP workspace scales with the active block size. Input
-storage, returned tensors, allocator pools and retained Torch higher-order
-autodiff tapes remain separate costs. State storage is still exponential in the
-largest connected circuit factor. Changing the block size preserves optimizer
-checkpoint identity, with ordinary floating-point accumulation differences.
+Each metric-vector product accumulates sample blocks under the original globally normalized sample weights so parameter and sample-weight derivatives remain exact. CG reuses staged bindings and weights across iterations. JAX executes via a rematerialized scan (padding repeats a valid final sample with zero mass) while PyTorch loops over native tensor blocks. Primal and JVP/VJP workspaces scale with the chunk size while input tensors and higher-order PyTorch tapes stay separate. Changing `sample_chunk_size` preserves checkpoint identity up to floating-point accumulation differences.
 
 ## Geometry-first spectral steps
 
@@ -129,34 +74,15 @@ with torch.no_grad():
     theta.sub_(proposal.step)
 ```
 
-First solve `(G + damping I)d = gradient` using bounded, scale-stable native CG.
-Then reshape the direction into caller-declared circuit-semantic matrix blocks,
-compute their active partial polar factors and match each polar component's
-Frobenius norm to its original block before mixing. Zero singular subspaces
-remain inactive. The observed gradient alignment selects the unmodified natural
-direction if spectral mixing is non-finite or non-descending. Finally, bound
-the Euclidean displacement by `min(learning_rate * ||d||, max_step_norm)`.
+`spectral_step` runs in three stages:
 
-`proposal.natural` certifies the original damped solve. It does not certify that
-the mixed or rescaled step solves that linear system. Positive local alignment
-and a displacement bound do not prove loss reduction for an arbitrary nonlinear
-task or learning rate. SVD is piecewise smooth, with singular derivatives at
-rank changes or repeated singular values; optimizer updates normally run under
-`no_grad`. The native metric products retain ordinary higher derivatives.
+1. Solve `(G + damping * I) * d = gradient` using scale-stable native CG.
+2. Reshape `d` into caller-declared circuit-semantic matrix blocks and compute their active partial polar factors while matching each polar factor's Frobenius norm to its source block before mixing (zero singular subspaces stay inactive). If spectral mixing is nonfinite or non-descending, fall back to the unmodified natural direction.
+3. Cap the Euclidean step norm at `min(learning_rate * ||d||, max_step_norm)`.
 
-Choose blocks from the actual circuit parameterization; arbitrary reshaping has
-no claim to improve optimization. The metric describes the quantum state block,
-not the Fisher information of an entire classical prediction head. Classical
-parameter groups can retain their existing optimizer.
+`proposal.natural` certifies the original damped CG solve rather than the mixed or rescaled step. Because SVD is piecewise smooth at rank transitions, run parameter updates inside `torch.no_grad()` while native metric products keep higher derivatives. Choose `block_shapes` from the actual circuit parameterization. Classical parameter groups can keep their standard optimizer.
 
-The stateless spectral method implements the geometry-first active-polar mixing mechanism described in
-[Quantum Natural Muon (November 2026)](https://arxiv.org/abs/2611.10105), with an
-explicit alignment safeguard. It is a stateless variant, excluding that paper's
-momentum and trajectory-dependent distance schedule. The metric convention and
-matrix-free products follow [Quantum Natural Gradient](https://arxiv.org/abs/1909.02108).
-No universal convergence, speedup or quantum-advantage claim follows from these
-implementation checks. GPU placement requires a real framework GPU runtime;
-physical GPU validation is a separate hardware-runner test.
+This stateless variant implements the active-polar mixing step from [Quantum Natural Muon (November 2026)](https://arxiv.org/abs/2611.10105) with an explicit alignment safeguard alongside the matrix-free metric convention from [Quantum Natural Gradient](https://arxiv.org/abs/1909.02108).
 
 ## Stateful distance-aware Quantum Natural Muon
 
@@ -189,39 +115,25 @@ with torch.no_grad():
 state = result.state
 ```
 
-The stateful method solves `(F + damping I)u = gradient`, with `F=4G`.
-This differs from the existing stateless `G` convention: damping must be
-selected in the intended convention. Natural-space momentum is
-`m = momentum * previous_m + (1-momentum) * u`. Active polar mixing acts on
-the declared matrix blocks of `m`. The radius is
-`min(learning_rate * ||m||, initial_radius + distance_growth * max_distance,
-max_step_norm)`, and the displacement divides the mixed direction by its norm
-plus `normalization_epsilon`. `max_distance` is the largest observed distance
-from the initial parameter vector. With `alignment_guard=True`, a direction
-without positive observed gradient alignment restarts from `u`.
+`DistanceAwareQNM` solves `(F + damping * I) * u = gradient` using `F = 4 * G` (choose `damping` in the `F` convention rather than the stateless `G` convention):
 
-`DistanceAwareState` contains native initial parameters, momentum, maximum
-distance, an int32 step counter and a circuit/configuration signature. Its
-floating arrays are detached between steps. Save and restore all fields;
-configuration, parameter order and circuit identity must match. Selected
-trainable coordinates are shared scalar bindings. Auxiliary features may have
-one weighted sample axis. The caller owns parameter mutation and state lifetime.
-Torch and JAX retain native placement; JAX can JIT the state transition.
-`compile_compute` preserves typed invalid-state failures at checked boundaries.
+- Natural-space momentum updates as `m = momentum * previous_m + (1 - momentum) * u`.
+- Active polar mixing applies over the declared matrix blocks of `m` (choose multirow blocks from the circuit layout because single-row blocks do not redistribute singular values).
+- The trust radius equals `min(learning_rate * ||m||, initial_radius + distance_growth * max_distance, max_step_norm)` where `max_distance` tracks the largest observed distance from the initial parameter vector.
+- The final displacement divides the mixed direction by `||mixed|| + normalization_epsilon`. With `alignment_guard=True`, any direction lacking positive gradient alignment restarts from `u`.
 
-The optional scalar `learning_rate` override supports scheduling, including zero.
-`metric_reducer` accepts and returns a native vector of the same shape/dtype;
-distributed callers must provide one common positive semidefinite metric to all
-solve iterations. The integrated Torch optimizer supplies this reduction.
+`DistanceAwareState` stores:
 
-This implements the momentum and distance schedule in Algorithm 1 of
-[Quantum Natural Muon](https://arxiv.org/abs/2611.10105), with the documented
-optional alignment safeguard. It does not establish convergence or faster
-training for arbitrary tasks. A single-row block has no nontrivial polar
-redistribution; choose meaningful multirow blocks from the circuit layout.
+- Native initial parameters
+- Momentum buffer
+- Maximum observed distance
+- `int32` step counter
+- Circuit and configuration signature
 
-## Joint Torch optimization
+Floating-point arrays detach between steps. Save and restore all fields into a matching circuit and parameter order. PyTorch and JAX retain native device placement and JAX can `jit` the state transition. `compile_compute` raises typed errors on invalid state at checked boundaries.
 
-Use [`hybrid_qnm` with `HybridTrainer`](hybrid-training.md#joint-adamw-and-quantum-natural-muon)
-to train classical and quantum parameters, capture the participating feature
-microbatches, reduce DDP geometry and resume both optimizer states together.
+Pass an optional scalar `learning_rate` override for learning-rate scheduling (including `0.0`). Distributed callers can supply a `metric_reducer` that returns a matching native vector across ranks so all ranks solve one shared positive-semidefinite metric. This implements Algorithm 1 of [Quantum Natural Muon](https://arxiv.org/abs/2611.10105) with the optional alignment guard.
+
+## Joint PyTorch optimization
+
+Use [`hybrid_qnm` with `HybridTrainer`](hybrid-training.md#joint-adamw-and-quantum-natural-muon-hybrid_qnm) to optimize classical and quantum parameters together while capturing participating microbatches and reducing DDP geometry across ranks.
