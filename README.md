@@ -5,8 +5,6 @@
   <img src="https://raw.githubusercontent.com/OpenUSA/OpenUSA/main/quantum_formula_matrix.gif" alt="Quantum Mechanics LaTeX Stream" width="100%" />
 </p>
 
-[Website](https://openqml.org/) · [10-Minute Guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) · [API Reference](https://github.com/OpenQML-org/OpenQML/blob/main/docs/api.md) · [Examples](https://github.com/OpenQML-org/OpenQML/tree/main/examples) · [PyPI](https://pypi.org/project/openqml/)
-
 OpenQML is an open-source Python library for **Quantum AI**, **quantum-classical hybrid deep learning**, **quantitative finance**, and **cross-framework quantum programming**.
 
 Most quantum software stacks break down along a sharp boundary: circuit SDKs stop at gate construction and small-scale statevector simulation, while deep learning frameworks treat quantum circuits as opaque black boxes glued on through brittle bridges that lack quantum information geometry and hit an exponential memory wall around 25–30 qubits. OpenQML addresses both layers in a single codebase, connecting native quantum learning models, hybrid automatic differentiation, a unified circuit IR, and structure-aware simulation that scales from one qubit to arbitrarily wide systems whenever the circuit or observable admits a compact representation.
