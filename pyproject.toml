@@ -35,7 +35,7 @@ dependencies = [
 Homepage = "https://openqml.org/"
 Documentation = "https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md"
 "Quantum AI guide" = "https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md"
-"English overview" = "https://github.com/OpenQML-org/OpenQML/blob/main/docs/README.en.md"
+"English overview" = "https://github.com/OpenQML-org/OpenQML/blob/main/README.md"
 Repository = "https://github.com/OpenQML-org/OpenQML"
 
 [project.optional-dependencies]

@@ -164,11 +164,103 @@ def test_polar_memory_gradient_through_repeated_input_and_output_blocks():
     dz = sample()
     phases = _phases(np.array([0.1, 0.6]), d)
     batch = PathObjective([np.array([1, 0, 1, 2, 2]), np.array([0, 1, 4])], None, 2**22, d, 5)
-    loss, g = _objective(raw, phases, batch)
+    loss, g = _objective(raw, [(phases, batch)])
     assert np.isfinite(loss)
     step = 1e-6
 
     def val(h):
-        return _objective(raw + h * dz, phases, batch)[0]
+        return _objective(raw + h * dz, [(phases, batch)])[0]
 
     assert (val(step) - val(-step)) / (2 * step) == pytest.approx(np.vdot(g, dz).real, abs=1e-7)
+
+
+@pytest.mark.parametrize("task", ["classification", "sequence"])
+def test_streamed_batches_match_full_gradient_and_reject_changed_data(task, tmp_path):
+    rng = np.random.default_rng(42)
+    xs = rng.normal(size=(13, 7))
+    ys = [chr(256 + i % 3) * (1 + i % 2) for i in range(len(xs))]
+    rows = [{"v": x.tolist(), "t": y} for x, y in zip(xs, ys, strict=True)]
+    data = tmp_path / "rows.ndjson"
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    kwargs = dict(task=task, backend="cpu", seed=39)
+    full = oq.QuantumChannelLearner(3, **kwargs)
+    reference = full.fit(xs, ys, iterations=4)
+    for source in (data, lambda: iter(rows)):
+        streamed = oq.QuantumChannelLearner(3, **kwargs)
+        report = streamed.fit_records(source, features="v", target="t", iterations=4, batch_size=4)
+        assert report.samples == len(rows)
+        assert report.loss_history == pytest.approx(reference.loss_history, abs=1e-9)
+        for a, b in zip(full.weight_states, streamed.weight_states, strict=True):
+            np.testing.assert_allclose(a, b, atol=1e-9)
+    original = full.weight_states
+    passes = iter([rows, rows[::-1]])
+    with pytest.raises(oq.ValidationError, match="same records"):
+        full.fit_records(lambda: next(passes), features="v", target="t", iterations=2, batch_size=3)
+    for a, b in zip(original, full.weight_states, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_cli_can_continue_from_a_checkpoint_under_a_batch_budget(tmp_path, capsys):
+    x = np.random.default_rng(23).normal(size=(128, 6))
+    y = np.arange(len(x)) % 2
+    with pytest.raises(oq.ResourceError):
+        oq.QuantumChannelLearner(4, task="classification", backend="cpu", max_memory_mb=1).fit(
+            x, y, iterations=2
+        )
+    file = tmp_path / "records.csv"
+    np.savetxt(
+        file,
+        np.column_stack([x, y]),
+        delimiter=",",
+        header="a,b,c,d,e,f,t",
+        comments="",
+        fmt=["%g"] * 6 + ["%d"],
+    )
+    args = ["quantumai", "train", str(file)]
+    training = [
+        "--features",
+        *"abcdef",
+        "--target",
+        "t",
+        "--batch-size",
+        "11",
+        "--memory-mb",
+        "1",
+        "--backend",
+        "cpu",
+        "--seed",
+        "19",
+        "--iterations",
+        "2",
+    ]
+    first = tmp_path / "one.npz"
+    second = tmp_path / "two.npz"
+    assert (
+        main([*args, str(first), *training, "--task", "classification", "--memory-dim", "4"]) == 0
+    )
+    initial = json.loads(capsys.readouterr().out)
+    old = first.read_bytes()
+    assert main([*args, str(second), *training, "--resume", str(first)]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert old == first.read_bytes() and second.is_file()
+    assert resumed["initial_loss"] == pytest.approx(initial["loss"])
+    assert resumed["loss"] < resumed["initial_loss"]
+    assert (
+        main(
+            [*args, str(second), *training, "--resume", str(first), "--force", "--task", "sequence"]
+        )
+        == 2
+    )
+
+
+def test_training_archive_budgets_only_selected_fields(tmp_path):
+    archive = tmp_path / "fields.npz"
+    data = np.random.default_rng(32).normal(size=(4, 3))
+    np.savez_compressed(archive, v=data, t=np.arange(4) % 2, unused=np.zeros(2**18))
+    model = oq.QuantumChannelLearner(
+        3, task="classification", seed=3, backend="cpu", max_memory_mb=1
+    )
+    result = model.fit_records(archive, features="v", target="t", iterations=2)
+    assert result.samples == len(data)
+    with pytest.raises(oq.ValidationError):
+        model.fit_records(archive, features="v", target="absent", iterations=2)

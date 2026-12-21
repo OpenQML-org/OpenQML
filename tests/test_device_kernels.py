@@ -683,3 +683,42 @@ def test_offline_quantum_channel_kernels():
         }
         comp = compile(ASTSource(fn, sig, constants), target=GPUTarget("cuda", 80, 32))
         assert comp.asm["cubin"]
+
+
+def test_channel_training_uses_transfer_kernels_end_to_end(monkeypatch):
+    torch, device = _runtime()
+    import numpy as np
+
+    from openqml.quantumai import channel_learner, state_transducer
+
+    if device == "cpu":
+        # Exercise the real Triton kernels in interpreter jobs without a CUDA driver.
+        def resolve(backend):
+            return torch.device("cpu") if backend == "cuda" else None
+
+        monkeypatch.setattr(channel_learner, "resolve_device", resolve)
+        monkeypatch.setattr(state_transducer, "resolve_device", resolve)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (2**30, 2**30))
+
+    def fit(backend):
+        inputs = np.random.default_rng(9).normal(size=(4, 2))
+        outputs = [str(i % 2) for i in range(len(inputs))]
+        model = channel_learner.QuantumChannelLearner(
+            3, task="classification", backend=backend, seed=25
+        )
+        report = model.fit(inputs, outputs, iterations=2, batch_size=3)
+        transducer = state_transducer.QuantumStateTransducer(
+            state_transducer.QuantumTransducerConfig(3, trace_preserving=True, seed=7)
+        )
+        fit_report = transducer.fit(outputs, outputs[::-1], iterations=2, backend=backend)
+        assert report.backend == fit_report.backend == backend
+        return (
+            report.loss_history,
+            *model.weight_states,
+            list(model.predict_proba(inputs[-1]).values()),
+            fit_report.loss_history,
+            transducer.amplitudes,
+        )
+
+    for actual, expected in zip(fit("cuda"), fit("cpu"), strict=True):
+        np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=1e-9)

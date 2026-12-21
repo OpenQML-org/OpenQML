@@ -138,16 +138,23 @@ def main(argv=None):
     train = actions.add_parser("train", help="Fit paired records from CSV, JSONL, or NPZ")
     train.add_argument("data", type=Path)
     train.add_argument("weights", type=Path)
-    train.add_argument("--task", required=True, choices=("classification", "sequence"))
+    train.add_argument(
+        "--task", choices=("classification", "sequence"), help="Required for new weights"
+    )
+    train.add_argument("--resume", type=Path, help="Continue training a saved quantum channel")
     fields = train.add_mutually_exclusive_group(required=True)
     fields.add_argument("--input", help="Text or vector field")
     fields.add_argument("--features", nargs="+", help="Numeric fields in encoding order")
     train.add_argument("--target", required=True)
-    train.add_argument("--memory-dim", type=int, required=True)
+    train.add_argument("--memory-dim", type=int, help="Required for new weights")
+    train.add_argument(
+        "--batch-size", type=int, help="Reread this many rows at a time per evaluation"
+    )
     train.add_argument("--iterations", type=int, required=True)
     train.add_argument("--force", action="store_true")
     measure = actions.add_parser("predict", help="Measure a saved channel")
     measure.add_argument("weights", type=Path)
+    measure.add_argument("--output-steps", type=int, help="Number of sequence sites to measure")
     query = measure.add_mutually_exclusive_group(required=True)
     query.add_argument("--text")
     query.add_argument("--vector", nargs="+", type=float)
@@ -303,16 +310,30 @@ def main(argv=None):
                 path = args.weights
                 if path.suffix != ".npz":
                     path = Path(str(path) + ".npz")
-                if path.resolve() == args.data.resolve():
+                if path.resolve() == args.data.resolve() or (
+                    path.exists() and path.samefile(args.data)
+                ):
                     raise ValueError("The checkpoint must differ from the input file.")
                 if path.exists() and not args.force:
                     raise ValueError("Checkpoint exists. Use --force to replace it.")
-                learner = QuantumChannelLearner(args.memory_dim, task=args.task, **options)
+                if args.resume is None:
+                    if args.task is None or args.memory_dim is None:
+                        raise ValueError(
+                            "Supply --task and --memory-dim for a new channel or use --resume."
+                        )
+                    learner = QuantumChannelLearner(args.memory_dim, task=args.task, **options)
+                else:
+                    learner = QuantumChannelLearner.load_quantum_weights(args.resume, **options)
+                    if args.task is not None and args.task != learner.task:
+                        raise ValueError("--task differs from the saved channel.")
+                    if args.memory_dim is not None and args.memory_dim != learner.memory_dim:
+                        raise ValueError("--memory-dim differs from the saved channel.")
                 report = learner.fit_records(
                     args.data,
-                    features=args.input or args.features,
+                    features=args.input if args.input is not None else args.features,
                     target=args.target,
                     iterations=args.iterations,
+                    batch_size=args.batch_size,
                 )
                 saved = learner.save_quantum_weights(path)
                 print(
@@ -330,7 +351,10 @@ def main(argv=None):
             else:
                 learner = QuantumChannelLearner.load_quantum_weights(args.weights, **options)
                 value = args.vector if args.text is None else args.text
-                print(learner.predict(value, seed=args.seed))
+                if args.output_steps is not None:
+                    print(learner.generate(value, output_steps=args.output_steps, seed=args.seed))
+                else:
+                    print(learner.predict(value, seed=args.seed))
             return 0
         if args.command == "doctor":
             if (

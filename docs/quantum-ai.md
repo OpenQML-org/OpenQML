@@ -26,7 +26,15 @@ python -m openqml quantumai train "$DATA" "$WEIGHTS" \
 python -m openqml quantumai predict "$WEIGHTS" --text "$QUERY"
 ```
 
-Use a path ending in `.npz` for the weights. The training command prints the actual path, selected backend, record count and loss before and after training. It checks for an existing checkpoint before writing. The Python API also supports continued training.
+Use a path ending in `.npz` for the weights. The training command prints the actual path, selected backend, record count and loss before and after training. It checks for an existing checkpoint before writing. To continue training, supply the checkpoint as `--resume` and select a destination for the updated weights. The task and memory dimension come from the checkpoint. New target symbols extend its measurement alphabet. Each call uses the rows you supply and starts a fresh optimizer. Include earlier examples in the new data if their likelihood should still contribute to the objective.
+
+```bash
+python -m openqml quantumai train "$NEXT_DATA" "$NEXT_WEIGHTS" \
+  --resume "$WEIGHTS" --input "$SOURCE_FIELD" --target "$TARGET_FIELD" \
+  --iterations "$STEPS" --batch-size "$ROWS" --backend auto
+```
+
+For a sequence model, `predict --output-steps` changes the measured length for that query.
 
 | Input | How to select observations |
 | --- | --- |
@@ -51,11 +59,26 @@ For classification, provide string or integer labels. The model stores class nam
 
 Text enters as UTF-8 computational basis bits. Numeric elements control phase rotations with angle `2 atan(x)`. The memory evolves under a learned unitary and a diagonal rotation for every input position. A second isometry writes all output sites before measurement. Each class effect is the product of a Kraus operator with its adjoint. The training objective is the mean negative log probability of the supplied targets. It uses analytic derivatives through both polar factors. The checkpoint stores the two normalized state tensors, target alphabet or class names, input kind and register length. It stores no training rows.
 
-The memory dimension governs model capacity. Increasing it increases matrix storage quadratically. Training keeps encoded paths in memory for repeated optimization. Set `max_memory_mb` or `--memory-mb` to limit estimated workspace. The budget does not include all runtime or allocator overhead.
+The memory dimension governs model capacity. Increasing it increases matrix storage quadratically. By default, training encodes each record once and keeps the paths available for repeated optimization. Set `max_memory_mb` or `--memory-mb` to limit estimated workspace. The budget does not include all runtime or allocator overhead.
+
+### Reading large datasets
+
+Set `batch_size` in Python or `--batch-size` in the CLI to limit how many records are contracted at once. The first pass determines the full set of labels and the longest target. Each optimizer evaluation rereads the data and sums the loss and gradient over all batches before updating either state. Smaller batches reduce workspace at the cost of more file reads and kernel launches. CSV, JSONL and NDJSON rows are read incrementally. NPZ loading still materializes the selected arrays.
+
+For Python streams, pass a callable that opens a fresh iterator for each pass. All passes must supply the same records in the same order. A changing dataset aborts the fit before replacing the weights. A single-use iterator works with the default in-memory fit.
+
+```python
+def continue_training(path, read_rows, features, target, rows, iterations, destination):
+    model = QuantumChannelLearner.load_quantum_weights(path)
+    report = model.fit_records(
+        read_rows, features=features, target=target, iterations=iterations, batch_size=rows
+    )
+    return report, model.save_quantum_weights(destination)
+```
 
 ### CPU and CUDA execution
 
-The CPU path uses OpenQML's compiled transfer sweep where available, with NumPy for other shapes and source builds without a compiler. `backend="auto"` selects CUDA when PyTorch, Triton and a compatible NVIDIA device are available. `backend="cuda"` requires that path. `report.backend` identifies the training backend.
+The CPU path uses OpenQML's compiled transfer sweep where available, with NumPy for other shapes and source builds without a compiler. `backend="auto"` selects CUDA when PyTorch, Triton and an NVIDIA device with compute capability 8.0 or later are available. On Linux x86-64, install `openqml[gpu]` with a CUDA-enabled PyTorch build. `backend="cuda"` requires that path. `report.backend` identifies the training backend.
 
 The CUDA path groups examples by path length. OpenQML's Triton kernels contract the indexed complex matrices, accumulate gradients of shared amplitudes and compute class probabilities. SciPy optimization, polar decompositions and output MPS factorization run on the CPU. The position-aligned `QuantumStateTransducer` also accepts `backend="cuda"` in `fit` when `trace_preserving=True`. Its early output sites only depend on earlier input positions. Choose `QuantumChannelLearner` for targets that require the entire observation.
 

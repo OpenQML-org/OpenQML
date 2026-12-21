@@ -61,7 +61,7 @@ def train_channel(path, inputs, target, query, weights, *, task, dim, iterations
     return report, saved, model.predict(query)
 ```
 
-Pass your field names and a CSV, JSONL or NPZ file. For arrays already in memory, call `model.fit(inputs, targets, iterations=iterations)`. See [the data and command-line guide](docs/quantum-ai.md#train-on-your-own-data) for input formats, checkpoint loading and hardware selection.
+Pass your field names and a CSV, JSONL, NDJSON or NPZ file. For arrays already in memory, call `model.fit(inputs, targets, iterations=iterations)`. Pass `batch_size` to process a large CSV or JSONL file in groups of rows. Run `python -m openqml quantumai train --help` for the command line. The [training guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md#train-on-your-own-data) covers input formats, continuing from saved weights and hardware selection.
 
 #### State-weight prototype learning
 

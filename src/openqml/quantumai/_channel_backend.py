@@ -19,7 +19,11 @@ def resolve_device(backend):
     try:
         import torch
 
-        if torch.cuda.is_available() and torch.version.cuda is not None:
+        if (
+            torch.cuda.is_available()
+            and torch.version.cuda is not None
+            and torch.cuda.get_device_capability()[0] >= 8
+        ):
             from . import _transfer_triton  # noqa: F401
 
             return torch.device("cuda", torch.cuda.current_device())
@@ -27,7 +31,9 @@ def resolve_device(backend):
         if backend == "cuda":
             raise BackendError("Install openqml[gpu] for CUDA channel training.") from exc
     if backend == "cuda":
-        raise BackendError("CUDA channel training requires a CUDA device and Triton.")
+        raise BackendError(
+            "CUDA channel training requires compute capability 8.0 or later and Triton."
+        )
     return None
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from scipy.optimize import minimize
 
 from ..errors import NumericalError, ValidationError
 from ..ir.core import integer
+from ..qml._archive import atomic_write
 from ._channel_backend import PathObjective, resolve_device
 from ._channel_data import records
 from ._state_channel import _binary_sites, _memory_sites, check_channel, polar_channel
@@ -33,16 +35,19 @@ class ChannelFitReport:
     output_steps: int
 
 
-def _angles(value):
+def _angles(value, budget):
     if isinstance(value, str):
         _check_text(value)
         if not value:
             raise ValidationError("Provide a nonempty input.")
-        bits = np.unpackbits(np.frombuffer(value.encode("utf-8"), dtype=np.uint8))
+        data = value.encode("utf-8")
+        require_bytes(80 * len(data), budget, "Text rotations")
+        bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8))
         return np.pi * bits
     x = np.asarray(value)
     if x.ndim != 1 or not x.size or x.dtype.kind not in "iuf" or not np.isfinite(x).all():
         raise ValidationError("Expected text or a finite nonempty real vector.")
+    require_bytes(24 * x.size, budget, "Numeric rotations")
     return 2 * np.arctan(x.astype(np.float64))
 
 
@@ -62,16 +67,130 @@ def _polar(raw):
     return states, pullback
 
 
-def _objective(raw, phases, contraction):
-    """Differentiate the full log likelihood through both polar isometries."""
+def _objective(raw, batches):
+    """Accumulate the full gradient before differentiating both isometries."""
     states, pullback = _polar(raw)
     factor = math.sqrt(raw.shape[-1])
-    ops = np.concatenate((states[:1] * phases[:, None, :], states[1:])) * factor
-    gradient = np.zeros_like(ops)
-    loss = contraction.evaluate(ops, gradient)
-    encoder_grad = np.einsum("ijk,ik->jk", gradient[: len(phases)], phases.conj())
-    g = np.concatenate((encoder_grad[None], gradient[len(phases) :])) * factor
-    return loss, pullback(g)
+    g = np.zeros_like(states)
+    loss = 0.0
+    for phases, contraction in batches:
+        ops = np.concatenate((states[:1] * phases[:, None, :], states[1:])) * factor
+        gradient = np.zeros_like(ops)
+        loss += contraction.evaluate(ops, gradient)
+        g[0] += np.einsum("ijk,ik->jk", gradient[: len(phases)], phases.conj())
+        g[1:] += gradient[len(phases) :]
+        del ops, gradient, phases, contraction
+    return loss, pullback(g * factor)
+
+
+class _TrainingData:
+    """Infer one measurement alphabet and duration across all batches."""
+
+    def __init__(self, model, pairs, batch_size):
+        self.sequence = model.task == "sequence"
+        self.kind = model._input_kind
+        self.steps = model.output_steps
+        self.pairs = pairs
+        self.batch_size = batch_size
+        self.available = model._budget - (0 if model._weights is None else model._weights.nbytes)
+        self.samples = 0
+        self.digest = None
+        labels = set()
+        for block in self._blocks():
+            self.samples += len(block)
+            for _, y in block:
+                labels.update(y)
+                self.steps = max(self.steps, len(y), 1)
+            if batch_size is None:
+                self.cached = block
+            del block
+        if not self.samples:
+            raise ValidationError("The training dataset is empty.")
+        self.symbols = model.output_symbols + tuple(sorted(labels.difference(model.output_symbols)))
+        if not self.symbols:
+            raise ValidationError("Supply at least one nonempty target.")
+        self.mapping = {s: i + int(self.sequence) for i, s in enumerate(self.symbols)}
+
+    def _blocks(self):
+        # A line search needs the same records on every evaluation. Check the
+        # selected fields without persisting them or copying the dataset.
+        fingerprint = hashlib.sha256() if self.batch_size is not None else None
+        block = []
+        count = 0
+        for x, y in self.pairs():
+            mode = "text" if isinstance(x, str) else "numeric"
+            if self.kind is not None and self.kind != mode:
+                raise ValidationError("Use one input type throughout training and prediction.")
+            self.kind = mode
+            if (
+                not self.sequence
+                and isinstance(y, (int, np.integer, str))
+                and not isinstance(y, bool)
+            ):
+                y = str(y)
+            _check_text(y)
+            if not self.sequence and not y:
+                raise ValidationError("Class labels cannot be empty.")
+            angles = _angles(x, self.available)
+            if fingerprint is not None:
+                label = y.encode("utf-8")
+                fingerprint.update(len(angles).to_bytes(8, "little"))
+                fingerprint.update(angles)
+                fingerprint.update(len(label).to_bytes(8, "little"))
+                fingerprint.update(label)
+            output = tuple(y) if self.sequence else (y,)
+            count += len(angles) + len(y) + 1
+            require_bytes(160 * count + 1024 * (len(block) + 1), self.available, "Input records")
+            block.append((angles, output))
+            if len(block) == self.batch_size:
+                yield block
+                block = []
+                count = 0
+        if block:
+            yield block
+        if fingerprint is not None:
+            if self.digest is not None and self.digest != fingerprint.digest():
+                raise ValidationError("Batched training needs the same records on every pass.")
+            self.digest = fingerprint.digest()
+
+    def prepare(self, block, model, fixed):
+        d = model.memory_dim
+        nout = len(self.symbols) + int(self.sequence)
+        count = sum(len(x) + (len(y) if self.sequence else len(y[0])) + 1 for x, y in block)
+        values, inverse = np.unique(np.concatenate([x for x, _ in block]), return_inverse=True)
+        m = len(values)
+        require_bytes(
+            fixed + 128 * (m + nout) * d * d + (160 * d + 256) * count + 2048 * len(block),
+            self.available,
+            "Quantum channel training",
+        )
+        paths = []
+        start = 0
+        for x, y in block:
+            try:
+                out = [m + self.mapping[s] for s in y]
+            except KeyError as exc:
+                raise ValidationError("The target alphabet changed during training.") from exc
+            if self.sequence and len(y) < self.steps:
+                out.append(m)
+            paths.append(
+                np.concatenate((inverse[start : start + len(x)], np.asarray(out, dtype=np.int64)))
+            )
+            start += len(x)
+        return _phases(values, d), PathObjective(paths, model._device, self.available, d, m + nout)
+
+    def batches(self, model, fixed):
+        if self.batch_size is None:
+            cached = self.prepare(self.cached, model, fixed)
+            del self.cached
+            return lambda: (cached,)
+
+        def read():
+            for block in self._blocks():
+                yield self.prepare(block, model, fixed)
+                del block
+
+        return read
 
 
 class QuantumChannelLearner:
@@ -125,86 +244,60 @@ class QuantumChannelLearner:
         return self._steps
 
     def fit_records(
-        self, source, *, features, target: str, iterations: int, tolerance: float = 1e-9
+        self,
+        source,
+        *,
+        features,
+        target: str,
+        iterations: int,
+        tolerance: float = 1e-9,
+        batch_size: int | None = None,
     ):
         """Read named fields from mappings, CSV, JSONL, NDJSON, or NPZ.
 
         Pass one string for a text or vector field, or column names as a
         sequence for a numeric vector. CSV numeric fields require the latter.
+        With batch_size, provide a file, repeatable collection or a callable
+        returning a fresh iterator over the same rows for each pass.
         """
-        return self._fit(records(source, features, target, self._budget), iterations, tolerance)
+        if not isinstance(features, str):
+            features = tuple(features)
 
-    def fit(self, inputs, targets, *, iterations: int, tolerance: float = 1e-9):
-        """Fit paired iterables. Later calls continue from the learned states."""
+        def pairs():
+            rows = source() if callable(source) else source
+            return records(rows, features, target, self._budget)
+
+        return self._fit(pairs, iterations, tolerance, batch_size)
+
+    def fit(
+        self,
+        inputs,
+        targets,
+        *,
+        iterations: int,
+        tolerance: float = 1e-9,
+        batch_size: int | None = None,
+    ):
+        """Fit paired iterables. Batched training requires repeatable inputs and targets."""
         if isinstance(inputs, str) or isinstance(targets, str):
             raise ValidationError("Provide collections of observations and targets.")
-        return self._fit(zip(inputs, targets, strict=True), iterations, tolerance)
+        return self._fit(
+            lambda: zip(inputs, targets, strict=True), iterations, tolerance, batch_size
+        )
 
-    def _fit(self, pairs, iterations, tolerance):
+    def _fit(self, pairs, iterations, tolerance, batch_size):
         iterations = integer(iterations, "iterations", 1)
+        if batch_size is not None:
+            batch_size = integer(batch_size, "batch_size", 1)
         if not math.isfinite(tolerance) or tolerance <= 0:
             raise ValidationError("tolerance must be positive and finite.")
-        sequence = self.task == "sequence"
-        kind = self._input_kind
+        data = _TrainingData(self, pairs, batch_size)
+        shape = (1 + len(data.symbols) + int(data.sequence), self.memory_dim, self.memory_dim)
+        # Complex polar decompositions, gradients and optimizer correction vectors.
+        fixed = 2048 * math.prod(shape) + 64 * iterations
+        require_bytes(fixed, data.available, "Quantum channel parameters")
+        batches = data.batches(self, fixed)
         d = self.memory_dim
-        old_bytes = 0 if self._weights is None else self._weights.nbytes
-        steps = self._steps
-        labels = set()
-        encoded = []
-        count = 0
-        for x, y in pairs:
-            mode = "text" if isinstance(x, str) else "numeric"
-            if kind is not None and kind != mode:
-                raise ValidationError("Use one input type throughout training and prediction.")
-            kind = mode
-            if not sequence and isinstance(y, (int, np.integer, str)) and not isinstance(y, bool):
-                y = str(y)
-            _check_text(y)
-            if not sequence and not y:
-                raise ValidationError("Class labels cannot be empty.")
-            output = tuple(y) if sequence else (y,)
-            angles = _angles(x)
-            count += len(angles) + len(output) + 1
-            require_bytes(
-                old_bytes + 160 * count + 1024 * (len(encoded) + 1), self._budget, "Input records"
-            )
-            labels.update(output)
-            steps = max(steps, len(output), 1)
-            encoded.append((angles, output))
-        if not encoded:
-            raise ValidationError("The training dataset is empty.")
-        symbols = self._symbols + tuple(sorted(labels.difference(self._symbols)))
-        nout = len(symbols) + int(sequence)
-        if not symbols:
-            raise ValidationError("Supply at least one nonempty target.")
-        mapping = {s: i + int(sequence) for i, s in enumerate(symbols)}
-        values, inverse = np.unique(np.concatenate([x for x, _ in encoded]), return_inverse=True)
-        m = len(values)
-        # Correction vectors, complex polar decompositions, tape, and encoded examples.
-        require_bytes(
-            old_bytes
-            + 2048 * (1 + nout) * d * d
-            + 128 * (m + nout) * d * d
-            + (160 * d + 256) * count
-            + 2048 * len(encoded)
-            + 64 * iterations,
-            self._budget,
-            "Quantum channel training",
-        )
-        phases = _phases(values, d)
-        start = 0
-        paths = []
-        for x, y in encoded:
-            out = [m + mapping[s] for s in y]
-            if sequence and len(y) < steps:
-                out.append(m)
-            paths.append(
-                np.concatenate((inverse[start : start + len(x)], np.asarray(out, dtype=np.int64)))
-            )
-            start += len(x)
-        del encoded, inverse
-        contraction = PathObjective(paths, self._device, self._budget, d, m + nout)
-        shape = (1 + nout, d, d)
         rng = np.random.default_rng(self.seed)
         raw = rng.normal(size=shape) + 1j * rng.normal(size=shape)
         if self._weights is not None:
@@ -215,13 +308,13 @@ class QuantumChannelLearner:
 
         def objective(vector):
             nonlocal current
-            loss, g = _objective(vector.view(np.complex128).reshape(shape), phases, contraction)
-            current = loss / len(paths)
+            loss, g = _objective(vector.view(np.complex128).reshape(shape), batches())
+            current = loss / data.samples
             if not math.isfinite(current) or not np.isfinite(g).all():
                 raise NumericalError("The channel has zero support for a training path.")
             if not history:
                 history.append(current)
-            return current, np.ascontiguousarray(g).view(float).ravel() / len(paths)
+            return current, np.ascontiguousarray(g).view(float).ravel() / data.samples
 
         result = minimize(
             objective,
@@ -237,9 +330,9 @@ class QuantumChannelLearner:
         check_channel(weights[None, :1])
         check_channel(weights[None, 1:])
         self._weights = weights
-        self._symbols, self._input_kind, self._steps = symbols, kind, steps
+        self._symbols, self._input_kind, self._steps = data.symbols, data.kind, data.steps
         return ChannelFitReport(
-            tuple(history), len(paths), result.nit, bool(result.success), self.backend, steps
+            tuple(history), data.samples, result.nit, bool(result.success), self.backend, data.steps
         )
 
     def encode_input(self, value):
@@ -248,7 +341,7 @@ class QuantumChannelLearner:
         kind = "text" if isinstance(value, str) else "numeric"
         if self._input_kind != kind:
             raise ValidationError("Query type differs from the training data.")
-        angles = _angles(value)
+        angles = _angles(value, self._budget - w.nbytes)
         d = self.memory_dim
         require_bytes(w.nbytes + 64 * len(angles) + 64 * d * d, self._budget, "Encoding")
         unitary = w[0] * math.sqrt(d)
@@ -361,8 +454,9 @@ class QuantumChannelLearner:
         path = Path(path)
         if path.suffix != ".npz":
             path = Path(str(path) + ".npz")
-        np.savez(path, states=w, metadata=np.array(json.dumps(meta)))
-        return path
+        return atomic_write(
+            path, lambda stream: np.savez(stream, states=w, metadata=np.array(json.dumps(meta)))
+        )
 
     @classmethod
     def load_quantum_weights(cls, path, *, backend="auto", max_memory_mb=None, seed=None):

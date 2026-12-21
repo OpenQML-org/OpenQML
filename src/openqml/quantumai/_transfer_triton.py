@@ -22,7 +22,9 @@ def _product(
     start = tl.load(Index + b) * D * D
     re = tl.full((BLOCK,), 0.0, tl.float64)
     im = tl.full((BLOCK,), 0.0, tl.float64)
-    for p in range(0, D, BLOCK):
+    # Keep dynamic bounds on the device, including in the Triton interpreter.
+    p = 0
+    while p < D:
         i = p + tl.arange(0, BLOCK)
         valid = i < D
         x = 2 * (b * D + i)
@@ -36,6 +38,7 @@ def _product(
         v = tl.load(W + w + 1, valid, 0.0)
         re += a * u - c * v
         im += a * v + c * u
+        p += BLOCK
     tl.store(Out + 2 * pid, tl.sum(re, axis=0))
     tl.store(Out + 2 * pid + 1, tl.sum(im, axis=0))
 
@@ -47,7 +50,8 @@ def _accumulate(G, Left, Right, Index, D, BLOCK: tl.constexpr):
     k = tl.program_id(1).to(tl.int64)
     start = tl.load(Index + b) * D * D
     size = D.to(tl.int64) * D
-    for tile in range(k * BLOCK, size, tl.num_programs(1) * BLOCK):
+    tile = k * BLOCK
+    while tile < size:
         pos = tile + tl.arange(0, BLOCK)
         valid = pos < size
         x = 2 * (b * D + pos // D)
@@ -59,6 +63,7 @@ def _accumulate(G, Left, Right, Index, D, BLOCK: tl.constexpr):
         offset = 2 * (start + pos)
         tl.atomic_add(G + offset, a * u + c * v, mask=valid, sem="relaxed")
         tl.atomic_add(G + offset + 1, a * v - c * u, mask=valid, sem="relaxed")
+        tile += tl.num_programs(1) * BLOCK
 
 
 def product(weights, vector, indices, *, reverse=False):

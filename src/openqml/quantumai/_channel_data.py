@@ -4,7 +4,7 @@ import csv
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 
@@ -40,10 +40,17 @@ def records(source, features, target, budget):
         path = Path(source)
         ext = path.suffix.lower()
         if ext == ".npz":
-            with ZipFile(path) as archive:
-                require_bytes(
-                    sum(i.file_size for i in archive.infolist()), budget, "Training archive"
-                )
+            try:
+                with ZipFile(path) as archive:
+                    keys = {name + ".npy" for name in names}
+                    members = [item for item in archive.infolist() if item.filename in keys]
+                    if len(members) != len(keys) or {i.filename for i in members} != keys:
+                        raise ValidationError("Each selected NPZ field must appear exactly once.")
+                    require_bytes(
+                        sum(i.file_size for i in members), budget, "Selected training arrays"
+                    )
+            except BadZipFile as exc:
+                raise ValidationError("Invalid training archive.") from exc
             with np.load(path, allow_pickle=False) as data:
                 if not set(names).issubset(data.files):
                     raise ValidationError("Training archive is missing a selected field.")
