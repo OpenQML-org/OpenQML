@@ -1,130 +1,80 @@
-# Portfolio allocation, pricing, and risk
+# Quantitative finance
 
-The finance module focuses on the numerical problems behind portfolio
-allocation, risk measurement and derivatives pricing. Classical statistics
-and optimization provide the starting point; selected tasks also expose
-quantum-circuit methods, including QAOA for fixed-cardinality allocation
-and amplitude estimation for finite loss or payoff distributions.
+The `openqml.finance` module solves core numerical problems in portfolio allocation and risk estimation as well as derivatives pricing. Classical statistics and optimization form the default path. Selected tasks also expose quantum-circuit methods such as QAOA for fixed-cardinality allocation and iterative quantum amplitude estimation (IQAE) for finite loss or payoff distributions.
 
-The high-level interfaces accept price or return data and provide portfolio
-weights, rolling evaluation and risk figures. When working with a particular
-quantum method, the lower-level plans expose the scenario preparation,
-loss or payoff encoding, and query budget. Inspect the execution method
-recorded in each result rather than assuming that a quantum path was used.
+High-level interfaces take return matrices directly and return portfolio weights or risk metrics. Lower-level plans expose scenario state preparation and payoff encoding along with query budgets. Always inspect the execution path recorded on each result object rather than assuming a quantum backend ran.
 
-| Research task | Input | Output to inspect |
+| Task | Input | Output fields to inspect |
 | --- | --- | --- |
-| Allocate and rebalance | Chronological asset returns and position constraints | Weights, `mode_used`, turnover, costs, and post-cost portfolio returns |
-| Estimate a loss tail | Portfolio returns, or asset returns with weights | Confidence level, `var`, `cvar`, and `execution_path` |
-| Price a bounded payoff | A bound circuit preparing the scenario distribution, a payoff table, and a discount factor | Estimated present value, interval, and oracle query counts when applicable |
+| Portfolio allocation | Chronological asset returns with position bounds | `weights` and `mode_used` plus turnover and post-cost returns |
+| Tail-risk estimation | Portfolio returns (or asset returns with weights) | Confidence level with `var` and `cvar` plus `execution_path` |
+| Bounded payoff pricing | Bound scenario circuit with payoff table and discount factor | Estimated present value with confidence interval and oracle query count |
 
-## Mathematical principles
+## Mathematical foundations
 
-### Allocation and cardinality constraints
+### Mean-variance allocation and cardinality constraints
 
-For a return vector $\mu$, covariance matrix $\Sigma$ and portfolio
-weights $w$, a standard mean-variance objective contains
-$\frac{\lambda}{2}w^\top\Sigma w-\mu^\top w$.
-The solver may also penalize changes from previous holdings and restrict
-position weights. The fixed-cardinality case introduces binary selections
-$x_i\in\{0,1\}$ with $\sum_i x_i=k$, where $k$ is the required holding count.
-The continuous weight problem and the binary selection problem are
-different components of an allocation.
+Given expected returns `mu` and covariance matrix `Sigma`, the standard mean-variance objective minimizes:
 
-The fixed-cardinality QAOA plan represents a quadratic binary objective
-as a diagonal operator by mapping $x_i=(1-Z_i)/2$. It prepares a feasible
-selection and uses phase rotations for the cost terms. An exchange mixer
-built from XX and YY rotations preserves Hamming weight in the intended
-unitary model. A classical optimization loop controls the circuit angles.
-The returned selection can be refined with continuous weight optimization.
+```text
+(lambda / 2) * w^T * Sigma * w - mu^T * w
+```
+
+The solver can also penalize turnover from prior holdings and enforce position bounds. Fixed-cardinality allocation adds binary selection variables `x_i in {0, 1}` satisfying `sum_i x_i = k` for a target holding count `k`. Discrete asset selection and continuous weight optimization are treated as separate stages.
+
+The fixed-cardinality QAOA plan encodes the quadratic binary objective as a diagonal Hamiltonian via `x_i = (1 - Z_i) / 2`. It prepares a feasible initial state and applies cost phase rotations followed by an XX/YY exchange mixer that preserves Hamming weight in the unitary model. A classical optimizer updates the circuit angles. Continuous weight optimization can then refine the selected subset.
 
 ### Scenario distributions and amplitude estimation
 
-Suppose a finite scenario distribution has probabilities $p_i$ and a
-normalized payoff $f_i\in[0,1]$. A preparation/encoding circuit maps the
-zero register to
+For a finite scenario distribution with probabilities `p_i` and normalized payoffs `f_i in [0, 1]`, the preparation and encoding circuit maps the zero register to:
 
-$
-\sum_i\sqrt{p_i}|i\rangle
-\left(\sqrt{1-f_i}|0\rangle+\sqrt{f_i}|1\rangle\right).
-$
+```text
+sum_i sqrt(p_i) |i> (sqrt(1 - f_i) |0> + sqrt(f_i) |1>)
+```
 
-The probability of the objective qubit being one is
-$a=\sum_i p_i f_i$. IQAE estimates $a$ through controlled payoff
-preparation and amplification at selected powers, with measurements and
-statistical confidence intervals. A pricing plan converts the normalized
-estimate back to the original payoff units and applies the discount
-factor. This finite-distribution model assumes a valid preparation and
-payoff encoding; their construction is part of the total computational cost.
+The probability of measuring `1` on the objective qubit equals `a = sum_i p_i * f_i`. IQAE estimates `a` through controlled amplitude amplification across selected powers and returns statistical confidence intervals. Pricing plans rescale the normalized estimate back to original payoff units and apply the discount factor. Building the state-preparation and payoff-encoding circuits is part of the total computational cost.
 
-For a loss distribution, the same mechanism estimates threshold
-probabilities using indicator functions. At confidence level $\alpha$,
-value at risk is the loss quantile
-$\inf\{z:\Pr(L\leq z)\geq\alpha\}$. Expected shortfall (CVaR) can be written
-as $\operatorname{VaR}_\alpha+
-\mathbb E[(L-\operatorname{VaR}_\alpha)_+]/(1-\alpha)$ for the corresponding
-finite-distribution quantile convention. The risk implementation can
-estimate the cumulative probabilities and excess loss using separate
-readouts. Classical probability calculations remain applicable where the
-distribution is explicitly available.
+For loss distributions, indicator functions estimate threshold probabilities in the same way. At confidence level `alpha`:
 
-These formulas describe the financial computation rather than a
-performance claim. The numerical and oracle costs depend on the scenario
-representation, circuit depth, readout budget and chosen execution method.
+- **Value at risk (VaR)**: `VaR_alpha = inf { z : Pr(L <= z) >= alpha }`
+- **Expected shortfall (CVaR)**: `CVaR_alpha = VaR_alpha + E[max(L - VaR_alpha, 0)] / (1 - alpha)`
+
+The risk estimator can evaluate cumulative probabilities and excess loss through separate readouts. When the full distribution is available explicitly, classical probability evaluation remains directly usable.
+
+These formulations define the numerical problem rather than guaranteeing a speedup. Actual runtime and oracle cost depend on scenario representation and circuit depth plus readout budget and execution backend.
 
 ## Portfolio allocation and backtests
 
-Pass arithmetic returns of shape `(observations, assets)` to
-`QuantPortfolioOptimizer.optimize(returns)`. Use decimal returns such as
-`0.01` for one percent. You can also pass prices or a covariance matrix with
-expected returns. `cardinality` sets the number of selected assets, and
-`min_weight` and `max_weight` constrain the selected positions.
+Pass arithmetic returns of shape `(observations, assets)` in decimal units (for example, `0.01` for 1%) to `QuantPortfolioOptimizer.optimize(returns)`. You can also supply prices or an explicit covariance matrix with expected returns. Configure `cardinality` to fix the number of holdings and set `min_weight` and `max_weight` to bound position sizes.
 
-In `mode="auto"`, the allocator uses continuous classical optimization when
-`cardinality=None`. With a fixed cardinality, it selects an asset subset and
-optimizes the weights for that subset. Check `mode_used` and
-`is_quantum_path` to see which method produced the allocation. The
-`optimize_cardinality_portfolio` helper provides a direct entry point for a
-fixed-cardinality solve.
+In `mode="auto"`:
 
-Use `.backtest(returns, rebalance_every=20, lookback=60)` to fit weights from
-past windows and evaluate them on subsequent returns. Weights drift with
-realized returns between rebalances. `transaction_cost_bps` and
-`slippage_bps` set one-way cost assumptions. Set `periods_per_year` to match
-the frequency of your return observations when reading annualized figures.
+- With `cardinality=None`, the optimizer runs continuous classical optimization.
+- With an integer `cardinality`, it selects an asset subset and optimizes weights over that subset.
+
+Check `alloc.mode_used` and `alloc.is_quantum_path` to confirm which solver ran. For a direct single-call entry point on fixed-cardinality problems, use `optimize_cardinality_portfolio`.
+
+Call `.backtest(returns, rebalance_every=20, lookback=60)` to fit weights on rolling historical windows and evaluate out-of-sample performance. Position weights drift with realized returns between rebalances. Configure `transaction_cost_bps` and `slippage_bps` for one-way trading costs. Set `periods_per_year` to match your observation frequency when computing annualized statistics.
 
 ## Tail risk and pricing
 
-- `QuantRiskEstimator` estimates value at risk (`var`) and expected shortfall
-  (`cvar`) in loss units using `method="classical"` by default. With a matrix
-  of asset returns, pass `weights=` to form the portfolio series. The default
-  for a returns matrix is equal weighting. `method="iqae_simulation"` adds a
-  simulated iterative quantum amplitude estimation result in `iqae_cvar` when
-  the input supports it. `execution_path` identifies the calculation used.
-- `QuantumTailRiskEstimator` accepts a finite loss distribution. It reuses
-  the preparation across cumulative probability and excess-loss estimates.
-  When the cumulative probability interval straddles the VaR threshold, it
-  uses the supplied probability weights to resolve the cutoff.
-- `PayoffOraclePlan` encodes a payoff for each basis state of a unitary
-  preparation circuit. Call `.estimate()` to estimate the discounted payoff.
-  Given explicit scenario probabilities, `.classical_value(probabilities)`
-  computes their discounted weighted sum. The pricing workload also includes
-  oracle construction and circuit execution.
+- **`QuantRiskEstimator`**: estimates `var` and `cvar` in loss units with `method="classical"` by default. When given a 2D asset-return matrix, pass `weights` to construct the portfolio series (defaulting to equal weights). Set `method="iqae_simulation"` to include a simulated IQAE estimate in `iqae_cvar` when supported. Inspect `execution_path` to verify the active path.
+- **`QuantumTailRiskEstimator`**: operates on an explicit finite loss distribution and reuses state preparation across cumulative-probability and excess-loss estimates. When the cumulative probability interval straddles the VaR cutoff, it resolves the threshold using the supplied probability weights.
+- **`PayoffOraclePlan`**: encodes a payoff table across basis states of a unitary preparation circuit. Call `.estimate()` for the discounted quantum estimate or `.classical_value(probabilities)` for the exact discounted weighted sum.
 
-## Finance modules
+## Finance submodules
 
-| Module | Use it for |
+| Module | Purpose |
 | --- | --- |
-| `quantum` | Build fixed-cardinality portfolio objectives and QAOA circuits with `CardinalityProblem` and `CardinalityQAOAPlan`. |
-| `quantum_portfolio` | Solve cardinality-constrained portfolios with warm-start CVaR-QAOA or recursive QAOA. |
-| `quantum_risk` | Estimate portfolio tail risk from explicit losses with `QuantumTailRiskEstimator`. |
-| `pricing` | Encode a finite payoff table with `PayoffOraclePlan`. |
-| `rough_vol_iqae` | Price options under rough Bergomi stochastic volatility with `RoughBergomiQuantumPricer`. |
-| `quantum_greeks` | Estimate option sensitivities and price selected derivatives. |
-| `credit_risk` | Estimate losses from credit portfolios with `QuantumCreditRiskEstimator`. |
-| `copula` | Fit joint return distributions and generate stress scenarios with `QuantumCopulaPlan`. |
-| `df_dro` | Train a decision-focused Wasserstein distributionally robust allocation policy with `DecisionFocusedWDROPlan`. |
-| `dropin` | Allocate portfolios, estimate tail risk, and fit factor signals with the high-level interfaces. |
+| `openqml.finance.quantum` | Fixed-cardinality objectives and QAOA circuits via `CardinalityProblem` and `CardinalityQAOAPlan` |
+| `openqml.finance.quantum_portfolio` | Warm-start CVaR-QAOA and recursive QAOA portfolio solvers |
+| `openqml.finance.quantum_risk` | Tail-risk estimation on explicit loss distributions via `QuantumTailRiskEstimator` |
+| `openqml.finance.pricing` | Finite payoff oracle encoding via `PayoffOraclePlan` |
+| `openqml.finance.rough_vol_iqae` | Option pricing under rough Bergomi volatility via `RoughBergomiQuantumPricer` |
+| `openqml.finance.quantum_greeks` | Option sensitivity estimation and derivative pricing |
+| `openqml.finance.credit_risk` | Credit portfolio loss estimation via `QuantumCreditRiskEstimator` |
+| `openqml.finance.copula` | Joint return modeling and stress scenario generation via `QuantumCopulaPlan` |
+| `openqml.finance.df_dro` | Decision-focused Wasserstein distributionally robust allocation via `DecisionFocusedWDROPlan` |
+| `openqml.finance.dropin` | High-level interfaces for portfolio allocation and tail risk plus alpha signals |
 
-See the [getting started guide](TEN_MINUTE_GUIDE.md#allocate-a-portfolio-and-estimate-risk)
-for a portfolio workflow.
+For a runnable end-to-end portfolio and risk script, see the [getting started guide](TEN_MINUTE_GUIDE.md#portfolio-allocation-and-risk-estimation).
