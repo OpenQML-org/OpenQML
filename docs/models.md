@@ -1,36 +1,46 @@
-# Models and estimators
+# Models and Estimators (`openqml.qml`)
 
-OpenQML offers layers for existing neural networks, NumPy estimators for
-tabular data and architecture specifications for structured inputs.
-Layers operate on the last feature axis; classifiers and regressors take
-rows of features and expose familiar fit and prediction methods. Feature
-maps transform inputs into embeddings, and classifier probability columns
-follow the fitted `classes_` order.
+[README](../README.md) · [Deep Learning](deep-learning.md) · [Hybrid Training](hybrid-training.md) · [Stateful & Generative Models](frontier-models.md) · [Quantum AI](quantum-ai.md) · [Runtime](runtime.md)
 
-For spatial, temporal or graph structure, `HybridArchitecture` specifies
-the model and how its blocks consume data before it is built for PyTorch,
-JAX or Flax.
-[Framework training](deep-learning.md) ·
-[Quantum state and measurement components](quantum-ai.md#use-individual-components)
+OpenQML provides drop-in quantum layers for deep learning frameworks alongside NumPy tabular estimators and structured `HybridArchitecture` builders. Layers act on the last feature axis. Classifier probability columns follow the fitted `classes_` order.
 
-## High-level layers and estimators
+## High-Level Layers and Estimators
 
-| Interface | Style | Key Methods |
+| Interface | Role | Framework Export |
 | --- | --- | --- |
-| `QuantumLinear` / `HybridLinear(in_features, out_features, residual=True)` | Linear layer | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
-| `QuantumResidualBlock` / `HybridResidualBlock(dim, residual_scale=0.2)` | Pre-LayerNorm residual block | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
-| `HybridMLP(in_features, hidden_dim, out_features, num_layers=2, circuit_shape=None)` | Multi-layer hybrid MLP | `.forward(x)`, `__call__(x)`, `.to_torch()` |
-| `QuantumFeatureMap(in_features, out_features=None, circuit_shape=None)` | NumPy feature transformer | `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
-| `QuantumClassifier` / `HybridClassifier(in_features=None, n_classes=None, epochs=30, lr=0.05)` | Tabular classifier | `.fit(X, y)`, `.predict(X)`, `.predict_proba(X)`, `.score(X, y)` |
-| `QuantumRegressor` / `HybridRegressor(in_features=None, out_features=1, epochs=30, lr=0.05)` | Tabular regressor | `.fit(X, y)`, `.predict(X)`, `.score(X, y)` |
-| `create_model(architecture, **kwargs)` / `list_models()` | Model factory | List and create registered models by name. |
-| `Model(task="regression" \| "classification", ...)` | Array-based trainer | `.fit(x, y)`, `.predict(x)`, `.evaluate(x, y)`, `.save(path)`, and `Model.load(path)` |
+| `QuantumLinear` / `HybridLinear` | Linear quantum layer (`residual=True` by default) | `to_torch` / `as_jax` / `as_flax` |
+| `QuantumResidualBlock` / `HybridResidualBlock` | Pre-LayerNorm residual block (`residual_scale=0.2`) | `to_torch` / `as_jax` / `as_flax` |
+| `HybridMLP` | Multi-layer hybrid MLP (`num_layers=2`) | `to_torch` |
+| `QuantumFeatureMap` | Feature transformer and `kernel_matrix` builder | NumPy |
+| `QuantumClassifier` / `HybridClassifier` | Tabular classifier (`fit` / `predict_proba` / `score`) | NumPy |
+| `QuantumRegressor` / `HybridRegressor` | Tabular regressor (`fit` / `predict` / `score`) | NumPy |
+| `Model` | Array-based trainer with `save` and `Model.load` | NumPy |
 
-### Fit tabular data
+Use `list_models()` and `create_model(name)` to inspect or instantiate registered architectures by name.
+
+### Drop-in framework layers
+
+```python
+import torch
+import torch.nn as nn
+from openqml import QuantumLinear, QuantumResidualBlock
+
+block = QuantumResidualBlock(8, residual_scale=0.2, seed=42)
+head = QuantumLinear(8, 2, residual=True, seed=42)
+
+model = nn.Sequential(nn.Linear(16, 8), block.to_torch(), head.to_torch())
+logits = model(torch.randn(16, 16))
+logits.sum().backward()
+
+jax_params, jax_apply = block.as_jax()
+flax_module = block.as_flax()
+```
+
+### Tabular estimators and feature maps
 
 ```python
 import numpy as np
-from openqml import QuantumClassifier, QuantumRegressor, QuantumFeatureMap
+from openqml import QuantumClassifier, QuantumFeatureMap, QuantumRegressor
 
 rng = np.random.default_rng(42)
 X = rng.normal(size=(80, 4))
@@ -43,251 +53,159 @@ fmap = QuantumFeatureMap(in_features=4, out_features=6, seed=42)
 K = fmap.fit(X[:20]).kernel_matrix(X[:20])
 
 print(
-    f"Accuracy: {clf.score(X[60:], y_cls[60:]):.3f}, R^2: {reg.score(X[60:], y_reg[60:]):.3f}, K shape: {K.shape}"
+    f"Accuracy: {clf.score(X[60:], y_cls[60:]):.3f}, "
+    f"R^2: {reg.score(X[60:], y_reg[60:]):.3f}, "
+    f"K shape: {K.shape}"
 )
 ```
 
-## Structured hybrid architectures
+## Structured Architectures (`HybridArchitecture`)
 
-External `QuantumLayer` instances support `gradient_method="batched-shift"`
-to pack forward readouts and their derivative stencil before the first result.
-See [hybrid training](hybrid-training.md) and [runtime](runtime.md) for the Jacobian-memory
-tradeoff, Torch/JAX transforms and QPU submission accounting.
+`HybridArchitecture` defines a model specification once. Call `architecture.build(framework)` with `"torch"` or `"jax"` or `"flax"` to compile it with identical parameter names and depth schedules across frameworks.
 
-For KAN, recurrent memory, Born generators, autoregressive sequence models and
-quantum-state diffusion, see [Stateful and generative models](frontier-models.md).
+```python
+from openqml import HybridArchitecture
 
-The model families share parameter names and depth schedules across PyTorch,
-JAX, and Flax. Pass `"torch"`, `"jax"`, or `"flax"` to `architecture.build()`
-to create the framework model. In the shape table, `B` is the batch size,
-`C` is the input feature width, and `D` is the output width.
+arch = HybridArchitecture.transformer(16, 8)
+torch_model = arch.build("torch")
+jax_model = arch.build("jax")
+```
 
-| Model | Constructor | Input | Default output |
+In the table below, `B` is batch size and `C` is input feature width (`D` is output width).
+
+| Family | Constructor | Input Shape | Default Output |
 | --- | --- | --- | --- |
-| Image convolution | `HybridArchitecture.convolutional(C, D)` | `[B,H,W,C]` | `[B,D]` |
-| Temporal convolution | `convolutional(C,D,spatial_dims=1)` | `[B,T,C]` | `[B,D]` |
-| Quantum Transformer | `HybridArchitecture.transformer(C,D)` | `[B,T,C]` | `[B,T,D]` |
-| Quantum graph network | `HybridArchitecture.graph_network(C,D)` | graph tensor dictionary | `[B,D]` |
+| Image convolution | `HybridArchitecture.convolutional(C, D)` | `[B, H, W, C]` | `[B, D]` |
+| Temporal convolution | `HybridArchitecture.convolutional(C, D, spatial_dims=1)` | `[B, T, C]` | `[B, D]` |
+| Quantum Transformer | `HybridArchitecture.transformer(C, D)` | `[B, T, C]` | `[B, T, D]` |
+| Quantum graph network | `HybridArchitecture.graph_network(C, D)` | Graph tensor dict | `[B, D]` |
 
-Convolution and graph constructors use masked mean readout. Set
-`readout_pooling="none"` for per-position/node predictions; `sum` and `first`
-are also available. Hidden width stays fixed inside the residual stack.
-`depth` controls hybrid depth and `QuantumCellSpec.depth` controls circuit depth.
+Convolution and graph models default to masked mean readout. Set `readout_pooling="none"` for per-position or per-node predictions (`"sum"` and `"first"` are also supported). Hidden width stays fixed inside the residual stack. Control residual stack depth with `depth` and circuit depth with `QuantumCellSpec.depth`.
 
-## Controlled open-system layers
-
-`LindbladPlan(num_qubits, hamiltonians=..., pauli_jumps=..., damping_qubits=...)`
-defines a piecewise-constant Lindblad generator. Hamiltonian controls have shape
-`[...,time,H]`; nonnegative dissipation rates have shape `[...,time,J]`, with
-Pauli jumps followed by the selected amplitude-damping sites. `evolve` accepts
-scalar/per-interval durations, an explicit density carry and an interval mask.
-It returns all readouts, the final density and a trace-norm splitting bound.
-
-Each local propagator is an exact completely positive trace-preserving map.
-Symmetric splitting gives second-order convergence for noncommuting terms;
-commuting supported generators use exact composition without repeated splitting,
-including Pauli dissipators and independent local decay. The conservative
-bound uses the induced trace-norm generator estimate, matching the two series
-through second order and summing local remainders by CPTP contraction. It
-excludes floating-point roundoff. `tolerance` rejects an inadequate discretization
-before allocating the time evolution. Increase `substeps` to tighten it.
-
-`uncertainty_bound(coefficient_errors, rate_errors, durations, ...)` propagates
-absolute parameter-error envelopes with the Duhamel/contraction inequality.
-`initial_error` and `numerical_error` add initial-state and splitting uncertainty.
-The result contains the final trace-norm bound and each Pauli observable's
-operator-norm-scaled error. Both compared generators must use this operator
-family and be CPTP. Statistical coverage of the supplied envelopes is external.
-
-`plan.torch_layer(input_features)` and `plan.flax_layer(input_features)` project
-time-series features into Hamiltonian controls and positive softplus rates.
-Their native parameters train with ordinary framework optimizers. Torch
-checkpoints validate the plan/readout identity. Evolution supports second
-derivatives, Torch non-reentrant checkpoints and JAX scan/rematerialization.
-Master arithmetic uses float32/float64; density storage still scales as `4**n`.
-No dense Liouvillian is constructed. Readouts describe a simulator trajectory;
-they do not implement a hardware sequence of noninvasive measurements.
-
-Related methods: Xie et al., *PRL* **136**, 010402 (2026),
-[controlled quantum–classical dynamics](https://doi.org/10.1103/7lsx-ssjl), and
-Kraft et al., *PRX* **16**, 031037 (2026),
-[generator uncertainty propagation](https://doi.org/10.1103/s96t-n8tx).
-The interface provides controlled dynamics and conditional deterministic
-envelopes; the papers' full stochastic environments, statistical estimators
-and hardware protocols are outside this implementation.
+For stateful and generative architectures (including KAN and quantum diffusion), see [frontier-models.md](frontier-models.md).
 
 ## Convolution
 
-The same trainable quantum filter is applied to every spatial window. 1D/2D
-windows support dilation and same/circular padding; causal padding is available
-for temporal models. Residual blocks preserve spatial resolution. A window
-projection can be dense or MPO according to the architecture policy.
+Convolutional blocks apply one shared trainable quantum filter across every 1D or 2D window. Residual blocks preserve spatial resolution. Window projections can be dense or MPO depending on the architecture policy.
 
-The default `qcnn` cell alternates shared SU(4) convolution blocks with
-controlled pooling. Discarded wires do not participate in subsequent gates or
-readouts, implementing a partial trace without postselection. Retained width is
-controlled by `bond_qubits`. `hardware-efficient`, `multiscale` and
-`residual-channel` cells can also be selected. `QuantumLayer.qcnn(...)` and
-`QuantumLayer.feature_circuit(...)` expose the circuit primitives separately.
-
-Window gathering is chunked; it does not unfold the entire image into one large
-patch tensor. `OperatorSpec.convolution(chunk_size=...)` controls this workspace.
-For causal sequence prediction use `readout_pooling="none"`; a mean readout
-summarizes the entire sequence.
+- **Padding and dilation**: Supports dilation with `same` or `circular` padding; temporal models also support causal padding.
+- **QCNN pooling**: The default `qcnn` cell alternates shared `SU(4)` convolution blocks with controlled pooling. Discarded wires drop out of all subsequent gates and readouts, implementing a partial trace without postselection. Use `bond_qubits` to set the retained width.
+- **Alternative cells**:
+  - `hardware-efficient`
+  - `multiscale`
+  - `residual-channel`
+- **Standalone circuit primitives**: `QuantumLayer.qcnn` and `QuantumLayer.feature_circuit` expose the underlying circuits directly.
+- **Bounded workspace**: Window gathering runs in chunks instead of unfolding an entire image into one patch tensor. Tune workspace via `chunk_size` on `OperatorSpec.convolution`. Use `readout_pooling="none"` for causal sequence prediction.
 
 ## Attention
 
-Independent quantum query, key and value branches share circuit topology, with
-separate encoders and variational parameters. Multi-head Gaussian attention
-uses `softmax(-||q-k||²/sqrt(d))`. PyTorch expresses this as augmented Q/K/V
-tensors and delegates to SDPA, enabling fused kernels when the device and dtype
-support them. Queries are chunked to bound forward score workspace.
+`HybridArchitecture.transformer(C, D)` supports three attention kernels:
 
-JAX models admit their own `jax-gpu` candidate from JAX's active platform,
-independently of Torch installation. Configure its time/price profile under
-`profiles["jax-gpu"]`; this keeps framework-specific observations separate.
-Native JAX GPU execution stays in the differentiable JAX graph.
+### Gaussian attention (default)
 
-`attention="linear"` uses positive quantum feature maps with
-`S=sum(phi(k) outer v)`, `z=sum(phi(k))`, and `y=phi(q) S/(phi(q) z+epsilon)`.
-It avoids an `N x N` score matrix. Causal mode uses chunked prefix sums;
-noncausal mode uses global sufficient statistics. Linear and Gaussian modes
-define different kernels. They are not interchangeable accuracy guarantees.
+Separate quantum query/key/value branches share circuit topology with independent encoders and variational weights, computing multi-head Gaussian attention `softmax(-||q - k||^2 / sqrt(d))`.
 
-`causal=True` prevents future-token access. Pass
-`{"x": features, "mask": valid_tokens}` for padding (`True` means valid).
-All-masked token outputs are zero. Sinusoidal positions are enabled by default;
-set `positional=False` when permutation equivariance is required.
+- PyTorch rewrites this into augmented Q/K/V tensors and delegates to fused SDPA kernels when device and dtype permit. Queries are chunked to bound forward workspace.
+- JAX runs natively inside the differentiable JAX graph and exposes its own `jax-gpu` candidate (`profiles["jax-gpu"]`) independently of PyTorch.
 
-## Graph messages
+### Linear attention (`attention="linear"`)
 
-Graph inputs are dictionaries of framework tensors:
+Uses positive quantum feature maps with sufficient statistics `S = sum(phi(k) outer v)` and `z = sum(phi(k))`, evaluating `y = phi(q) S / (phi(q) z + eps)` without allocating an `N x N` score matrix. Causal mode uses chunked prefix sums; noncausal mode uses global sufficient statistics. Linear and Gaussian modes define distinct kernels.
 
-| Field | Shape | Meaning |
+### State attention (`attention="state"`)
+
+Uses one shared quantum encoder per token for both similarities and values, cutting quantum row evaluations from three independent branches to one shared bank regardless of head count. Configure heads and depolarization via `OperatorSpec.state_attention`.
+
+- Each head learns a CPTP Pauli channel through four softmax probabilities followed by fixed depolarization, defining a positive semidefinite Hilbert-Schmidt overlap kernel `k_h(x, y) = mean_q Tr(E_h(rho_q(x)) E_h(rho_q(y)))`.
+- Measured Bloch vectors are projected onto the physical unit ball; fixed depolarization keeps exact-state denominators positive.
+- The default QCNN exposes complete local X/Y/Z readouts. Custom cells must expose complete unit-coefficient local X/Y/Z triples.
+
+### Masking and positions
+
+- Set `causal=True` to block future-token access.
+- Pass `{"x": features, "mask": valid_tokens}` for padded sequences (`True` marks valid tokens; all-masked outputs are zero).
+- Sinusoidal positions are enabled by default; set `positional=False` when permutation equivariance is required.
+
+## Graph Networks
+
+Graph models consume a dictionary of framework tensors without constructing a dense adjacency matrix:
+
+| Field | Shape | Purpose |
 | --- | --- | --- |
-| `nodes` | `[B,N,C]` | Node features |
-| `edge_index` | `[B,E,2]` | Signed integer `(source,destination)` indices |
-| `edge_features` | `[B,E,F]` | Optional, with `edge_features=F` declared |
-| `node_mask` | `[B,N]` | Optional valid nodes |
-| `edge_mask` | `[B,E]` | Optional valid edges; required for `-1` padding |
-| `positions` | `[B,N,d]` | Required with `geometric=True` |
+| `nodes` | `[B, N, C]` | Node features |
+| `edge_index` | `[B, E, 2]` | Signed `(source, destination)` indices |
+| `edge_features` | `[B, E, F]` | Optional edge attributes (declare `edge_features=F`) |
+| `node_mask` | `[B, N]` | Optional valid-node mask |
+| `edge_mask` | `[B, E]` | Optional valid-edge mask (required for `-1` padding) |
+| `positions` | `[B, N, d]` | Node coordinates (required when `geometric=True`) |
 
-A shared quantum circuit processes source/destination features, optional edge
-features and squared inter-node distance. Sparse sum/mean scatter aggregation
-is equivariant to node relabeling; graph readout is permutation invariant.
-Distance-only geometry is invariant to translation, rotation and reflection.
-The model outputs scalar node features, not updated geometric coordinates.
-Duplicate edges contribute separately. Empty edge sets are permitted.
+Node and edge counts can vary across batches without changing parameter shapes. Duplicate edges contribute separately, and empty edge sets are allowed. Invalid active indices raise eagerly in PyTorch; inside JAX compilation they produce nonfinite outputs that the integrated trainer rejects before any optimizer update.
 
-Node and edge counts may change without changing parameter shapes. Graph
-batches use padding and masks; no dense adjacency matrix is constructed. Invalid
-active indices raise eagerly; inside JAX compilation they produce nonfinite
-graph outputs, which the integrated trainer rejects without an optimizer update.
+### First-order message passing (`order=1`)
 
-## Shared features and higher-order structure
+The default `order=1` path runs sparse `O(E)` message passing. One shared quantum circuit processes endpoint features together with optional edge features and squared inter-node distance. Sparse sum/mean scatter aggregation is permutation equivariant, and distance-only geometry is invariant to rigid motions. The network outputs scalar node features rather than updated coordinates.
 
-`HybridArchitecture.transformer(C,D,attention="state")` uses one trainable quantum
-encoder per token for similarities and values. `OperatorSpec.state_attention`
-controls heads, causality, positions, chunk size and depolarization. The default
-QCNN exposes a complete local X/Y/Z readout. Custom cells must expose complete,
-unit-coefficient local X/Y/Z triples; several measured qubits are supported.
+### Second-order pair states (`order=2`)
 
-Each head learns a CPTP Pauli channel through four softmax probabilities, followed
-by fixed depolarization. Its kernel is the mean local Hilbert–Schmidt overlap
-`k_h(x,y)=mean_q Tr(E_h(rho_q(x)) E_h(rho_q(y)))`. The feature representation
-`[1,lambda_x*r_x,lambda_y*r_y,lambda_z*r_z]/sqrt(2Q)` gives this kernel exactly.
-Sufficient statistics compute normalized attention without pairwise overlap
-circuits or an N×N score matrix. Causal mode uses prefix statistics. Quantum row
-evaluations fall from three independent branches to one shared bank, independent
-of head count. This changes model capacity and parameterization; it does not
-preserve arbitrary independent Q/K/V circuits.
+`HybridArchitecture.graph_network(C, D, order=2)` lifts sparse graphs to persistent ordered-pair states `[B, N, N, H]` (`O(B N^2 H)` storage and `O(B N^3 H)` contraction) with memory admission checks prior to allocation.
 
-Measured Bloch vectors are projected to the physical unit ball, introducing bias
-for noisy estimates. The kernel is positive semidefinite and nonnegative; fixed
-depolarization keeps nonempty exact-state denominators positive. Computation
-remains hybrid; each head's kernel is defined by local reduced states and
-classical sufficient statistics.
+- Initial pair features combine both endpoint nodes with summed edge features and diagonal equality (no node identifiers are added).
+- Each block evaluates one circuit per pair and contracts learned factors `M_ij,c = sum_k L_ik,c R_kj,c`, avoiding a circuit evaluation per `(i, k, j)` triple.
+- Default invariant readout concatenates mean pair and mean diagonal features; `readout_pooling="none"` returns `[B, N, N, D]`.
+- Set `input_lift="graph-pairs"` to mix pair-graph and pointwise blocks.
+- While finite-width factorized layers do not inherit a full 3-WL theorem, functional tests confirm `order=2` separates a 6-cycle from two triangles with identical node features (which standard 1-WL message passing cannot distinguish).
 
-`HybridArchitecture.graph_network(C,D,order=2)` lifts sparse graph inputs to
-persistent ordered-pair states `[B,N,N,H]`. Initial features include both nodes,
-summed edge multiplicity/features, diagonal equality and optional squared distance.
-No node identifiers are added. Each block evaluates one circuit per pair and
-contracts learned factors as `M_ij,c=sum_k L_ik,c R_kj,c`. The quantum feature bank
-feeds both factors and the local branch, avoiding a circuit per `(i,k,j)` triple.
-This is a higher-order update, rather than ordinary local edge aggregation.
+## Controlled Open-System Layers (`LindbladPlan`)
 
-The default invariant readout concatenates mean pair and mean diagonal features.
-`readout_pooling="none"` returns pair predictions `[B,N,N,D]`. Padding, repeated
-edges, geometric invariance and parameter ownership follow the shared model.
-`input_lift="graph-pairs"` permits pair-graph and pointwise blocks; the first block
-defines input edge/geometry fields. `order=1` keeps sparse O(E) messages. Pair
-states need O(B N² H) storage; classical contraction costs O(B N³ H). Admission
-checks occur before quadratic allocation, with no fixed node-count limit. The
-finite-width factorized model does not inherit a full 3-WL theorem. A functional
-regression separates C6 from two triangles with identical node features, which
-ordinary 1-WL message passing cannot distinguish.
+`LindbladPlan` defines a piecewise-constant Lindblad generator over Hamiltonian controls (`[batch, time, H]`) and nonnegative dissipation rates (`[batch, time, J]`), ordered as Pauli jumps followed by selected amplitude-damping sites.
 
-`native_execution="pauli-transfer"` selects exact compiled sparse Pauli transfers
-for PyTorch/JAX/Flax cells. All observables share propagation frontiers; topology
-is compiled once per execution view and bindings are evaluated in batches.
-Compilation and batch memory have explicit limits. Exponentially growing
-frontiers are rejected, never silently truncated. QPU routes retain source
-circuits and their numerical gradient contract.
+- **Exact local CPTP evolution (`evolve`)**: Accepts scalar or per-interval durations with an optional density carry and interval mask. Noncommuting terms use second-order symmetric splitting; commuting generators compose directly without splitting. Returns trajectory readouts alongside the final density (`4**n` storage) and an induced trace-norm splitting bound (excluding floating-point roundoff). Set `tolerance` to reject coarse grids before allocation and increase `substeps` to tighten the bound.
+- **Uncertainty propagation (`uncertainty_bound`)**: Propagates absolute `coefficient_errors` and `rate_errors` via the Duhamel/contraction inequality (adding optional `initial_error` and `numerical_error`) to return a final trace-norm bound and per-Pauli-observable error bounds.
+- **Framework layers**: `plan.torch_layer(input_features)` and `plan.flax_layer(input_features)` project time-series inputs into Hamiltonian controls and positive softplus rates. Master arithmetic uses float32/float64 without building a dense Liouvillian, supporting second derivatives plus Torch checkpointing (with plan/readout validation) and JAX scan rematerialization. Readouts describe simulated trajectories rather than noninvasive hardware measurement sequences.
 
-The same engine accepts bit flip, phase flip, depolarization, phase damping
-and amplitude damping with differentiable probabilities. Use
-`QuantumLayer.from_spec(spec, execution_method="pauli-transfer", backend="torch")`
-or the native JAX layer. Reset and measurement with discarded outcomes use
-exact local adjoints. For amplitude damping, a Z term becomes
-`(1-p) Z + p I` on that wire. All declared channel probabilities must evaluate
-in [0, 1], including on wires outside the readout. Transverse damping
-derivatives can be singular at complete damping. Classical feedback and custom
-Kraus data use the density engine. The method follows local-noise Pauli
-propagation and shares sparse transfers across readouts.
-[Angrisani et al., PRX Quantum (2026)](https://doi.org/10.1103/fb28-wlv2).
+## Sparse Pauli-Transfer Execution
 
-Numeric bridge forwards and shifted pullbacks merge identical rows only when the
-backend declares `deterministic_expectations=True`. Gradients preserve distinct
-input cotangents and accumulate shared weights. Reuse is bounded to each call;
-no results survive parameter updates. Finite-shot QPUs keep independent estimates.
-Forecasts conservatively budget unmerged rows: duplication is input dependent.
+Set `native_execution="pauli-transfer"` (or `QuantumLayer.from_spec(spec, execution_method="pauli-transfer", backend="torch")`) for exact compiled sparse Pauli transfers in PyTorch or JAX or Flax.
 
-## Composition and extensions
+- Topology compiles once per execution view; all observables share propagation frontiers across batched bindings.
+- Exponentially growing frontiers are rejected explicitly rather than truncated silently.
+- Supported differentiable local noise channels:
+  - Bit flip
+  - Phase flip
+  - Depolarization
+  - Phase damping
+  - Amplitude damping (maps `Z` to `(1 - p) Z + p I`)
+- All channel probabilities must lie in `[0, 1]`, including on wires outside the readout. Resets and discarded measurements use exact local adjoints. Classical feedback and custom Kraus operators use the density-matrix engine.
+- When a backend declares `deterministic_expectations=True`, identical rows within a single call are merged while preserving distinct input cotangents and accumulating shared weight gradients. Finite-shot QPUs keep independent estimates.
 
-Pass a tuple of `OperatorSpec` objects to `HybridArchitecture(operators=...)`
-to mix pointwise, convolution, attention and graph blocks. Operators preserve
-hidden shape and use the existing gated residual/normalized SwiGLU program.
-Graph–attention composition should use `positional=False` to preserve symmetry.
+## Composition and Custom Operators
 
-Subclass `NetworkOperator` and register it with
-`register_network_operator("organization.operator", implementation)`.
-Implement `validate`, `input_width`, `roles`, `declare`, `apply`,
-`validate_metadata` and `row_chunks` as needed. The context exposes `kernel`,
-`project`, array helpers and block parameters. Quantum roles get independently
-owned encoders/weights. Extra parameters use the declaration callback and join
-the same optimizer groups and progressive state. `list_network_operators()` lists
-registered names. Names cannot replace existing registrations.
+- **Mixing blocks**: Pass a tuple of `OperatorSpec` objects via the `operators` argument of `HybridArchitecture` to combine layer families (pointwise / convolution / attention / graph). Operators preserve hidden shape and use the gated residual SwiGLU block. Set `positional=False` when pairing graph and attention blocks to preserve symmetry.
+- **Custom operators**: Subclass `NetworkOperator` and register it with `register_network_operator("org.operator", cls)`. Inspect registered names via `list_network_operators()` (existing names cannot be overwritten). Supported hooks:
+  - `validate` and `validate_metadata`
+  - `input_width` and `row_chunks`
+  - `roles` (assigns independently owned quantum encoders and weights)
+  - `declare` (registers extra parameters into the same optimizer groups)
+  - `apply`
+- **External circuit cells**: Pass any `LayerSpec` (including circuits imported via `LayerSpec.from_program`) into `QuantumCellSpec.from_spec(layer_spec)`. Fixed quantum filters may have an empty parameter list. Custom cells serialize circuit IR and observable metadata as JSON; re-register custom operator names before loading saved architectures.
 
-`QuantumCellSpec.from_spec(layer_spec)` accepts a portable `LayerSpec`, including
-circuits imported with `LayerSpec.from_program(...)` from supported quantum SDKs.
-Fixed quantum filters may have an empty variational parameter list. Custom
-cells serialize circuit IR and observable ownership as JSON. Operator code is
-never stored in architecture metadata; register the same name/version before
-loading a custom operator. Default architecture fingerprints are preserved across
-compatible releases.
+## Training and Workload Planning
 
-## Training and planning
+All model families use the shared trainers in [deep-learning.md](deep-learning.md). Input dictionaries and labels must share batch dimension `B`. The default input selector looks for `nodes` or `x` or `inputs` (or the first feature tensor); pass `input_selector` for custom batch structures. JAX and Flax losses return one scalar per batch example.
 
-All families use the [shared trainers](deep-learning.md). Data dictionaries and
-labels must share batch dimension `B`. The default input selector recognizes
-`nodes`, `x`, `inputs` or the first feature tensor; provide `input_selector` for
-custom loss batches. JAX/Flax losses return one scalar per batch example.
+External `QuantumLayer` instances support `gradient_method="batched-shift"` to pack forward readouts and derivative stencils before the first result. See [hybrid-training.md](hybrid-training.md) and [runtime.md](runtime.md) for QPU submission accounting.
 
-For explicit planning, pass `metadata=architecture.input_metadata(inputs)` and
-`microbatch_samples=...` to `architecture.schedule(...)`. Integrated trainers
-do this before each update. Plans count windows, tokens, edges, independent
-Q/K/V calls, tail chunks, provider limits and gradient submissions. Native
-checkpoint recomputation is included in the default gradient work estimate. A routing
-plan constructed without metadata assumes a bootstrap workload, not a measured
-whole-dataset forecast. Forward workspace checks exclude autodiff tapes and
-framework allocator reservations.
+To plan compute and memory explicitly before training:
+
+```python
+metadata = architecture.input_metadata(inputs)
+plan = architecture.schedule(metadata=metadata, microbatch_samples=32)
+```
+
+Integrated trainers build this schedule before each update, accounting for circuit call counts across windows/tokens/edges along with checkpoint recomputation and provider limits. A plan built without `metadata` assumes a bootstrap workload rather than a full-dataset forecast, and forward workspace checks exclude autodiff tapes.
+
+## Technical Reading
+
+- Xie et al., [Controlled Quantum-Classical Dynamics](https://doi.org/10.1103/7lsx-ssjl), *PRL* **136**, 010402 (2026)
+- Kraft et al., [Generator Uncertainty Propagation](https://doi.org/10.1103/s96t-n8tx), *PRX* **16**, 031037 (2026)
+- Angrisani et al., [Local-Noise Pauli Propagation](https://doi.org/10.1103/fb28-wlv2), *PRX Quantum* (2026)
