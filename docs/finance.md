@@ -118,4 +118,4 @@ against their classical walk in a majority of options curves beyond 200 days.
 The OpenQML implementation includes an explicit martingale normalization and
 should be evaluated against classical models on held-out market observations.
 It is opt-in: it does not replace the established pricing paths, establish
-cross-maturity arbitrage freedom, or claim a hardware quantum advantage.
+cross-maturity arbitrage freedom.
