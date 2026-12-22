@@ -1074,6 +1074,22 @@ class PauliPropagationPlan:
         """Back-propagate the observable and evaluate <0...0| U^dag O U |0...0> with error
         certificates.
         """
+        return self._run(bindings)
+
+    def generator_overlap(self, bindings: Mapping[str, float] | None = None):
+        """Return the propagated single-Pauli self-overlap, HS truncation bound and peak terms.
+
+        Unlike the zero-state expectation, this is the coefficient of the input
+        Pauli in the evolved Hermitian operator. The input must be unit weight.
+        """
+        if len(self._init_map) != 1 or next(iter(self._init_map.values())) != 1.0:
+            raise ValidationError("Generator overlap requires one unit-weight Pauli.")
+        if self.depolarizing_rate != 0 or self.circuit.has_effects:
+            raise ValidationError("Generator overlap requires noiseless unitary evolution.")
+        result = self._run(bindings, read_coefficient=True)
+        return result.expectation, result.eps_trunc_hs, result.peak_terms
+
+    def _run(self, bindings=None, *, read_coefficient=False):
         if bindings is None:
             raw_bindings: Mapping[str, float] = {}
         elif not isinstance(bindings, Mapping):
@@ -1133,6 +1149,7 @@ class PauliPropagationPlan:
                 -1 if self.w_max is None else self.w_max,
                 self.max_terms,
                 self.depolarizing_rate,
+                *([True] if read_coefficient else []),
             )
             return PauliPropagationResult(
                 expectation=float(exp_val),
@@ -1294,7 +1311,11 @@ class PauliPropagationPlan:
                     total_dropped += nd
 
         # Exact O(1)-per-term readout on |0...0>: only pure-Z/I terms (x_mask == 0) survive (+1)
-        exp_val = float(sum(v for (xm, _), v in cur.items() if xm == 0))
+        exp_val = (
+            float(cur.get(next(iter(self._init_map)), 0.0))
+            if read_coefficient
+            else float(sum(v for (xm, _), v in cur.items() if xm == 0))
+        )
         return PauliPropagationResult(
             expectation=exp_val,
             eps_trunc_hs=float(eps_hs),

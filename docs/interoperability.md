@@ -246,3 +246,34 @@ The symbolic bridge requires `rz` together with either `sx` or both `rx` and `ry
 Process fidelity factors across connected circuit components so idle wires and identical components skip dense matrices. If a component exceeds the memory budget, canonicalization still returns a circuit with `process_fidelity` unset while explicit verification raises `ResourceError`.
 
 Construct `BivariateBicycleCode(ell, m, a_terms, b_terms)` with explicit polynomial terms and pass measured assumptions to `estimate_eftqc_resources` through `EarlyFTQCProfile`.
+
+## Approximate unitary verification
+
+Use a process-infidelity tolerance when an optimization intentionally introduces
+a small unitary error. This is separate from the exact algebraic
+`compile_verified` contract.
+
+```python
+from openqml import Circuit
+from openqml.interop import verify_approximate
+
+original = Circuit(128).h(0).cx(0, 127).rz(0.2, 127)
+candidate = Circuit(128).h(0).cx(0, 127).rz(0.201, 127)
+report = verify_approximate(original, candidate, tolerance=1e-6)
+print(report.status, report.lower_infidelity, report.upper_infidelity)
+```
+
+The verifier cancels common circuit ends, forms a unitary miter, and uses the
+existing native 64-bit and multi-word Pauli kernels to obtain the generator
+self-overlaps. Pure Clifford miters defer all generator actions to one packed
+tableau pass. The maximum and sum of generator anticommutation masses bound
+process infidelity, including the accumulated Hilbert-Schmidt truncation
+allowance. An early lower-bound violation rejects the candidate. A completed
+upper bound within tolerance accepts it; otherwise the result is inconclusive.
+The procedure uses numerical arithmetic with a roundoff margin, not a formal
+interval-arithmetic proof. It is not a bound on worst-case diamond distance.
+
+Only bound, supported unitary gates are accepted. Circuits must use the same
+logical wire ordering; undo routing permutations before comparing physical
+circuits. Global phase is ignored. This implements the generator-bound idea
+from [Tremba et al. (2026)](https://arxiv.org/abs/2612.13462).

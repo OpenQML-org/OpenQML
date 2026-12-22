@@ -9,6 +9,10 @@ if TYPE_CHECKING:
     from ._mps import MPSReadout as MPSReadout
 
 _EXPORTS = {
+    "AbstractCircuitEstimate": ("._abstract", "AbstractCircuitEstimate"),
+    "PauliFluctuator": (".quasistatic", "PauliFluctuator"),
+    "QuasistaticPauliModel": (".quasistatic", "QuasistaticPauliModel"),
+    "QuasistaticPECResult": (".quasistatic", "QuasistaticPECResult"),
     "MPSBackend": ("._mps", "MPSBackend"),
     "certified_readout": (".readout", "certified_readout"),
     "MPSReadout": ("._mps", "MPSReadout"),

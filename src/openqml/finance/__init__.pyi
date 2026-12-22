@@ -9,6 +9,7 @@ from . import quantum as quantum
 from . import quantum_greeks as quantum_greeks
 from . import quantum_portfolio as quantum_portfolio
 from . import quantum_risk as quantum_risk
+from . import quantum_walk as quantum_walk
 from . import rough_vol_iqae as rough_vol_iqae
 from .copula import CopulaFitResult as CopulaFitResult
 from .copula import QuantumCopulaConfig as QuantumCopulaConfig
@@ -100,3 +101,6 @@ from .rough_vol_iqae import chernoff_hoeffding_interval as chernoff_hoeffding_in
 from .rough_vol_iqae import clopper_pearson_interval as clopper_pearson_interval
 
 __all__: tuple[str, ...]
+
+from .quantum_walk import QuantumWalkFit as QuantumWalkFit
+from .quantum_walk import QuantumWalkPricer as QuantumWalkPricer

@@ -1,6 +1,7 @@
 """Lazy quantum-classical hybrid financial API locations."""
 
 MODULES = {
+    "quantum_walk": ".quantum_walk",
     "copula": ".copula",
     "credit_risk": ".credit_risk",
     "df_dro": ".df_dro",
@@ -14,6 +15,8 @@ MODULES = {
 }
 
 EXPORTS = {
+    "QuantumWalkPricer": (".quantum_walk", "QuantumWalkPricer"),
+    "QuantumWalkFit": (".quantum_walk", "QuantumWalkFit"),
     "BoundedSpectrumPolicy": (".df_dro", "BoundedSpectrumPolicy"),
     "CardinalityPortfolioResult": (".quantum_portfolio", "CardinalityPortfolioResult"),
     "CardinalityProblem": (".quantum", "CardinalityProblem"),

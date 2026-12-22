@@ -7,6 +7,8 @@ from types import ModuleType as _ModuleType
 from .._lazy import resolve as _resolve
 
 _EXPORTS = {
+    "verify_approximate": (".pauli_verify", "verify_approximate"),
+    "PauliVerificationReport": (".pauli_verify", "PauliVerificationReport"),
     "PortableProgram": (".portable", "PortableProgram"),
     "convert": (".conversion", "convert"),
     "diagnose": (".conversion", "diagnose"),

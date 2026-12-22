@@ -86,3 +86,36 @@ Supply the rebalance interval, lookback, transaction costs, slippage, risk-free 
 | `openqml.finance.dropin` | High-level interfaces for portfolio allocation and tail risk plus alpha signals |
 
 For a runnable end-to-end portfolio and risk script, see the [getting started guide](TEN_MINUTE_GUIDE.md#portfolio-allocation-and-risk-estimation).
+
+## Discrete-time quantum-walk option smiles
+
+`QuantumWalkPricer` evolves a two-component coin state and conditional
+position shifts on a finite reachable support. The Born probabilities may be
+asymmetric or bimodal because amplitudes interfere; no random paths are needed.
+
+```python
+from openqml.finance import QuantumWalkPricer
+
+pricer = QuantumWalkPricer(steps=128)
+strikes = [80, 90, 100, 110, 120]
+calls = pricer.prices(
+    strikes, spot=100, maturity=1.5, rate=0.03,
+    theta=0.72, omega=1.2, phi=0.8, scale=0.25,
+)
+```
+
+The terminal price on position `x` is proportional to
+`exp(scale * sqrt(T) * x / steps)`; the normalization enforces the risk-neutral
+forward price. Discounted expectations therefore satisfy strike monotonicity,
+convexity and put-call parity for the modeled maturity. Scale is a dispersion
+parameter, not necessarily an annualized volatility. The same pricing function
+accepts PyTorch or JAX tensors and retains their differentiation paths.
+`calibrate(strikes, market_prices, ...)` provides a bounded SciPy least-squares
+fit for the coin and dispersion parameters, fixing the redundant coin phase.
+
+[De Backer et al. (2026)](https://arxiv.org/abs/2612.07502) report improved fits
+against their classical walk in a majority of options curves beyond 200 days.
+The OpenQML implementation includes an explicit martingale normalization and
+should be evaluated against classical models on held-out market observations.
+It is opt-in: it does not replace the established pricing paths, establish
+cross-maturity arbitrage freedom, or claim a hardware quantum advantage.

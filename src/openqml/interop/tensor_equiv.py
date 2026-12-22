@@ -1585,6 +1585,13 @@ class CircuitEquivalenceChecker:
         op_norm = 0.0 if all_equiv else max_comp_op_norm
         return all_equiv, f_pro, phase, op_norm, None, used_method
 
+    @staticmethod
+    def check_approximate_equivalence(original, compiled, *, tolerance=1e-6, **options):
+        """Bound process infidelity without changing the exact checker contract."""
+        from .pauli_verify import verify_approximate
+
+        return verify_approximate(original, compiled, tolerance=tolerance, **options)
+
     def check_unitary_equivalence(
         self,
         circuit_a: Circuit | str | Any,

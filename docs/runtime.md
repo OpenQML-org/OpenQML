@@ -195,3 +195,67 @@ On Intel macOS, `openqml[torch]` pins available PyTorch 2.2 wheels with NumPy 1.
 ```sh
 python -m openqml doctor --extra torch --check-imports
 ```
+
+## Shape-only route admission
+
+When a workload is described by gate names and multiplicities rather than
+concrete circuit objects, the router can preflight the decomposition and dense
+memory budget directly. No parameters, state vectors, or gates need to be
+materialized.
+
+```python
+from openqml.sim import RouterConfig, UnifiedSimRouter
+
+router = UnifiedSimRouter(RouterConfig(max_memory_mb=256))
+estimate = router.preflight_abstract(
+    128, {"swap": 100_000, "rzz": 800},
+    target_costs={"cx": 4, "cz": 1, "h": 1, "rz": 1},
+    max_operations=1_000_000,
+)
+print(estimate.gate_counts, estimate.weighted_cost)
+print(estimate.statevector_fits, estimate.density_fits)
+```
+
+The graph selects the least weighted local decomposition among known identities.
+The estimate does not infer circuit depth, connectivity, parameter-dependent
+simplifications, or a suitable sparse execution route from counts alone.
+The memory checks reserve four complex128 state buffers per batch row and exclude
+actual backend workspace and differentiation. The implementation is independent
+of the [PennyLane 2.0 abstract decomposition design](https://pennylane.ai/blog/2026/12/pennylane2-release-2.0.0b1).
+
+## Temporally correlated Pauli noise
+
+A quasistatic source is a binary latent variable drawn once for the complete
+circuit. Conditional on activation, each matching gate is followed by its
+sparse Pauli-Lindblad channels. One- and two-wire sources can be combined without
+constructing a superoperator for the entire register.
+
+```python
+from openqml import Circuit, PauliString
+from openqml.sim import PauliFluctuator, QuasistaticPauliModel
+
+noise = QuasistaticPauliModel([
+    PauliFluctuator((0,), (("X", 0.02), ("Z", 0.01)), 0.15),
+    PauliFluctuator((0, 1), (("ZZ", 0.03),), 0.08),
+])
+circuit = Circuit(2).h(0).cx(0, 1).cx(0, 1).h(0)
+rho = noise.density(circuit)
+result = noise.mitigate_expectation(circuit, PauliString("ZI"), seed=17)
+print(result.value, result.std_error, result.sampling_overhead)
+```
+
+Density execution averages over the independent latent configurations; use
+`density(circuit, samples=128, seed=17)` for sampled configurations if the exact
+mixture exceeds its configuration budget. Set `backend` and `like` to use the
+existing native tensor density path. Each source applies to gates
+containing its wires, not a hardware timing layer.
+
+History-level probabilistic error cancellation draws one geometric Neumann
+order per source and shares that order across its entire correction history.
+Always-active sources use ordinary factorized Pauli cancellation. Nontrivial
+fluctuators require activation probability below one half; sampling overhead
+is bounded before any correction is drawn. This implements the positive-rate
+gate-local specialization of [Brillant et al. (2026)](https://arxiv.org/abs/2612.25327).
+It does not learn hardware parameters or implement importance-weight averaging
+over histories. The density evaluator uses exact conditional readout; the
+reported standard error is from sampled correction histories, not physical shots.

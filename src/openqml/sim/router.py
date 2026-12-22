@@ -466,6 +466,22 @@ class UnifiedSimRouter:
     def __init__(self, config: RouterConfig | None = None) -> None:
         self.config = config or RouterConfig()
 
+    def preflight_abstract(
+        self, num_qubits, gate_counts, *, target_costs, batch_size=1, max_operations=100_000
+    ):
+        """Estimate a shape-only workload before creating a circuit or selecting a route."""
+        from ._abstract import estimate_abstract
+
+        return estimate_abstract(
+            num_qubits,
+            gate_counts,
+            target_costs=target_costs,
+            batch_size=batch_size,
+            max_operations=max_operations,
+            max_memory_mb=self.config.max_memory_mb,
+            max_qubits=self.config.sv_max_qubits,
+        )
+
     def estimate_all(self, profile: CircuitProfile) -> dict[EngineKind, ResourceEstimate]:
         cfg = self.config
         n = profile.n_qubits
@@ -502,7 +518,7 @@ class UnifiedSimRouter:
 
         # 2. Fused Statevector + Native C/OpenMP Kernel (or exact density/control-flow fallback)
         if pure_unitary:
-            sv_mb = (2.0 * elem_bytes * (1 << n)) / mb if n <= 40 else float("inf")
+            sv_mb = (4.0 * elem_bytes * (1 << n)) / mb if n <= 40 else float("inf")
             sv_flops = float(profile.n_raw_gates * (1 << min(n, 30)) * 8)
         else:
             sv_mb = (4.0 * elem_bytes * (1 << (2 * n))) / mb if n <= 20 else float("inf")

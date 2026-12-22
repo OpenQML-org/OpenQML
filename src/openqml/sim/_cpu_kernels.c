@@ -13788,12 +13788,13 @@ static PyObject *pauli_prop_run_u64(PyObject *self, PyObject *args)
     int w_max = -1;
     Py_ssize_t max_terms_ss = 0;
     double depol = 0.0;
+    int read_coefficient = 0;
 
     if (!PyArg_ParseTuple(
-            args, "OOOOOOOidind",
+            args, "OOOOOOOidind|p",
             &ix_obj, &iz_obj, &ic_obj,
             &op_obj, &q0_obj, &q1_obj, &ang_obj,
-            &n_qubits, &tau, &w_max, &max_terms_ss, &depol)) {
+            &n_qubits, &tau, &w_max, &max_terms_ss, &depol, &read_coefficient)) {
         return NULL;
     }
     if (n_qubits < 1 || n_qubits > 64 || max_terms_ss < 1 ||
@@ -14129,7 +14130,9 @@ static PyObject *pauli_prop_run_u64(PyObject *self, PyObject *args)
 
     if (!oom) {
         for (size_t i = 0; i < n_terms; i++) {
-            if (terms[i].x == 0ULL) {
+            if (read_coefficient
+                ? (n_init == 1 && terms[i].x == ix_ptr[0] && terms[i].z == iz_ptr[0])
+                : terms[i].x == 0ULL) {
                 exp_val += terms[i].c;
             }
         }
@@ -14731,11 +14734,12 @@ static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
     int n_qubits = 0, w_max = -1;
     Py_ssize_t max_terms_ss = 0;
     double tau = 0.0, depol = 0.0;
+    int read_coefficient = 0;
     (void)self;
     if (!PyArg_ParseTuple(
-            args, "OOOOOOOidind",
+            args, "OOOOOOOidind|p",
             &ix_obj, &iz_obj, &ic_obj, &op_obj, &q0_obj, &q1_obj, &ang_obj,
-            &n_qubits, &tau, &w_max, &max_terms_ss, &depol)) {
+            &n_qubits, &tau, &w_max, &max_terms_ss, &depol, &read_coefficient)) {
         return NULL;
     }
     if (n_qubits < 1 || max_terms_ss < 1 || tau < 0.0 || !isfinite(tau)
@@ -15041,7 +15045,10 @@ static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
         }
         if (!oom) {
             for (size_t i = 0; i < n_terms; ++i) {
-                if (pp_is_pure_z_mw(pool.x + i * n_words, n_words)) {
+                if (read_coefficient
+                    ? (n_init == 1 && !memcmp(pool.x + i * n_words, ix_p, n_words * sizeof(uint64_t))
+                       && !memcmp(pool.z + i * n_words, iz_p, n_words * sizeof(uint64_t)))
+                    : pp_is_pure_z_mw(pool.x + i * n_words, n_words)) {
                     exp_val += pool.c[i];
                 }
             }
