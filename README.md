@@ -5,6 +5,7 @@
   <img src="https://raw.githubusercontent.com/OpenUSA/OpenUSA/main/quantum_formula_matrix.gif" alt="Quantum Mechanics LaTeX Stream" width="100%" />
 </p>
 
+First-Principles Thinker. With AGI as our goal and exploration as our driving force, we push the boundaries of intelligence, empowering AI to move beyond unders.
 
 OpenQML is a Python library for native quantum-state AI, quantum-classical hybrid deep learning, quantitative finance, and cross-framework quantum programming.
 
