@@ -5,9 +5,9 @@
   <img src="https://raw.githubusercontent.com/OpenUSA/OpenUSA/main/quantum_formula_matrix.gif" alt="Quantum Mechanics LaTeX Stream" width="100%" />
 </p>
 
-With AGI as our goal and exploration as our driving force, we push the boundaries of intelligence, empowering AI to move beyond understanding toward genuine reasoning.
+With AGI as our goal and exploration as our driving force, we push the boundaries of intelligence, empowering AI to move beyond understanding toward genuine reasoning. Contributions, issues, and ideas are always welcome.
 
-OpenQML is a Python library for native quantum-state AI, quantum-classical hybrid deep learning, quantitative finance, and cross-framework quantum programming.
+OpenQML (Open Quantum Machine Learning) is a Python library for native quantum-state AI, quantum-classical hybrid deep learning, quantitative finance, and cross-framework quantum programming.
 
 The core install depends only on NumPy, SciPy, `packaging`, and `psutil`. Heavy numerical routines use an optional C99 / OpenMP / SIMD CPU extension, with Triton CUDA and NVIDIA cuQuantum available on Linux GPUs. All nine subpackages load lazily on first access, so importing `openqml` stays fast even alongside PyTorch, JAX, or Qiskit.
 
