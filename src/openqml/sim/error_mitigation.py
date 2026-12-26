@@ -7,16 +7,17 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
 
 import numpy as np
 
 from .._math import as_ir_circuit as _to_ir
-from ..errors import ResourceError, ValidationError
-from ..ir.core import CHANNEL_GATES, Circuit, Operation
-from ..ir.observables import Hamiltonian, PauliString
-from ..ir.parameters import Expression
+from ..compute.kernel import get_compute_kernel
+from ..errors import NumericalError, ResourceError, ValidationError
+from ..ir.core import CHANNEL_GATES, UNITARY_GATES, Circuit, Operation, integer
+from ..ir.observables import Hamiltonian, PauliString, SparsePauliString, _pauli_terms
+from ..ir.parameters import Expression, real
 from ..runtime._dependencies import scipy_tolerance
 from .dense import expectation as exact_expectation
 from .density import density_matrix
@@ -894,12 +895,127 @@ def mitigate_zne(
     )
 
 
+def mitigate_zne_grouped(
+    program,
+    components: Mapping[str, PauliString | Hamiltonian],
+    executor: MitigationExecutor,
+    *,
+    folding: str | Mapping[str, str] = "local_left",
+    scale_factors: Sequence[float] = (1.0, 2.0, 3.0),
+    extrapolator: Literal["richardson", "exponential", "linear"] = "richardson",
+    shots: int | None = None,
+    seed: int | None = None,
+    aggregate_weights: Mapping[str, float] | None = None,
+    reference_values: Mapping[str, float] | None = None,
+) -> MitigationResult:
+    """Extrapolate named observable groups and retain each group's diagnostics.
+
+    Every group uses the original circuit with its specified folding strategy.
+    The aggregate defaults to their sum. An aggregate weight map can select
+    components of an energy and leave other observables as diagnostics.
+    Explicit reference values enable signed bias and cancellation diagnostics.
+    """
+    if (
+        not isinstance(components, Mapping)
+        or not components
+        or any(not isinstance(name, str) or not name for name in components)
+    ):
+        raise ValidationError("Provide a nonempty mapping of names to ZNE observables.")
+    components = dict(components)
+    if isinstance(folding, str):
+        strategies = dict.fromkeys(components, folding)
+    elif isinstance(folding, Mapping) and set(folding) == set(components):
+        strategies = dict(folding)
+    else:
+        raise ValidationError("Provide a folding strategy for every named component.")
+    if any(s not in ("global", "local_left", "local_random") for s in strategies.values()):
+        raise ValidationError("Invalid folding strategy in the component map.")
+    if aggregate_weights is None:
+        weights = dict.fromkeys(components, 1.0)
+    elif isinstance(aggregate_weights, Mapping) and set(aggregate_weights) <= set(components):
+        weights = {name: real(aggregate_weights.get(name, 0.0)) for name in components}
+    else:
+        raise ValidationError("Aggregate weights must name existing components.")
+    if reference_values is None:
+        references = None
+    elif isinstance(reference_values, Mapping) and set(reference_values) == set(components):
+        references = {name: real(reference_values[name]) for name in components}
+    else:
+        raise ValidationError("Reference values must cover every named component.")
+
+    circuit = _to_ir(program)
+    for observable in components.values():
+        _validate_mitigation_inputs(circuit, observable, shots, label="mitigate_zne_grouped")
+        _validate_circuit_ops(circuit, label="mitigate_zne_grouped", observable=observable)
+    scales = tuple(scale_factors)
+    results = {
+        name: mitigate_zne(
+            circuit,
+            observable,
+            executor,
+            folding=strategies[name],
+            scale_factors=scales,
+            extrapolator=extrapolator,
+            shots=shots,
+            seed=seed,
+        )
+        for name, observable in components.items()
+    }
+    diagnostics = {
+        "components": {
+            name: {
+                **result.diagnostics,
+                "folding": strategies[name],
+                "value": result.value,
+                "unmitigated_value": result.unmitigated_value,
+                "std_error": result.std_error,
+                "sampling_overhead": result.sampling_overhead,
+            }
+            for name, result in results.items()
+        }
+    }
+    if references is not None:
+        signed, absolute = [], []
+        for name, result in results.items():
+            bias = result.value - references[name]
+            diagnostics["components"][name].update(
+                signed_bias=bias,
+                unmitigated_signed_bias=result.unmitigated_value - references[name],
+            )
+            signed.append(weights[name] * bias)
+            absolute.append(abs(signed[-1]))
+        diagnostics["aggregate_signed_bias"] = math.fsum(signed)
+        diagnostics["sum_abs_weighted_component_bias"] = math.fsum(absolute)
+    return MitigationResult(
+        value=math.fsum(weights[name] * result.value for name, result in results.items()),
+        std_error=math.fsum(
+            abs(weights[name]) * result.std_error for name, result in results.items()
+        ),
+        unmitigated_value=math.fsum(
+            weights[name] * result.unmitigated_value for name, result in results.items()
+        ),
+        sampling_overhead=math.fsum(result.sampling_overhead for result in results.values()),
+        method=f"zne_grouped_{extrapolator}",
+        diagnostics=diagnostics,
+    )
+
+
 @dataclass(frozen=True)
 class SparsePauliLindbladModel:
-    """Sparse Pauli-Lindblad noise rates lambda_k >= 0 per qubit/gate for PEC."""
+    """Pauli-Lindblad rates for errors applied after each ideal gate.
+
+    Supply operation_rates to use a calibrated mapping of operation indices to
+    sparse Pauli generators, with each coefficient interpreted as a rate.
+    Unlisted operations then have no modeled errors. Without this mapping,
+    layer_rates supplies the local per-gate defaults.
+    """
 
     single_qubit_rates: tuple[float, float, float] = (0.001, 0.001, 0.001)  # (lam_X, lam_Y, lam_Z)
     two_qubit_rate: float = 0.005  # per-Pauli local rate on each qubit of a 2Q gate
+    operation_rates: Mapping[int, Sequence[SparsePauliString]] | None = field(
+        default=None, compare=False, hash=False
+    )
+    _operation_terms: tuple | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if len(self.single_qubit_rates) != 3:
@@ -919,6 +1035,27 @@ class SparsePauliLindbladModel:
             or float(self.two_qubit_rate) < 0.0
         ):
             raise ValidationError("two_qubit_rate must be finite and >= 0.")
+        terms = None
+        if self.operation_rates is not None:
+            if not isinstance(self.operation_rates, Mapping):
+                raise ValidationError("operation_rates requires a mapping from operation indices.")
+            terms = []
+            for index, generators in self.operation_rates.items():
+                index = integer(index, "noise operation index")
+                try:
+                    generators = tuple(generators)
+                except TypeError as exc:
+                    raise ValidationError("Supply a sequence of sparse Pauli generators.") from exc
+                if any(
+                    not isinstance(p, SparsePauliString) or not p.sites or p.coefficient < 0
+                    for p in generators
+                ):
+                    raise ValidationError(
+                        "Supply nonidentity sparse Paulis with nonnegative rates."
+                    )
+                terms.append((index, generators))
+            terms = tuple(sorted(terms))
+        object.__setattr__(self, "_operation_terms", terms)
 
     def layer_rates(self, op: Operation) -> list[tuple[int, str, float]]:
         if op.condition is not None or op.blocks or op.name in _CONTROL_FLOW_OPS:
@@ -941,6 +1078,27 @@ class SparsePauliLindbladModel:
                         out.append((q, axis, float(self.two_qubit_rate)))
         return out
 
+    def _channels(self, circuit):
+        if self._operation_terms is None:
+            return [
+                (index, ((q, axis.upper()),), rate)
+                for index, op in enumerate(circuit.operations)
+                for q, axis, rate in self.layer_rates(op)
+            ]
+        channels = []
+        for index, terms in self._operation_terms:
+            if (
+                index >= len(circuit.operations)
+                or circuit.operations[index].name not in UNITARY_GATES
+            ):
+                raise ValidationError("Noise operation index must identify a unitary gate.")
+            for pauli in terms:
+                if pauli.num_qubits != circuit.num_qubits:
+                    raise ValidationError("Noise Pauli and circuit widths must match.")
+                if pauli.coefficient:
+                    channels.append((index, pauli.sites, pauli.coefficient))
+        return channels
+
 
 def mitigate_pec(
     program: Any,
@@ -952,12 +1110,18 @@ def mitigate_pec(
     max_overhead: float = 1000.0,
     shots: int | None = None,
     seed: int | None = None,
+    bias_tolerance: float | None = None,
+    slc_max_terms: int = 4096,
+    slc_max_work: int = 10_000_000,
+    max_memory_mb: float = 256,
 ) -> MitigationResult:
-    """Probabilistic Error Cancellation (PEC) via Sparse Pauli-Lindblad quasi-probability sampling.
+    """Cancel modeled Pauli-Lindblad noise by quasi-probability sampling.
 
-    Inverts Lambda(rho) = prod_k ((1 + e^{-2 lam_k})/2 I + (1 - e^{-2 lam_k})/2 P_k)
-    via unbiased Monte Carlo with log-space gamma budget guard (ResourceError if gamma^2 >
-    max_overhead).
+    Set bias_tolerance to spend an absolute expectation-error budget on
+    partial cancellation, using conservative shaded lightcone bounds for a
+    bound unitary circuit. The executor must preserve the modeled noise on
+    the original gates and apply recovery Paulis without additional noise.
+    An overhead budget is checked before submitting any circuits.
     """
     if (
         isinstance(num_samples, bool)
@@ -981,25 +1145,50 @@ def mitigate_pec(
     rng = np.random.default_rng(seed)
 
     base_ops = circuit.operations
-    op_channels = [noise_model.layer_rates(op) for op in base_ops]
-    flat_op_idx: list[int] = []
-    flat_qubit: list[int] = []
-    flat_axis: list[int] = []
-    flat_rate: list[float] = []
-    for op_idx, ch in enumerate(op_channels):
-        for q, axis, rate in ch:
-            flat_op_idx.append(op_idx)
-            flat_qubit.append(q)
-            flat_axis.append(_PAULI_STR_TO_CODE[axis])
-            flat_rate.append(rate)
+    channels = noise_model._channels(circuit)
+    budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
+    site_count = sum(len(sites) for _, sites, _ in channels)
+    used = 80 * num_samples + 320 * len(channels) + 128 * site_count
+    if used > budget:
+        raise ResourceError("PEC sampling workspace exceeds max_memory_mb.")
+    rates = [rate for _, _, rate in channels]
+    diagnostics = {}
+    method = "pec_pauli_lindblad"
+    if bias_tolerance is not None:
+        from ._shaded_lightcone import correction_rates
 
-    total_channels = len(flat_rate)
-    rates_arr = np.asarray(flat_rate, dtype=np.float64)
+        tolerance = real(bias_tolerance)
+        if tolerance < 0 or circuit.has_effects:
+            raise ValidationError("Shaded PEC needs a nonnegative bias budget and unitary circuit.")
+        max_work = integer(slc_max_work, "slc_max_work")
+        term_limit = integer(slc_max_terms, "slc_max_terms", 1)
+        mask_bytes = (circuit.num_qubits + 7) // 8
+        plan_bytes = (len(channels) + len(_pauli_terms(observable))) * (256 + 2 * mask_bytes)
+        capacity = (budget - used - plan_bytes) // (640 + 8 * mask_bytes)
+        if capacity < 1:
+            raise ResourceError("Shaded lightcone workspace exceeds max_memory_mb.")
+        selected, bias = correction_rates(
+            circuit, observable, channels, tolerance, min(term_limit, capacity), max_work
+        )
+        diagnostics.update(
+            bias_tolerance=tolerance,
+            bias_bound=bias,
+            full_log_sampling_overhead=4.0 * sum(rates),
+            omitted_channels=sum(rate == 0.0 for rate in selected),
+            partial_channels=sum(
+                0.0 < new < full for new, full in zip(selected, rates, strict=True)
+            ),
+        )
+        retained = [(ch, r) for ch, r in zip(channels, selected, strict=True) if r]
+        channels = [ch for ch, _ in retained]
+        rates = [r for _, r in retained]
+        method = "pec_shaded_lightcone"
+    rates_arr = np.asarray(rates, dtype=np.float64)
     log_gamma = 2.0 * float(np.sum(rates_arr))
-    if 2.0 * log_gamma > math.log(max_overhead) or 2.0 * log_gamma > 700.0:
+    if 2.0 * log_gamma > math.log(max_overhead):
         overhead_str = (
             f"{math.exp(2.0 * log_gamma):.2f}"
-            if 2.0 * log_gamma < 700.0
+            if 2.0 * log_gamma < math.log(np.finfo(float).max)
             else f"exp({2.0 * log_gamma:.2f})"
         )
         raise ResourceError(
@@ -1008,20 +1197,13 @@ def mitigate_pec(
         )
     gamma = math.exp(log_gamma)
 
-    if total_channels == 0:
+    if not channels:
         sampled_circuits = [circuit] * num_samples
         signs = np.ones(num_samples, dtype=np.float64)
     else:
-        p_ins = 0.5 * (1.0 - np.exp(-2.0 * rates_arr))
-        # Row-major vectorized uniform draws preserve exact PCG64 stream order
-        draws = rng.random((num_samples, total_channels)) < p_ins[None, :]
-        signs = np.where(np.sum(draws, axis=1) & 1, -1.0, 1.0)
-
-        pauli_ops = {
-            (code, q): Operation(_PAULI_CODES[code], (q,))
-            for code in (1, 2, 3)
-            for q in range(circuit.num_qubits)
-        }
+        p_ins = -0.5 * np.expm1(-2.0 * rates_arr)
+        signs = np.ones(num_samples)
+        pauli_ops = {}
         base_clean = Circuit(
             circuit.num_qubits,
             operations=base_ops,
@@ -1033,22 +1215,18 @@ def mitigate_pec(
         n_base_ops = len(base_ops)
 
         for s_idx in range(num_samples):
-            hits = np.flatnonzero(draws[s_idx])
+            hits = np.flatnonzero(rng.random(len(channels)) < p_ins)
             if hits.size == 0:
                 sampled_circuits.append(base_clean)
                 continue
+            signs[s_idx] = -1.0 if hits.size & 1 else 1.0
 
-            # Combine multiple Pauli insertions on the same (op_idx, qubit) via XOR
-            # preserving first-seen qubit order per op_idx.
             per_op: dict[int, dict[int, int]] = {}
             for h in hits.tolist():
-                oi = flat_op_idx[h]
-                q = flat_qubit[h]
-                code = flat_axis[h]
-                qmap = per_op.get(oi)
-                if qmap is None:
-                    per_op[oi] = {q: code}
-                else:
+                oi, sites, _ = channels[h]
+                qmap = per_op.setdefault(oi, {})
+                for q, axis in sites:
+                    code = _PAULI_STR_TO_CODE[axis.lower()]
                     qmap[q] = qmap.get(q, 0) ^ code
 
             sig_items: list[tuple[int, int, int]] = []
@@ -1061,6 +1239,9 @@ def mitigate_pec(
             if cached_circ is not None:
                 sampled_circuits.append(cached_circ)
                 continue
+            used += 320 + 16 * n_base_ops + 384 * len(sig)
+            if used > budget:
+                raise ResourceError("PEC randomized circuits exceed max_memory_mb.")
 
             ops_list: list[Operation] = []
             virtual_indices: set[int] = set()
@@ -1074,7 +1255,10 @@ def mitigate_pec(
                 while sig_pos < n_sig and sig[sig_pos][0] == oi:
                     _, q, code = sig[sig_pos]
                     virtual_indices.add(len(ops_list))
-                    ops_list.append(pauli_ops[(code, q)])
+                    key = code, q
+                    if key not in pauli_ops:
+                        pauli_ops[key] = Operation(_PAULI_CODES[code], (q,))
+                    ops_list.append(pauli_ops[key])
                     sig_pos += 1
             if cursor < n_base_ops:
                 ops_list.extend(base_ops[cursor:])
@@ -1108,8 +1292,8 @@ def mitigate_pec(
         std_error=se,
         unmitigated_value=float(unmit_vals[0]),
         sampling_overhead=float(gamma * gamma),
-        method="pec_pauli_lindblad",
-        diagnostics={"gamma": gamma, "num_samples": num_samples},
+        method=method,
+        diagnostics={"gamma": gamma, "num_samples": num_samples, **diagnostics},
     )
 
 
@@ -1546,6 +1730,7 @@ class M3ReadoutMitigator:
         max_iter: int = 200,
         project_simplex: bool = False,
         return_bitmasks: bool = False,
+        max_memory_mb: float = 256,
     ) -> dict[str, float] | tuple[np.ndarray, np.ndarray]:
         """Mitigate readout errors on the observed bitstring subspace."""
         if method not in ("auto", "direct", "iterative"):
@@ -1565,8 +1750,19 @@ class M3ReadoutMitigator:
             raise ValidationError(f"max_iter must be an integer >= 1; got {max_iter!r}.")
         bitmasks, probs_raw, _ = _counts_to_bitmasks(counts, self.num_qubits)
         k = bitmasks.size
+        # Include input bits, float encodings and solver vectors before
+        # assigning the remaining budget to a dense matrix or a row tile.
+        budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
+        available = budget - k * (40 * self.num_qubits + 192)
+        if available < 32 * k:
+            raise ResourceError("M3 readout workspace exceeds max_memory_mb.")
+        dense_fits = 32 * k * k <= available
+        if method == "direct" and not dense_fits:
+            raise ResourceError("M3 reduced assignment matrix exceeds max_memory_mb.")
         bits = _extract_bit_matrix(bitmasks, self.num_qubits)
-        use_iterative = method == "iterative" or (method == "auto" and k > 512)
+        use_iterative = method == "iterative" or (
+            method == "auto" and (not dense_fits or k > 2 * max_iter)
+        )
 
         if not use_iterative:
             m_red = self._build_reduced_matrix(bits)
@@ -1585,9 +1781,10 @@ class M3ReadoutMitigator:
                 bq = bits[:, q]
                 diag *= cal[q][bq, bq]
             inv_diag = 1.0 / np.where(np.abs(diag) > 1e-15, diag, 1.0)
-            tile_size = min(256, k)
+            tile_size = min(k, available // (32 * k))
+            m_cached = None
 
-            if k <= 4096:
+            if dense_fits:
                 m_cached = self._build_reduced_matrix(bits)
 
                 def _matvec(vec: np.ndarray) -> np.ndarray:
@@ -1634,8 +1831,11 @@ class M3ReadoutMitigator:
                 **scipy_tolerance(bicgstab, tol),
             )
             if info != 0:
-                m_red = self._build_reduced_matrix(bits)
-                probs_mit = np.linalg.lstsq(m_red, probs_raw, rcond=None)[0]
+                if m_cached is None:
+                    raise NumericalError(
+                        "Matrix-free M3 did not converge within the supplied solver budget."
+                    )
+                probs_mit = np.linalg.lstsq(m_cached, probs_raw, rcond=None)[0]
 
         if project_simplex:
             probs_mit = _project_probability_simplex(probs_mit)
@@ -1688,6 +1888,7 @@ def mitigate_readout_m3(
     max_iter: int = 200,
     project_simplex: bool = False,
     return_bitmasks: bool = False,
+    max_memory_mb: float = 256,
 ) -> dict[str, float] | tuple[np.ndarray, np.ndarray]:
     """Matrix-free M3 readout mitigation on observed bitstring counts."""
     mitigator = M3ReadoutMitigator(cal_matrices)
@@ -1698,6 +1899,7 @@ def mitigate_readout_m3(
         max_iter=max_iter,
         project_simplex=project_simplex,
         return_bitmasks=return_bitmasks,
+        max_memory_mb=max_memory_mb,
     )
 
 
@@ -1787,5 +1989,6 @@ __all__ = [
     "mitigate_pec",
     "mitigate_readout_m3",
     "mitigate_zne",
+    "mitigate_zne_grouped",
     "pauli_twirl_circuit",
 ]

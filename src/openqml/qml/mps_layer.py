@@ -21,8 +21,8 @@ import numpy as np
 
 from ..compute.kernel import _torch_capturing
 from ..errors import MissingDependencyError, NumericalError, ResourceError, ValidationError
-from ..ir.core import Circuit
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.core import Circuit, CircuitBuilder
+from ..ir.observables import Hamiltonian, PauliString, _pauli_sites, _pauli_terms
 from ..ir.parameters import Parameter
 from ..sim._mps import (
     MPSBackend,
@@ -51,16 +51,20 @@ def build_mps_brickwall_circuit(
     input_dim: int,
     *,
     entangler: str = "rzz",
+    reupload: bool = True,
 ) -> tuple[Circuit, tuple[str, ...], tuple[str, ...]]:
     """Build a 1D nearest-neighbor brick-wall circuit tailored for MPS execution.
 
     Every entangling gate acts strictly on adjacent wires (q, q+1), keeping the
-    entanglement bond dimension bounded as O(2^depth) rather than O(2^n) and
-    making MPS contraction scale linearly in `num_qubits`.
+    entanglement controlled by the number of entangling layers. Features
+    wider than the register are loaded in consecutive blocks with alternating
+    rotation axes. Reupload repeats the feature map before each trained block.
     """
     n_q = _validate_positive_int(num_qubits, "num_qubits")
     d = _validate_positive_int(depth, "depth")
     n_in = _validate_positive_int(input_dim, "input_dim")
+    if not isinstance(reupload, bool):
+        raise ValidationError("reupload must be a boolean.")
     if entangler not in {"rzz", "cz", "cx"}:
         raise ValidationError(f"Unsupported entangler {entangler!r}; choose 'rzz', 'cz', or 'cx'.")
 
@@ -68,15 +72,22 @@ def build_mps_brickwall_circuit(
     input_names = tuple(p.name for p in x_params)
     weight_names: list[str] = []
 
-    c = Circuit(n_q)
-    for q in range(n_q):
-        c = c.ry(x_params[q % n_in], q)
+    c = CircuitBuilder(n_q)
     for layer in range(d):
+        if layer == 0 or reupload:
+            if n_in <= n_q:
+                for wire in range(n_q):
+                    c.ry(x_params[wire % n_in], wire)
+            else:
+                for block, start in enumerate(range(0, n_in, n_q)):
+                    rotate = c.rx if block % 2 else c.ry
+                    for wire, parameter in enumerate(x_params[start : start + n_q]):
+                        rotate(parameter, wire)
         for q in range(n_q):
             wy = Parameter(f"wy_l{layer}_q{q}")
             wz = Parameter(f"wz_l{layer}_q{q}")
             weight_names.extend((wy.name, wz.name))
-            c = c.ry(wy, q).rz(wz, q)
+            c.ry(wy, q).rz(wz, q)
         if n_q > 1:
             start = layer % 2
             pairs = [(q, q + 1) for q in range(start, n_q - 1, 2)]
@@ -86,12 +97,12 @@ def build_mps_brickwall_circuit(
                 if entangler == "rzz":
                     we = Parameter(f"wzz_l{layer}_q{q0}_{q1}")
                     weight_names.append(we.name)
-                    c = c.rzz(we, q0, q1)
+                    c.rzz(we, q0, q1)
                 elif entangler == "cz":
-                    c = c.cz(q0, q1)
+                    c.cz(q0, q1)
                 else:
-                    c = c.cx(q0, q1)
-    return c, input_names, tuple(weight_names)
+                    c.cx(q0, q1)
+    return c.build(), input_names, tuple(weight_names)
 
 
 # Constant anti-Hermitian generators dU/dtheta @ U^dagger for standard 1/2-qubit rotations
@@ -392,31 +403,23 @@ def _b_read_observables(
     """
     n = len(ket_sites)
     b_sz = ket_sites[0].shape[0]
-    terms_by_out = tuple(o.terms if isinstance(o, Hamiltonian) else (o,) for o in obs_tuple)
-    unique_words: dict[str, tuple[int, int]] = {}
-    for row in terms_by_out:
-        for t in row:
-            if not t.coefficient:
-                continue
-            p = t.paulis
-            if p not in unique_words:
-                first = -1
-                last = -1
-                for idx, ch in enumerate(p):
-                    if ch != "I":
-                        if first == -1:
-                            first = idx
-                        last = idx
-                if first != -1:
-                    unique_words[p] = (first, last)
+    terms_by_out = tuple(
+        tuple(
+            (_pauli_sites(term), term.coefficient) for term in _pauli_terms(obs) if term.coefficient
+        )
+        for obs in obs_tuple
+    )
+    unique_words = dict.fromkeys(word for row in terms_by_out for word, _ in row if word)
 
     left_envs, right_envs = _b_gram_envs(bra_sites, ket_sites)
-    word_vals: dict[str, np.ndarray] = {}
-    for word, (q_start, q_end) in unique_words.items():
+    word_vals = {}
+    for word in unique_words:
+        q_start, q_end = word[0][0], word[-1][0]
+        active = dict(word)
         cur = left_envs[q_start]
         for q in range(q_start, q_end + 1):
             bs = bra_sites[q]
-            ks = _b_apply_pauli_1q(ket_sites[q], word[q])
+            ks = _b_apply_pauli_1q(ket_sites[q], active.get(q, "I"))
             bl, br = bs.shape[1], bs.shape[3]
             kl, kr = ks.shape[1], ks.shape[3]
             tmp = np.matmul(cur.transpose(0, 2, 1), np.conj(bs).reshape(b_sz, bl, 2 * br)).reshape(
@@ -429,11 +432,7 @@ def _b_read_observables(
     out = np.zeros((b_sz, len(obs_tuple)), dtype=np.float64)
     for m, row in enumerate(terms_by_out):
         acc = np.zeros(b_sz, dtype=np.float64)
-        for t in row:
-            c = float(t.coefficient)
-            if c == 0.0:
-                continue
-            w = t.paulis
+        for w, c in row:
             if w in word_vals:
                 acc += c * word_vals[w]
             else:
@@ -751,7 +750,7 @@ def _batched_mps_forward_eval(
     from ..sim.batch import _observables
 
     b_sz = x_2d.shape[0]
-    obs_norm = _observables(obs_tuple, (circuit,))
+    obs_norm = _observables(obs_tuple, (circuit,), allow_sparse=True)
     if b_sz == 0:
         return np.empty((0, len(obs_norm)), dtype=np.float64), 0.0
     missing = set(circuit.parameters) - (set(in_names) | set(w_names))
@@ -1048,8 +1047,8 @@ def _b_collect_costate_terms(
     cot_2d: np.ndarray,
 ) -> list[list[np.ndarray]]:
     """Collect grouped single-bond-dimension costate term MPSs without adding/inflating bonds."""
-    terms_by_out = tuple(o.terms if isinstance(o, Hamiltonian) else (o,) for o in obs_tuple)
-    word_weights: dict[str, np.ndarray] = {}
+    terms_by_out = tuple(map(_pauli_terms, obs_tuple))
+    word_weights: dict[tuple, np.ndarray] = {}
     for m, row in enumerate(terms_by_out):
         c_m = cot_2d[:, m]
         if not np.any(np.abs(c_m) > 1e-15):
@@ -1058,21 +1057,19 @@ def _b_collect_costate_terms(
             tc = float(t.coefficient)
             if tc == 0.0:
                 continue
-            w = t.paulis
+            w = _pauli_sites(t)
             if w in word_weights:
                 word_weights[w] = word_weights[w] + tc * c_m
             else:
                 word_weights[w] = tc * c_m
 
     single_site_ops: dict[int, np.ndarray] = {}
-    multi_site_terms: list[tuple[str, np.ndarray]] = []
+    multi_site_terms: list[tuple[tuple, np.ndarray]] = []
     for word, w_vec in word_weights.items():
         if not np.any(np.abs(w_vec) > 1e-15):
             continue
-        active = [q for q, ch in enumerate(word) if ch != "I"]
-        if len(active) <= 1:
-            q = active[0] if active else 0
-            ch = word[q] if active else "I"
+        if len(word) <= 1:
+            q, ch = word[0] if word else (0, "I")
             op = w_vec[:, None, None] * _PAULI_2X2[ch][None, :, :]
             if q in single_site_ops:
                 single_site_ops[q] = single_site_ops[q] + op
@@ -1089,13 +1086,10 @@ def _b_collect_costate_terms(
 
     for word, w_vec in multi_site_terms:
         sites_copy = [s.copy() for s in psi_sites]
-        scaled = False
-        for q, ch in enumerate(word):
-            if ch != "I":
-                sites_copy[q] = _b_apply_pauli_1q(sites_copy[q], ch)
-                if not scaled:
-                    sites_copy[q] = sites_copy[q] * w_vec[:, None, None, None]
-                    scaled = True
+        for q, ch in word:
+            sites_copy[q] = _b_apply_pauli_1q(sites_copy[q], ch)
+        first = word[0][0]
+        sites_copy[first] = sites_copy[first] * w_vec[:, None, None, None]
         term_mps_list.append(sites_copy)
     return term_mps_list
 
@@ -1121,7 +1115,7 @@ def _batched_mps_vjp_eval(
     if b_sz == 0 or not (need_x or need_w) or float(np.max(np.abs(go_2d))) <= 1e-15:
         return gx_2d, gw
 
-    obs_norm = _observables(obs_tuple, (circuit,))
+    obs_norm = _observables(obs_tuple, (circuit,), allow_sparse=True)
     active_params: list[str] = []
     if need_x:
         active_params.extend(in_names)

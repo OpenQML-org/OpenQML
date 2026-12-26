@@ -2,6 +2,7 @@
 
 from openqml.sim._mps import MPSTrainingResult as MPSTrainingResult
 from openqml.sim._mps import MPSVariationalTrainer as MPSVariationalTrainer
+from openqml.sim._mps import mps_encode_amplitudes as mps_encode_amplitudes
 from openqml.sim.tensor_train import DMRGResult as DMRGResult
 from openqml.sim.tensor_train import tt_dmrg_ground_state as tt_dmrg_ground_state
 
@@ -105,6 +106,7 @@ from .autodiff.optimizers import MuonOptimizer as MuonOptimizer
 from .autodiff.optimizers import SophiaOptimizer as SophiaOptimizer
 from .autodiff.optimizers import hybrid_qnm as hybrid_qnm
 from .autodiff.optimizers import newton_schulz_orthogonalize as newton_schulz_orthogonalize
+from .autodiff.pauli_rewind import PauliRewindPlan as PauliRewindPlan
 from .autodiff.qng import QNGResult as QNGResult
 from .autodiff.qng import QuantumNaturalGradientOptimizer as QuantumNaturalGradientOptimizer
 from .autodiff.qnode import CrossFrameworkQNode as CrossFrameworkQNode
@@ -440,6 +442,7 @@ from .qml.lindblad import LindbladPlan as LindbladPlan
 from .qml.lindblad import LindbladResult as LindbladResult
 from .qml.lindblad import LindbladUncertainty as LindbladUncertainty
 from .qml.measurement import QuantumPOVMPlan as QuantumPOVMPlan
+from .qml.measurement_normalization import normalize_measurements as normalize_measurements
 from .qml.model_zoo import create_model as create_model
 from .qml.model_zoo import list_models as list_models
 from .qml.models import Model as Model
@@ -570,6 +573,7 @@ from .sim.error_mitigation import fold_circuit_unitary as fold_circuit_unitary
 from .sim.error_mitigation import mitigate_cdr as mitigate_cdr
 from .sim.error_mitigation import mitigate_pec as mitigate_pec
 from .sim.error_mitigation import mitigate_zne as mitigate_zne
+from .sim.error_mitigation import mitigate_zne_grouped as mitigate_zne_grouped
 from .sim.execution import ExecutionGroup as ExecutionGroup
 from .sim.execution import ExpectationCheck as ExpectationCheck
 from .sim.execution import ExpectationPlan as ExpectationPlan

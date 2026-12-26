@@ -23,6 +23,7 @@ from ..ir.observables import (
     PauliString,
     SparseHamiltonian,
     SparsePauliString,
+    _pauli_sites,
     _pauli_terms,
 )
 from ..ir.parameters import real
@@ -180,7 +181,9 @@ def _interaction_order(circuit):
     return tuple(ordered)
 
 
-def _layout(circuit, max_bond_dimension, max_work, *, truncate=False, initial_order=None):
+def _layout(
+    circuit, max_bond_dimension, max_work, *, truncate=False, initial_order=None, initial_bonds=None
+):
     width = circuit.num_qubits
     if width > max_work or len(circuit.operations) > max_work:
         return None, "MPS site or operation bookkeeping exceeds max_work."
@@ -190,8 +193,12 @@ def _layout(circuit, max_bond_dimension, max_work, *, truncate=False, initial_or
         return None, "MPS requires one/two-wire gates."
     order = list(range(width) if initial_order is None else initial_order)
     work, swaps, center, splits = len(circuit.operations), 0, 0, 0
-    bonds = [1] * (width + 1)
-    payload, peak, maximum = width * 288, width * 288 + 128, 1
+    bonds = [1] * (width + 1) if initial_bonds is None else list(initial_bonds)
+    maximum = max(bonds)
+    if maximum > max_bond_dimension:
+        return None, "Input bond dimension exceeds max_bond_dimension."
+    payload = 256 * width + 32 * sum(a * b for a, b in zip(bonds[:-1], bonds[1:], strict=True))
+    peak = payload + 128
     split_work, svd_work = 0, 0
     for op, wires in _routed(circuit, order):
         if op is None:
@@ -621,6 +628,80 @@ def _shift_center_to_pair(sites, center: int, a: int, b: int) -> None:
         _move_center(sites, center, b)
 
 
+def mps_encode_amplitudes(
+    values,
+    *,
+    num_qubits=None,
+    max_bond_dimension=None,
+    cutoff=0.0,
+    max_memory_mb=256,
+    max_work=None,
+):
+    """Normalize a finite real or complex vector and split it into qubit MPS cores.
+
+    A non-power-of-two input is zero-padded to its next power of two. Extra
+    leading qubits are product zeros. The result's truncation_error is the
+    norm of the discarded component before the final renormalization.
+    """
+    from .tensor_train import TensorTrainState, tt_from_dense
+
+    try:
+        data = np.asarray(values)
+    except (ValueError, TypeError) as exc:
+        raise ValidationError("Amplitude data must be a finite numeric vector.") from exc
+    if data.ndim != 1 or not data.size or data.dtype.kind not in "iufc":
+        raise ValidationError("Amplitude data must be a nonempty real or complex vector.")
+    active = max(1, (data.size - 1).bit_length())
+    width = active if num_qubits is None else integer(num_qubits, "num_qubits", 1)
+    if width < active:
+        raise ValidationError("The data does not fit in the specified qubit register.")
+    rank_limit = (
+        None if max_bond_dimension is None else integer(max_bond_dimension, "max_bond_dimension", 1)
+    )
+    if max_work is not None:
+        max_work = integer(max_work, "max_work", 1)
+    cutoff = real(cutoff)
+    if cutoff < 0:
+        raise ValidationError("cutoff must be nonnegative.")
+    kernel = get_compute_kernel()
+    reserve = data.nbytes + 320 * width
+    peak, retained, work, rank = reserve + 64 * (1 << active), 0, 0, 1
+    for site in range(active - 1):
+        rows, cols = 2 * rank, 1 << (active - 1 - site)
+        smaller = min(rows, cols)
+        next_rank = smaller if rank_limit is None else min(rank_limit, smaller)
+        peak = max(peak, reserve + retained + 128 * rows * cols + 64 * smaller**2)
+        work += rows * cols * smaller
+        retained += 16 * rows * next_rank
+        rank = next_rank
+    kernel.admit(peak, max_memory_mb, itemsize=1, work=work, max_work=max_work)
+    if not np.isfinite(data).all():
+        raise ValidationError("Amplitude data must be finite.")
+    dtype = np.complex128 if np.iscomplexobj(data) else np.float64
+    real_part = np.asarray(data.real, dtype=np.float64)
+    imag_part = np.asarray(data.imag, dtype=np.float64)
+    scale = max(float(np.max(np.abs(real_part))), float(np.max(np.abs(imag_part))))
+    if not math.isfinite(scale):
+        raise ValidationError("Amplitude data exceeds float64 precision.")
+    if not scale:
+        raise ValidationError("A zero vector cannot be normalized as an amplitude state.")
+    amplitudes = np.zeros(1 << active, dtype=dtype)
+    amplitudes[: data.size].real = real_part / scale
+    if np.iscomplexobj(data):
+        amplitudes[: data.size].imag = imag_part / scale
+    amplitudes /= np.linalg.norm(amplitudes)
+    tt = tt_from_dense(amplitudes, max_bond_dim=rank_limit, cutoff=cutoff)
+    cores = tt.cores.copy()
+    norm = float(np.linalg.norm(cores[-1]))
+    if not math.isfinite(norm) or norm == 0:
+        raise ResourceError("The requested Schmidt truncation removed the amplitude state.")
+    cores[-1] = cores[-1] / norm
+    zero = np.array([[[1], [0]]], dtype=dtype)
+    return TensorTrainState(
+        [zero.copy() for _ in range(width - active)] + cores, truncation_error=tt.truncation_error
+    )
+
+
 @dataclass(frozen=True)
 class MPSReadout:
     """Observable values and truncation-only error bounds in input order."""
@@ -687,7 +768,16 @@ class MPSBackend:
     def _work_limit(self):
         return math.inf if self.max_work is None else self.max_work
 
-    def readout(self, circuit, observables, *, options=None, absolute_error=None, strict=True):
+    def readout(
+        self,
+        circuit,
+        observables,
+        *,
+        options=None,
+        absolute_error=None,
+        strict=True,
+        initial_state=None,
+    ):
         """Reduce sparse readouts to their union cone and optionally bound Schmidt loss."""
         from ._mps_readout import projector_word, read_words, readout_word, sparse_readout_cone
         from .batch import _observables
@@ -716,7 +806,29 @@ class MPSBackend:
             observables, (circuit,), max_items=min(work_limit, budget // 8), allow_sparse=True
         )
         simulated_wires = None
-        if any(isinstance(ob, (SparsePauliString, SparseHamiltonian)) for ob in observables):
+        input_bonds = None
+        if initial_state is not None:
+            from .tensor_train import TensorTrainState
+
+            if (
+                not isinstance(initial_state, TensorTrainState)
+                or initial_state.n_sites != circuit.num_qubits
+                or any(dim != 2 for dim in initial_state.phys_dims)
+            ):
+                raise ValidationError("initial_state must be a qubit MPS of the circuit width.")
+            input_bonds = (1, *initial_state.bond_dims, 1)
+            if 64 * sum(core.size for core in initial_state.cores) > budget:
+                raise ResourceError("Initial MPS workspace exceeds max_memory_mb.")
+            observables = tuple(
+                SparseHamiltonian(
+                    tuple(
+                        SparsePauliString(circuit.num_qubits, _pauli_sites(term), term.coefficient)
+                        for term in _pauli_terms(observable)
+                    )
+                )
+                for observable in observables
+            )
+        elif any(isinstance(ob, (SparsePauliString, SparseHamiltonian)) for ob in observables):
             circuit, observables, simulated_wires, budget = sparse_readout_cone(
                 circuit,
                 observables,
@@ -733,11 +845,18 @@ class MPSBackend:
             raise ValidationError("strict must be boolean.")
         if absolute_error is not None and tolerance is None:
             tolerance = 1.0
-        profile, reason = _layout(circuit, bond_limit, work_limit, truncate=tolerance is not None)
+        profile, reason = _layout(
+            circuit,
+            bond_limit,
+            work_limit,
+            truncate=tolerance is not None,
+            initial_bonds=input_bonds,
+        )
         initial_order = range(circuit.num_qubits)
         inputs = len(circuit.operations)
         if (
-            self.layout == "auto"
+            initial_state is None
+            and self.layout == "auto"
             and 384 * (circuit.num_qubits + inputs) <= budget
             and 4 * circuit.num_qubits + inputs * (4 + inputs.bit_length()) <= work_limit
         ):
@@ -782,8 +901,18 @@ class MPSBackend:
                 initial_order,
             )
         order = list(initial_order)
-        sites = [np.array([[[1], [0]]], dtype=complex) for _ in order]
-        ops, center, angle, peak = _TensorOps(), 0, 0.0, 1
+        if initial_state is None:
+            sites = [np.array([[[1], [0]]], dtype=complex) for _ in order]
+        else:
+            if not math.isclose(initial_state.norm(), 1.0, rel_tol=1e-10, abs_tol=1e-10):
+                raise ValidationError("initial_state must have unit norm.")
+            canonical = initial_state if tolerance is None else initial_state.canonicalize(center=0)
+            sites = [
+                np.array(core, dtype=np.complex128, order="C", copy=True)
+                for core in canonical.cores
+            ]
+        ops, center, angle = _TensorOps(), 0, 0.0
+        peak = 1 if input_bonds is None else max(input_bonds)
         total_discarded = 0.0
         for gate, wires in _routed(circuit, order):
             matrix = (

@@ -53,3 +53,41 @@ def test_export_rejects_mismatched_wires_and_lossy_angle_coercion():
     for invalid in (angles[:, :1], angles + 1j, angles * np.nan, angles.astype(str)):
         with pytest.raises(oq.ValidationError):
             qai.export_to_openqml_circuit(invalid, 2)
+
+
+def test_character_snapshot_can_read_wide_qrac_without_materializing_a_state():
+    width = 80
+    cfg = qai.QuantumEncodingConfig(width, "qrac", "none", encoding_layers=0, max_memory_mb=16)
+    encoder = qai.CharacterQuantumEncoder(qai.CharacterQuantumVocabulary(), cfg)
+    state = encoder.encode_token(2, 0)
+    np.testing.assert_allclose(
+        state.expectations([oq.SparsePauliString(width, {79: "X"})]), [1 / np.sqrt(3)]
+    )
+    with pytest.raises(oq.ResourceError):
+        _ = state.density_matrix
+    with pytest.raises(oq.ResourceError):
+        _ = state.statevector
+
+
+def test_complex_amplitude_circuit_preserves_phases_and_global_phase():
+    cfg = qai.QuantumEncodingConfig(3, "amplitude", "none", encoding_layers=1)
+    encoder = qai.CharacterQuantumEncoder(qai.CharacterQuantumVocabulary(), cfg, seed=9)
+    encoder.params = encoder.params.astype(complex)
+    encoder.params[1].imag = np.arange(9).reshape(1, 3, 3) / 9
+    state = encoder.encode_token(1, 0)
+    np.testing.assert_allclose(state.statevector, encoder._amplitude_prefix(1), atol=1e-14)
+    np.testing.assert_allclose(
+        state.density_matrix, np.outer(state.statevector, state.statevector.conj())
+    )
+
+
+def test_reuploading_uses_token_bits_beyond_the_first_byte():
+    vocab = qai.CharacterQuantumVocabulary([chr(0x4E00 + i) for i in range(257)])
+    encoder = qai.CharacterQuantumEncoder(
+        vocab, qai.QuantumEncodingConfig(2, "reuploading", "none", encoding_layers=1)
+    )
+    encoder.params.fill(0)
+    first = encoder.encode_token(4, 0).statevector
+    later = encoder.encode_token(260, 0).statevector
+    if abs(np.vdot(first, later)) >= 1 - 1e-6:
+        pytest.fail("Characters 256 IDs apart should have distinguishable quantum states.")

@@ -14,7 +14,14 @@ import numpy as np
 from ..compute.kernel import compute_operation, get_compute_kernel
 from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import integer
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _pauli_sites,
+    _pauli_terms,
+)
 from ..ir.parameters import real
 
 
@@ -156,10 +163,31 @@ class ReadoutMitigation:
         return cls(np.clip(assignment, 0, 1), **options)
 
     @compute_operation
-    def estimate(self, counts, observables):
-        """Correct I/Z Pauli strings and Hamiltonians from one measurement basis."""
-        width, shots = _counts(counts, len(self.assignment))
-        if isinstance(observables, (PauliString, Hamiltonian)):
+    def estimate(self, counts, observables, *, measured_qubits=None):
+        """Correct diagonal readout in the supplied measurement wire order.
+
+        With measured_qubits, count strings use those wires in that order.
+        Observables and calibrations still refer to the original circuit wires.
+        """
+        full_width = len(self.assignment)
+        if measured_qubits is None:
+            width, positions, local_weights = full_width, None, self._weights
+        else:
+            if isinstance(measured_qubits, (str, bytes, Mapping, Set)):
+                raise ValidationError("measured_qubits must be an ordered sequence.")
+            try:
+                wires = tuple(integer(q, "measured qubit") for q in measured_qubits)
+            except TypeError as exc:
+                raise ValidationError("measured_qubits must be an ordered sequence.") from exc
+            positions = {wire: i for i, wire in enumerate(wires)}
+            width = len(wires)
+            if not width or len(positions) != width or max(wires) >= full_width:
+                raise ValidationError("measured_qubits must contain distinct calibrated wires.")
+            local_weights = self._weights[list(wires)]
+        _, shots = _counts(counts, width)
+        if isinstance(
+            observables, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)
+        ):
             observables = (observables,)
         elif isinstance(observables, (str, bytes, bytearray, Mapping, Set)):
             raise ValidationError("Provide an ordered iterable of diagonal Pauli observables.")
@@ -171,18 +199,24 @@ class ReadoutMitigation:
         if not observables:
             raise ValidationError("Provide at least one diagonal observable.")
         terms, overhead, work = [], [], width
-        max_weights = np.max(np.abs(self._weights), axis=1)
+        max_weights = np.max(np.abs(local_weights), axis=1)
         for observable in observables:
-            group = observable.terms if isinstance(observable, Hamiltonian) else (observable,)
             parsed, score_bound, original_bound = [], 0.0, 0.0
-            for term in group:
-                if (
-                    not isinstance(term, PauliString)
-                    or len(term.paulis) != width
-                    or set(term.paulis) - {"I", "Z"}
+            for term in _pauli_terms(observable):
+                if not isinstance(term, (PauliString, SparsePauliString)) or (
+                    (len(term.paulis) if isinstance(term, PauliString) else term.num_qubits)
+                    != full_width
                 ):
                     raise ValidationError("Readout correction requires width-matched I/Z terms.")
-                support = tuple(i for i, p in enumerate(term.paulis) if p == "Z")
+                sites = _pauli_sites(term)
+                if any(axis != "Z" for _, axis in sites):
+                    raise ValidationError("Readout correction requires width-matched I/Z terms.")
+                if not term.coefficient:
+                    continue
+                try:
+                    support = tuple(q if positions is None else positions[q] for q, _ in sites)
+                except KeyError as exc:
+                    raise ValidationError("A nonzero observable uses an unmeasured qubit.") from exc
                 with np.errstate(over="ignore", invalid="ignore"):
                     bound = (
                         abs(term.coefficient) * np.prod(max_weights[list(support)])
@@ -202,6 +236,8 @@ class ReadoutMitigation:
         kernel = get_compute_kernel()
         # Include local weights, score temporaries and bit-string encoding.
         static = self.assignment.nbytes + self._weights.nbytes + 64 * len(terms)
+        if positions is not None:
+            static += local_weights.nbytes + 96 * width
         per_row = 32 * width + 32 * len(terms) + 64
         budget = kernel.admit(
             static + per_row,
@@ -210,14 +246,14 @@ class ReadoutMitigation:
             work=4 * len(counts) * work,
             max_work=self.max_work,
         )
-        block_size = min(4096, max(1, (int(budget * 2**20) - static) // per_row))
+        block_size = min(len(counts), max(1, (int(budget * 2**20) - static) // per_row))
         mean, m2, total = np.zeros(len(terms)), np.zeros(len(terms)), 0.0
         _, powers = np.frexp([max((abs(c) for c, _ in group), default=0) for group in terms])
         iterator = iter(counts.items())
         while block := list(islice(iterator, block_size)):
             bits = np.frombuffer("".join(key for key, _ in block).encode("ascii"), np.uint8)
             bits = bits.reshape(len(block), width) - 48
-            weights = self._weights[np.arange(width), bits]
+            weights = local_weights[np.arange(width), bits]
             frequency = np.array([count for _, count in block], dtype=float)
             count = frequency.sum()
             if not count:

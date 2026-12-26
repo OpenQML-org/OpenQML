@@ -158,6 +158,55 @@ Density execution propagates these channels directly. Aer and Cirq integrations 
 - **`ReadoutMitigation(assignment)`**: accepts `(n, 2, 2)` assignment matrices in `A[wire, measured, prepared]` order (or build via `ReadoutMitigation.from_counts(prepared_zero, prepared_one)`). `.estimate(counts, observables)` corrects I/Z Pauli strings and Hamiltonians directly without forming a `2**n` inverse matrix. Calibration assumes independent readout and trusted state preparation.
 - **`zero_noise_extrapolate(scales, values, order=1, standard_errors=None, covariance=None)`**: fits a scaled Chebyshev polynomial to caller-supplied observations and extrapolates to zero noise following [Temme, Bravyi and Gambetta](https://arxiv.org/abs/1612.02058). It neither folds gates nor submits extra jobs and reports `sampling_overhead` as the squared L1 weight norm.
 
+Grouped measurement samples only the support of each basis by default.
+Use `trim_measurements=False` for a full-register measurement. Pass
+`measured_qubits=(129, 3)` to `ReadoutMitigation.estimate` when the two
+positions in each count key follow that order. The calibration and observable
+continue to refer to the original wires. M3 selects its reduced system or
+matrix-free tiles using `max_memory_mb`.
+
+### Shaded lightcone PEC
+
+Pass `bias_tolerance` to `mitigate_pec` to spend an absolute bias budget on
+partial cancellation of calibrated Pauli noise. With
+`SparsePauliLindbladModel(operation_rates=...)`, keys are zero-based
+operation indices. Each value is a sequence of `SparsePauliString`
+generators with nonnegative rates as coefficients. The executor must
+implement those channels on the original gates and apply sampled recovery
+Paulis without additional noise. Unlisted operations have zero modeled
+rate when an explicit map is supplied.
+
+```python
+from openqml import Circuit, PauliString, SparsePauliLindbladModel, SparsePauliString, mitigate_pec
+
+circuit = Circuit(2).h(0).cx(0, 1)
+model = SparsePauliLindbladModel(
+    operation_rates={1: [SparsePauliString(2, {0: "X", 1: "X"}, 0.015)]}
+)
+# executor supplies run_expectation for circuits with virtual recovery Paulis.
+result = mitigate_pec(circuit, PauliString("ZI"), executor, model, bias_tolerance=0.01)
+print(result.diagnostics["bias_bound"], result.sampling_overhead)
+```
+
+The implementation uses the ideal suffix commutator bound from
+[Eddins, Tran and Rall](https://arxiv.org/abs/2409.04401). Terms dropped
+to satisfy `slc_max_terms` contribute to the bound. If a gate or
+`slc_max_work` prevents further propagation, earlier channels use a
+conservative causal support bound. The reported bias applies to the
+supplied noise model. The Monte Carlo standard error is reported separately.
+
+### Grouped zero-noise extrapolation
+
+`mitigate_zne_grouped` accepts a mapping of names to Pauli observables or
+Hamiltonians. Use a single `folding` strategy or specify one for each group.
+The result reports each estimate separately. `aggregate_weights` selects
+the components of a total while retaining the other observables as
+diagnostics. With `reference_values`, it reports signed bias and the sum of
+absolute component biases, so opposing errors in the total are visible.
+Shots are per folded circuit per group, and the reported aggregate standard
+error is conservative when correlations are unknown. See
+[Shen and Zhao](https://arxiv.org/abs/2612.41114).
+
 ### IBM Runtime primitives
 
 Initialize your Qiskit Runtime primitive and ISA pass manager with your own credentials (`pip install 'openqml[qiskit]' qiskit-ibm-runtime`):
@@ -271,7 +320,10 @@ coefficients of `P rho P - rho`. It propagates signed Pauli words using
 continuous-time jumps and keeps no density matrix. The plan checks the local
 diagonal-dominance criterion before sampling. When the criterion holds,
 trajectory weights have magnitude one. Other runs have an explicit weight
-bound and can raise if the requested budget is too small. The result reports
+bound and can raise if the requested budget is too small. The plan uses
+the same optimized parity-frame rates on each row. It can tighten the
+global bound by inspecting the observable's reachable orbit, up to
+`max_orbit_states`. The result reports
 the Monte Carlo standard error and the number of jumps. A caller can supply an
 initial Pauli expectation function for an initial state other than all-zero.
 

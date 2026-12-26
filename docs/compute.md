@@ -68,6 +68,25 @@ Inverse reconstruction accumulates floating-point roundoff with depth.
 
 ## Matrix-product readouts
 
+`mps_encode_amplitudes` normalizes a real or complex feature vector and
+splits it into qubit tensors with TT-SVD. Non-power-of-two lengths are padded
+on the right. A wider register adds leading product-state wires. The
+result retains the discarded amplitude norm in `truncation_error` before
+the final normalization.
+
+```python
+from openqml import Circuit, SparsePauliString, mps_encode_amplitudes
+from openqml.sim import MPSBackend
+
+state = mps_encode_amplitudes([1, 0, 0, 1j], num_qubits=128, max_bond_dimension=2)
+observable = SparsePauliString(128, {126: "X", 127: "Y"})
+result = MPSBackend().readout(Circuit(128), observable, initial_state=state)
+```
+
+Use `max_bond_dimension`, `cutoff`, and the work and memory budgets to control
+the decomposition. Readout contracts the resulting tensors directly. The
+readout's own truncation report covers gate execution after preparation.
+
 `openqml.sim.MPSBackend().readout(circuit, observables)` evaluates bound one-wire and two-wire unitaries from the all-zero product state. Exact mode keeps the full bond rank at each split using an identity reshape when the left side fits or a reduced QR factorization when taller (no SVD required). Nonadjacent gates route via nearest-neighbor SWAPs while tracking logical wire order through measurement. Logical SWAPs update only the wire map. Workspace admission includes routing cost.
 
 ### Automatic wire layout

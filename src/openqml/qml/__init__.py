@@ -80,6 +80,7 @@ _EXPORTS = {
     "QuantumNeuralCOSolver": (".qco_solver", "QuantumNeuralCOSolver"),
     "DifferentiableQUBOLayer": (".qco_solver", "DifferentiableQUBOLayer"),
     "UnifiedHybridLayer": (".unified_hybrid", "UnifiedHybridLayer"),
+    "normalize_measurements": (".measurement_normalization", "normalize_measurements"),
     "UniversalHybridConfig": (".unified_hybrid", "UniversalHybridConfig"),
     "UniversalHybridQuantumAI": (".unified_hybrid", "UniversalHybridQuantumAI"),
     "TorchQuantumLayer": (".unified_hybrid", "TorchQuantumLayer"),

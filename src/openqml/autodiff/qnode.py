@@ -65,9 +65,9 @@ class CrossFrameworkQNode:
     - PyTorch: ``qnode.torch_apply(theta)`` and ``qnode.as_torch_module()``
     - JAX: ``qnode.as_jax_fn()`` (compatible with ``jax.grad`` and ``jax.value_and_grad``)
 
-    Supports exact adjoint differentiation (statevector), parameter-shift differentiation
-    (including Pauli-propagation or ZNE/CDR-mitigated executors), and float64 internal
-    precision with automatic dtype/device round-tripping.
+    Supports exact statevector adjoints, reversible Pauli differentiation and
+    parameter shifts, including with ZNE/CDR-mitigated executors. CPU callback
+    paths round-trip the caller's dtype and device.
     """
 
     def __init__(
@@ -77,7 +77,7 @@ class CrossFrameworkQNode:
         *,
         param_names: Sequence[str] | None = None,
         backend: Literal["statevector", "pauli_prop"] = "statevector",
-        diff_method: Literal["auto", "adjoint", "parameter_shift"] = "auto",
+        diff_method: Literal["auto", "adjoint", "parameter_shift", "pauli_rewind"] = "auto",
         mitigation: Literal["none", "zne", "cdr"] = "none",
         executor: MitigationExecutor | None = None,
         mitigation_kwargs: dict[str, Any] | None = None,
@@ -104,7 +104,7 @@ class CrossFrameworkQNode:
             raise ValidationError(
                 f"Unsupported mitigation {mitigation!r}. Expected 'none', 'zne', or 'cdr'."
             )
-        if diff_method not in {"auto", "adjoint", "parameter_shift"}:
+        if diff_method not in {"auto", "adjoint", "parameter_shift", "pauli_rewind"}:
             raise ValidationError(f"Unsupported diff_method {diff_method!r}.")
         self.backend = backend
         self.mitigation = mitigation
@@ -116,7 +116,7 @@ class CrossFrameworkQNode:
             raise ValidationError("executor is required when mitigation is enabled.")
         has_shots = self.backend_kwargs.get("shots") is not None
         if diff_method == "auto":
-            self.diff_method: Literal["adjoint", "parameter_shift"] = (
+            self.diff_method: Literal["adjoint", "parameter_shift", "pauli_rewind"] = (
                 "adjoint"
                 if (
                     backend == "statevector"
@@ -135,6 +135,29 @@ class CrossFrameworkQNode:
                     "and no finite shots in backend_kwargs."
                 )
             self.diff_method = diff_method
+
+        self._rewind_plan = None
+        if self.diff_method == "pauli_rewind":
+            from .pauli_rewind import PauliRewindPlan
+
+            options = self.backend_kwargs.copy()
+            options.pop("shots", None)
+            if (
+                backend != "pauli_prop"
+                or mitigation != "none"
+                or has_shots
+                or options.pop("tau", 0) != 0
+                or options.pop("w_max", None) is not None
+                or options.pop("depolarizing_rate", 0) != 0
+            ):
+                raise ValidationError(
+                    "pauli_rewind requires noiseless, untruncated backend='pauli_prop' execution."
+                )
+            if set(self.param_names) != set(circ_params):
+                raise ValidationError("pauli_rewind needs every circuit parameter in param_names.")
+            self._rewind_plan = PauliRewindPlan(
+                self.circuit, self.observables, self.param_names, **options
+            )
 
         self._cached_adjoint_plan = None
         self._sparse_plan = None
@@ -195,6 +218,8 @@ class CrossFrameworkQNode:
 
     def _eval_single(self, theta_1d: np.ndarray) -> np.ndarray:
         mapping = self._binding(theta_1d)
+        if self.diff_method == "pauli_rewind":
+            return self._rewind_plan.evaluate(mapping)
         bound = self.circuit.bind(mapping) if self.n_params > 0 else self.circuit
 
         if self.mitigation != "none":
@@ -347,6 +372,8 @@ class CrossFrameworkQNode:
         if self.diff_method == "adjoint":
             mapping = self._binding(th)
             return self._adjoint_plan().vjp(mapping, cot[None, :]).reshape(th_raw.shape)
+        if self.diff_method == "pauli_rewind":
+            return self._rewind_plan.vjp(self._binding(th), cot).reshape(th_raw.shape)
 
         # Exact per-gate occurrence parameter-shift VJP (handles shared & scaled expressions!)
         if (
@@ -558,9 +585,7 @@ class CrossFrameworkQNode:
         return _reconstruct_cross_framework_torch_module(self, init_params)
 
     def as_jax_fn(self) -> Callable:
-        """Return a native JAX/XLA differentiable function compatible with jax.jit, grad, vmap,
-        and hessian.
-        """
+        """Return a JAX function. CPU callback paths support first-order reverse mode."""
         import inspect
 
         import jax
@@ -618,7 +643,8 @@ class CrossFrameworkQNode:
 
         @jax.custom_vjp
         def _fn(theta):
-            out_shape = jax.ShapeDtypeStruct(theta.shape[:-1] + (qnode.n_outputs,), theta.dtype)
+            batch_shape = theta.shape[:-1] if theta.ndim else ()
+            out_shape = jax.ShapeDtypeStruct(batch_shape + (qnode.n_outputs,), theta.dtype)
             return jax.pure_callback(
                 lambda t: qnode._eval_numpy(np.asarray(t, dtype=np.float64)).astype(theta.dtype),
                 out_shape,

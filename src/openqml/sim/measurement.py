@@ -780,15 +780,17 @@ def measurement_plan(observables):
     return MeasurementPlan(width, num_obs, constants, built_groups)
 
 
-def _rotate(circuit, basis):
+def _rotate(circuit, basis, measured_wires=None):
     offset = circuit.num_clbits
     for wire, pauli in enumerate(basis):
         if pauli == "Y":
             circuit = circuit.sdg(wire).h(wire)
         elif pauli == "X":
             circuit = circuit.h(wire)
-    for wire in range(circuit.num_qubits):
-        circuit = circuit.measure(wire, offset + wire)
+    if measured_wires is None:
+        measured_wires = range(circuit.num_qubits)
+    for index, wire in enumerate(measured_wires):
+        circuit = circuit.measure(wire, offset + index)
     return circuit
 
 
@@ -918,17 +920,21 @@ def estimate(
     max_memory_mb=256,
     max_branches=256,
     shots_per_group=None,
+    trim_measurements=True,
 ):
     """Sample grouped readouts with a total shot budget per original input circuit.
 
     The returned covariance includes shared-term correlations within each group.
     Independent random streams are used between groups. Standard errors are
     sample-based uncertainty estimates, not guaranteed confidence bounds.
-    Only final readout-bit marginals are requested; old program records remain
-    available until feedback has consumed them.
+    The default reads only the group's Pauli support. Set trim_measurements
+    to False when the sampler needs a full-register readout. Old program
+    records remain available until feedback has consumed them.
     """
     from .batch import _bound
 
+    if not isinstance(trim_measurements, bool):
+        raise ValidationError("trim_measurements must be a boolean.")
     ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
     get_backend(backend)
     plan = measurement_plan(observables)
@@ -951,11 +957,21 @@ def estimate(
         max_qubits=max_qubits,
         max_memory_mb=max_memory_mb,
         max_branches=max_branches,
+        trim_measurements=trim_measurements,
     )
 
 
 def _estimate_plan(
-    circuits, plan, allocation, *, backend, seed, max_qubits, max_memory_mb, max_branches
+    circuits,
+    plan,
+    allocation,
+    *,
+    backend,
+    seed,
+    max_qubits,
+    max_memory_mb,
+    max_branches,
+    trim_measurements=True,
 ):
     from .batch import execute_batch
 
@@ -970,10 +986,21 @@ def _estimate_plan(
     for group_index, (group, count, stream) in enumerate(
         zip(plan.groups, allocation, streams, strict=True)
     ):
-        prepared = _prepare_group_statistics(group, plan.num_qubits)
+        wires = (
+            tuple(q for q, axis in enumerate(group.basis) if axis != "I")
+            if trim_measurements
+            else tuple(range(plan.num_qubits))
+        )
+        width = len(wires)
+        statistics_group = group
+        if width != plan.num_qubits:
+            statistics_group = replace(
+                group, paulis=tuple("".join(word[q] for q in wires) for word in group.paulis)
+            )
+        prepared = _prepare_group_statistics(statistics_group, width)
         offsets = {}
         for row, c in enumerate(circuits):
-            offsets.setdefault(c.num_clbits, []).append((row, _rotate(c, group.basis)))
+            offsets.setdefault(c.num_clbits, []).append((row, _rotate(c, group.basis, wires)))
         # Readout marginals do not need old program records once feedback has
         # consumed them. Group differing classical widths to preserve batching.
         substreams = stream.spawn(len(offsets)) if len(offsets) > 1 else (stream,)
@@ -986,11 +1013,11 @@ def _estimate_plan(
                 max_qubits=max_qubits,
                 max_memory_mb=max_memory_mb,
                 max_branches=max_branches,
-                classical_bits=tuple(range(offset, offset + plan.num_qubits)),
+                classical_bits=tuple(range(offset, offset + width)),
             )
             for (row, _), result in zip(items, results, strict=True):
                 mean, cov = _statistics(
-                    result.counts, group, plan.num_qubits, count, _prepared=prepared
+                    result.counts, statistics_group, width, count, _prepared=prepared
                 )
                 with np.errstate(over="ignore", invalid="ignore"):
                     values[row] += mean
@@ -1047,6 +1074,7 @@ def estimate_adaptive(
     max_qubits=None,
     max_memory_mb=256,
     max_branches=256,
+    trim_measurements=True,
 ):
     """Allocate production shots by pilot covariance (Neyman allocation).
 
@@ -1059,6 +1087,8 @@ def estimate_adaptive(
     """
     from .batch import _bound
 
+    if not isinstance(trim_measurements, bool):
+        raise ValidationError("trim_measurements must be a boolean.")
     shots, pilot_shots = integer(shots, "shots", 1), integer(pilot_shots, "pilot_shots", 2)
     variance_floor = real(variance_floor)
     if not np.isfinite(variance_floor) or not 0 < variance_floor <= 1:
@@ -1073,6 +1103,7 @@ def estimate_adaptive(
         max_qubits=max_qubits,
         max_memory_mb=max_memory_mb,
         max_branches=max_branches,
+        trim_measurements=trim_measurements,
     )
     if not groups or not bound:
         return AdaptiveEstimateResult(

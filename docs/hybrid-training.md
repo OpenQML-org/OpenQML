@@ -43,7 +43,52 @@ Always supply your own data and keep training and validation splits separate whe
 | `HyperQuantumAdapter.natural_gradient` | Damped matrix-free encoder solve with a recomputed residual check |
 | `QuantumLayer` (`execution_method="auto"`) | Exact factor execution when dense admission fails and circuit components fit individually |
 
+## Reversible Pauli gradients
+
+`PauliRewindPlan` takes a unitary circuit and Pauli observables. It computes a
+weighted expectation and its VJP together by propagating the observable,
+then applying inverse gates to recover each intermediate. It stores the
+newly reached Pauli words and gate metadata. The two sweeps avoid repeating
+the circuit for each parameter occurrence, including shared angles and
+nonlinear angle expressions.
+
+```python
+import openqml as oq
+
+angle = oq.Parameter("angle")
+circuit = oq.Circuit(1024).ry(angle, 1023).cx(1023, 0)
+observable = oq.SparsePauliString(1024, {0: "Z"})
+plan = oq.PauliRewindPlan(circuit, [observable], max_terms=256)
+value, grad = plan.value_and_vjp({"angle": 0.3}, [1.0])
+
+layer = oq.CrossFrameworkQNode(
+    circuit, observable, backend="pauli_prop", diff_method="pauli_rewind"
+)
+```
+
+`layer` accepts PyTorch tensors or JAX arrays. PyTorch uses an autograd
+callback and JAX uses a first-order custom VJP compatible with `jax.jit`.
+Those callbacks run sparse propagation on the CPU and recompute the primal
+during the VJP. The exact path is useful when the observable's support
+stays sparse. The term, work and memory budgets fail explicitly on wider
+expansions. This follows the reversible approach of
+[Lin et al.](https://arxiv.org/abs/2607.15184).
+
+### Normalize a measurement vector
+
+`normalize_measurements(layer(inputs), norm="l2", min_norm=...)` normalizes
+the observable dimension before a loss. It also accepts `norm="linf"` and
+keeps NumPy, PyTorch and JAX arrays on their original backend. For shot-based
+expectations, choose the denominator floor from the readout uncertainty.
+The trainability result in [Tseng, Chen and Kao](https://arxiv.org/abs/2612.02989)
+uses a Haar-random model. The practical effect depends on the ansatz and noise.
+
 ## Circuit hypernetworks and exact sparse readouts
+
+`build_mps_brickwall_circuit` uploads all input features before each trained
+block and keeps entanglers on neighboring wires. Feature vectors wider than
+the register are loaded in consecutive blocks with alternating rotation
+axes. Set `reupload=False` to upload the complete feature vector once.
 
 `HyperQuantumAdapter` uses a two-body IQP readout family. A classical hypernetwork predicts circuit coordinates per input and a learned residual branch projects the readouts back into the feature tensor. Readouts and gradients run directly as native tensor operations. See [Circuit hypernetworks for quantum-augmented diffusion language models](https://arxiv.org/html/2609.24657v1).
 

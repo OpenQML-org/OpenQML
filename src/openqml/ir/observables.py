@@ -15,6 +15,17 @@ def _masks(paulis):
     )
 
 
+def _site_masks(sites):
+    """Pack a sparse Pauli site's register index directly as a bit position."""
+    x, z = 0, 0
+    for q, axis in sites:
+        if axis in "XY":
+            x |= 1 << q
+        if axis in "YZ":
+            z |= 1 << q
+    return x, z
+
+
 @dataclass(frozen=True)
 class PauliString:
     paulis: str

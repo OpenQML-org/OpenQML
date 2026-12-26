@@ -17,21 +17,12 @@ from ..ir.observables import (
     SparseHamiltonian,
     SparsePauliString,
     _pauli_sites,
+    _site_masks,
 )
 from ..ir.parameters import real
 from .pauli import _rotation_sign
 
 _AXES = "XYZ"
-
-
-def _packed(sites):
-    x, z = 0, 0
-    for q, axis in sites:
-        if axis in "XY":
-            x |= 1 << q
-        if axis in "YZ":
-            z |= 1 << q
-    return x, z
 
 
 def _sites(x, z):
@@ -75,16 +66,13 @@ class PauliLindbladPlan:
         self.num_qubits = hamiltonian.num_qubits
         self._memory = max_memory_mb
         self._word_bytes = (self.num_qubits + 7) // 8
-        get_compute_kernel().admit(
-            (len(hamiltonian.terms) + len(rates)) * (512 + 2 * self._word_bytes),
-            max_memory_mb,
-            itemsize=1,
-        )
+        self._model_bytes = (len(hamiltonian.terms) + len(rates)) * (512 + 2 * self._word_bytes)
+        get_compute_kernel().admit(self._model_bytes, max_memory_mb, itemsize=1)
         combined = {}
         for term in hamiltonian.terms:
             sites = _pauli_sites(term)
             if sites and term.coefficient:
-                combined.setdefault(_packed(sites), []).append(term.coefficient)
+                combined.setdefault(_site_masks(sites), []).append(term.coefficient)
         self._hamiltonian = tuple(
             (x, z, coefficient)
             for (x, z), values in combined.items()
@@ -149,12 +137,36 @@ class PauliLindbladPlan:
                 weights.append(abs(coefficient))
         coherent = math.fsum(weights)
         decay = math.fsum(self._decay.get(site, 0.0) for site in _sites(x, z))
+        # Transfer equal positive mass to both parities at each target. This
+        # cancels the negative rate and leaves decay minus outgoing mass for
+        # the same-word parity flip. Any shortfall is the residual potential.
         flip = 0.5 * max(0.0, decay - coherent)
         if flip:
             jumps.append((x, z, -1))
             weights.append(flip)
         rates = np.cumsum(weights, dtype=float)
         return jumps, rates, max(0.0, coherent - decay)
+
+    def _orbit_growth(self, seed, limit):
+        if not self._growth or not limit:
+            return self._growth
+        pending = [seed]
+        visited = {seed}
+        worst = 0.0
+        for x, z in pending:
+            jumps, _, growth = self._row(x, z)
+            worst = max(worst, growth)
+            if worst >= self._growth:
+                return self._growth
+            for px, pz, _ in jumps:
+                label = px, pz
+                if label in visited:
+                    continue
+                if len(visited) == limit:
+                    return self._growth
+                visited.add(label)
+                pending.append(label)
+        return worst
 
     def estimate(
         self,
@@ -166,14 +178,17 @@ class PauliLindbladPlan:
         seed: int | None = None,
         max_weight: float = 100.0,
         max_jumps: int = 5_000_000,
+        max_orbit_states: int = 256,
     ) -> PauliLindbladEstimate:
         """Estimate a Pauli expectation with Gillespie waiting times.
 
         The default initial state is all-zero. For other states, pass a
         callable giving exact expectations of unit-coefficient Pauli words.
         Below the positivity threshold, weighted paths remain unbiased in
-        exact arithmetic. This routine raises on a weight or jump budget
-        violation, rather than clipping paths and returning a biased result.
+        exact arithmetic. If the observable's reachable orbit fits
+        max_orbit_states, it supplies a tighter weight bound. Set this budget
+        to zero to use the global bound directly. Weight and jump limits
+        raise before returning a clipped estimate.
         """
         if not isinstance(observable, (PauliString, SparsePauliString)):
             raise ValidationError("Provide a single Pauli observable.")
@@ -187,27 +202,32 @@ class PauliLindbladPlan:
         duration, weight_limit = real(time), real(max_weight)
         count = integer(samples, "samples", 2)
         jump_limit = integer(max_jumps, "max_jumps", 1)
+        orbit_limit = integer(max_orbit_states, "max_orbit_states")
         if duration < 0 or weight_limit < 1:
             raise ValidationError("Require nonnegative time and a weight budget of at least one.")
         observable_sites = _pauli_sites(observable)
         if not observable_sites or not observable.coefficient:
             return PauliLindbladEstimate(observable.coefficient, 0.0, count, 0, 1.0)
 
-        log_bound = self._growth * duration
+        x0, z0 = _site_masks(observable_sites)
+        row_bytes = (len(self._hamiltonian) + 1) * (196 + 2 * self._word_bytes)
+        budget = get_compute_kernel()._prepare_budget(self._memory).max_bytes
+        available = budget - self._model_bytes
+        if duration and available < row_bytes:
+            raise ResourceError("Lindblad trajectory workspace exceeds max_memory_mb.")
+        orbit_limit = min(
+            orbit_limit, max(0, available - row_bytes) // (224 + 2 * self._word_bytes)
+        )
+        growth = self._orbit_growth((x0, z0), orbit_limit) if duration else 0.0
+        log_bound = growth * duration
         if log_bound > math.log(weight_limit):
             raise ResourceError("Lindblad trajectory weight may exceed max_weight.")
         bound = math.exp(log_bound)
         if not math.isfinite(abs(observable.coefficient) * bound):
             raise ResourceError("Weighted observable exceeds finite precision.")
         rng = np.random.default_rng(seed)
-        x0, z0 = _packed(observable_sites)
-        row_bytes = (len(self._hamiltonian) + 1) * (196 + 2 * self._word_bytes)
-        kernel = get_compute_kernel()
-        kernel.admit(row_bytes, self._memory, itemsize=1)
         # Cap the cache by memory and evict together if dynamics explores a new region.
-        cache_size = min(
-            1024, max(1, kernel._prepare_budget(self._memory).max_bytes // (2 * row_bytes))
-        )
+        cache_size = max(1, available // (2 * row_bytes))
         rows = {}
         total_jumps = 0
         mean = m2 = 0.0

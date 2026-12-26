@@ -296,6 +296,13 @@ def export_encoding(texts, character, position, config, seed=None):
 
 For trainable rotation layers (`RZ-RY-RZ` plus CNOT rings), use `export_to_openqml_circuit` or `hardware_efficient_layer_spec` with `LayerCheckpoint`. See [interoperability.md](interoperability.md#quantum-ai-circuit-export) for SDK export and [hybrid-training.md](hybrid-training.md) for PyTorch, JAX, and Flax integration.
 
+`encode_token` and `encode_text` keep circuit snapshots. Access
+`state.statevector` or `state.density_matrix` to materialize and cache a dense
+view within the configured budget. Use `state.expectations(...)` to read
+observables through the execution planner. QRAC also exposes a pure state.
+Amplitude gate export retains complex phases, and the reuploading map uses
+all token ID bits while preserving the mapping as new characters are added.
+
 ## Backends and Memory Limits
 
 | Backend | Behavior |

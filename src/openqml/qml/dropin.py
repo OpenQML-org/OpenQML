@@ -270,15 +270,14 @@ def _validate_array_nd(
 
 
 class _ScalableMPSHybridAdapter:
-    """Drop-in scalable MPS adapter for hidden_dim > 16 without dense 2^n statevector allocation."""
+    """Drop-in interfaces over the same reuploading MPS circuit."""
 
     def __init__(self, n_qubits: int, n_layers: int, *, seed: int | None = None) -> None:
         from ..ir.observables import SparsePauliString
-        from .mps_layer import build_mps_brickwall_circuit, mps_layer_forward
+        from .mps_layer import build_mps_brickwall_circuit
 
         self.n_qubits = int(n_qubits)
         self.n_layers = int(n_layers)
-        self._mps_forward = mps_layer_forward
         self._circuit, self._x_params, self._w_params = build_mps_brickwall_circuit(
             self.n_qubits, self.n_layers, self.n_qubits
         )
@@ -286,10 +285,17 @@ class _ScalableMPSHybridAdapter:
             SparsePauliString(self.n_qubits, ((i, "Z"),)) for i in range(self.n_qubits)
         )
         self.n_params = len(self._w_params)
+        self.num_weights = self.n_params
         self.n_outputs = len(self._obs)
         rng = np.random.default_rng(seed)
         self.weights = rng.normal(0.0, 0.1, size=(self.n_params,)).astype(np.float64)
         self.init_weights = self.weights.copy()
+
+    def _bond_limit(self):
+        from ..compute.kernel import get_compute_kernel
+        from ..sim._mps import MPSBackend
+
+        return MPSBackend()._effective_bond_limit(get_compute_kernel()._prepare_budget().max_bytes)
 
     def forward(self, x: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
         w = self.weights if weights is None else np.asarray(weights, dtype=np.float64)
@@ -299,13 +305,63 @@ class _ScalableMPSHybridAdapter:
         out = np.empty((x2d.shape[0], self.n_outputs), dtype=np.float64)
         from ..sim._mps import MPSBackend
 
-        mps = MPSBackend(max_bond_dimension=32)
+        mps = MPSBackend()
         for i in range(x2d.shape[0]):
             bind = dict(zip(self._x_params, x2d[i], strict=True))
             bind.update(zip(self._w_params, w, strict=True))
             bc = self._circuit.bind(bind)
             out[i] = np.asarray(np.real(mps.readout(bc, self._obs).values), dtype=np.float64)
         return out[0] if single else out.reshape(*arr.shape[:-1], self.n_outputs)
+
+    def to_torch_layer(self, *, init_weights, dtype):
+        from .mps_layer import MPSQuantumLayer
+
+        torch = _import_torch()
+        module = MPSQuantumLayer(
+            self._circuit,
+            self._obs,
+            input_parameters=self._x_params,
+            weight_parameters=self._w_params,
+            max_bond_dimension=self._bond_limit(),
+            dtype=dtype,
+        )
+        with torch.no_grad():
+            module.weights.copy_(torch.as_tensor(init_weights, dtype=module.weights.dtype))
+        return module
+
+    def as_jax_apply(self):
+        from .mps_layer import jax_mps_layer
+
+        apply = jax_mps_layer(
+            self._circuit,
+            self._obs,
+            input_parameters=self._x_params,
+            weight_parameters=self._w_params,
+            max_bond_dimension=self._bond_limit(),
+        )
+
+        def forward(weights, inputs):
+            values = apply(inputs.reshape(-1, self.n_qubits), weights)
+            return values.reshape(inputs.shape[:-1] + (self.n_outputs,))
+
+        return forward
+
+    def _training_vjp(self, inputs, weights, output_gradient):
+        from .mps_layer import _mps_batch_vjp_np
+
+        rows = slice(0, len(inputs))
+        cotangent = output_gradient(rows, self.forward(inputs, weights))
+        return _mps_batch_vjp_np(
+            self._circuit,
+            self._obs,
+            inputs,
+            weights,
+            cotangent,
+            self._x_params,
+            self._w_params,
+            self._bond_limit(),
+            None,
+        )
 
 
 def _build_dropin_hybrid_layer(

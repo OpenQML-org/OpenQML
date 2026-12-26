@@ -26,6 +26,7 @@ _EXPORTS = {
     "empirical_qntk": (".ntk", "empirical_qntk"),
     "effective_dimension": (".ntk", "effective_dimension"),
     "CrossFrameworkQNode": (".qnode", "CrossFrameworkQNode"),
+    "PauliRewindPlan": (".pauli_rewind", "PauliRewindPlan"),
     "QNGResult": (".qng", "QNGResult"),
     "QuantumNaturalGradientOptimizer": (".qng", "QuantumNaturalGradientOptimizer"),
 }

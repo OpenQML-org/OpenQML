@@ -369,16 +369,17 @@ def single_qubit_bloch_vectors(
     return tuple(vectors)
 
 
-def _append_ansatz(builder: CircuitBuilder, layers, *, byte_phase: float | None = None) -> None:
+def _append_ansatz(builder: CircuitBuilder, layers, *, token_phase: float | None = None) -> None:
     """Emit the same gate sequence for numeric snapshots and trainable parameters."""
     for layer in layers:
         for wire, (phi, theta, omega) in enumerate(layer):
-            if byte_phase is not None:
-                phi = phi + byte_phase * (wire + 1)
+            if token_phase is not None:
+                phi = phi + token_phase * (wire + 1)
+                theta = theta + token_phase / (wire + 1)
             builder.rz(phi, wire).ry(theta, wire).rz(omega, wire)
         for control, target in _ring_cnot_pairs(builder.num_qubits):
-            if byte_phase is not None:
-                builder.rzz(byte_phase * 0.5, control, target)
+            if token_phase is not None:
+                builder.rzz(token_phase * 0.5, control, target)
             builder.cx(control, target)
 
 

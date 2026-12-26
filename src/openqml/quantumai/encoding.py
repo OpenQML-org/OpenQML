@@ -7,23 +7,19 @@ from numbers import Integral
 
 import numpy as np
 
+from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
+from ..errors import ResourceError
 from ..ir import Circuit, CircuitBuilder
+from ..ir.core import integer
+from ..ir.observables import SparsePauliString
+from ..ir.parameters import real
 from .config import CharacterQuantumState, QuantumAIError, QuantumEncodingConfig
 from .primitives import (
     _append_ansatz,
-    _ring_cnot_pairs,
-    apply_cnot_to_state,
-    apply_hardware_efficient_to_state,
-    apply_rzz_to_state,
     apply_single_qubit_gate_to_state,
     build_hardware_efficient_unitary,
     kron_all,
-    normalize_state,
-    rot3,
     rz,
-    single_qubit_bloch_vectors,
-    state_to_density,
-    zero_state,
 )
 
 PAD_TOKEN = "<PAD>"
@@ -40,17 +36,14 @@ def _index(value: int, name: str) -> int:
 
 
 def _append_amplitudes(builder: CircuitBuilder, values: np.ndarray) -> None:
-    """Prepare a real prefix on its low wires with uniformly controlled Y rotations."""
+    """Prepare a complex prefix using multiplexed magnitude and phase rotations."""
     from ..interop.gate_synthesis import _emit_multiplexed_rot
 
-    arr = np.asarray(values)
-    if np.iscomplexobj(arr):
-        if arr.size and float(np.max(np.abs(np.imag(arr)))) > 1e-12:
-            raise QuantumAIError("Amplitude circuit export requires real-valued amplitudes.")
-        arr = np.real(arr)
-    arr = np.asarray(arr, dtype=np.float64).reshape(-1)
+    arr = np.asarray(values).reshape(-1)
     width = (arr.size - 1).bit_length()
-    weights = np.pad(arr, (0, (1 << width) - arr.size))
+    size = 1 << width
+    has_phases = np.iscomplexobj(arr) and np.any(arr.imag)
+    weights = np.pad(np.abs(arr) if has_phases else arr.real, (0, size - arr.size))
     levels = []
     for _ in range(width):
         even, odd = weights[::2], weights[1::2]
@@ -60,7 +53,27 @@ def _append_amplitudes(builder: CircuitBuilder, values: np.ndarray) -> None:
     ops = []
     for target, angles in enumerate(reversed(levels), start):
         _emit_multiplexed_rot("ry", angles, tuple(range(start, target)), target, ops, tol=0.0)
+    if has_phases:
+        phases = np.pad(np.angle(arr), (0, size - arr.size))
+        for target in range(builder.num_qubits - 1, start - 1, -1):
+            left, right = phases[::2], phases[1::2]
+            _emit_multiplexed_rot(
+                "rz", right - left, tuple(range(start, target)), target, ops, tol=0.0
+            )
+            phases = (left + right) / 2
+        builder.with_global_phase(builder.global_phase + float(phases[0]))
     builder.extend(ops)
+
+
+def _token_phase(token_id: int) -> float:
+    """Reflect all token bits into a phase that is stable as the vocabulary grows."""
+    fraction = 0.0
+    weight = 0.5
+    while token_id:
+        fraction += weight * (token_id & 1)
+        token_id >>= 1
+        weight *= 0.5
+    return math.tau * fraction
 
 
 def _append_shift(builder: CircuitBuilder, position: int) -> None:
@@ -232,6 +245,10 @@ class CharacterQuantumEncoder:
     ) -> None:
         self.vocab = vocab
         self.config = config
+        integer(config.num_qubits, "num_qubits", 1)
+        integer(config.encoding_layers, "encoding_layers")
+        if real(config.max_norm) <= 0:
+            raise QuantumAIError("max_norm must be positive.")
         self.rng = np.random.default_rng(seed)
         self.positional = QuantumPositionalEncoder(
             num_qubits=config.num_qubits,
@@ -242,6 +259,10 @@ class CharacterQuantumEncoder:
 
     def _initialize(self, count: int) -> np.ndarray:
         layers, width = self.config.encoding_layers, self.config.num_qubits
+        if (count * layers * 3 * 8 + 16) * width > resolve_memory_budget_bytes(
+            self.config.max_memory_mb
+        ):
+            raise ResourceError("Character parameter table exceeds max_memory_mb.")
         return self.rng.normal(
             0.0, np.pi / np.sqrt(max(1, layers * width)), size=(count, layers, width, 3)
         )
@@ -255,6 +276,13 @@ class CharacterQuantumEncoder:
     def token_unitary(self, token_id: int) -> np.ndarray:
         """Return the exact 2^q x 2^q unitary U_{c} for a character."""
         safe_id = self._safe_id(token_id)
+        check_qubit_memory_budget(
+            self.config.num_qubits,
+            exponent_scale=2,
+            copies=3,
+            max_memory_mb=self.config.max_memory_mb,
+            label="Character unitary",
+        )
         return build_hardware_efficient_unitary(self.params[safe_id], self.config.num_qubits)
 
     def _safe_id(self, token_id: int) -> int:
@@ -264,6 +292,8 @@ class CharacterQuantumEncoder:
 
     def _qrac_angles(self, token_id: int):
         """Each triple of bits selects a pure Bloch vector (±1, ±1, ±1) / √3."""
+        if token_id.bit_length() > 3 * self.config.num_qubits:
+            raise QuantumAIError("The token needs more than three QRAC bits per available qubit.")
         for wire in range(self.config.num_qubits):
             x, y, z = (1 - 2 * ((token_id >> (3 * wire + i)) & 1) for i in range(3))
             yield math.acos(z / math.sqrt(3)), math.atan2(y, x)
@@ -271,42 +301,60 @@ class CharacterQuantumEncoder:
     def _amplitude_prefix(self, token_id: int) -> np.ndarray:
         """Store only input amplitudes and the norm-balancing coordinate."""
         raw = self.params[token_id].reshape(-1)
-        dim = 1 << self.config.num_qubits
-        vec = raw[: dim - 1]
-        norm_sq = float(np.dot(vec, vec))
-        max_n = max(self.config.max_norm, np.sqrt(norm_sq) + 0.5)
-        pad_val = np.sqrt(max(max_n**2 - norm_sq, 0.0))
-        return normalize_state(np.append(vec, pad_val))
-
-    def _encode_reuploading_state(self, token_id: int) -> np.ndarray:
-        """IQP / Data Re-Uploading encoding with ZZ entangling feature map."""
-        q = self.config.num_qubits
-        psi = zero_state(q)
-        byte_phase = 2.0 * np.pi * ((token_id % 256) / 255.0)
-        for layer in range(self.config.encoding_layers):
-            for wire in range(q):
-                p, t, w = self.params[token_id, layer, wire]
-                gate = rot3(float(p + byte_phase * (wire + 1)), float(t), float(w))
-                psi = apply_single_qubit_gate_to_state(psi, gate, wire, q)
-            for wire, nxt in _ring_cnot_pairs(q):
-                psi = apply_rzz_to_state(psi, wire, nxt, float(byte_phase * 0.5), q)
-                psi = apply_cnot_to_state(psi, wire, nxt, q)
-        return normalize_state(psi)
+        capacity = self.config.num_qubits
+        vec = raw[: (1 << capacity) - 1] if capacity <= raw.size.bit_length() else raw
+        if vec.dtype.kind not in "iufc" or not np.isfinite(vec).all():
+            raise QuantumAIError("Amplitude inputs must be finite real or complex numbers.")
+        real_part = np.asarray(vec.real, dtype=np.float64)
+        imag_part = np.asarray(vec.imag, dtype=np.float64)
+        scale = max(
+            float(np.max(np.abs(real_part), initial=0)),
+            float(np.max(np.abs(imag_part), initial=0)),
+            self.config.max_norm,
+            0.5,
+        )
+        if not math.isfinite(scale):
+            raise QuantumAIError("Amplitude input exceeds float64 precision.")
+        scaled = real_part / scale
+        if np.iscomplexobj(vec):
+            scaled = scaled + 1j * (imag_part / scale)
+        norm = float(np.linalg.norm(scaled))
+        maximum = max(self.config.max_norm / scale, norm + 0.5 / scale)
+        ratio = norm / maximum
+        return np.append(scaled / maximum, math.sqrt(max(0.0, (1 - ratio) * (1 + ratio))))
 
     def to_circuit(self, token_id: int, position: int = 0) -> Circuit:
         """Export a snapshot of a token and its position as a gate-only OpenQML circuit."""
         safe_id = self._safe_id(token_id)
         position = _index(position, "position")
-        builder = CircuitBuilder(self.config.num_qubits)
+        return self._circuit(safe_id, position)
+
+    def _circuit(self, safe_id, position):
+        width, layers = self.config.num_qubits, self.config.encoding_layers
+        budget = resolve_memory_budget_bytes(self.config.max_memory_mb)
+        builder = CircuitBuilder(width)
         mode = self.config.encoding_mode
+        positional_gates = width
+        if self.config.positional_mode == "qft_shift" and position:
+            shifted = position % (1 << width)
+            active = width - ((shifted & -shifted).bit_length() - 1) if shifted else 0
+            positional_gates = active * (active + 2)
         if mode == "amplitude":
-            _append_amplitudes(builder, self._amplitude_prefix(safe_id))
+            prefix = self._amplitude_prefix(safe_id)
+            encoding_gates = (4 if np.iscomplexobj(prefix) and np.any(prefix.imag) else 2) * (
+                (1 << (prefix.size - 1).bit_length()) - 1
+            )
+            if 512 * (encoding_gates + positional_gates) > budget:
+                raise ResourceError("Character amplitude circuit exceeds max_memory_mb.")
+            _append_amplitudes(builder, prefix)
         elif mode in ("unitary", "qrac", "reuploading"):
+            if 512 * (layers * width * 5 + 2 * width + positional_gates) > budget:
+                raise ResourceError("Character encoding circuit exceeds max_memory_mb.")
             if mode == "qrac":
                 for wire, (theta, phi) in enumerate(self._qrac_angles(safe_id)):
                     builder.ry(theta, wire).p(phi, wire)
-            phase = math.tau * ((safe_id % 256) / 255.0) if mode == "reuploading" else None
-            _append_ansatz(builder, self.params[safe_id], byte_phase=phase)
+            phase = _token_phase(safe_id) if mode == "reuploading" else None
+            _append_ansatz(builder, self.params[safe_id], token_phase=phase)
         else:
             raise QuantumAIError(f"Unsupported encoding_mode: {mode}")
         self.positional._append_to(builder, position)
@@ -322,41 +370,23 @@ class CharacterQuantumEncoder:
         """Encode a single character token ID at ``position`` into a quantum state."""
         safe_id = self._safe_id(token_id)
         position = _index(position, "position")
-        ch = self.vocab.token_of(safe_id)
         q = self.config.num_qubits
-        mode = self.config.encoding_mode
-
-        if mode in ("unitary", "qrac"):
-            initial = zero_state(q)
-            if mode == "qrac":
-                initial = kron_all(
-                    [
-                        np.array([np.cos(t / 2), np.exp(1j * p) * np.sin(t / 2)])
-                        for t, p in self._qrac_angles(safe_id)
-                    ]
-                )
-            psi = apply_hardware_efficient_to_state(initial, self.params[safe_id], q)
-        elif mode == "amplitude":
-            prefix = self._amplitude_prefix(safe_id)
-            psi = zero_state(q)
-            psi[: prefix.size] = prefix
-        elif mode == "reuploading":
-            psi = self._encode_reuploading_state(safe_id)
-        else:
-            raise QuantumAIError(f"Unsupported encoding_mode: {mode}")
-
-        psi = self.positional.apply_to_state(psi, position)
-        rho = state_to_density(psi)
-        bloch = single_qubit_bloch_vectors(rho, q) if include_bloch else ()
-        return CharacterQuantumState(
-            char=ch,
+        state = CharacterQuantumState(
+            char=self.vocab.token_of(safe_id),
             token_id=safe_id,
             position=position,
             num_qubits=q,
-            statevector=None if mode == "qrac" else psi,
-            density_matrix=rho,
-            bloch_vectors=bloch,
+            circuit=self._circuit(safe_id, position),
+            max_memory_mb=self.config.max_memory_mb,
         )
+        if include_bloch:
+            words = tuple(
+                SparsePauliString(q, ((wire, axis),)) for wire in range(q) for axis in "XYZ"
+            )
+            state.bloch_vectors = tuple(
+                map(tuple, np.asarray(state.expectations(words)).reshape(q, 3))
+            )
+        return state
 
     def encode_text(
         self,
