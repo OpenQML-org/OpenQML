@@ -23,8 +23,13 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: rustup default 1.85.1
+      - run: cargo test --locked --offline --manifest-path rust/Cargo.toml
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install ".[all,dev]"
+        env:
+          OPENQML_REQUIRE_RUST: '1'
       - run: python -m pytest -q
       - run: ruff check .
       - run: ruff format --check .
@@ -68,8 +73,14 @@ jobs:
       CIBW_SKIP: '*-musllinux_*'
       CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
       CIBW_MANYLINUX_AARCH64_IMAGE: manylinux2014
-      CIBW_ENVIRONMENT_LINUX: 'OPENQML_REQUIRE_NATIVE=1 OPENQML_NATIVE_ARCH=0 PIP_ONLY_BINARY=scipy'
-      CIBW_ENVIRONMENT_WINDOWS: 'OPENQML_REQUIRE_NATIVE=1 OPENQML_NATIVE_ARCH=0'
+      CIBW_BEFORE_ALL_LINUX: >-
+        curl --fail --silent --show-error --location --retry 3 https://sh.rustup.rs
+        -o /tmp/openqml-rustup.sh &&
+        sh /tmp/openqml-rustup.sh -y --no-modify-path --profile minimal --default-toolchain 1.85.1
+      CIBW_ENVIRONMENT_LINUX: >-
+        PATH="$HOME/.cargo/bin:$PATH" OPENQML_REQUIRE_NATIVE=1 OPENQML_REQUIRE_RUST=1
+        OPENQML_NATIVE_ARCH=0 PIP_ONLY_BINARY=scipy
+      CIBW_ENVIRONMENT_WINDOWS: 'OPENQML_REQUIRE_NATIVE=1 OPENQML_REQUIRE_RUST=1 OPENQML_NATIVE_ARCH=0'
       CIBW_BEFORE_BUILD_WINDOWS: 'pip install delvewheel'
       CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: 'delvewheel repair -w {dest_dir} {wheel}'
       CIBW_TEST_COMMAND: >-
@@ -84,9 +95,13 @@ jobs:
         w = np.eye(2, dtype=np.complex128).reshape(1, 1, 2, 2) / np.sqrt(2);
         indices = np.zeros(2, dtype=np.int64);
         loss = _cpu_kernels.state_transfer_loss(w, indices, indices, np.zeros_like(w), False, True);
+        h = oq.Hamiltonian([oq.PauliString('Z')]);
+        plan = oq.sim.PauliLindbladPlan(h, {(0, 'X'): .3});
+        path = plan.estimate(oq.PauliString('Z'), .4, samples=4096, backend='rust', seed=2);
         valid = (np.isclose(loss, 0) and all(callable(f) for f in (_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _cpu_kernels.state_transfer_loss, _cpu_kernels.born_readout))
         and np.allclose(oq.statevector(circuit, backend='numpy')[[0, 513]], 2 ** -.5)
-        and np.isclose(mps_inner_product(sites, sites), 1));
+        and np.isclose(mps_inner_product(sites, sites), 1) and path.backend == 'rust'
+        and path.jumps > 0 and abs(path.value - np.exp(-.24)) <= 5 * path.standard_error);
         sys.exit(0 if valid else 'Native wheel smoke test failed.')"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -94,6 +109,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install "cibuildwheel>=3.2,<4"
+      - run: rustup toolchain install 1.85.1 --profile minimal
+        if: runner.os != 'Linux'
+      - run: rustup default 1.85.1
+        if: runner.os != 'Linux'
       - name: Configure macOS native wheel environment
         if: runner.os == 'macOS'
         run: |
@@ -102,7 +121,7 @@ jobs:
           else
             DEPLOY_TARGET="11.0"
           fi
-          echo "CIBW_ENVIRONMENT_MACOS=OPENQML_REQUIRE_NATIVE=1 OPENQML_NATIVE_ARCH=0 OPENQML_NO_OPENMP=1 MACOSX_DEPLOYMENT_TARGET=${DEPLOY_TARGET}" >> "$GITHUB_ENV"
+          echo "CIBW_ENVIRONMENT_MACOS=OPENQML_REQUIRE_NATIVE=1 OPENQML_REQUIRE_RUST=1 OPENQML_NATIVE_ARCH=0 OPENQML_NO_OPENMP=1 MACOSX_DEPLOYMENT_TARGET=${DEPLOY_TARGET}" >> "$GITHUB_ENV"
       - run: python -m cibuildwheel
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -214,6 +233,7 @@ jobs:
               np.testing.assert_allclose(mass, 1.0, atol=1e-10, rtol=0)
           print("Installed native channel training and Born probabilities verified.")
           from openqml.finance.credit_risk import HestonCOSParams, HestonCOSPricer
+          from openqml.sim import PauliLindbladPlan
           from openqml.sim.sparse_pauli import fast_hadamard_transform
 
           bell = oq.statevector(oq.Circuit(2).h(0).cx(0, 1), backend='numpy')
@@ -221,6 +241,12 @@ jobs:
           np.testing.assert_array_equal(
               fast_hadamard_transform(np.arange(4.0), normalize='none'), [6, -2, -4, 0],
           )
+          hamiltonian = oq.Hamiltonian([oq.PauliString('X', 0.3)])
+          trajectory = PauliLindbladPlan(hamiltonian, {}).estimate(
+              oq.PauliString('Z'), 0.5, samples=12000, backend='rust', seed=31,
+          )
+          if trajectory.backend != 'rust' or abs(trajectory.value - math.cos(0.3)) > 5 * trajectory.standard_error:
+              raise SystemExit('Published wheel failed the Rust Lindblad trajectory check.')
           params = HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0)
           pricer = HestonCOSPricer(params)
           call = pricer.price(100.0, 105.0, 1.0, 'call').price

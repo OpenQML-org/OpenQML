@@ -9,7 +9,7 @@ import openqml as oq
 from openqml.ir.qinverse_design import InverseCircuitDesigner
 from openqml.quantumai import FloquetDTCConfig, FloquetTimeCrystalMemory, floquet_modes
 from openqml.quantumai.domain_transfer import bures_wasserstein_sq
-from openqml.sim import PauliLindbladPlan, PauliZSamplingPlan, select_bitstring_subspace
+from openqml.sim import PauliLindbladPlan, PauliZSamplingPlan, _rust, select_bitstring_subspace
 
 
 def test_bitstring_solver_preserves_wide_complex_matrix_elements():
@@ -48,6 +48,59 @@ def test_weighted_lindblad_path_and_budget():
         pytest.fail(f"Incorrect signed trajectory result: {report}")
     with pytest.raises(oq.ResourceError):
         model.estimate(oq.PauliString("Z"), 1, samples=100, max_weight=1.1)
+
+
+@pytest.mark.parametrize("rate", [0.0, 0.55])
+def test_rust_lindblad_preserves_wide_labels_and_signed_dynamics(rate):
+    if _rust.lindblad_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    width, strength, elapsed = 10_000, 0.37, 0.64
+    wire = width - 1
+    h = oq.SparsePauliString(width, {0: "Z", wire: "X"}, strength)
+    observable = oq.SparsePauliString(width, {wire: "Y"}, -0.9)
+    plan = PauliLindbladPlan(oq.SparseHamiltonian((h,)), {(wire, "X"): rate})
+    options = {"samples": 20_000, "seed": 13}
+    rust = plan.estimate(observable, elapsed, backend="rust", **options)
+    python = plan.estimate(observable, elapsed, backend="python", **options)
+    expected = 0.9 * math.exp(-2 * rate * elapsed) * math.sin(2 * strength * elapsed)
+    for result in (rust, python):
+        np.testing.assert_allclose(result.value, expected, atol=5 * result.standard_error)
+    assert rust.backend == "rust"
+    assert rust.weight_bound == python.weight_bound
+    assert plan.estimate(observable, elapsed, **options) == rust
+    with pytest.raises(oq.ResourceError, match="closed orbit"):
+        plan.estimate(observable, elapsed, backend="rust", max_orbit_states=1, **options)
+    with pytest.raises(oq.ResourceError, match="max_jumps"):
+        plan.estimate(observable, elapsed, backend="rust", max_jumps=1, **options)
+
+
+def test_rust_lindblad_initial_moments_and_optional_fallback(monkeypatch):
+    model = PauliLindbladPlan(oq.Hamiltonian((oq.PauliString("X", 0.5),)), {})
+    observable = oq.PauliString("Y")
+    calls = []
+
+    def initial(word):
+        calls.append(word.sites)
+        return float(word.sites == ((0, "Y"),))
+
+    if _rust.lindblad_kernel() is not None:
+        rust = model.estimate(
+            observable, 0.5, samples=20_000, seed=13, initial_expectation=initial, backend="rust"
+        )
+        np.testing.assert_allclose(rust.value, math.cos(0.5), atol=5 * rust.standard_error)
+        assert len(calls) == len(set(calls)) == 2
+        calls.clear()
+        assert (
+            model.estimate(observable, 0.5, samples=10, seed=7, initial_expectation=initial).backend
+            == "python"
+        )
+        assert len(calls) == 10
+
+    monkeypatch.setattr(_rust, "lindblad_kernel", lambda: None)
+    predicted = model.estimate(observable, 0.5, samples=40, seed=13, backend="python")
+    assert model.estimate(observable, 0.5, samples=40, seed=13) == predicted
+    with pytest.raises(oq.MissingDependencyError, match="Rust trajectory kernel"):
+        model.estimate(observable, 0.5, samples=40, seed=13, backend="rust")
 
 
 def test_pauli_sampling_normalizes_born_law_and_respects_wire_order():

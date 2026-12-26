@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel
-from ..errors import ResourceError, ValidationError
+from ..errors import MissingDependencyError, ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.observables import (
     Hamiltonian,
@@ -40,6 +41,7 @@ class PauliLindbladEstimate:
     samples: int
     jumps: int
     weight_bound: float
+    backend: str = "python"
 
 
 class PauliLindbladPlan:
@@ -147,26 +149,26 @@ class PauliLindbladPlan:
         rates = np.cumsum(weights, dtype=float)
         return jumps, rates, max(0.0, coherent - decay)
 
-    def _orbit_growth(self, seed, limit):
-        if not self._growth or not limit:
-            return self._growth
+    def _orbit(self, seed, limit, *, keep_labels):
+        if not limit or (not self._growth and not keep_labels):
+            return None, self._growth
         pending = [seed]
         visited = {seed}
         worst = 0.0
         for x, z in pending:
             jumps, _, growth = self._row(x, z)
             worst = max(worst, growth)
-            if worst >= self._growth:
-                return self._growth
+            if worst >= self._growth and not keep_labels:
+                return None, self._growth
             for px, pz, _ in jumps:
                 label = px, pz
                 if label in visited:
                     continue
                 if len(visited) == limit:
-                    return self._growth
+                    return None, self._growth
                 visited.add(label)
                 pending.append(label)
-        return worst
+        return pending, worst
 
     def estimate(
         self,
@@ -179,6 +181,7 @@ class PauliLindbladPlan:
         max_weight: float = 100.0,
         max_jumps: int = 5_000_000,
         max_orbit_states: int = 256,
+        backend: Literal["auto", "python", "rust"] = "auto",
     ) -> PauliLindbladEstimate:
         """Estimate a Pauli expectation with Gillespie waiting times.
 
@@ -189,6 +192,11 @@ class PauliLindbladPlan:
         max_orbit_states, it supplies a tighter weight bound. Set this budget
         to zero to use the global bound directly. Weight and jump limits
         raise before returning a clipped estimate.
+
+        Auto can use Rust for large sample batches whose reachable orbit
+        fits the budgets. A user-supplied initial expectation runs on Python
+        by default. With explicit Rust it is evaluated once per reachable word.
+        Pin both the backend and seed to reproduce an individual sample stream.
         """
         if not isinstance(observable, (PauliString, SparsePauliString)):
             raise ValidationError("Provide a single Pauli observable.")
@@ -203,11 +211,30 @@ class PauliLindbladPlan:
         count = integer(samples, "samples", 2)
         jump_limit = integer(max_jumps, "max_jumps", 1)
         orbit_limit = integer(max_orbit_states, "max_orbit_states")
+        if backend not in ("auto", "python", "rust"):
+            raise ValidationError("backend must be 'auto', 'python', or 'rust'.")
         if duration < 0 or weight_limit < 1:
             raise ValidationError("Require nonnegative time and a weight budget of at least one.")
         observable_sites = _pauli_sites(observable)
         if not observable_sites or not observable.coefficient:
             return PauliLindbladEstimate(observable.coefficient, 0.0, count, 0, 1.0)
+
+        native = None
+        if duration and (backend == "rust" or (backend == "auto" and initial_expectation is None)):
+            from ._rust import lindblad_kernel
+
+            native = lindblad_kernel()
+            if native is None and backend == "rust":
+                raise MissingDependencyError("This OpenQML build has no Rust trajectory kernel.")
+
+        def terminal(x, z):
+            if initial_expectation is None:
+                return float(x == 0)
+            word = SparsePauliString(self.num_qubits, tuple(_sites(x, z)))
+            moment = real(initial_expectation(word))
+            if abs(moment) > 1:
+                raise ValidationError("Initial Pauli expectations must lie in [-1, 1].")
+            return moment
 
         x0, z0 = _site_masks(observable_sites)
         row_bytes = (len(self._hamiltonian) + 1) * (196 + 2 * self._word_bytes)
@@ -218,7 +245,11 @@ class PauliLindbladPlan:
         orbit_limit = min(
             orbit_limit, max(0, available - row_bytes) // (224 + 2 * self._word_bytes)
         )
-        growth = self._orbit_growth((x0, z0), orbit_limit) if duration else 0.0
+        labels, growth = (
+            self._orbit((x0, z0), orbit_limit, keep_labels=native is not None)
+            if duration
+            else (None, 0.0)
+        )
         log_bound = growth * duration
         if log_bound > math.log(weight_limit):
             raise ResourceError("Lindblad trajectory weight may exceed max_weight.")
@@ -226,6 +257,37 @@ class PauliLindbladPlan:
         if not math.isfinite(abs(observable.coefficient) * bound):
             raise ResourceError("Weighted observable exceeds finite precision.")
         rng = np.random.default_rng(seed)
+        scale = observable.coefficient * bound
+        if native is not None:
+            from ._rust import lindblad_estimate
+
+            # Pass row IDs across the ABI. Python retains the full-width bit masks.
+            table_bytes = 0 if labels is None else len(labels) * (4 * row_bytes + 256)
+            limit_u64 = np.iinfo(np.uint64).max
+            ready = (
+                labels is not None
+                and table_bytes <= available
+                and max(count, jump_limit) <= limit_u64
+            )
+            if ready and (backend == "rust" or count >= len(labels)):
+                mean, error, jumps = lindblad_estimate(
+                    native,
+                    labels,
+                    self._row,
+                    terminal,
+                    duration=duration,
+                    log_bound=log_bound,
+                    count=count,
+                    limit=jump_limit,
+                    seed=int(rng.bit_generator.random_raw()),
+                )
+                return PauliLindbladEstimate(
+                    scale * mean, abs(scale) * error, count, jumps, bound, "rust"
+                )
+            if backend == "rust":
+                raise ResourceError(
+                    "Rust trajectories need a closed orbit within the supplied budgets."
+                )
         # Cap the cache by memory and evict together if dynamics explores a new region.
         cache_size = max(1, available // (2 * row_bytes))
         rows = {}
@@ -260,17 +322,9 @@ class PauliLindbladPlan:
                 x, z, phase = jumps[pick]
                 sign *= phase
 
-            if initial_expectation is None:
-                moment = float(x == 0)
-            else:
-                word = SparsePauliString(self.num_qubits, tuple(_sites(x, z)))
-                moment = real(initial_expectation(word))
-                if abs(moment) > 1:
-                    raise ValidationError("Initial Pauli expectations must lie in [-1, 1].")
-            value = sign * (math.exp(log_weight) / bound) * moment
+            value = sign * (math.exp(log_weight) / bound) * terminal(x, z)
             delta = value - mean
             mean += delta / index
             m2 += delta * (value - mean)
-        scale = observable.coefficient * bound
         error = abs(scale) * math.sqrt(max(0.0, m2) / (count - 1) / count)
         return PauliLindbladEstimate(scale * mean, error, count, total_jumps, bound)

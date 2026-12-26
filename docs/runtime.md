@@ -179,7 +179,13 @@ rate when an explicit map is supplied.
 ```python
 import math
 
-from openqml import Circuit, NoisyDensityExecutor, PauliString, SparsePauliLindbladModel, mitigate_pec
+from openqml import (
+    Circuit,
+    NoisyDensityExecutor,
+    PauliString,
+    SparsePauliLindbladModel,
+    mitigate_pec,
+)
 
 circuit = Circuit(2).h(0).cx(0, 1)
 single, pair = 0.002, 0.010
@@ -337,8 +343,16 @@ from openqml.sim import PauliLindbladPlan
 
 plan = PauliLindbladPlan(Hamiltonian((PauliString("X", 0.3),)), {(0, "X"): 0.5})
 estimate = plan.estimate(PauliString("Y"), 0.7, samples=12000, seed=19)
-print(estimate.value, estimate.standard_error)
+print(estimate.value, estimate.standard_error, estimate.backend)
 ```
+
+OpenQML wheels include a Rust kernel for the trajectory loop. The default
+`backend="auto"` can select it when the complete reachable orbit fits the
+orbit and memory budgets. Use `backend="python"` to sample on demand or
+`backend="rust"` to require the compiled kernel for a nontrivial evolution.
+Pin the backend and seed when saving a sample stream for later use. With
+explicit Rust, an initial expectation function is evaluated once per
+reachable word before sampling.
 
 The scope is the local Pauli jump specialization of
 [Slezak et al.](https://arxiv.org/abs/2612.30780).

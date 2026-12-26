@@ -1,16 +1,19 @@
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import sysconfig
 import tempfile
 import warnings
+from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.errors import CCompilerError, ExecError, PlatformError
 
 _BUILD_ERRORS = (CCompilerError, ExecError, PlatformError, OSError)
+_RUST_EXTENSION = "openqml.sim._rust_kernels"
 
 
 def _env_disabled(name: str) -> bool:
@@ -120,7 +123,7 @@ def _detect_openmp_flags(compiler, compiler_type: str) -> tuple[list[str], list[
 
 
 class _OptionalBuildExt(build_ext):
-    """Add C99, optimization, SIMD, and OpenMP flags with clean fallback."""
+    """Build the optional C99 and Rust libraries."""
 
     def run(self):
         try:
@@ -142,6 +145,8 @@ class _OptionalBuildExt(build_ext):
         omp_cflags, omp_lflags = _detect_openmp_flags(self.compiler, compiler_type)
 
         for ext in self.extensions:
+            if ext.name == _RUST_EXTENSION:
+                continue
             c_args = list(getattr(ext, "extra_compile_args", None) or ())
             l_args = list(getattr(ext, "extra_link_args", None) or ())
             if compiler_type != "msvc":
@@ -164,8 +169,11 @@ class _OptionalBuildExt(build_ext):
 
     def build_extension(self, ext):
         try:
-            super().build_extension(ext)
-        except _BUILD_ERRORS as exc:
+            if ext.name == _RUST_EXTENSION:
+                self._build_rust(ext)
+            else:
+                super().build_extension(ext)
+        except (*_BUILD_ERRORS, subprocess.CalledProcessError) as exc:
             if getattr(ext, "optional", False):
                 warnings.warn(
                     f"Optional extension {ext.name!r} failed to build ({exc}); "
@@ -176,13 +184,42 @@ class _OptionalBuildExt(build_ext):
                 return
             raise
 
+    def _build_rust(self, ext):
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            raise PlatformError("Install the Rust toolchain to build OpenQML's Rust kernels.")
+        directory = Path(self.build_temp) / "openqml-rust"
+        name = {"win32": "openqml_kernels.dll", "darwin": "libopenqml_kernels.dylib"}.get(
+            sys.platform, "libopenqml_kernels.so"
+        )
+        subprocess.run(
+            [
+                cargo,
+                "build",
+                "--manifest-path",
+                ext.sources[0],
+                "--target-dir",
+                str(directory),
+                "--release",
+                "--locked",
+                "--offline",
+            ],
+            check=True,
+        )
+        destination = Path(self.get_ext_fullpath(ext.name))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(directory / "release" / name, destination)
+
 
 require_native = _env_disabled("OPENQML_REQUIRE_NATIVE")
+require_rust = _env_disabled("OPENQML_REQUIRE_RUST")
 build_native = sys.implementation.name == "cpython" and not _env_disabled("OPENQML_PURE_PYTHON")
 if require_native and not build_native:
     raise RuntimeError("OPENQML_REQUIRE_NATIVE requires CPython and a native-enabled build.")
 if require_native and _env_disabled("OPENQML_NATIVE_ARCH"):
     raise RuntimeError("Distribution wheels must not use machine-specific compiler flags.")
+if require_rust and not build_native:
+    raise RuntimeError("OPENQML_REQUIRE_RUST requires a native-enabled CPython build.")
 stable_abi = sys.version_info >= (3, 11) and not sysconfig.get_config_var("Py_GIL_DISABLED")
 extensions = (
     [
@@ -198,6 +235,15 @@ extensions = (
     if build_native
     else []
 )
+if build_native and (require_rust or shutil.which("cargo")):
+    extensions.append(
+        Extension(
+            _RUST_EXTENSION,
+            ["rust/Cargo.toml"],
+            py_limited_api=stable_abi,
+            optional=not require_rust,
+        )
+    )
 
 setup(
     ext_modules=extensions,

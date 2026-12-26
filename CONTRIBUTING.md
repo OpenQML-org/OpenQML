@@ -12,6 +12,11 @@ Install the integrations needed for your change. CI also tests the
 `ruff format --check .`. For packaging changes, build with `python -m build`
 and check the distributions with `python -m twine check dist/*`.
 
+Install Rust 1.85 or later to build the Rust kernels from source. Run
+`cargo test --locked --offline --manifest-path rust/Cargo.toml` for kernel
+tests. Set `OPENQML_REQUIRE_RUST=1` when installing from source to require
+the compiled kernels. Published wheels include them.
+
 Add a focused regression test for a corrected numerical, execution or API
 contract. The installed package contains runtime modules and typing metadata.
 For performance measurements, report the workload, precision, device, and
