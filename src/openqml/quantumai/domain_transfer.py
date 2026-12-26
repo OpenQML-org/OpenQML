@@ -17,6 +17,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.linalg import polar
 
+from ._density_metrics import bures_wasserstein_squared
+
 
 @dataclass(frozen=True, slots=True)
 class DomainAlignmentResult:
@@ -42,20 +44,9 @@ class FewShotTransferResult:
     target_risk_bound: float
 
 
-def _psd_sqrt(mat: np.ndarray) -> np.ndarray:
-    vals, vecs = np.linalg.eigh(0.5 * (mat + mat.conj().T))
-    return (vecs * np.sqrt(np.clip(vals, 0.0, None))) @ vecs.conj().T
-
-
 def bures_wasserstein_sq(rho: np.ndarray, sigma: np.ndarray) -> float:
     """Squared Bures-Wasserstein distance d_BW^2(rho, sigma) = Tr(rho) + Tr(sigma) - 2 sqrt(F)."""
-    r = np.asarray(rho, dtype=np.complex128)
-    s = np.asarray(sigma, dtype=np.complex128)
-    sr = _psd_sqrt(r)
-    M = sr @ s @ sr
-    vals = np.linalg.eigvalsh(0.5 * (M + M.conj().T))
-    fid_sqrt = float(np.sum(np.sqrt(np.clip(vals, 0.0, None))))
-    return float(max(0.0, np.real(np.trace(r) + np.trace(s) - 2.0 * fid_sqrt)))
+    return bures_wasserstein_squared(rho, sigma)
 
 
 def quantum_mmd_sq(ens_a: np.ndarray, ens_b: np.ndarray, *, gamma: float) -> float:

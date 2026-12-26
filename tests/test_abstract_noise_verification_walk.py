@@ -200,3 +200,135 @@ def test_batched_clifford_generator_verification():
     result = verify_approximate(Circuit(128).x(127), Circuit(128), tolerance=0.01)
     if result.status != "rejected" or result.lower_infidelity != 1:
         pytest.fail("Clifford sign-flip detection failed.")
+
+
+def test_abstract_ibm_basis_and_custom_rules():
+    router = UnifiedSimRouter(RouterConfig(max_memory_mb=256))
+    ibm_basis = {"rz": 1, "sx": 1, "x": 1, "cx": 10}
+    report = router.preflight_abstract(
+        4, {"h": 2, "iswap": 1, "cswap": 1, "cp": 1}, target_costs=ibm_basis
+    )
+    if set(report.gate_counts) - set(ibm_basis):
+        pytest.fail(f"Decomposed outside IBM basis: {report.gate_counts}")
+    custom = router.preflight_abstract(
+        4,
+        {"my_block": 3},
+        target_costs={"my_native": 2},
+        rules={"my_block": (("my_native", "my_native"),)},
+        merge_default_rules=False,
+        memory_copies=1,
+    )
+    if custom.weighted_cost != 12 or dict(custom.gate_counts) != {"my_native": 6}:
+        pytest.fail(f"Custom rules failed: {custom}")
+
+
+def test_pauli_verify_wire_map_bindings_and_custom_generators():
+    from openqml.ir.parameters import Parameter
+
+    theta = Parameter("theta")
+    orig = Circuit(4).h(0).cx(0, 1).rz(theta, 1)
+    # Physical routing: logical 0->2, 1->0, 2->1, 3->3
+    routed = Circuit(4).h(2).cx(2, 0).rz(theta, 0)
+    ok = verify_approximate(
+        orig, routed, tolerance=1e-9, bindings={"theta": 0.4}, wire_map={0: 2, 1: 0, 2: 1, 3: 3}
+    )
+    if ok.status != "accepted" or ok.upper_infidelity > 1e-9:
+        pytest.fail(f"Routed + bound verification failed: {ok}")
+
+    perturbed = Circuit(4).h(2).cx(2, 0).rz(0.45, 0)
+    rej = verify_approximate(
+        orig,
+        perturbed,
+        tolerance=1e-6,
+        bindings={"theta": 0.4},
+        wire_map=[2, 0, 1, 3],
+        generators=[(1, "X")],
+    )
+    if rej.status != "rejected" or rej.checked_generators != 1:
+        pytest.fail(f"Targeted generator rejection failed: {rej}")
+
+
+def test_quasistatic_k_local_triggers_explicit_virtual_and_custom_evaluator():
+    # 3-qubit correlated ZZZ fluctuator with custom trigger predicate
+    src3 = PauliFluctuator(
+        (0, 1, 2),
+        (("ZZZ", 0.2),),
+        0.25,
+        trigger=lambda op: op.name == "cx",
+    )
+    model = QuasistaticPauliModel([src3])
+    c = Circuit(3).h(0).cx(0, 1).cx(1, 2)
+    rho = model.density(c)
+    np.testing.assert_allclose(np.trace(rho), 1.0, atol=1e-12)
+    if np.linalg.eigvalsh(rho).min() < -1e-12:
+        pytest.fail("3-qubit fluctuator density is not positive.")
+
+    # any_wire crosstalk trigger + explicit virtual_indices surviving circuit copy
+    xtalk = PauliFluctuator((0, 1), (("XZ", 0.1),), 0.2, trigger="any_wire")
+    m2 = QuasistaticPauliModel([xtalk])
+    base = Circuit(2).z(0)
+    corrected, weight, virtual = m2.sample_pec(base, seed=3, return_virtual_indices=True)
+    rebuilt = Circuit(corrected.num_qubits, operations=corrected.operations)
+    rho_implicit = m2.density(corrected)
+    rho_explicit = m2.density(rebuilt, virtual_indices=virtual)
+    np.testing.assert_allclose(rho_implicit, rho_explicit, atol=1e-12)
+
+    # Pluggable evaluator decoupled from dense density readout
+    source = PauliFluctuator((0,), (("X", 0.2),), 0.2)
+    m_eval = QuasistaticPauliModel([source])
+    c1 = Circuit(1).z(0).z(0)
+    calls = 0
+
+    def custom_eval(circ):
+        nonlocal calls
+        calls += 1
+        r = m_eval.density(circ)
+        return float((r[0, 0] - r[1, 1]).real)
+
+    res = m_eval.mitigate_expectation(c1, samples=512, seed=11, evaluator=custom_eval)
+    if calls != 513 or abs(res.value - 1.0) > 5 * res.std_error:
+        pytest.fail(f"Custom evaluator PEC failed: {res}, calls={calls}")
+
+
+def test_quantum_walk_custom_coin_wavepacket_payoff_and_multistart():
+    pricer = QuantumWalkPricer(16)
+    # Custom Gaussian initial wavepacket (full 2n+1 support)
+    grid = np.arange(-16, 17, dtype=float)
+    gauss = np.exp(-0.25 * grid**2)
+    x_full, p_full = pricer.distribution(0.6, initial_state=gauss)
+    if len(x_full) != 33:
+        pytest.fail(f"Expected full support length 33, got {len(x_full)}")
+    np.testing.assert_allclose(p_full.sum(), 1.0, atol=1e-12)
+
+    # Time-dependent 2x2 unitary coin
+    def td_coin(step):
+        ang = 0.4 + 0.02 * step
+        return np.array([[math.cos(ang), math.sin(ang)], [math.sin(ang), -math.cos(ang)]])
+
+    _, p_td = pricer.distribution(0.4, coin=td_coin)
+    np.testing.assert_allclose(p_td.sum(), 1.0, atol=1e-12)
+
+    # Custom straddle payoff equals call + put
+    strikes = np.array([90.0, 100.0, 110.0])
+    args = dict(spot=100, maturity=1.0, rate=0.03, scale=0.3, theta=0.7)
+    call = pricer.prices(strikes, option="call", **args)
+    put = pricer.prices(strikes, option="put", **args)
+    straddle = pricer.prices(strikes, payoff=lambda s, k: np.abs(s - k), **args)
+    np.testing.assert_allclose(straddle, call + put, atol=1e-11)
+
+    # Multi-start calibration with fit_eta=True and custom bounds
+    k_cal = np.linspace(80, 125, 10)
+    obs = pricer.prices(k_cal, spot=100, maturity=1.0, rate=0.03, scale=0.35, theta=0.65, eta=0.3)
+    fit = pricer.calibrate(
+        k_cal,
+        obs,
+        spot=100,
+        maturity=1.0,
+        rate=0.03,
+        fit_eta=True,
+        n_starts=3,
+        seed=7,
+        max_evaluations=300,
+    )
+    if fit.rmse > 1e-3:
+        pytest.fail(f"Multi-start fit_eta calibration failed: {fit}")

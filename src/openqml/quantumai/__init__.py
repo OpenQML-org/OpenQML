@@ -178,6 +178,7 @@ _EXPORTS: dict[str, str] = {
     "FloquetHoneycombDynamicalQECEngine": "floquet_honeycomb_dynamical_qec",
     "FloquetHoneycombReport": "floquet_honeycomb_dynamical_qec",
     "FloquetTimeCrystalMemory": "floquet_time_crystal_memory",
+    "floquet_modes": "floquet_time_crystal_memory",
     "FluctuationTheoremReport": "quantum_thermodynamic_demon",
     "fpaa_direct_collapse": "fpaa_causal",
     "fpaa_phase_angles": "fpaa_causal",

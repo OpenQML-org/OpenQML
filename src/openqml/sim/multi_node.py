@@ -2057,8 +2057,13 @@ class MultiNodeStateSimulator:
         total_time = float(time)
         if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
             raise ValidationError("steps must be a positive integer.")
-        if isinstance(order, bool) or order not in (1, 2):
-            raise ValidationError("order must be 1 or 2.")
+        if (
+            isinstance(order, bool)
+            or not isinstance(order, int)
+            or order < 1
+            or (order > 1 and order % 2 != 0)
+        ):
+            raise ValidationError("order must be 1 or a positive even integer (2, 4, 6, ...).")
 
         if initial_circuit is not None:
             _require_unitary_circuit(initial_circuit)
@@ -2279,17 +2284,29 @@ class MultiNodeStateSimulator:
             shard_mat = c * shard_mat + (neg_is * phases)[:, None] * p_ket
 
         dt = total_time / float(steps)
+
+        def _apply_suzuki(step_dt: float, ord_k: int) -> None:
+            if ord_k == 2:
+                half = 0.5 * step_dt
+                for term_info in compiled_terms:
+                    _apply_pauli_exp(*term_info, half)
+                for term_info in reversed(compiled_terms):
+                    _apply_pauli_exp(*term_info, half)
+                return
+            u_k = 1.0 / (4.0 - 4.0 ** (1.0 / (ord_k - 1)))
+            _apply_suzuki(u_k * step_dt, ord_k - 2)
+            _apply_suzuki(u_k * step_dt, ord_k - 2)
+            _apply_suzuki((1.0 - 4.0 * u_k) * step_dt, ord_k - 2)
+            _apply_suzuki(u_k * step_dt, ord_k - 2)
+            _apply_suzuki(u_k * step_dt, ord_k - 2)
+
         if order == 1:
             for _ in range(steps):
                 for term_info in compiled_terms:
                     _apply_pauli_exp(*term_info, dt)
         else:
-            half_dt = 0.5 * dt
             for _ in range(steps):
-                for term_info in compiled_terms:
-                    _apply_pauli_exp(*term_info, half_dt)
-                for term_info in reversed(compiled_terms):
-                    _apply_pauli_exp(*term_info, half_dt)
+                _apply_suzuki(dt, order)
 
         stats = AllToAllExchangeStats(
             intra_node_rounds=intra_rounds,

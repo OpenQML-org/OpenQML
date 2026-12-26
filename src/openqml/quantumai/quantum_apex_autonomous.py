@@ -10,6 +10,7 @@ import numpy as np
 from scipy.linalg import eigh, null_space, solve, svd
 
 from ..ir.core import integer
+from ._density_metrics import uhlmann_fidelity as _uhlmann_fidelity
 from ._lie_basis import (
     _su4_basis,
     admit_tokens,
@@ -18,7 +19,7 @@ from ._lie_basis import (
     reference_ket,
     token_coordinates,
 )
-from ._optical import OpticalSwitch, _dag, _mat_sqrt_psd, _uhlmann_fidelity
+from ._optical import OpticalSwitch, _dag, _mat_sqrt_psd
 from ._state_workspace import budget_bytes, require_bytes
 from .study_data import TextStudyData
 
@@ -619,16 +620,16 @@ class ContextualProbe:
 class ContinualSchedule:
     """Shared optimizer settings for both continual experiments."""
 
-    epochs: tuple[int, int]
+    epochs: tuple[int, ...]
     token_rate: float
-    semantic_rates: tuple[float, float]
+    semantic_rates: tuple[float, ...]
     fisher_noise: float
     semantic_penalty: float
     token_penalty: float
 
     def __post_init__(self):
-        if len(self.epochs) != 2 or len(self.semantic_rates) != 2:
-            raise ValueError("Specify lengths and semantic rates for two phases.")
+        if len(self.epochs) < 2 or len(self.epochs) != len(self.semantic_rates):
+            raise ValueError("Specify matching phase lengths and semantic rates for >= 2 phases.")
         for count in self.epochs:
             integer(count, "phase length", 1)
         rates = (self.token_rate, *self.semantic_rates)
@@ -849,6 +850,80 @@ class ApexAutonomousQuantumIntelligence:
         acc_a_after_naive = _acc(lrn_n, enc_n, phase_a)
 
         return acc_a_before, acc_a_after_qewc, acc_b_after_qewc, acc_a_after_naive
+
+    def run_multiphase_continual_experiment(
+        self,
+        phases: Sequence[Sequence[tuple[str, int]]],
+        schedule: ContinualSchedule,
+        *,
+        lie_decay: float,
+    ) -> dict[str, list[float]]:
+        """Run Q-EWC vs naive continual learning over an arbitrary sequence of >= 2 phases."""
+        if len(phases) < 2:
+            raise ValueError("phases must contain at least 2 task datasets.")
+        if len(phases) != len(schedule.epochs):
+            raise ValueError(
+                f"Expected {len(schedule.epochs)} phase datasets to match schedule; "
+                f"got {len(phases)}."
+            )
+
+        def _acc(
+            lrn: QuotientQNGRiemannianLearner,
+            enc: MagnusLieTextEncoder,
+            data: Sequence[tuple[str, int]],
+        ) -> float:
+            hits = 0
+            for t, y in data:
+                psi = lrn.u_sem @ enc.encode_state(t)
+                scores = [float(np.real(np.vdot(psi, p @ psi))) for p in lrn.povms]
+                if int(np.argmax(scores)) == y:
+                    hits += 1
+            return hits / max(len(data), 1)
+
+        enc_q, lrn_q = self._new_learner()
+        enc_n, lrn_n = self._new_learner()
+        qfim_acc = None
+        acc_after_own: list[float] = []
+
+        for idx, phase_data in enumerate(phases):
+            step_kwargs = dict(
+                epochs=schedule.epochs[idx],
+                lr_token=schedule.token_rate,
+                lr_sem=schedule.semantic_rates[idx],
+                lie_decay=lie_decay,
+            )
+            if idx == 0:
+                lrn_q.train_riemannian_cg_quotient_qng(enc_q, phase_data, **step_kwargs)
+                enc_n.token_hermitians = {k: v.copy() for k, v in enc_q.token_hermitians.items()}
+                lrn_n.u_sem = lrn_q.u_sem.copy()
+                qfim_acc = lrn_q.compute_mixed_sld_qfim(
+                    enc_q, phase_data, depol_p=schedule.fisher_noise
+                )
+            else:
+                u_anchor = lrn_q.u_sem.copy()
+                tok_anchor = {k: v.copy() for k, v in enc_q.token_hermitians.items()}
+                lrn_q.train_riemannian_cg_quotient_qng(
+                    enc_q,
+                    phase_data,
+                    **step_kwargs,
+                    qewc_qfim=qfim_acc,
+                    qewc_u_star=u_anchor,
+                    qewc_lambda=schedule.semantic_penalty,
+                    qewc_token_anchor=tok_anchor,
+                    qewc_token_lambda=schedule.token_penalty,
+                )
+                lrn_n.train_riemannian_cg_quotient_qng(enc_n, phase_data, **step_kwargs)
+                qfim_cur = lrn_q.compute_mixed_sld_qfim(
+                    enc_q, phase_data, depol_p=schedule.fisher_noise
+                )
+                qfim_acc = qfim_acc + qfim_cur
+            acc_after_own.append(_acc(lrn_q, enc_q, phase_data))
+
+        return {
+            "phase_accuracies_after_own": acc_after_own,
+            "final_qewc_accuracies": [_acc(lrn_q, enc_q, p) for p in phases],
+            "final_naive_accuracies": [_acc(lrn_n, enc_n, p) for p in phases],
+        }
 
     def run_apex_suite(
         self,

@@ -1,7 +1,8 @@
 """Tolerance-aware unitary compilation checks in the Hermitian Pauli basis."""
 
 import math
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 
 from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
@@ -25,6 +26,85 @@ class PauliVerificationReport:
     peak_terms: int
 
 
+def _normalize_wire_map(
+    wire_map: Mapping[int, int] | Sequence[int] | None,
+    width: int,
+) -> dict[int, int] | None:
+    """Return inverse map {physical_wire_in_compiled -> logical_wire_in_original}."""
+    if wire_map is None:
+        return None
+    if isinstance(wire_map, Mapping):
+        forward = {
+            integer(k, "logical wire"): integer(v, "physical wire") for k, v in wire_map.items()
+        }
+    elif isinstance(wire_map, Sequence) and not isinstance(wire_map, (str, bytes)):
+        if len(wire_map) != width:
+            raise ValidationError("wire_map sequence length must equal the circuit width.")
+        forward = {i: integer(v, "physical wire") for i, v in enumerate(wire_map)}
+    else:
+        raise ValidationError("wire_map must be a mapping or sequence of wire indices.")
+    if set(forward.keys()) != set(range(width)) or set(forward.values()) != set(range(width)):
+        raise ValidationError("wire_map must be a bijection over 0..num_qubits-1.")
+    return {phys: log for log, phys in forward.items()}
+
+
+def _remap_circuit_wires(circuit: Circuit, inverse_map: Mapping[int, int]) -> Circuit:
+    remapped = tuple(
+        replace(op, qubits=tuple(inverse_map[q] for q in op.qubits)) for op in circuit.operations
+    )
+    return Circuit(circuit.num_qubits, operations=remapped, global_phase=circuit.global_phase)
+
+
+def _bind_if_needed(circuit: Circuit, bindings: Mapping[str, float] | None) -> Circuit:
+    if not circuit.parameters:
+        return circuit
+    if bindings is None:
+        raise ValidationError(
+            "Approximate verification requires bound unitary IR circuits or explicit bindings."
+        )
+    if not isinstance(bindings, Mapping):
+        raise ValidationError("bindings must be a mapping from parameter names to real values.")
+    relevant = {name: real(bindings[name]) for name in circuit.parameters if name in bindings}
+    if len(relevant) != len(circuit.parameters):
+        missing = sorted(set(circuit.parameters) - set(relevant))
+        raise ValidationError(f"Missing parameter bindings: {missing}.")
+    return circuit.bind(relevant)
+
+
+def _normalize_generators(
+    generators: Sequence[tuple[int, str]] | None,
+    width: int,
+    active: list[int],
+) -> tuple[list[tuple[int, str]], bool]:
+    if generators is None:
+        return [(q, axis) for q in active for axis in ("X", "Z")], True
+    if (
+        isinstance(generators, (str, bytes))
+        or not isinstance(generators, Sequence)
+        or not generators
+    ):
+        raise ValidationError(
+            "generators must be a nonempty sequence of (wire, 'X'|'Y'|'Z') pairs."
+        )
+    parsed: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for item in generators:
+        if not isinstance(item, Sequence) or isinstance(item, (str, bytes)) or len(item) != 2:
+            raise ValidationError("Each generator must be a (wire, axis) pair.")
+        q = integer(item[0], "generator wire")
+        axis = item[1]
+        if not (0 <= q < width) or axis not in {"X", "Y", "Z"}:
+            raise ValidationError(
+                f"Invalid generator {(q, axis)!r}; expected wire in 0..{width - 1} and X/Y/Z."
+            )
+        pair = (q, axis)
+        if pair not in seen:
+            seen.add(pair)
+            parsed.append(pair)
+    complete = all((q, axis) in seen for q in active for axis in ("X", "Z"))
+    return parsed, complete
+
+
 def verify_approximate(
     original: Circuit,
     compiled: Circuit,
@@ -35,14 +115,21 @@ def verify_approximate(
     max_memory_mb: float = 256,
     max_work: int = 100_000_000,
     roundoff_margin: float = 1e-12,
+    bindings: Mapping[str, float] | None = None,
+    wire_map: Mapping[int, int] | Sequence[int] | None = None,
+    generators: Sequence[tuple[int, str]] | None = None,
 ) -> PauliVerificationReport:
-    """Check two bound unitary IR circuits, ignoring global phase.
+    """Check two unitary IR circuits, ignoring global phase.
+
+    Supports optional parameter bindings, logical-to-physical wire_map
+    remapping for routed circuits, and optional custom Pauli generator subsets.
 
     Let W = V†U. For each X/Z generator P the Pauli coefficient of P in
     W†PW equals 1 - 2 times the squared Pauli mass of W anticommuting with P.
-    The maximum of these masses lower-bounds process infidelity and their sum
-    upper-bounds it. Truncation intervals use the propagated normalized HS
-    error. Floating-point roundoff is padded, not interval-arithmetic certified.
+    The maximum of these masses lower-bounds process infidelity and, when all
+    active X/Z generators are checked, their sum upper-bounds it. Truncation
+    intervals use the propagated normalized HS error. Floating-point roundoff
+    is padded, not interval-arithmetic certified.
     """
     tol, cutoff, margin = real(tolerance), real(tau), real(roundoff_margin)
     limit = integer(max_terms, "max_terms", 1)
@@ -50,12 +137,19 @@ def verify_approximate(
     if not 0 <= tol <= 1 or cutoff < 0 or margin < 0:
         raise ValidationError("Require tolerance in [0, 1] and nonnegative cutoff and margin.")
     for circuit in (original, compiled):
-        if not isinstance(circuit, Circuit) or circuit.has_effects or circuit.parameters:
-            raise ValidationError("Approximate verification requires bound unitary IR circuits.")
+        if not isinstance(circuit, Circuit) or circuit.has_effects:
+            raise ValidationError("Approximate verification requires unitary IR circuits.")
+    original = _bind_if_needed(original, bindings)
+    compiled = _bind_if_needed(compiled, bindings)
+    for circuit in (original, compiled):
         if any(op.name not in _SUPPORTED_GATES | {"id", "barrier"} for op in circuit.operations):
             raise ValidationError("Circuit contains a gate unsupported by Pauli propagation.")
     if original.num_qubits != compiled.num_qubits:
         raise ValidationError("Circuit widths must match.")
+    width = original.num_qubits
+    inverse_map = _normalize_wire_map(wire_map, width)
+    if inverse_map is not None:
+        compiled = _remap_circuit_wires(compiled, inverse_map)
     a = tuple(op for op in original.operations if op.name not in {"id", "barrier"})
     b = tuple(op for op in compiled.operations if op.name not in {"id", "barrier"})
     # Equal prefixes and suffixes preserve process infidelity under conjugation.
@@ -67,10 +161,10 @@ def verify_approximate(
         tail += 1
     a, b = a[lo : len(a) - tail], b[lo : len(b) - tail]
     active = sorted({q for op in a + b for q in op.qubits})
-    total = 2 * len(active)
-    if total == 0:
+    gen_list, complete_cover = _normalize_generators(generators, width, active)
+    total = len(gen_list)
+    if not active:
         return PauliVerificationReport("accepted", 0.0, 0.0, tol, 0, 0, 0)
-    width = original.num_qubits
     # Python fallback dictionaries and the native multi-word branching scratch
     # both scale with the number of retained Pauli words, not 2**width.
     words = (width + 63) // 64
@@ -81,7 +175,7 @@ def verify_approximate(
     miter = Circuit(width, operations=a).compose(Circuit(width, operations=b).inverse())
     if any(op.name not in _SUPPORTED_GATES | {"id", "barrier"} for op in miter.operations):
         raise ValidationError("Inverse lowering produced an unsupported Pauli gate.")
-    if all(op.name in CLIFFORD_GATES for op in miter.operations):
+    if generators is None and all(op.name in CLIFFORD_GATES for op in miter.operations):
         # Defer all Clifford actions to one bit-packed generator tableau.
         # Compact columns are indexed only by active wires.
         words = (total + 63) // 64
@@ -105,34 +199,32 @@ def verify_approximate(
     lower = upper = 0.0
     checked = peak = work = 0
     ops = max(1, len(miter.operations))
-    for q in active:
-        for axis in ("X", "Z"):
-            if work + ops > work_limit:
-                return PauliVerificationReport(
-                    "inconclusive", lower, 1.0, tol, checked, total, peak
-                )
-            plan = PauliPropagationPlan(
-                miter,
-                SparsePauliString(width, ((q, axis),)),
-                tau=cutoff,
-                w_max=None,
-                max_terms=min(limit, max(1, (work_limit - work) // ops)),
-            )
-            coefficient, truncation, terms = plan.generator_overlap()
-            if not math.isfinite(coefficient) or not math.isfinite(truncation):
-                raise ResourceError("Nonfinite Pauli propagation result.")
-            error = truncation + margin * ops
-            lower = max(lower, max(0.0, min(1.0, (1 - coefficient - error) / 2)))
-            upper = min(1.0, upper + max(0.0, (1 - coefficient + error) / 2))
-            checked += 1
-            peak = max(peak, terms)
-            work += ops * max(1, terms)
-            if lower > tol:
-                return PauliVerificationReport("rejected", lower, 1.0, tol, checked, total, peak)
-            if work > work_limit:
-                return PauliVerificationReport(
-                    "inconclusive", lower, 1.0, tol, checked, total, peak
-                )
-    upper = max(lower, upper)
+    for q, axis in gen_list:
+        if work + ops > work_limit:
+            return PauliVerificationReport("inconclusive", lower, 1.0, tol, checked, total, peak)
+        plan = PauliPropagationPlan(
+            miter,
+            SparsePauliString(width, ((q, axis),)),
+            tau=cutoff,
+            w_max=None,
+            max_terms=min(limit, max(1, (work_limit - work) // ops)),
+        )
+        coefficient, truncation, terms = plan.generator_overlap()
+        if not math.isfinite(coefficient) or not math.isfinite(truncation):
+            raise ResourceError("Nonfinite Pauli propagation result.")
+        error = truncation + margin * ops
+        lower = max(lower, max(0.0, min(1.0, (1 - coefficient - error) / 2)))
+        upper = min(1.0, upper + max(0.0, (1 - coefficient + error) / 2))
+        checked += 1
+        peak = max(peak, terms)
+        work += ops * max(1, terms)
+        if lower > tol:
+            return PauliVerificationReport("rejected", lower, 1.0, tol, checked, total, peak)
+        if work > work_limit:
+            return PauliVerificationReport("inconclusive", lower, 1.0, tol, checked, total, peak)
+    if not complete_cover:
+        upper = 1.0
+    else:
+        upper = max(lower, upper)
     status = "accepted" if upper <= tol else "inconclusive"
     return PauliVerificationReport(status, lower, upper, tol, checked, total, peak)

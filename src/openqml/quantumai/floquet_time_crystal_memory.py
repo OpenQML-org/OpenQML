@@ -14,6 +14,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.linalg import schur
+
+from ..compute.kernel import check_qubit_memory_budget, get_compute_kernel
+from ..errors import ValidationError
+from ..ir.core import integer
+from ..ir.parameters import real
+from ._state_workspace import require_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +37,9 @@ class FloquetDTCConfig:
     pulse_detuning: float
     leakage_strength: float
     seed: int | None = None
+    local_fields: np.ndarray | tuple[tuple[float, ...], ...] | None = None
+    disorder_scale: float = 0.0
+    max_memory_mb: float = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,18 +96,49 @@ def _tensor_power_x_kick(n_s: int, theta: float) -> np.ndarray:
     return out
 
 
+def floquet_modes(
+    propagator: np.ndarray,
+    period: float,
+    *,
+    unitary_tolerance: float = 1e-10,
+    max_memory_mb: float = 256,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ordered quasienergies and orthonormal complex Schur modes."""
+    duration, tolerance = real(period), real(unitary_tolerance)
+    matrix = np.asarray(propagator)
+    if matrix.ndim != 2 or not len(matrix) or matrix.shape[0] != matrix.shape[1]:
+        raise ValidationError("Provide a nonempty square Floquet propagator.")
+    if duration <= 0 or tolerance <= 0:
+        raise ValidationError("Period and unitary tolerance must be positive.")
+    get_compute_kernel().admit(12 * matrix.size, max_memory_mb)
+    matrix = np.asarray(matrix, dtype=np.complex128)
+    if not np.isfinite(matrix).all():
+        raise ValidationError("Floquet propagator must be finite.")
+    triangular, vectors = schur(matrix, output="complex")
+    spectrum = np.diag(triangular)
+    off_diagonal = np.linalg.norm(np.triu(triangular, k=1), ord="fro")
+    if off_diagonal > tolerance or np.max(np.abs(np.abs(spectrum) - 1)) > tolerance:
+        raise ValidationError("Floquet propagator must be unitary within the supplied tolerance.")
+    with np.errstate(over="ignore"):
+        energies = -np.angle(spectrum) / duration
+    if not np.isfinite(energies).all():
+        raise ValidationError("Floquet quasienergies exceed finite precision.")
+    order = np.argsort(energies, kind="stable")
+    return energies[order], vectors[:, order]
+
+
 def verify_pi_pairing_spectrum(
     u_floquet_sector: np.ndarray,
     period: float = 1.0,
 ) -> tuple[float, np.ndarray]:
-    """Return max deviation from antipodal (lambda, -lambda) pi/T pairing and sorted
-    quasienergies.
-    """
-    evals = np.linalg.eigvals(u_floquet_sector)
-    dists = np.abs(evals[:, None] + evals[None, :])
-    max_dev = float(np.max(np.min(dists, axis=1)))
-    quasi = np.sort(-np.angle(evals) / float(period))
-    return max_dev, quasi
+    """Return the largest distance to an antipodal eigenvalue and quasienergies."""
+    quasi, _ = floquet_modes(u_floquet_sector, period)
+    phases = np.sort(np.mod(-quasi * period, 2 * np.pi))
+    candidates = np.concatenate(([phases[-1] - 2 * np.pi], phases, [phases[0] + 2 * np.pi]))
+    antipodes = np.mod(phases + np.pi, 2 * np.pi)
+    nearest = np.searchsorted(candidates, antipodes)
+    delta = np.minimum(antipodes - candidates[nearest - 1], candidates[nearest] - antipodes)
+    return float(np.max(2 * np.sin(delta / 2))), quasi
 
 
 class FloquetTimeCrystalMemory:
@@ -105,14 +146,47 @@ class FloquetTimeCrystalMemory:
 
     def __init__(self, config: FloquetDTCConfig) -> None:
         self.config = config
-        self.k_sectors = int(config.num_sectors)
-        self.n_s = int(config.spins_per_sector)
+        self.k_sectors = integer(config.num_sectors, "num_sectors", 1)
+        self.n_s = integer(config.spins_per_sector, "spins_per_sector", 1)
+        if real(config.period) <= 0:
+            raise ValidationError("Floquet period must be positive.")
+        for value in (
+            config.j1_coupling,
+            config.j2_coupling,
+            config.stark_intra,
+            config.stark_inter,
+            config.pulse_detuning,
+            config.leakage_strength,
+        ):
+            real(value)
+        scale = real(config.disorder_scale)
+        if scale < 0 or (scale and config.local_fields is not None):
+            raise ValidationError(
+                "Supply either local fields or an explicit nonnegative disorder scale."
+            )
+        self._budget = check_qubit_memory_budget(
+            self.n_s,
+            exponent_scale=2,
+            copies=8 * self.k_sectors**2,
+            max_memory_mb=config.max_memory_mb,
+            label="Floquet propagation",
+        )
         self.d_sec = 1 << self.n_s
         self.dim = self.k_sectors * self.d_sec
-        self._rng = np.random.default_rng(config.seed)
         self._spins = _sector_z_spins(self.n_s)
         self._z_ord = np.mean(self._spins, axis=1)
-        self._h_fields = self._rng.uniform(-0.15, 0.15, size=(self.k_sectors, self.n_s))
+        shape = (self.k_sectors, self.n_s)
+        if config.local_fields is not None:
+            if np.iscomplexobj(config.local_fields):
+                raise ValidationError("Local fields must be real.")
+            fields = np.array(config.local_fields, dtype=float, copy=True)
+            if fields.shape != shape or not np.isfinite(fields).all():
+                raise ValidationError("Supply a finite field per sector and spin.")
+        elif scale:
+            fields = np.random.default_rng(config.seed).uniform(-scale, scale, size=shape)
+        else:
+            fields = np.zeros(shape)
+        self._h_fields = fields
         self._stored_keys: dict[int, list[np.ndarray]] = {k: [] for k in range(self.k_sectors)}
         self._sector_states: dict[int, np.ndarray] = {}
         for k in range(self.k_sectors):
@@ -122,6 +196,7 @@ class FloquetTimeCrystalMemory:
 
     def build_sector_hamiltonian(self, sector_id: int) -> np.ndarray:
         """Exact (d_sec,) diagonal Stark-Ising-NNN eigenvalues for sector k."""
+        sector_id = self._sector(sector_id)
         s = self._spins
         e_diag = np.zeros(self.d_sec, dtype=np.float64)
         if self.n_s >= 2:
@@ -140,8 +215,8 @@ class FloquetTimeCrystalMemory:
         leakage: float | None = None,
     ) -> np.ndarray:
         """Exact (D, D) complex128 Floquet unitary U_F = U_leak(eta) U_kick(eps) U_frag(T)."""
-        eps = self.config.pulse_detuning if detuning is None else float(detuning)
-        eta = self.config.leakage_strength if leakage is None else float(leakage)
+        eps = self.config.pulse_detuning if detuning is None else real(detuning)
+        eta = self.config.leakage_strength if leakage is None else real(leakage)
         theta = 0.5 * np.pi * (1.0 - eps)
         u_kick = _tensor_power_x_kick(self.n_s, theta)
         u_total = np.zeros((self.dim, self.dim), dtype=np.complex128)
@@ -167,6 +242,7 @@ class FloquetTimeCrystalMemory:
 
     def sector_projectors(self) -> list[np.ndarray]:
         """Return orthogonal Krylov projectors [P_0, ..., P_{K-1}]."""
+        require_bytes(16 * self.k_sectors * self.dim**2, self._budget, "Sector projectors")
         projs: list[np.ndarray] = []
         for k in range(self.k_sectors):
             p = np.zeros((self.dim, self.dim), dtype=np.complex128)
@@ -175,29 +251,43 @@ class FloquetTimeCrystalMemory:
             projs.append(p)
         return projs
 
+    def _sector(self, sector_id: int) -> int:
+        index = integer(sector_id, "sector_id")
+        if index >= self.k_sectors:
+            raise ValidationError("Sector index is out of range.")
+        return index
+
+    def _carrier(self, embedding: np.ndarray) -> np.ndarray:
+        vector = np.asarray(embedding, dtype=np.complex128).ravel()
+        if not 0 < vector.size <= self.d_sec // 2 or not np.isfinite(vector).all():
+            raise ValidationError("Supply a finite nonempty embedding that fits the carrier.")
+        scale = float(np.max(np.abs(vector)))
+        if not 0 < scale < np.inf:
+            raise ValidationError("The embedding must have a finite nonzero norm.")
+        scaled = vector / scale
+        output = np.zeros(self.d_sec, dtype=np.complex128)
+        output[: vector.size] = scaled / np.linalg.norm(scaled)
+        return output
+
     def encode_turn(
         self,
         sector_id: int,
         embedding: np.ndarray,
         turn_tag: str | None = None,
     ) -> int:
-        """Encode normalized vector into K_k^(+) DTC carrier; return slot index."""
+        """Encode an embedding into the sector carrier and return its slot."""
         del turn_tag
-        half = self.d_sec // 2
-        v = np.asarray(embedding, dtype=np.complex128).ravel()
-        if v.size < half:
-            v = np.pad(v, (0, half - v.size))
-        else:
-            v = v[:half]
-        v = v / max(float(np.linalg.norm(v)), 1e-15)
-        full_key = np.zeros(self.d_sec, dtype=np.complex128)
-        full_key[:half] = v
+        sector_id = self._sector(sector_id)
+        full_key = self._carrier(embedding)
         keys = self._stored_keys[sector_id]
+        count = 1 + sum(map(len, self._stored_keys.values()))
+        require_bytes(16 * (8 * self.dim**2 + count * self.d_sec), self._budget, "Floquet keys")
+        psi_k = sum(keys, full_key.copy())
+        norm = float(np.linalg.norm(psi_k))
+        if norm == 0:
+            raise ValidationError("The supplied key cancels the sector's coherent state.")
         keys.append(full_key)
-        # Coherent equal-weight superposition across stored turn keys inside K_k^(+)
-        psi_k = np.sum(np.stack(keys, axis=0), axis=0)
-        psi_k = psi_k / max(float(np.linalg.norm(psi_k)), 1e-15)
-        self._sector_states[sector_id] = psi_k
+        self._sector_states[sector_id] = psi_k / norm
         return len(keys) - 1
 
     def evolve_stroboscopic(
@@ -207,9 +297,20 @@ class FloquetTimeCrystalMemory:
         u_floquet: np.ndarray | None = None,
     ) -> np.ndarray:
         """Return trajectory array of shape (num_cycles, D) via exact U_F^m."""
-        u_f = self.build_floquet_unitary() if u_floquet is None else u_floquet
+        num_cycles = integer(num_cycles, "num_cycles", 1)
+        require_bytes(
+            16 * (8 * self.dim**2 + num_cycles * self.dim), self._budget, "Floquet trajectory"
+        )
+        u_f = self.build_floquet_unitary() if u_floquet is None else np.asarray(u_floquet)
         psi = np.asarray(psi0, dtype=np.complex128).ravel()
-        psi = psi / max(float(np.linalg.norm(psi)), 1e-15)
+        if u_f.shape != (self.dim, self.dim) or not np.isfinite(u_f).all():
+            raise ValidationError("Floquet propagator shape and values must match the register.")
+        if psi.shape != (self.dim,) or not np.isfinite(psi).all():
+            raise ValidationError("Initial state must be finite and match the register.")
+        norm = float(np.linalg.norm(psi))
+        if not 0 < norm < np.inf:
+            raise ValidationError("Initial state must have a finite nonzero norm.")
+        psi = psi / norm
         traj = np.empty((num_cycles, self.dim), dtype=np.complex128)
         cur = psi
         for m in range(num_cycles):
@@ -225,6 +326,7 @@ class FloquetTimeCrystalMemory:
         detuning: float | None = None,
     ) -> SubharmonicSpectrum:
         """Evaluate O_k(m), rFFT power spectrum, SFPR at omega = pi/T, and SNR."""
+        sector_id = self._sector(sector_id)
         if psi0 is None:
             psi0_full = np.zeros(self.dim, dtype=np.complex128)
             sl = slice(sector_id * self.d_sec, (sector_id + 1) * self.d_sec)
@@ -298,15 +400,9 @@ class FloquetTimeCrystalMemory:
         phase_kick: float = np.pi,
     ) -> RecallResult:
         """Execute zero-Softmax toggling-frame Born-rule resonant recall."""
-        half = self.d_sec // 2
-        q = np.asarray(query_embedding, dtype=np.complex128).ravel()
-        if q.size < half:
-            q = np.pad(q, (0, half - q.size))
-        else:
-            q = q[:half]
-        q = q / max(float(np.linalg.norm(q)), 1e-15)
-        q_sec = np.zeros(self.d_sec, dtype=np.complex128)
-        q_sec[:half] = q
+        sector_id = self._sector(sector_id)
+        phase_kick = real(phase_kick)
+        q_sec = self._carrier(query_embedding)
 
         keys = self._stored_keys[sector_id]
         # Build orthonormal completion basis inside sector K_k
@@ -399,4 +495,5 @@ __all__ = [
     "RecallResult",
     "FloquetTimeCrystalMemory",
     "verify_pi_pairing_spectrum",
+    "floquet_modes",
 ]

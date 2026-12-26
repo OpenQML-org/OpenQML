@@ -14832,7 +14832,7 @@ static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
             eps_hs = init_l2; eps_op = init_l1; hs_def = init_l2;
             total_dropped = init_nd;
         }
-        double damp = 1.0 - 4.0 * depol / 3.0;
+        double damp = 1.0 - depol;
         for (size_t k = 0; k < n_ops && n_terms > 0; ++k) {
             int code = op_p[k];
             size_t qa = (size_t)q0_p[k];

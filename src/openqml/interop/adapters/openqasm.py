@@ -1365,7 +1365,9 @@ def _format_angle(angle, cache=None):
     return result
 
 
-def _emit_qasm(circuit, version, *, max_output_statements, max_output_bytes, collect=True):
+def _emit_qasm(
+    circuit, version, *, max_output_statements, max_output_bytes, collect=True, repetitions=1
+):
     """Use one bounded emitter for planning and artifact construction."""
     lines, cache, count, size = [], {}, 0, 0
     lines_append = lines.append
@@ -1521,7 +1523,12 @@ def _emit_qasm(circuit, version, *, max_output_statements, max_output_bytes, col
             if collect:
                 lines_append(line)
 
-    emit_body(circuit)
+    if repetitions != 1 and (circuit.operations or circuit.global_phase.constant):
+        write(f"for int[64] openqml_iteration in [0:{repetitions - 1}] {{")
+        emit_body(circuit, indent="  ")
+        write("}")
+    else:
+        emit_body(circuit)
     return "\n".join(lines) + "\n" if collect else None
 
 
@@ -1608,6 +1615,7 @@ def to_openqasm(
     *,
     version=3,
     bindings=None,
+    repetitions=1,
     max_operations=100_000,
     max_depth=64,
     max_output_statements=100_000,
@@ -1619,6 +1627,14 @@ def to_openqasm(
 
     _check_circuit_limits(circuit, max_operations=max_operations, max_depth=max_depth)
     circuit = bound_for_export(circuit, bindings)
+    repetitions = integer(repetitions, "repetitions", 1)
+    if repetitions != 1 and (
+        version != 3 or circuit.parameters or circuit.has_effects or repetitions > 1 << 63
+    ):
+        raise conversion_error(
+            "QASM_REPEAT_UNSUPPORTED",
+            "Counted repeats require bound, unitary OpenQASM 3 and a signed 64-bit range.",
+        )
     if version == 2:
         from ...ir._control import flatten_static_control
 
@@ -1650,4 +1666,5 @@ def to_openqasm(
         version,
         max_output_statements=max_output_statements,
         max_output_bytes=max_output_bytes,
+        repetitions=repetitions,
     )

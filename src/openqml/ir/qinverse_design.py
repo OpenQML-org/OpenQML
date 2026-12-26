@@ -41,7 +41,7 @@ from typing import Any
 import numpy as np
 
 from .._random import resolve_seed
-from ..errors import ValidationError, _require_choice
+from ..errors import ResourceError, ValidationError, _require_choice
 from ..sim.dense import statevector as dense_statevector
 from .core import Circuit, CircuitBuilder, _require_circuit, integer
 from .observables import (
@@ -60,6 +60,7 @@ __all__ = (
     "GRAPEResult",
     "InverseCircuitDesigner",
     "InverseDesignReport",
+    "TrotterPlan",
     "QuantumHamiltonianDiscovery",
     "batched_frechet_derivatives",
     "batched_unitary_propagators",
@@ -950,7 +951,7 @@ def _append_pauli_rotation(builder: CircuitBuilder, word: str, angle: float) -> 
     ``rzz``) gates when possible, and falls back to basis-change + CNOT ladder
     + ``rz`` for mixed 2-body or >=3-body Pauli strings.
     """
-    if abs(angle) <= 1e-15:
+    if angle == 0:
         return
     support = [(q, ch) for q, ch in enumerate(word) if ch != "I"]
     if not support:
@@ -2156,6 +2157,41 @@ class QuantumHamiltonianDiscovery:
         )
 
 
+@dataclass(frozen=True)
+class TrotterPlan:
+    """A bound Suzuki–Trotter step kept separate from its repeat count."""
+
+    step: Circuit
+    repetitions: int
+
+    def __post_init__(self):
+        if not isinstance(self.step, Circuit) or self.step.has_effects or self.step.parameters:
+            raise ValidationError("The Trotter step must be a bound, unitary Circuit.")
+        object.__setattr__(self, "repetitions", integer(self.repetitions, "repetitions", 1))
+
+    @property
+    def expanded_operations(self) -> int:
+        return len(self.step.operations) * self.repetitions
+
+    def materialize(self, *, max_operations: int = 100_000) -> Circuit:
+        """Expand the loop only when a downstream backend requires a flat circuit."""
+        if self.expanded_operations > integer(max_operations, "max_operations", 1):
+            raise ResourceError("Trotter expansion exceeds max_operations.")
+        phase = real(self.step.global_phase.evaluate({}))
+        return Circuit(
+            self.step.num_qubits,
+            self.step.operations * self.repetitions if self.step.operations else (),
+            num_clbits=self.step.num_clbits,
+            global_phase=real(phase * self.repetitions) if phase else 0,
+        )
+
+    def to_openqasm3(self, **limits) -> str:
+        """Export a counted loop without materializing its iterations."""
+        from ..interop.adapters.openqasm import to_openqasm
+
+        return to_openqasm(self.step, version=3, repetitions=self.repetitions, **limits)
+
+
 class InverseCircuitDesigner:
     """Inverse metacompiler from target/discovered Hamiltonians to compact Trotter circuits.
 
@@ -2175,6 +2211,30 @@ class InverseCircuitDesigner:
             raise ValidationError(f"coeff_tol must be >= 0; got {self.coeff_tol}.")
         self.default_trotter_steps = integer(default_trotter_steps, "default_trotter_steps", 1)
 
+    def plan_trotter(
+        self,
+        hamiltonian: Any,
+        evolution_time: float,
+        *,
+        trotter_steps: int | None = None,
+        order: int = 2,
+        max_step_operations: int = 100_000,
+    ) -> TrotterPlan:
+        """Build one step and record repetition without expanding it."""
+        steps = (
+            self.default_trotter_steps
+            if trotter_steps is None
+            else integer(trotter_steps, "trotter_steps", 1)
+        )
+        step = self.compile_trotter(
+            hamiltonian,
+            real(evolution_time) / steps,
+            trotter_steps=1,
+            order=order,
+            max_operations=max_step_operations,
+        )
+        return TrotterPlan(step, steps)
+
     def compile_trotter(
         self,
         hamiltonian: Any,
@@ -2182,16 +2242,24 @@ class InverseCircuitDesigner:
         *,
         trotter_steps: int | None = None,
         order: int = 2,
+        max_operations: int = 100_000,
     ) -> Circuit:
         """Compile ``exp(-i H t)`` into a compact Suzuki-Trotter OpenQML ``Circuit``."""
         t = float(real(evolution_time))
+        limit = integer(max_operations, "max_operations", 1)
         steps = (
             self.default_trotter_steps
             if trotter_steps is None
             else integer(trotter_steps, "trotter_steps", 1)
         )
-        if isinstance(order, (bool, np.bool_)) or order not in (1, 2):
-            raise ValidationError(f"Trotter order must be 1 or 2; got {order}.")
+        is_valid_int = not isinstance(order, (bool, np.bool_)) and isinstance(
+            order, (int, np.integer)
+        )
+        if not is_valid_int or int(order) < 1 or (int(order) > 1 and int(order) % 2 != 0):
+            raise ValidationError(
+                f"Trotter order must be 1 or a positive even integer; got {order}."
+            )
+        order = int(order)
 
         num_qubits, term_map = _extract_hamiltonian_terms(hamiltonian, coeff_tol=self.coeff_tol)
         identity = "I" * num_qubits
@@ -2201,13 +2269,39 @@ class InverseCircuitDesigner:
         ordered_terms = sorted(term_map.items(), key=lambda kv: (_pauli_weight(kv[0]), kv[0]))
 
         builder = CircuitBuilder(num_qubits)
-        if abs(identity_coeff * t) > 1e-15:
+        if identity_coeff and t:
             builder.with_global_phase(-identity_coeff * t)
 
-        if not ordered_terms or abs(t) <= 1e-15:
+        if not ordered_terms or t == 0:
             return builder.build()
 
-        dt = t / float(steps)
+        # Gate-count upper bound before expanding recursive Suzuki factors.
+        counts = []
+        for word, _ in ordered_terms:
+            nx, ny, nz = (word.count(axis) for axis in "XYZ")
+            weight = nx + ny + nz
+            counts.append(
+                1
+                if weight == 1 or (weight == 2 and 2 in (nx, ny, nz))
+                else 2 * (weight - 1) + 1 + 2 * (nx + 2 * ny)
+            )
+        single = sum(counts)
+        estimated = (
+            single
+            if len(counts) == 1
+            else single * steps
+            if order == 1
+            else (2 * single - counts[-1]) * steps
+        )
+        if estimated > limit:
+            raise ResourceError("Trotter expansion exceeds max_operations. Use plan_trotter.")
+        if len(counts) > 1 and order > 2:
+            for _ in range(order // 2 - 1):
+                estimated *= 5
+                if estimated > limit:
+                    raise ResourceError("Suzuki recursion exceeds max_operations for this order.")
+
+        dt = t / steps if len(counts) > 1 else t
 
         if order == 1 or len(ordered_terms) == 1:
             if len(ordered_terms) == 1:
@@ -2217,6 +2311,28 @@ class InverseCircuitDesigner:
                 for _ in range(steps):
                     for word, coeff in ordered_terms:
                         _append_pauli_rotation(builder, word, 2.0 * coeff * dt)
+            return builder.build()
+
+        if order > 2:
+
+            def _emit_suzuki(step_dt: float, ord_k: int) -> None:
+                if ord_k == 2:
+                    for word, coeff in ordered_terms[:-1]:
+                        _append_pauli_rotation(builder, word, coeff * step_dt)
+                    last_w, last_c = ordered_terms[-1]
+                    _append_pauli_rotation(builder, last_w, 2.0 * last_c * step_dt)
+                    for word, coeff in reversed(ordered_terms[:-1]):
+                        _append_pauli_rotation(builder, word, coeff * step_dt)
+                    return
+                u_k = 1.0 / (4.0 - 4.0 ** (1.0 / (ord_k - 1)))
+                _emit_suzuki(u_k * step_dt, ord_k - 2)
+                _emit_suzuki(u_k * step_dt, ord_k - 2)
+                _emit_suzuki((1.0 - 4.0 * u_k) * step_dt, ord_k - 2)
+                _emit_suzuki(u_k * step_dt, ord_k - 2)
+                _emit_suzuki(u_k * step_dt, ord_k - 2)
+
+            for _ in range(steps):
+                _emit_suzuki(dt, order)
             return builder.build()
 
         # Compact 2nd-order Suzuki-Trotter with midpoint & inter-step boundary merging:

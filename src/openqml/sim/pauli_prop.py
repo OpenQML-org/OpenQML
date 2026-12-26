@@ -1080,10 +1080,10 @@ class PauliPropagationPlan:
         """Return the propagated single-Pauli self-overlap, HS truncation bound and peak terms.
 
         Unlike the zero-state expectation, this is the coefficient of the input
-        Pauli in the evolved Hermitian operator. The input must be unit weight.
+        Pauli in the evolved Hermitian operator. The input must have coefficient 1.0.
         """
         if len(self._init_map) != 1 or next(iter(self._init_map.values())) != 1.0:
-            raise ValidationError("Generator overlap requires one unit-weight Pauli.")
+            raise ValidationError("Generator overlap requires one unit-coefficient Pauli.")
         if self.depolarizing_rate != 0 or self.circuit.has_effects:
             raise ValidationError("Generator overlap requires noiseless unitary evolution.")
         result = self._run(bindings, read_coefficient=True)

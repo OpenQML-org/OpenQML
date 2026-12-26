@@ -15,6 +15,8 @@ from scipy.special import gammaln
 # ---------------------------------------------------------------------------
 from ..ir.core import integer
 from ..ir.parameters import real
+from ._density_metrics import bures_distance as _bures_distance
+from ._density_metrics import uhlmann_fidelity as _uhlmann_fidelity
 from ._lie_basis import hermitian_basis, lie_workspace, reference_ket, token_coordinates
 from ._optical import checked_channel, checked_isometry
 from ._state_workspace import budget_bytes, require_bytes
@@ -44,19 +46,6 @@ def _retract_stiefel_polar(X: np.ndarray, Xi: np.ndarray) -> np.ndarray:
     return U
 
 
-def _mat_sqrt_psd(M: np.ndarray) -> np.ndarray:
-    vals, vecs = np.linalg.eigh(_herm(M))
-    vals = np.clip(vals, 0.0, None)
-    return (vecs * np.sqrt(vals)) @ vecs.conj().T
-
-
-def _uhlmann_fidelity(rho: np.ndarray, sigma: np.ndarray) -> float:
-    sr = _mat_sqrt_psd(rho)
-    inner = _mat_sqrt_psd(sr @ _herm(sigma) @ sr)
-    val = float(np.real(np.trace(inner)))
-    return float(np.clip(val * val, 0.0, 1.0))
-
-
 def _trace_distance(rho: np.ndarray, sigma: np.ndarray) -> float:
     vals = np.linalg.eigvalsh(_herm(rho - sigma))
     return float(0.5 * np.sum(np.abs(vals)))
@@ -66,11 +55,6 @@ def _von_neumann_entropy(rho: np.ndarray, eps: float = 1e-12) -> float:
     vals = np.linalg.eigvalsh(_herm(rho))
     vals = vals[vals > eps]
     return float(-np.sum(vals * np.log2(vals)))
-
-
-def _bures_distance(rho: np.ndarray, sigma: np.ndarray) -> float:
-    fid = _uhlmann_fidelity(rho, sigma)
-    return float(np.sqrt(max(0.0, 2.0 * (1.0 - np.sqrt(max(0.0, fid))))))
 
 
 def _random_su(d: int, rng: np.random.Generator) -> np.ndarray:

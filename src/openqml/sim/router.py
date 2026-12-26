@@ -467,7 +467,16 @@ class UnifiedSimRouter:
         self.config = config or RouterConfig()
 
     def preflight_abstract(
-        self, num_qubits, gate_counts, *, target_costs, batch_size=1, max_operations=100_000
+        self,
+        num_qubits,
+        gate_counts,
+        *,
+        target_costs,
+        batch_size=1,
+        max_operations=100_000,
+        rules=None,
+        merge_default_rules=True,
+        memory_copies=4,
     ):
         """Estimate a shape-only workload before creating a circuit or selecting a route."""
         from ._abstract import estimate_abstract
@@ -480,6 +489,9 @@ class UnifiedSimRouter:
             max_operations=max_operations,
             max_memory_mb=self.config.max_memory_mb,
             max_qubits=self.config.sv_max_qubits,
+            rules=rules,
+            merge_default_rules=merge_default_rules,
+            memory_copies=memory_copies,
         )
 
     def estimate_all(self, profile: CircuitProfile) -> dict[EngineKind, ResourceEstimate]:
@@ -517,12 +529,18 @@ class UnifiedSimRouter:
         )
 
         # 2. Fused Statevector + Native C/OpenMP Kernel (or exact density/control-flow fallback)
+        def _pow2_scaled(base: float, exp_bits: int) -> float:
+            try:
+                return math.ldexp(base, exp_bits)
+            except OverflowError:
+                return float("inf")
+
         if pure_unitary:
-            sv_mb = (4.0 * elem_bytes * (1 << n)) / mb if n <= 40 else float("inf")
-            sv_flops = float(profile.n_raw_gates * (1 << min(n, 30)) * 8)
+            sv_mb = _pow2_scaled((4.0 * elem_bytes) / mb, n)
+            sv_flops = _pow2_scaled(float(profile.n_raw_gates * 8), min(n, 1000))
         else:
-            sv_mb = (4.0 * elem_bytes * (1 << (2 * n))) / mb if n <= 20 else float("inf")
-            sv_flops = float(max(1, profile.n_raw_gates) * (1 << min(2 * n, 30)) * 8)
+            sv_mb = _pow2_scaled((4.0 * elem_bytes) / mb, 2 * n)
+            sv_flops = _pow2_scaled(float(max(1, profile.n_raw_gates) * 8), min(2 * n, 1000))
         sv_width_ok = cfg.sv_max_qubits is None or n <= cfg.sv_max_qubits
         sv_ok = (
             noiseless and profile.observable_is_pauli and sv_width_ok and sv_mb <= cfg.max_memory_mb
@@ -537,7 +555,7 @@ class UnifiedSimRouter:
 
         # 3. Extended-Stabilizer Branching (unclamped branch estimate matching
         # ExtendedStabilizerPlan.compile)
-        branches = (1 << t) if t <= 30 else float("inf")
+        branches = _pow2_scaled(1.0, t)
         ext_mb = (branches * max(128.0, 32.0 * width)) / mb
         ext_ok = (
             noiseless

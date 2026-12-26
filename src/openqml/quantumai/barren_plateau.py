@@ -101,38 +101,53 @@ def estimate_dla_dimension(
     num_qubits: int,
     *,
     equivariant: bool = False,
+    generators: list[np.ndarray] | tuple[np.ndarray, ...] | None = None,
     max_basis: int = 256,
     tol: float = 1e-8,
 ) -> int:
-    """Compute/bound the Dynamical Lie Algebra dimension dim(g) via Lie closure."""
-    if num_qubits > 4:
+    """Compute/bound the Dynamical Lie Algebra dimension dim(g) via Lie closure.
+
+    When ``generators`` is supplied, computes the exact Lie closure of those
+    arbitrary generator matrices (up to ``max_basis``) for any qubit count
+    within memory limits rather than falling back to closed-form defaults.
+    """
+    if generators is not None:
+        gen_list = [np.asarray(g, dtype=np.complex128) for g in generators]
+        if not gen_list:
+            return 0
+        expected_dim = 1 << num_qubits
+        if any(g.shape != (expected_dim, expected_dim) for g in gen_list):
+            raise ValueError(f"Each generator must have shape ({expected_dim}, {expected_dim}).")
+    elif num_qubits > 4:
         if equivariant:
             return int((num_qubits + 3) * (num_qubits + 2) * (num_qubits + 1) // 6 - 1)
         return (1 << (2 * num_qubits)) - 1
-
-    generators: list[np.ndarray] = []
-    if equivariant:
-        hx = sum(
-            kron_all([X if q == i else I2 for q in range(num_qubits)]) for i in range(num_qubits)
-        )
-        hy = sum(
-            kron_all([Y if q == i else I2 for q in range(num_qubits)]) for i in range(num_qubits)
-        )
-        hzz = sum(
-            kron_all([Z if q in (i, j) else I2 for q in range(num_qubits)])
-            for i in range(num_qubits)
-            for j in range(i + 1, num_qubits)
-        )
-        generators = [1.0j * hx, 1.0j * hy, 1.0j * hzz]
     else:
-        for i in range(num_qubits):
-            generators.append(1.0j * kron_all([X if q == i else I2 for q in range(num_qubits)]))
-            generators.append(1.0j * kron_all([Y if q == i else I2 for q in range(num_qubits)]))
-        for i in range(num_qubits):
-            j = (i + 1) % num_qubits
-            generators.append(
-                1.0j * kron_all([Z if q in (i, j) else I2 for q in range(num_qubits)])
+        gen_list = []
+        if equivariant:
+            hx = sum(
+                kron_all([X if q == i else I2 for q in range(num_qubits)])
+                for i in range(num_qubits)
             )
+            hy = sum(
+                kron_all([Y if q == i else I2 for q in range(num_qubits)])
+                for i in range(num_qubits)
+            )
+            hzz = sum(
+                kron_all([Z if q in (i, j) else I2 for q in range(num_qubits)])
+                for i in range(num_qubits)
+                for j in range(i + 1, num_qubits)
+            )
+            gen_list = [1.0j * hx, 1.0j * hy, 1.0j * hzz]
+        else:
+            for i in range(num_qubits):
+                gen_list.append(1.0j * kron_all([X if q == i else I2 for q in range(num_qubits)]))
+                gen_list.append(1.0j * kron_all([Y if q == i else I2 for q in range(num_qubits)]))
+            for i in range(num_qubits):
+                j = (i + 1) % num_qubits
+                gen_list.append(
+                    1.0j * kron_all([Z if q in (i, j) else I2 for q in range(num_qubits)])
+                )
 
     basis_mats: list[np.ndarray] = []
     basis_vecs: list[np.ndarray] = []
@@ -149,13 +164,13 @@ def estimate_dla_dimension(
             return True
         return False
 
-    for g in generators:
+    for g in gen_list:
         try_add(g)
 
     idx = 0
     while idx < len(basis_mats) and len(basis_mats) < max_basis:
         curr = basis_mats[idx]
-        for g in generators:
+        for g in gen_list:
             if len(basis_mats) >= max_basis:
                 break
             try_add(_commutator(curr, g))
@@ -171,20 +186,33 @@ def diagnose_barren_plateau(
     *,
     small_angle_std: float,
     seed: int | None = None,
+    observable: np.ndarray | None = None,
+    ansatz=None,
+    param_shape: tuple[int, ...] | None = None,
+    param_index: tuple[int, ...] = (0, 0, 1),
+    generators: list[np.ndarray] | tuple[np.ndarray, ...] | None = None,
+    equivariant: bool = False,
+    gradient_threshold: float = 1e-4,
 ) -> BarrenPlateauReport:
     """Empirically compare parameter-shift gradient variance: small-angle vs. uniform random."""
     rng = np.random.default_rng(seed)
-    obs = _local_z0_observable(num_qubits)
+    obs = (
+        _local_z0_observable(num_qubits)
+        if observable is None
+        else np.asarray(observable, dtype=np.complex128)
+    )
+    ansatz_fn = apply_hardware_efficient_to_state if ansatz is None else ansatz
+    shape = (layers, num_qubits, 3) if param_shape is None else tuple(param_shape)
     ket0 = zero_state(num_qubits)
     shift = 0.5 * np.pi
 
-    def param_shift_grad_00(params: np.ndarray) -> float:
+    def param_shift_grad(params: np.ndarray) -> float:
         p_plus = params.copy()
         p_minus = params.copy()
-        p_plus[0, 0, 1] += shift
-        p_minus[0, 0, 1] -= shift
-        psi_p = apply_hardware_efficient_to_state(ket0, p_plus, num_qubits)
-        psi_m = apply_hardware_efficient_to_state(ket0, p_minus, num_qubits)
+        p_plus[param_index] += shift
+        p_minus[param_index] -= shift
+        psi_p = ansatz_fn(ket0, p_plus, num_qubits)
+        psi_m = ansatz_fn(ket0, p_minus, num_qubits)
         e_p = float(np.real(np.vdot(psi_p, obs @ psi_p)))
         e_m = float(np.real(np.vdot(psi_m, obs @ psi_m)))
         return 0.5 * (e_p - e_m)
@@ -192,16 +220,20 @@ def diagnose_barren_plateau(
     small_grads: list[float] = []
     rand_grads: list[float] = []
     for _ in range(num_samples):
-        p_small = rng.normal(0.0, small_angle_std, size=(layers, num_qubits, 3))
-        p_rand = rng.uniform(-np.pi, np.pi, size=(layers, num_qubits, 3))
-        small_grads.append(param_shift_grad_00(p_small))
-        rand_grads.append(param_shift_grad_00(p_rand))
+        p_small = rng.normal(0.0, small_angle_std, size=shape)
+        p_rand = rng.uniform(-np.pi, np.pi, size=shape)
+        small_grads.append(param_shift_grad(p_small))
+        rand_grads.append(param_shift_grad(p_rand))
 
     var_small = float(np.var(small_grads))
     var_rand = float(np.var(rand_grads))
     ratio = var_small / (var_rand + 1e-12)
-    dla_dim = estimate_dla_dimension(num_qubits, equivariant=False) if num_qubits <= 4 else None
-    status = "healthy_localized_gradient" if var_small >= 1e-4 else "warning_vanishing_gradient"
+    dla_dim = estimate_dla_dimension(num_qubits, equivariant=equivariant, generators=generators)
+    status = (
+        "healthy_localized_gradient"
+        if var_small >= gradient_threshold
+        else "warning_vanishing_gradient"
+    )
     return BarrenPlateauReport(
         num_qubits=num_qubits,
         num_samples=num_samples,

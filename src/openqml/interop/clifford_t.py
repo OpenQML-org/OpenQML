@@ -2085,7 +2085,7 @@ class CliffordTCompiler:
 
         raise ValidationError(f"Unsupported {nq}Q operation {name!r} in CliffordTCompiler.")
 
-    def compile(self, circuit: Circuit) -> CliffordTReport:
+    def compile(self, circuit: Circuit, *, track_error: bool | None = None) -> CliffordTReport:
         """Compile an OpenQML Circuit into discrete fault-tolerant Clifford+T gates."""
         if not isinstance(circuit, Circuit):
             raise ValidationError(f"Expected Circuit instance; got {type(circuit).__name__}.")
@@ -2094,11 +2094,11 @@ class CliffordTCompiler:
                 f"Circuit contains unbound parameters: {sorted(circuit.parameters)}."
             )
 
-        track_error = circuit.num_qubits > 6
+        use_error_bound = (circuit.num_qubits > 6) if track_error is None else bool(track_error)
         error_acc = [0.0]
         raw_tuples: list[tuple[str, int, int]] = []
         for op in circuit.operations:
-            self._expand_op_tuple(op, raw_tuples, error_acc, track_error)
+            self._expand_op_tuple(op, raw_tuples, error_acc, use_error_bound)
 
         final_tuples = (
             _optimize_gate_tuples(raw_tuples, circuit.num_qubits) if self.optimize else raw_tuples
@@ -2115,7 +2115,7 @@ class CliffordTCompiler:
             circuit.num_qubits, compiled.operations
         )
 
-        if circuit.num_qubits <= 6:
+        if not use_error_bound:
             u_orig = _circuit_unitary(circuit)
             u_comp = _circuit_unitary(compiled)
             dim = 1 << circuit.num_qubits

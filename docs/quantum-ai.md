@@ -321,3 +321,17 @@ See [compute.md](compute.md#dense-quantum-ai-kernels) for C99 and Triton kernel 
 - Bhatia, Jain, and Lim, [On the Bures-Wasserstein Distance Between Positive Definite Matrices](https://doi.org/10.1016/j.exmath.2018.01.002) (2019)
 - Ding et al., [Quantum Active Learning](https://arxiv.org/abs/2405.18230) (2024)
 - Chen and Zhang, [Intrinsic Preservation of Plasticity in Continual Quantum Learning](https://arxiv.org/abs/2511.17228) (2025)
+
+### Floquet modes and state distances
+
+`openqml.quantumai.floquet_modes(propagator, period)` returns quasienergies
+and orthonormal Schur modes for a unitary propagator, including at degenerate
+quasienergies. In `FloquetDTCConfig`, supply `local_fields` for measured or
+designed fields and `disorder_scale` to explicitly sample a disorder
+realization. The default adds no random local field. Embeddings exceeding a
+sector's carrier capacity are rejected before encoding.
+
+`bures_wasserstein_sq` computes the squared distance by aligning positive
+matrix factors. In particular, identical density matrices have zero distance
+even when rank deficient. Both changes address numerical cases also discussed
+in the [QuTiP 5.4 release notes](https://github.com/qutip/qutip/releases/tag/v5.4.0).

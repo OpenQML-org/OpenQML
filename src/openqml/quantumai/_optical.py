@@ -27,15 +27,6 @@ def _pseudoinv_sqrt(mat: np.ndarray, tol: float = 1e-12) -> np.ndarray:
     return (v * inv_s) @ _dag(v)
 
 
-def _uhlmann_fidelity(rho: np.ndarray, sigma: np.ndarray) -> float:
-    sr = _mat_sqrt_psd(rho)
-    inner = sr @ sigma @ sr
-    inner = 0.5 * (inner + _dag(inner))
-    w = np.maximum(np.linalg.eigvalsh(inner), 0.0)
-    val = float(np.sum(np.sqrt(w)))
-    return float(min(1.0, max(0.0, val * val)))
-
-
 def checked_isometry(code_isometry: np.ndarray, budget: int) -> np.ndarray:
     raw = np.asarray(code_isometry)
     if raw.ndim != 2 or not 2 <= raw.shape[1] <= raw.shape[0]:

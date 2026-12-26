@@ -9,6 +9,7 @@ import numpy as np
 from scipy.linalg import eigh, solve
 
 from ..ir.core import integer
+from ._density_metrics import uhlmann_fidelity as _uhlmann_fidelity
 from ._lie_basis import (
     _su4_basis,
     admit_tokens,
@@ -17,7 +18,7 @@ from ._lie_basis import (
     reference_ket,
     token_coordinates,
 )
-from ._optical import OpticalSwitch, _dag, _uhlmann_fidelity, checked_channel
+from ._optical import OpticalSwitch, _dag, checked_channel
 from ._state_workspace import budget_bytes, require_bytes
 from .study_data import TextStudyData
 

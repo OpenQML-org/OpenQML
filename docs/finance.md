@@ -99,8 +99,14 @@ from openqml.finance import QuantumWalkPricer
 pricer = QuantumWalkPricer(steps=128)
 strikes = [80, 90, 100, 110, 120]
 calls = pricer.prices(
-    strikes, spot=100, maturity=1.5, rate=0.03,
-    theta=0.72, omega=1.2, phi=0.8, scale=0.25,
+    strikes,
+    spot=100,
+    maturity=1.5,
+    rate=0.03,
+    theta=0.72,
+    omega=1.2,
+    phi=0.8,
+    scale=0.25,
 )
 ```
 

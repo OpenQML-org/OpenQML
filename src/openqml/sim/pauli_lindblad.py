@@ -1,0 +1,256 @@
+"""Matrix-free Pauli-parity trajectories for unital Lindblad dynamics."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..compute.kernel import get_compute_kernel
+from ..errors import ResourceError, ValidationError
+from ..ir.core import integer
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _pauli_sites,
+)
+from ..ir.parameters import real
+from .pauli import _rotation_sign
+
+_AXES = "XYZ"
+
+
+def _packed(sites):
+    x, z = 0, 0
+    for q, axis in sites:
+        if axis in "XY":
+            x |= 1 << q
+        if axis in "YZ":
+            z |= 1 << q
+    return x, z
+
+
+def _sites(x, z):
+    active = x | z
+    while active:
+        bit = active & -active
+        yield bit.bit_length() - 1, "IXZY"[bool(x & bit) + 2 * bool(z & bit)]
+        active ^= bit
+
+
+@dataclass(frozen=True)
+class PauliLindbladEstimate:
+    value: float
+    standard_error: float
+    samples: int
+    jumps: int
+    weight_bound: float
+
+
+class PauliLindbladPlan:
+    """Hamiltonian Pauli terms and independent single-site Pauli jump channels.
+
+    Each rate is the coefficient of `P rho P - rho` for its (wire, axis).
+    The sparse Hamiltonian can contain interactions of any weight. The
+    positivity test does not enumerate the full Pauli basis: for local Pauli
+    jumps the three single-site inequalities per active wire are sufficient
+    and necessary for a unit-weight parity-frame representation.
+    """
+
+    def __init__(
+        self,
+        hamiltonian: Hamiltonian | SparseHamiltonian,
+        rates: Mapping[tuple[int, str], float],
+        *,
+        max_memory_mb: float = 256,
+    ):
+        if not isinstance(hamiltonian, (Hamiltonian, SparseHamiltonian)):
+            raise ValidationError("Provide a Pauli Hamiltonian.")
+        if not isinstance(rates, Mapping):
+            raise ValidationError("Provide jump rates keyed by (wire, axis).")
+        self.num_qubits = hamiltonian.num_qubits
+        self._memory = max_memory_mb
+        self._word_bytes = (self.num_qubits + 7) // 8
+        get_compute_kernel().admit(
+            (len(hamiltonian.terms) + len(rates)) * (512 + 2 * self._word_bytes),
+            max_memory_mb,
+            itemsize=1,
+        )
+        combined = {}
+        for term in hamiltonian.terms:
+            sites = _pauli_sites(term)
+            if sites and term.coefficient:
+                combined.setdefault(_packed(sites), []).append(term.coefficient)
+        self._hamiltonian = tuple(
+            (x, z, coefficient)
+            for (x, z), values in combined.items()
+            if (coefficient := math.fsum(values))
+        )
+        local_rates = {}
+        for key, rate in rates.items():
+            if not isinstance(key, tuple) or len(key) != 2:
+                raise ValidationError("A jump rate needs a (wire, axis) key.")
+            q, axis = key
+            q = integer(q, "jump wire")
+            value = real(rate)
+            if (
+                q >= self.num_qubits
+                or not isinstance(axis, str)
+                or axis not in _AXES
+                or len(axis) != 1
+                or value < 0
+            ):
+                raise ValidationError(
+                    "Jump rates need valid wires, X/Y/Z axes and nonnegative values."
+                )
+            if value:
+                local_rates[(q, axis)] = value
+
+        exits = {}
+        for (q, axis), value in local_rates.items():
+            for other in _AXES:
+                if other != axis:
+                    exits[(q, other)] = exits.get((q, other), 0.0) + 2 * value
+        self._decay = exits
+        demand = {}
+        for x, z, value in self._hamiltonian:
+            for q, axis in _sites(x, z):
+                for other in _AXES:
+                    if other != axis:
+                        demand[(q, other)] = demand.get((q, other), 0.0) + 2 * abs(value)
+        shortfall = {}
+        for (q, axis), required in demand.items():
+            shortfall[q] = max(shortfall.get(q, 0.0), required - exits.get((q, axis), 0.0))
+        self._growth = math.fsum(shortfall.values())
+        if not math.isfinite(self._growth) or not all(map(math.isfinite, exits.values())):
+            raise ValidationError("Lindblad rates exceed finite precision.")
+
+    @property
+    def weight_growth_rate_bound(self) -> float:
+        """Uniform bound on the positive Feynman–Kac potential."""
+        return self._growth
+
+    @property
+    def diagonal_dominant(self) -> bool:
+        """Whether every Pauli-parity path has unit weight."""
+        return self._growth == 0.0
+
+    def _row(self, x, z):
+        jumps = []
+        weights = []
+        for gx, gz, value in self._hamiltonian:
+            if ((gx & z).bit_count() + (gz & x).bit_count()) & 1:
+                coefficient = 2 * value * _rotation_sign(gx, gz, x, z)
+                jumps.append((gx ^ x, gz ^ z, 1 if coefficient > 0 else -1))
+                weights.append(abs(coefficient))
+        coherent = math.fsum(weights)
+        decay = math.fsum(self._decay.get(site, 0.0) for site in _sites(x, z))
+        flip = 0.5 * max(0.0, decay - coherent)
+        if flip:
+            jumps.append((x, z, -1))
+            weights.append(flip)
+        rates = np.cumsum(weights, dtype=float)
+        return jumps, rates, max(0.0, coherent - decay)
+
+    def estimate(
+        self,
+        observable: PauliString | SparsePauliString,
+        time: float,
+        *,
+        samples: int,
+        initial_expectation: Callable[[SparsePauliString], float] | None = None,
+        seed: int | None = None,
+        max_weight: float = 100.0,
+        max_jumps: int = 5_000_000,
+    ) -> PauliLindbladEstimate:
+        """Estimate a Pauli expectation with Gillespie waiting times.
+
+        The default initial state is all-zero. For other states, pass a
+        callable giving exact expectations of unit-coefficient Pauli words.
+        Below the positivity threshold, weighted paths remain unbiased in
+        exact arithmetic. This routine raises on a weight or jump budget
+        violation, rather than clipping paths and returning a biased result.
+        """
+        if not isinstance(observable, (PauliString, SparsePauliString)):
+            raise ValidationError("Provide a single Pauli observable.")
+        width = getattr(observable, "num_qubits", None)
+        if width is None:
+            width = len(observable.paulis)
+        if width != self.num_qubits:
+            raise ValidationError("Observable and Hamiltonian widths must match.")
+        if initial_expectation is not None and not callable(initial_expectation):
+            raise ValidationError("initial_expectation must be callable.")
+        duration, weight_limit = real(time), real(max_weight)
+        count = integer(samples, "samples", 2)
+        jump_limit = integer(max_jumps, "max_jumps", 1)
+        if duration < 0 or weight_limit < 1:
+            raise ValidationError("Require nonnegative time and a weight budget of at least one.")
+        observable_sites = _pauli_sites(observable)
+        if not observable_sites or not observable.coefficient:
+            return PauliLindbladEstimate(observable.coefficient, 0.0, count, 0, 1.0)
+
+        log_bound = self._growth * duration
+        if log_bound > math.log(weight_limit):
+            raise ResourceError("Lindblad trajectory weight may exceed max_weight.")
+        bound = math.exp(log_bound)
+        if not math.isfinite(abs(observable.coefficient) * bound):
+            raise ResourceError("Weighted observable exceeds finite precision.")
+        rng = np.random.default_rng(seed)
+        x0, z0 = _packed(observable_sites)
+        row_bytes = (len(self._hamiltonian) + 1) * (196 + 2 * self._word_bytes)
+        kernel = get_compute_kernel()
+        kernel.admit(row_bytes, self._memory, itemsize=1)
+        # Cap the cache by memory and evict together if dynamics explores a new region.
+        cache_size = min(
+            1024, max(1, kernel._prepare_budget(self._memory).max_bytes // (2 * row_bytes))
+        )
+        rows = {}
+        total_jumps = 0
+        mean = m2 = 0.0
+        for index in range(1, count + 1):
+            x, z, sign = x0, z0, 1
+            remaining, log_weight = duration, 0.0
+            while remaining > 0:
+                key = (x, z)
+                row = rows.get(key)
+                if row is None:
+                    row = self._row(x, z)
+                    if len(rows) == cache_size:
+                        rows.clear()
+                    rows[key] = row
+                jumps, rates, growth = row
+                if not len(rates):
+                    break
+                rate = float(rates[-1])
+                if not math.isfinite(rate):
+                    raise ResourceError("Jump intensity exceeds finite precision.")
+                wait = rng.exponential() / rate
+                log_weight += growth * min(wait, remaining)
+                if wait >= remaining:
+                    break
+                remaining -= wait
+                total_jumps += 1
+                if total_jumps > jump_limit:
+                    raise ResourceError("Lindblad trajectories exceed max_jumps.")
+                pick = min(len(jumps) - 1, rates.searchsorted(rng.random() * rate, side="right"))
+                x, z, phase = jumps[pick]
+                sign *= phase
+
+            if initial_expectation is None:
+                moment = float(x == 0)
+            else:
+                word = SparsePauliString(self.num_qubits, tuple(_sites(x, z)))
+                moment = real(initial_expectation(word))
+                if abs(moment) > 1:
+                    raise ValidationError("Initial Pauli expectations must lie in [-1, 1].")
+            value = sign * (math.exp(log_weight) / bound) * moment
+            delta = value - mean
+            mean += delta / index
+            m2 += delta * (value - mean)
+        scale = observable.coefficient * bound
+        error = abs(scale) * math.sqrt(max(0.0, m2) / (count - 1) / count)
+        return PauliLindbladEstimate(scale * mean, error, count, total_jumps, bound)

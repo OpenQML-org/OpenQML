@@ -208,7 +208,8 @@ from openqml.sim import RouterConfig, UnifiedSimRouter
 
 router = UnifiedSimRouter(RouterConfig(max_memory_mb=256))
 estimate = router.preflight_abstract(
-    128, {"swap": 100_000, "rzz": 800},
+    128,
+    {"swap": 100_000, "rzz": 800},
     target_costs={"cx": 4, "cz": 1, "h": 1, "rz": 1},
     max_operations=1_000_000,
 )
@@ -234,10 +235,12 @@ constructing a superoperator for the entire register.
 from openqml import Circuit, PauliString
 from openqml.sim import PauliFluctuator, QuasistaticPauliModel
 
-noise = QuasistaticPauliModel([
-    PauliFluctuator((0,), (("X", 0.02), ("Z", 0.01)), 0.15),
-    PauliFluctuator((0, 1), (("ZZ", 0.03),), 0.08),
-])
+noise = QuasistaticPauliModel(
+    [
+        PauliFluctuator((0,), (("X", 0.02), ("Z", 0.01)), 0.15),
+        PauliFluctuator((0, 1), (("ZZ", 0.03),), 0.08),
+    ]
+)
 circuit = Circuit(2).h(0).cx(0, 1).cx(0, 1).h(0)
 rho = noise.density(circuit)
 result = noise.mitigate_expectation(circuit, PauliString("ZI"), seed=17)
@@ -259,3 +262,51 @@ gate-local specialization of [Brillant et al. (2026)](https://arxiv.org/abs/2612
 It does not learn hardware parameters or implement importance-weight averaging
 over histories. The density evaluator uses exact conditional readout; the
 reported standard error is from sampled correction histories, not physical shots.
+
+## Sparse Pauli dynamics and sampling
+
+`PauliLindbladPlan` estimates a Pauli observable for a supplied Pauli
+Hamiltonian with local Pauli jump channels. Wire and axis rates are the
+coefficients of `P rho P - rho`. It propagates signed Pauli words using
+continuous-time jumps and keeps no density matrix. The plan checks the local
+diagonal-dominance criterion before sampling. When the criterion holds,
+trajectory weights have magnitude one. Other runs have an explicit weight
+bound and can raise if the requested budget is too small. The result reports
+the Monte Carlo standard error and the number of jumps. A caller can supply an
+initial Pauli expectation function for an initial state other than all-zero.
+
+```python
+from openqml import Hamiltonian, PauliString
+from openqml.sim import PauliLindbladPlan
+
+plan = PauliLindbladPlan(Hamiltonian((PauliString("X", 0.3),)), {(0, "X"): 0.5})
+estimate = plan.estimate(PauliString("Y"), 0.7, samples=12000, seed=19)
+print(estimate.value, estimate.standard_error)
+```
+
+The scope is the local Pauli jump specialization of
+[Slezak et al.](https://arxiv.org/abs/2612.30780).
+Amplitude damping and general nonunital generators require other solvers.
+
+`PauliZSamplingPlan` prepares conditional tables from diagonal Pauli moments
+using OpenQML's propagation and Walsh–Hadamard kernels. Pass a bound unitary
+circuit and optional ordered readout wires. With full contexts, independent
+circuit components factor exactly. With `context_size`, the plan conditions
+on at most that many earlier measured wires in each component. A context can
+be too short even when every moment is computed exactly. Inspect
+`discarded_context` and `truncation_tv_bound`: the latter bounds propagation
+truncation relative to the same exact contexts, excluding the effect of
+shortening them. `draw(shots, seed=...)` returns a two-dimensional bit array.
+See [Minervini et al.](https://arxiv.org/abs/2612.06260).
+
+## Sparse bitstring subspaces
+
+Call `openqml.sim.select_bitstring_subspace` with a Pauli `Hamiltonian` or
+`SparseHamiltonian`, an iterable of computational-basis seed integers,
+`imaginary_time`, and `max_basis_states`. The solver ranks reachable
+neighbors using two-state imaginary-time transition weights, as in
+[Rosanowski et al.](https://arxiv.org/abs/2612.37793). It diagonalizes the
+resulting sparse projected Hamiltonian and reports the Ritz energy,
+coefficients, and residual against the unprojected operator. The highest bit
+of each integer represents qubit zero. A diagonal Hamiltonian has no
+off-diagonal edges to explore, so the seed list determines its search space.

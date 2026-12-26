@@ -5,6 +5,7 @@ backends can share identical primal points inside a bounded reuse window.
 No bound inputs, shifted results or quantum states survive an evaluation.
 """
 
+import math
 from dataclasses import dataclass, field, replace
 from itertools import islice
 
@@ -1885,8 +1886,8 @@ def finite_difference_jacobian(
     eps = real(eps)
     if eps <= 0.0:
         raise ValidationError("Finite-difference step eps must be strictly positive.")
-    if order not in (2, 4):
-        raise ValidationError("Finite-difference order must be 2 or 4.")
+    if isinstance(order, bool) or not isinstance(order, int) or order < 2 or (order % 2) != 0:
+        raise ValidationError("Finite-difference order must be a positive even integer >= 2.")
     size = integer(chunk_size, "chunk_size", 2)
     symbols = circuit.parameters
     names = _names(parameters, symbols)
@@ -1896,16 +1897,21 @@ def finite_difference_jacobian(
     if count == 0 or not names:
         return result
 
-    stencil = (
-        ((eps, 0.5 / eps), (-eps, -0.5 / eps))
-        if order == 2
-        else (
-            (-2.0 * eps, 1.0 / (12.0 * eps)),
-            (-eps, -8.0 / (12.0 * eps)),
-            (eps, 8.0 / (12.0 * eps)),
-            (2.0 * eps, -1.0 / (12.0 * eps)),
-        )
-    )
+    if order == 2:
+        stencil = ((eps, 0.5 / eps), (-eps, -0.5 / eps))
+    else:
+        half_m = order // 2
+        m_fact_sq = math.factorial(half_m) ** 2
+        pts = []
+        for k in range(half_m, 0, -1):
+            denom = k * math.factorial(half_m - k) * math.factorial(half_m + k) * eps
+            w = ((-1) ** (k + 1)) * m_fact_sq / denom
+            pts.append((-k * eps, -w))
+        for k in range(1, half_m + 1):
+            denom = k * math.factorial(half_m - k) * math.factorial(half_m + k) * eps
+            w = ((-1) ** (k + 1)) * m_fact_sq / denom
+            pts.append((k * eps, w))
+        stencil = tuple(pts)
     len(stencil)
     n_params = len(names)
     resolved_backend = (

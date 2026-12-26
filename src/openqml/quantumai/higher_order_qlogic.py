@@ -18,14 +18,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import linalg as la
 
-
-def _bures_distance(rho: np.ndarray, sigma: np.ndarray) -> float:
-    vals, vecs = la.eigh(0.5 * (rho + rho.conj().T))
-    sqrt_rho = (vecs * np.sqrt(np.clip(np.real(vals), 0.0, None))) @ vecs.conj().T
-    m = sqrt_rho @ sigma @ sqrt_rho
-    m_vals = np.clip(np.real(la.eigvalsh(0.5 * (m + m.conj().T))), 0.0, None)
-    fid = float(np.clip(np.sum(np.sqrt(m_vals)) ** 2, 0.0, 1.0))
-    return float(np.sqrt(max(0.0, 2.0 * (1.0 - np.sqrt(fid)))))
+from ._density_metrics import bures_distance as _bures_distance
 
 
 def _single_qubit_depolarize(rho: np.ndarray, qubit: int, n_qubits: int, eps: float) -> np.ndarray:

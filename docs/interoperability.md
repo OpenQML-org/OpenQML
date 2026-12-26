@@ -277,3 +277,15 @@ Only bound, supported unitary gates are accepted. Circuits must use the same
 logical wire ordering; undo routing permutations before comparing physical
 circuits. Global phase is ignored. This implements the generator-bound idea
 from [Tremba et al. (2026)](https://arxiv.org/abs/2612.13462).
+
+## Keep repeated Trotter steps structured
+
+`InverseCircuitDesigner.plan_trotter` stores one bound evolution step and its
+repeat count. `plan.to_openqasm3()` writes a counted loop with the step's
+global phase. The cost of emitting the program scales with the step size.
+Use `plan.materialize(max_operations=...)` for a backend that requires flat
+IR, or keep using `compile_trotter` for a circuit with adjacent second-order
+rotations fused. The structured design follows the same separation of
+control flow and gate bodies used in
+[QuEra's structured circuit exchange](https://bloqade.quera.com/blog/bloqade-speaks-jeff/).
+It exports OpenQASM 3.

@@ -557,50 +557,140 @@ class QuantumBasketPricer:
     def price(
         self,
         *,
-        spots: tuple[float, float],
-        sigmas: tuple[float, float],
-        weights: tuple[float, float],
-        correlation: float,
+        spots: Sequence[float],
+        sigmas: Sequence[float],
+        weights: Sequence[float],
+        correlation: float | None = None,
+        correlation_matrix: np.ndarray | Sequence[Sequence[float]] | None = None,
         strike: float,
         maturity: float,
         rate: float,
-        payoff_type: BasketKind = "basket_call",
+        payoff_type: str = "basket_call",
+        payoff=None,
     ) -> QuantumBasketResult:
-        """Price a correlated 2-asset Basket or Rainbow option via IQAE."""
-        s1_0, s2_0 = _validate_pos(spots[0], "spots[0]"), _validate_pos(spots[1], "spots[1]")
-        v1, v2 = _validate_pos(sigmas[0], "sigmas[0]"), _validate_pos(sigmas[1], "sigmas[1]")
-        w1, w2 = (
-            _validate_finite(weights[0], "weights[0]"),
-            _validate_finite(weights[1], "weights[1]"),
+        """Price a correlated K-asset (K >= 2) Basket, Rainbow, or custom option via IQAE."""
+        n_assets = len(spots)
+        if n_assets < 2 or len(sigmas) != n_assets or len(weights) != n_assets:
+            raise ValidationError("spots, sigmas, and weights must have matching length >= 2.")
+        s0_arr = np.array(
+            [_validate_pos(spots[i], f"spots[{i}]") for i in range(n_assets)], dtype=np.float64
+        )
+        vol_arr = np.array(
+            [_validate_pos(sigmas[i], f"sigmas[{i}]") for i in range(n_assets)], dtype=np.float64
+        )
+        w_arr = np.array(
+            [_validate_finite(weights[i], f"weights[{i}]") for i in range(n_assets)],
+            dtype=np.float64,
         )
         k = _validate_pos(strike, "strike")
         t = _validate_pos(maturity, "maturity")
         r = _validate_finite(rate, "rate")
-        if payoff_type not in ("basket_call", "basket_put", "best_of_call", "worst_of_call"):
+        supported_types = (
+            "basket_call",
+            "basket_put",
+            "best_of_call",
+            "worst_of_call",
+            "best_of_put",
+            "worst_of_put",
+        )
+        if payoff is None and payoff_type not in supported_types:
             raise ValidationError(f"Unsupported payoff_type {payoff_type!r}.")
-
-        rho = _validate_finite(correlation, "correlation")
-        if not (-0.99 < rho < 0.99):
-            raise ValidationError(f"correlation must lie strictly in (-0.99, 0.99); got {rho!r}.")
-
-        z_grid, p_z1, cond_probs = self._correlated_bivariate_probs(rho)
-        probs = (p_z1[:, None] * cond_probs).reshape(-1)
-        probs /= float(np.sum(probs))
+        if payoff is not None and not callable(payoff):
+            raise ValidationError("payoff must be a callable accepting (spots_grid, strike).")
 
         sqrt_t = math.sqrt(t)
-        s1 = s1_0 * np.exp((r - 0.5 * v1 * v1) * t + v1 * sqrt_t * z_grid)
-        s2 = s2_0 * np.exp((r - 0.5 * v2 * v2) * t + v2 * sqrt_t * z_grid)
-
-        if payoff_type == "basket_call":
-            payoff = np.maximum(w1 * s1[:, None] + w2 * s2[None, :] - k, 0.0).reshape(-1)
-        elif payoff_type == "basket_put":
-            payoff = np.maximum(k - (w1 * s1[:, None] + w2 * s2[None, :]), 0.0).reshape(-1)
-        elif payoff_type == "best_of_call":
-            payoff = np.maximum(np.maximum(s1[:, None], s2[None, :]) - k, 0.0).reshape(-1)
+        if n_assets == 2 and correlation_matrix is None:
+            if correlation is None:
+                raise ValidationError(
+                    "Provide either correlation (for 2 assets) or correlation_matrix."
+                )
+            rho = _validate_finite(correlation, "correlation")
+            if not (-0.99 < rho < 0.99):
+                raise ValidationError(
+                    f"correlation must lie strictly in (-0.99, 0.99); got {rho!r}."
+                )
+            z_grid, p_z1, cond_probs = self._correlated_bivariate_probs(rho)
+            probs = (p_z1[:, None] * cond_probs).reshape(-1)
+            probs /= float(np.sum(probs))
+            s1 = s0_arr[0] * np.exp((r - 0.5 * vol_arr[0] ** 2) * t + vol_arr[0] * sqrt_t * z_grid)
+            s2 = s0_arr[1] * np.exp((r - 0.5 * vol_arr[1] ** 2) * t + vol_arr[1] * sqrt_t * z_grid)
+            s1_full, s2_full = np.broadcast_arrays(s1[:, None], s2[None, :])
+            spots_grid = np.stack([s1_full.reshape(-1), s2_full.reshape(-1)], axis=-1)
+            rep_corr = float(rho)
         else:
-            payoff = np.maximum(np.minimum(s1[:, None], s2[None, :]) - k, 0.0).reshape(-1)
+            if correlation_matrix is None:
+                if correlation is None:
+                    raise ValidationError("Provide correlation_matrix for K > 2 assets.")
+                rho = _validate_finite(correlation, "correlation")
+                corr_mat = np.full((n_assets, n_assets), rho, dtype=np.float64)
+                np.fill_diagonal(corr_mat, 1.0)
+            else:
+                corr_mat = np.asarray(correlation_matrix, dtype=np.float64)
+            if corr_mat.shape != (n_assets, n_assets) or not np.all(np.isfinite(corr_mat)):
+                raise ValidationError(
+                    f"correlation_matrix must be finite with shape ({n_assets}, {n_assets})."
+                )
+            if not np.allclose(corr_mat, corr_mat.T, atol=1e-10) or not np.allclose(
+                np.diag(corr_mat), 1.0, atol=1e-10
+            ):
+                raise ValidationError("correlation_matrix must be symmetric with unit diagonal.")
+            try:
+                chol = np.linalg.cholesky(corr_mat)
+            except np.linalg.LinAlgError as exc:
+                raise ValidationError("correlation_matrix must be positive definite.") from exc
+            from ..compute.kernel import check_qubit_memory_budget
 
-        total_qubits = 2 * self.qubits_per_asset + 1
+            check_qubit_memory_budget(
+                n_assets * self.qubits_per_asset,
+                exponent_scale=1,
+                itemsize=8,
+                copies=n_assets + 2,
+                label="Multi-asset basket grid",
+            )
+            z_1d, p_1d = _discretized_normal_grid_cached(self.qubits_per_asset, self.z_max)
+            n_states = 1 << self.qubits_per_asset
+            total_states = n_states**n_assets
+            probs = p_1d.copy()
+            for _ in range(1, n_assets):
+                probs = np.outer(probs, p_1d).reshape(-1)
+            probs /= float(np.sum(probs))
+            z_indep = np.empty((total_states, n_assets), dtype=np.float64)
+            for idx in range(n_assets):
+                inner = n_states ** (n_assets - 1 - idx)
+                outer = n_states**idx
+                z_indep[:, idx] = np.tile(np.repeat(z_1d, inner), outer)
+            z_corr = z_indep @ chol.T
+            drifts = (r - 0.5 * vol_arr**2) * t
+            spots_grid = s0_arr[None, :] * np.exp(
+                drifts[None, :] + (vol_arr * sqrt_t)[None, :] * z_corr
+            )
+            off_diag = corr_mat[~np.eye(n_assets, dtype=bool)]
+            rep_corr = float(np.mean(off_diag))
+
+        if payoff is not None:
+            payoff_arr = np.asarray(payoff(spots_grid, float(k)), dtype=np.float64).reshape(-1)
+            if payoff_arr.shape[0] != spots_grid.shape[0] or not np.all(np.isfinite(payoff_arr)):
+                raise ValidationError(
+                    "Custom basket payoff must return finite values per grid point."
+                )
+            if np.any(payoff_arr < 0.0):
+                raise ValidationError("Custom basket payoff must be non-negative.")
+            payoff = payoff_arr
+        elif payoff_type == "basket_call":
+            payoff = np.maximum(spots_grid @ w_arr - k, 0.0)
+        elif payoff_type == "basket_put":
+            payoff = np.maximum(k - spots_grid @ w_arr, 0.0)
+        elif payoff_type == "best_of_call":
+            payoff = np.maximum(np.max(spots_grid, axis=1) - k, 0.0)
+        elif payoff_type == "worst_of_call":
+            payoff = np.maximum(np.min(spots_grid, axis=1) - k, 0.0)
+        elif payoff_type == "best_of_put":
+            payoff = np.maximum(k - np.max(spots_grid, axis=1), 0.0)
+        else:
+            payoff = np.maximum(k - np.min(spots_grid, axis=1), 0.0)
+
+        rho = rep_corr
+        total_qubits = n_assets * self.qubits_per_asset + 1
         disc = math.exp(-r * t)
         p_max = float(np.max(payoff))
         if p_max <= 1e-15:
@@ -637,6 +727,62 @@ class QuantumBasketPricer:
             quantum_speedup_ratio=res.quantum_speedup_ratio,
             num_qubits=total_qubits,
         )
+
+
+def _build_multistep_gbm_paths(
+    s0: float,
+    r: float,
+    vol: float,
+    t: float,
+    qubits_per_step: int,
+    z_max: float,
+    monitoring_steps: int,
+    *,
+    use_midgrid: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build M-step discrete GBM path tensor (M, N_step^M), joint probs, p_step, and inc."""
+    if (
+        isinstance(monitoring_steps, (bool, np.bool_))
+        or not isinstance(monitoring_steps, (int, np.integer))
+        or int(monitoring_steps) < 1
+    ):
+        raise ValidationError(
+            f"monitoring_steps must be an integer >= 1; got {monitoring_steps!r}."
+        )
+    steps = int(monitoring_steps)
+    total_path_qubits = steps * qubits_per_step
+    from ..compute.kernel import check_qubit_memory_budget
+
+    check_qubit_memory_budget(
+        total_path_qubits,
+        exponent_scale=1,
+        itemsize=8,
+        copies=steps + 3,
+        label="Multi-step GBM path grid",
+    )
+    dt = t / float(steps)
+    if use_midgrid:
+        z_grid, p_step = _discretized_normal_midgrid_cached(qubits_per_step, z_max)
+    else:
+        z_grid, p_step = _discretized_normal_grid_cached(qubits_per_step, z_max)
+    drift = (r - 0.5 * vol * vol) * dt
+    diff = vol * math.sqrt(dt)
+    inc = np.exp(drift + diff * z_grid)
+    probs = p_step.copy()
+    for _ in range(steps - 1):
+        probs = np.kron(probs, p_step)
+    probs = probs.reshape(-1)
+    probs /= float(np.sum(probs))
+
+    shape = (len(z_grid),) * steps
+    paths = np.empty((steps, int(probs.size)), dtype=np.float64)
+    running = np.full(shape, s0, dtype=np.float64)
+    for step_idx in range(steps):
+        reshape_dims = [1] * steps
+        reshape_dims[step_idx] = len(z_grid)
+        running = running * inc.reshape(reshape_dims)
+        paths[step_idx] = running.reshape(-1)
+    return paths, probs, p_step, inc
 
 
 @dataclass(frozen=True)
@@ -712,10 +858,13 @@ class QuantumBarrierPricer:
             "down_and_out_call",
             "down_and_in_call",
             "up_and_out_put",
+            "up_and_in_put",
             "down_and_out_put",
+            "down_and_in_put",
         ] = "up_and_out_call",
+        monitoring_steps: int = 2,
     ) -> QuantumBarrierResult:
-        """Price a 2-step discrete-monitoring Up-and-Out or Down-and-Out call via IQAE."""
+        """Price an M-step discrete-monitoring Barrier call or put via IQAE."""
         s0 = _validate_pos(spot, "spot")
         k = _validate_pos(strike, "strike")
         h = _validate_pos(barrier, "barrier")
@@ -728,7 +877,9 @@ class QuantumBarrierPricer:
             "down_and_out_call",
             "down_and_in_call",
             "up_and_out_put",
+            "up_and_in_put",
             "down_and_out_put",
+            "down_and_in_put",
         )
         if barrier_type not in valid_types:
             raise ValidationError(
@@ -736,31 +887,26 @@ class QuantumBarrierPricer:
             )
 
         m = self.qubits_per_step
-        z_grid, p_step = _discretized_normal_grid_cached(m, self.z_max)
-        # Joint 2-step independent increment probabilities p(z1, z2) = p(z1) p(z2)
-        probs_2d = np.outer(p_step, p_step).reshape(-1)
-        probs_2d /= float(np.sum(probs_2d))
-
-        dt = 0.5 * t
-        drift = (r - 0.5 * vol * vol) * dt
-        diff = vol * math.sqrt(dt)
-        z1_m, z2_m = np.meshgrid(z_grid, z_grid, indexing="ij")
-        s1 = s0 * np.exp(drift + diff * z1_m)
-        s2 = s1 * np.exp(drift + diff * z2_m)
-
-        if barrier_type in ("up_and_out_call", "up_and_out_put"):
-            active = (s0 < h) & (s1 < h) & (s2 < h)
-        elif barrier_type == "up_and_in_call":
-            active = (s0 >= h) | (s1 >= h) | (s2 >= h)
-        elif barrier_type in ("down_and_out_call", "down_and_out_put"):
-            active = (s0 > h) & (s1 > h) & (s2 > h)
-        else:  # down_and_in_call
-            active = (s0 <= h) | (s1 <= h) | (s2 <= h)
-        surv_prob = float(np.sum(probs_2d[active.reshape(-1)]))
-        intrinsic = (
-            np.maximum(k - s2, 0.0) if barrier_type.endswith("_put") else np.maximum(s2 - k, 0.0)
+        paths, probs, _, _ = _build_multistep_gbm_paths(
+            s0, r, vol, t, m, self.z_max, monitoring_steps, use_midgrid=False
         )
-        payoff = (intrinsic * active.astype(np.float64)).reshape(-1)
+        steps = paths.shape[0]
+        s_term = paths[-1]
+        if barrier_type in ("up_and_out_call", "up_and_out_put"):
+            active = (s0 < h) & np.all(paths < h, axis=0)
+        elif barrier_type in ("up_and_in_call", "up_and_in_put"):
+            active = (s0 >= h) | np.any(paths >= h, axis=0)
+        elif barrier_type in ("down_and_out_call", "down_and_out_put"):
+            active = (s0 > h) & np.all(paths > h, axis=0)
+        else:
+            active = (s0 <= h) | np.any(paths <= h, axis=0)
+        surv_prob = float(np.sum(probs[active]))
+        intrinsic = (
+            np.maximum(k - s_term, 0.0)
+            if barrier_type.endswith("_put")
+            else np.maximum(s_term - k, 0.0)
+        )
+        payoff = intrinsic * active.astype(np.float64)
 
         disc = math.exp(-r * t)
         p_max = float(np.max(payoff))
@@ -770,16 +916,16 @@ class QuantumBarrierPricer:
                 price_interval=(0.0, 0.0),
                 barrier=h,
                 barrier_type=barrier_type,
-                monitoring_steps=2,
+                monitoring_steps=steps,
                 survival_probability=surv_prob,
                 oracle_queries=0,
                 classical_queries_bound=0,
                 quantum_speedup_ratio=1.0,
-                num_qubits=2 * m + 1,
+                num_qubits=steps * m + 1,
             )
 
         res = _estimate_iqae_amplitude(
-            probs_2d,
+            probs,
             payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
@@ -795,12 +941,12 @@ class QuantumBarrierPricer:
             ),
             barrier=h,
             barrier_type=barrier_type,
-            monitoring_steps=2,
+            monitoring_steps=steps,
             survival_probability=surv_prob,
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=2 * m + 1,
+            num_qubits=steps * m + 1,
         )
 
 
@@ -870,10 +1016,9 @@ class QuantumAsianPricer:
         rate: float,
         sigma: float,
         option_type: Literal["asian_call", "asian_put"] = "asian_call",
+        monitoring_steps: int = 2,
     ) -> QuantumAsianResult:
-        """Price a 2-step discrete Arithmetic Average Asian call or put via native {RY, CX} +
-        IQAE.
-        """
+        """Price an M-step discrete Arithmetic Average Asian call or put via IQAE."""
         s0 = _validate_pos(spot, "spot")
         k = _validate_pos(strike, "strike")
         t = _validate_pos(maturity, "maturity")
@@ -885,33 +1030,26 @@ class QuantumAsianPricer:
             )
 
         m = self.qubits_per_step
-        z_grid, p_step = _discretized_normal_grid_cached(m, self.z_max)
-        probs_2d = np.outer(p_step, p_step).reshape(-1)
-        probs_2d /= float(np.sum(probs_2d))
-
-        dt = 0.5 * t
-        drift = (r - 0.5 * vol * vol) * dt
-        diff = vol * math.sqrt(dt)
-        z1_m, z2_m = np.meshgrid(z_grid, z_grid, indexing="ij")
-        s1 = s0 * np.exp(drift + diff * z1_m)
-        s2 = s1 * np.exp(drift + diff * z2_m)
-
-        arith_avg = 0.5 * (s1 + s2)
-        geom_avg = np.sqrt(s1 * s2)
+        paths, probs, _, _ = _build_multistep_gbm_paths(
+            s0, r, vol, t, m, self.z_max, monitoring_steps, use_midgrid=False
+        )
+        steps = paths.shape[0]
+        arith_avg = np.mean(paths, axis=0)
+        geom_avg = np.exp(np.mean(np.log(paths), axis=0))
         if option_type == "asian_call":
-            payoff = np.maximum(arith_avg - k, 0.0).reshape(-1)
-            geom_payoff = np.maximum(geom_avg - k, 0.0).reshape(-1)
+            payoff = np.maximum(arith_avg - k, 0.0)
+            geom_payoff = np.maximum(geom_avg - k, 0.0)
         else:
-            payoff = np.maximum(k - arith_avg, 0.0).reshape(-1)
-            geom_payoff = np.maximum(k - geom_avg, 0.0).reshape(-1)
+            payoff = np.maximum(k - arith_avg, 0.0)
+            geom_payoff = np.maximum(k - geom_avg, 0.0)
 
         disc = math.exp(-r * t)
         if option_type == "asian_call":
-            geom_lb = float(disc * np.dot(probs_2d, geom_payoff))
+            geom_lb = float(disc * np.dot(probs, geom_payoff))
         else:
-            geom_put = float(disc * np.dot(probs_2d, geom_payoff))
-            am_gm_gap = float(disc * np.dot(probs_2d, (arith_avg - geom_avg).reshape(-1)))
-            jensen_lb = float(disc * max(k - float(np.dot(probs_2d, arith_avg.reshape(-1))), 0.0))
+            geom_put = float(disc * np.dot(probs, geom_payoff))
+            am_gm_gap = float(disc * np.dot(probs, arith_avg - geom_avg))
+            jensen_lb = float(disc * max(k - float(np.dot(probs, arith_avg)), 0.0))
             geom_lb = max(0.0, geom_put - am_gm_gap, jensen_lb)
         p_max = float(np.max(payoff))
         if p_max <= 1e-15:
@@ -920,15 +1058,15 @@ class QuantumAsianPricer:
                 price_interval=(0.0, 0.0),
                 geometric_lower_bound=geom_lb,
                 option_type=option_type,
-                monitoring_steps=2,
+                monitoring_steps=steps,
                 oracle_queries=0,
                 classical_queries_bound=0,
                 quantum_speedup_ratio=1.0,
-                num_qubits=2 * m + 1,
+                num_qubits=steps * m + 1,
             )
 
         res = _estimate_iqae_amplitude(
-            probs_2d,
+            probs,
             payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
@@ -944,11 +1082,11 @@ class QuantumAsianPricer:
             ),
             geometric_lower_bound=geom_lb,
             option_type=option_type,
-            monitoring_steps=2,
+            monitoring_steps=steps,
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=2 * m + 1,
+            num_qubits=steps * m + 1,
         )
 
 
@@ -1243,8 +1381,9 @@ class QuantumLookbackPricer:
             "floating_strike_call",
             "floating_strike_put",
         ] = "fixed_strike_call",
+        monitoring_steps: int = 2,
     ) -> QuantumLookbackResult:
-        """Price a discrete 2-step Lookback option via native {RY, CX} path encoding + IQAE."""
+        """Price a discrete M-step Lookback option via native {RY, CX} path encoding + IQAE."""
         from .rough_vol_iqae import black_scholes_price
 
         s0 = _validate_pos(spot, "spot")
@@ -1266,24 +1405,13 @@ class QuantumLookbackPricer:
         else:
             k = _validate_pos(strike, "strike") if strike is not None else s0
 
-        dt = 0.5 * t
-        n_step = 1 << self.qubits_per_step
-        z_mid, p_step = _discretized_normal_midgrid_cached(self.qubits_per_step, self.z_max)
-
-        drift = (r - 0.5 * vol * vol) * dt
-        step_sd = vol * math.sqrt(dt)
-        inc = np.exp(drift + step_sd * z_mid)  # shape (n_step,)
-
-        # Joint 2-step independent Gaussian increments -> (n_step * n_step,)
-        s1 = s0 * inc[:, None]  # (n_step, 1)
-        s2 = s1 * inc[None, :]  # (n_step, n_step)
-        s1_grid = np.broadcast_to(s1, (n_step, n_step)).reshape(-1)
-        s2_grid = s2.reshape(-1)
-        probs = np.outer(p_step, p_step).reshape(-1)
-        probs /= float(np.sum(probs))
-
-        path_max = np.maximum(s0, np.maximum(s1_grid, s2_grid))
-        path_min = np.minimum(s0, np.minimum(s1_grid, s2_grid))
+        paths, probs, _, _ = _build_multistep_gbm_paths(
+            s0, r, vol, t, self.qubits_per_step, self.z_max, monitoring_steps, use_midgrid=True
+        )
+        steps = paths.shape[0]
+        s_term = paths[-1]
+        path_max = np.maximum(s0, np.max(paths, axis=0))
+        path_min = np.minimum(s0, np.min(paths, axis=0))
 
         if option_type == "fixed_strike_call":
             payoff = np.maximum(path_max - k, 0.0)
@@ -1292,10 +1420,10 @@ class QuantumLookbackPricer:
             payoff = np.maximum(k - path_min, 0.0)
             euro_lb = float(black_scholes_price(s0, k, t, r, vol, "european_put"))
         elif option_type == "floating_strike_call":
-            payoff = np.maximum(s2_grid - path_min, 0.0)
+            payoff = np.maximum(s_term - path_min, 0.0)
             euro_lb = float(black_scholes_price(s0, s0, t, r, vol, "european_call"))
         else:
-            payoff = np.maximum(path_max - s2_grid, 0.0)
+            payoff = np.maximum(path_max - s_term, 0.0)
             euro_lb = float(black_scholes_price(s0, s0, t, r, vol, "european_put"))
 
         disc = math.exp(-r * t)
@@ -1308,11 +1436,11 @@ class QuantumLookbackPricer:
                 european_lower_bound=euro_lb,
                 discrete_exact_price=discrete_exact,
                 option_type=option_type,
-                monitoring_steps=2,
+                monitoring_steps=steps,
                 oracle_queries=0,
                 classical_queries_bound=0,
                 quantum_speedup_ratio=1.0,
-                num_qubits=2 * self.qubits_per_step + 1,
+                num_qubits=steps * self.qubits_per_step + 1,
             )
 
         res = _estimate_iqae_amplitude(
@@ -1333,11 +1461,11 @@ class QuantumLookbackPricer:
             european_lower_bound=euro_lb,
             discrete_exact_price=discrete_exact,
             option_type=option_type,
-            monitoring_steps=2,
+            monitoring_steps=steps,
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=2 * self.qubits_per_step + 1,
+            num_qubits=steps * self.qubits_per_step + 1,
         )
 
 
@@ -1622,8 +1750,9 @@ class QuantumAutocallablePricer:
         rate: float,
         sigma: float,
         notional: float,
+        monitoring_steps: int = 2,
     ) -> QuantumAutocallableResult:
-        """Price a 2-period Autocallable Snowball note via native {RY, CX} path encoding + IQAE."""
+        """Price an M-period Autocallable Snowball note via native {RY, CX} path encoding + IQAE."""
         s0 = _validate_pos(spot, "spot")
         b_ko = _validate_pos(knock_out_barrier, "knock_out_barrier")
         b_ki = _validate_pos(knock_in_barrier, "knock_in_barrier")
@@ -1639,35 +1768,27 @@ class QuantumAutocallablePricer:
         vol = _validate_pos(sigma, "sigma")
         notl = _validate_pos(notional, "notional")
 
-        dt = 0.5 * t
-        n_step = 1 << self.qubits_per_step
-        z_mid, p_step = _discretized_normal_midgrid_cached(self.qubits_per_step, self.z_max)
-
-        drift = (r - 0.5 * vol * vol) * dt
-        step_sd = vol * math.sqrt(dt)
-        inc = np.exp(drift + step_sd * z_mid)
-
-        s1 = s0 * inc[:, None]
-        s2 = s1 * inc[None, :]
-        s1_grid = np.broadcast_to(s1, (n_step, n_step)).reshape(-1)
-        s2_grid = s2.reshape(-1)
-        probs = np.outer(p_step, p_step).reshape(-1)
-        probs /= float(np.sum(probs))
-
-        ko_t1 = s1_grid >= b_ko
-        ko_t2 = (~ko_t1) & (s2_grid >= b_ko)
-        ki_hit = (~ko_t1) & (~ko_t2) & (np.minimum(s1_grid, s2_grid) <= b_ki)
-        safe_mat = (~ko_t1) & (~ko_t2) & (~ki_hit)
-
-        disc1 = math.exp(-r * dt)
-        disc2 = math.exp(-r * t)
-        pv = np.zeros_like(s1_grid)
-        pv[ko_t1] = notl * (1.0 + cpn * dt) * disc1
-        pv[ko_t2 | safe_mat] = notl * (1.0 + cpn * t) * disc2
-        pv[ki_hit] = notl * np.minimum(s2_grid[ki_hit] / s0, 1.0) * disc2
+        paths, probs, _, _ = _build_multistep_gbm_paths(
+            s0, r, vol, t, self.qubits_per_step, self.z_max, monitoring_steps, use_midgrid=True
+        )
+        steps = paths.shape[0]
+        dt = t / float(steps)
+        pv = np.zeros(probs.shape, dtype=np.float64)
+        called = np.zeros(probs.shape, dtype=bool)
+        for step_idx in range(steps):
+            tk = (step_idx + 1) * dt
+            ko_now = (~called) & (paths[step_idx] >= b_ko)
+            if np.any(ko_now):
+                pv[ko_now] = notl * (1.0 + cpn * tk) * math.exp(-r * tk)
+                called |= ko_now
+        ki_hit = (~called) & (np.min(paths, axis=0) <= b_ki)
+        safe_mat = (~called) & (~ki_hit)
+        disc_full = math.exp(-r * t)
+        pv[safe_mat] = notl * (1.0 + cpn * t) * disc_full
+        pv[ki_hit] = notl * np.minimum(paths[-1, ki_hit] / s0, 1.0) * disc_full
 
         discrete_exact = float(np.dot(probs, pv))
-        autocall_prob = float(np.sum(probs[ko_t1 | ko_t2]))
+        autocall_prob = float(np.sum(probs[called]))
         knock_in_prob = float(np.sum(probs[ki_hit]))
 
         pv_max = float(np.max(pv))
@@ -1688,11 +1809,11 @@ class QuantumAutocallablePricer:
             discrete_exact_price=discrete_exact,
             autocall_probability=autocall_prob,
             knock_in_probability=knock_in_prob,
-            monitoring_steps=2,
+            monitoring_steps=steps,
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=2 * self.qubits_per_step + 1,
+            num_qubits=steps * self.qubits_per_step + 1,
         )
 
 
@@ -2634,10 +2755,9 @@ class QuantumBermudanPricer:
         rate: float,
         sigma: float,
         option_type: Literal["bermudan_put", "bermudan_call"] = "bermudan_put",
+        monitoring_steps: int = 2,
     ) -> QuantumBermudanResult:
-        """Price a 2-exercise-date Bermudan Put or Call via optimal stopping + native {RY, CX} +
-        IQAE.
-        """
+        """Price an M-exercise-date Bermudan Put or Call via exact backward induction + IQAE."""
         from .rough_vol_iqae import black_scholes_price
 
         s0 = _validate_pos(spot, "spot")
@@ -2650,38 +2770,39 @@ class QuantumBermudanPricer:
                 f"option_type must be 'bermudan_put' or 'bermudan_call'; got {option_type!r}."
             )
 
-        dt = 0.5 * t
-        1 << self.qubits_per_step
-        z_mid, p_step = _discretized_normal_midgrid_cached(self.qubits_per_step, self.z_max)
-
-        drift = (r - 0.5 * vol * vol) * dt
-        step_sd = vol * math.sqrt(dt)
-        inc = np.exp(drift + step_sd * z_mid)  # (n_step,)
-
-        s1 = s0 * inc  # (n_step,)
-        s2 = s1[:, None] * inc[None, :]  # (n_step, n_step)
-
-        is_put = option_type == "bermudan_put"
-        intr1 = np.maximum(k - s1, 0.0) if is_put else np.maximum(s1 - k, 0.0)
-        intr2 = np.maximum(k - s2, 0.0) if is_put else np.maximum(s2 - k, 0.0)
-
+        paths, probs, p_step, inc = _build_multistep_gbm_paths(
+            s0, r, vol, t, self.qubits_per_step, self.z_max, monitoring_steps, use_midgrid=True
+        )
+        steps = paths.shape[0]
+        dt = t / float(steps)
         disc_step = math.exp(-r * dt)
         disc_full = math.exp(-r * t)
+        is_put = option_type == "bermudan_put"
 
-        # Exact conditional continuation value at t1 for each quantized S_{t1} state
-        cont1 = disc_step * (intr2 @ p_step)  # (n_step,)
-        exercise_t1 = intr1 > (cont1 + 1e-12)
-        early_ex_prob = float(np.sum(p_step[exercise_t1]))
+        spot_levels: list[np.ndarray] = [s0 * inc]
+        for _ in range(1, steps):
+            spot_levels.append(spot_levels[-1][..., None] * inc)
 
-        # Present value on joint (i, j) path grid
-        pv_grid = np.where(
-            exercise_t1[:, None],
-            disc_step * intr1[:, None],
-            disc_full * intr2,
-        ).reshape(-1)
-        probs = np.outer(p_step, p_step).reshape(-1)
-        probs /= float(np.sum(probs))
+        def _intr(arr: np.ndarray) -> np.ndarray:
+            return np.maximum(k - arr, 0.0) if is_put else np.maximum(arr - k, 0.0)
 
+        intr_term = _intr(spot_levels[-1])
+        val_next = intr_term
+        pv_tensor = disc_full * intr_term
+        early_ex_mask = np.zeros(pv_tensor.shape, dtype=bool)
+        for step_idx in range(steps - 2, -1, -1):
+            intr_k = _intr(spot_levels[step_idx])
+            cont_k = disc_step * np.tensordot(val_next, p_step, axes=([-1], [0]))
+            ex_k = intr_k > (cont_k + 1e-12)
+            val_next = np.where(ex_k, intr_k, cont_k)
+            trailing = (None,) * (steps - 1 - step_idx)
+            ex_bcast = ex_k[(..., *trailing)]
+            disc_k = math.exp(-r * (step_idx + 1) * dt)
+            pv_tensor = np.where(ex_bcast, disc_k * intr_k[(..., *trailing)], pv_tensor)
+            early_ex_mask = ex_bcast | early_ex_mask
+
+        pv_grid = pv_tensor.reshape(-1)
+        early_ex_prob = float(np.sum(probs[early_ex_mask.reshape(-1)]))
         discrete_exact = float(np.dot(probs, pv_grid))
         euro_ref = float(
             black_scholes_price(s0, k, t, r, vol, "european_put" if is_put else "european_call")
@@ -2699,7 +2820,7 @@ class QuantumBermudanPricer:
                 oracle_queries=0,
                 classical_queries_bound=0,
                 quantum_speedup_ratio=1.0,
-                num_qubits=2 * self.qubits_per_step + 1,
+                num_qubits=steps * self.qubits_per_step + 1,
             )
 
         res = _estimate_iqae_amplitude(
@@ -2719,7 +2840,7 @@ class QuantumBermudanPricer:
             ),
             european_price=euro_ref,
             early_exercise_premium=float(
-                max(discrete_exact - float(np.dot(probs, (disc_full * intr2).reshape(-1))), 0.0)
+                max(discrete_exact - float(np.dot(probs, (disc_full * intr_term).reshape(-1))), 0.0)
             ),
             early_exercise_probability=early_ex_prob,
             discrete_exact_price=discrete_exact,
@@ -2727,7 +2848,7 @@ class QuantumBermudanPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=2 * self.qubits_per_step + 1,
+            num_qubits=steps * self.qubits_per_step + 1,
         )
 
 

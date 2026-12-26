@@ -9,6 +9,11 @@ if TYPE_CHECKING:
     from ._mps import MPSReadout as MPSReadout
 
 _EXPORTS = {
+    "PauliZSamplingPlan": (".pauli_sampling", "PauliZSamplingPlan"),
+    "PauliLindbladEstimate": (".pauli_lindblad", "PauliLindbladEstimate"),
+    "PauliLindbladPlan": (".pauli_lindblad", "PauliLindbladPlan"),
+    "BitstringKrylovResult": (".bitstring_krylov", "BitstringKrylovResult"),
+    "select_bitstring_subspace": (".bitstring_krylov", "select_bitstring_subspace"),
     "AbstractCircuitEstimate": ("._abstract", "AbstractCircuitEstimate"),
     "PauliFluctuator": (".quasistatic", "PauliFluctuator"),
     "QuasistaticPauliModel": (".quasistatic", "QuasistaticPauliModel"),

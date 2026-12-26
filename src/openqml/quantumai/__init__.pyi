@@ -160,6 +160,7 @@ from .floquet_time_crystal_memory import FloquetDTCConfig as FloquetDTCConfig
 from .floquet_time_crystal_memory import FloquetTimeCrystalMemory as FloquetTimeCrystalMemory
 from .floquet_time_crystal_memory import RecallResult as RecallResult
 from .floquet_time_crystal_memory import SubharmonicSpectrum as SubharmonicSpectrum
+from .floquet_time_crystal_memory import floquet_modes as floquet_modes
 from .floquet_time_crystal_memory import verify_pi_pairing_spectrum as verify_pi_pairing_spectrum
 from .fpaa_causal import ActiveInferenceStepResult as ActiveInferenceStepResult
 from .fpaa_causal import FPAACollapseResult as FPAACollapseResult

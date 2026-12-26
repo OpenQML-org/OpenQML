@@ -2005,13 +2005,19 @@ class RoughBergomiQuantumPricer:
         *,
         spot_paths: np.ndarray | None = None,
         seed: int | None = None,
+        payoff=None,
     ) -> RoughVolPricingReport:
-        """Price a European or Asian call/put option under Rough Bergomi using IQAE."""
-        opt = _OPTION_ALIASES.get(option_type)
-        if opt is None:
-            raise ValidationError(
-                f"option_type must be one of {tuple(_OPTION_ALIASES)}; got {option_type!r}."
-            )
+        """Price a European, Asian, or custom-payoff option under Rough Bergomi using IQAE."""
+        if payoff is None:
+            opt = _OPTION_ALIASES.get(option_type)
+            if opt is None:
+                raise ValidationError(
+                    f"option_type must be one of {tuple(_OPTION_ALIASES)}; got {option_type!r}."
+                )
+        else:
+            if not callable(payoff):
+                raise ValidationError("payoff must be a callable accepting (paths, strike).")
+            opt = str(option_type) if isinstance(option_type, str) else "custom"
         strike = _validate_real_scalar(strike, "strike", min_value=0.0, strict_min=True)
         maturity = _validate_real_scalar(maturity, "maturity", min_value=0.0, strict_min=True)
 
@@ -2032,9 +2038,19 @@ class RoughBergomiQuantumPricer:
             if not np.all(np.isfinite(paths)) or np.any(paths < 0.0):
                 raise ValidationError("spot_paths must contain only finite non-negative values.")
 
-        payoffs = self._compute_discounted_payoffs(
-            paths, float(strike), float(maturity), float(self.params.rate), opt
-        )
+        if payoff is None:
+            payoffs = self._compute_discounted_payoffs(
+                paths, float(strike), float(maturity), float(self.params.rate), opt
+            )
+        else:
+            raw_pay = np.asarray(payoff(paths, float(strike)), dtype=np.float64)
+            if raw_pay.ndim != 1 or raw_pay.shape[0] != paths.shape[0]:
+                raise ValidationError(
+                    f"Custom payoff must return a 1D array of length {paths.shape[0]}."
+                )
+            if not np.all(np.isfinite(raw_pay)) or np.any(raw_pay < 0.0):
+                raise ValidationError("Custom payoff values must be finite and non-negative.")
+            payoffs = math.exp(-float(self.params.rate) * float(maturity)) * raw_pay
         mc_price = float(np.mean(payoffs))
         payoff_scale = float(np.max(payoffs))
         if payoff_scale > 1e100:

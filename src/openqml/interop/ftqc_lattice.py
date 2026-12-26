@@ -29,6 +29,7 @@ __all__ = [
     "LatticeSurgeryInstruction",
     "FTQCResourceReport",
     "LatticeSurgeryCompiler",
+    "register_distillation_protocol",
 ]
 
 # Protocol & gate classification constants
@@ -155,15 +156,44 @@ def _validate_positive_float(value: object, name: str) -> float:
     return fval
 
 
+def register_distillation_protocol(
+    name: str,
+    *,
+    inputs: int,
+    outputs: int,
+    coeff: float,
+    exponent: int,
+    threshold: float,
+    base_tiles: int,
+    base_logical_cycles: int,
+) -> None:
+    """Register a custom magic-state distillation factory protocol at runtime."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValidationError("Protocol name must be a non-empty string.")
+    _DISTILLATION_PROTOCOLS[name] = {
+        "inputs": _validate_int(inputs, "inputs", minimum=1),
+        "outputs": _validate_int(outputs, "outputs", minimum=1),
+        "coeff": _validate_positive_float(coeff, "coeff"),
+        "exponent": _validate_int(exponent, "exponent", minimum=1),
+        "threshold": _validate_probability(
+            threshold, "threshold", strict_lower=0.0, strict_upper=1.0
+        ),
+        "base_tiles": _validate_int(base_tiles, "base_tiles", minimum=1),
+        "base_logical_cycles": _validate_int(base_logical_cycles, "base_logical_cycles", minimum=1),
+    }
+
+
 def _surface_code_logical_error_per_cycle(
     code_distance: int,
     physical_error_rate: float,
     threshold_error_rate: float,
+    *,
+    prefactor: float = _SURFACE_CODE_PREFACTOR,
 ) -> float:
     """Logical error probability per logical tile per surface code cycle."""
     ratio = physical_error_rate / threshold_error_rate
     exponent = (code_distance + 1) // 2
-    return min(1.0, _SURFACE_CODE_PREFACTOR * (ratio**exponent))
+    return min(1.0, float(prefactor) * (ratio**exponent))
 
 
 def _compound_failure_probability(single_error: float, trials: int) -> float:
@@ -1018,6 +1048,7 @@ class LatticeSurgeryCompiler:
         auto_scale_factories: bool = False,
         code_cycle_time_s: float = 1e-6,
         max_code_distance: int = 101,
+        surface_code_prefactor: float = _SURFACE_CODE_PREFACTOR,
     ) -> None:
         p_th = _validate_probability(threshold_error_rate, "threshold_error_rate")
         p_phys = _validate_probability(
@@ -1062,6 +1093,9 @@ class LatticeSurgeryCompiler:
         self.auto_scale_factories = auto_scale_factories
         self.code_cycle_time_s = cycle_time
         self.max_code_distance = max_d
+        self.surface_code_prefactor = _validate_positive_float(
+            surface_code_prefactor, "surface_code_prefactor"
+        )
 
     def _count_continuous_rotations(self, circuit: Circuit) -> int:
         count = 0
@@ -1712,7 +1746,10 @@ class LatticeSurgeryCompiler:
             total_code_cycles = circuit_code_cycles
 
         p_l = _surface_code_logical_error_per_cycle(
-            d, self.physical_error_rate, self.threshold_error_rate
+            d,
+            self.physical_error_rate,
+            self.threshold_error_rate,
+            prefactor=self.surface_code_prefactor,
         )
         p_mem = _compound_failure_probability(p_l, total_tiles * total_code_cycles)
         p_total = (

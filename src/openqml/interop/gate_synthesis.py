@@ -2022,7 +2022,18 @@ class GateEquivalenceRegistry:
 
     @property
     def supported_dialects(self) -> tuple[str, ...]:
-        return SUPPORTED_DIALECTS
+        extra = getattr(self, "_custom_dialects", ())
+        return SUPPORTED_DIALECTS + tuple(extra)
+
+    def register_dialect(self, name: str) -> None:
+        """Register an additional hardware or framework dialect name at runtime."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValidationError("Dialect name must be a non-empty string.")
+        norm = name.strip().lower()
+        extra = list(getattr(self, "_custom_dialects", ()))
+        if norm not in SUPPORTED_DIALECTS and norm not in extra:
+            extra.append(norm)
+            self._custom_dialects = tuple(extra)
 
     def __len__(self) -> int:
         return len(self._specs)
@@ -2054,7 +2065,8 @@ class GateEquivalenceRegistry:
         canon = spec.canonical_name.lower()
         self._specs[canon] = spec
         self._lookup[canon] = canon
-        for d_name in spec.dialect_names.values():
+        for dialect_key, d_name in spec.dialect_names.items():
+            self.register_dialect(dialect_key)
             self._lookup[d_name.lower()] = canon
         for alias in spec.aliases:
             self._lookup[alias.lower()] = canon
@@ -2085,15 +2097,14 @@ class GateEquivalenceRegistry:
             )
         src = source_dialect.strip().lower()
         dst = target_dialect.strip().lower()
-        if src not in SUPPORTED_DIALECTS:
+        known = self.supported_dialects
+        if src not in known:
             raise ValidationError(
-                f"Unsupported source_dialect '{source_dialect}'. Must be one of "
-                f"{SUPPORTED_DIALECTS}."
+                f"Unsupported source_dialect '{source_dialect}'. Must be one of {known}."
             )
-        if dst not in SUPPORTED_DIALECTS:
+        if dst not in known:
             raise ValidationError(
-                f"Unsupported target_dialect '{target_dialect}'. Must be one of "
-                f"{SUPPORTED_DIALECTS}."
+                f"Unsupported target_dialect '{target_dialect}'. Must be one of {known}."
             )
 
         spec = self.get_spec(name)

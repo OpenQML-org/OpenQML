@@ -258,8 +258,16 @@ class NativeQuantumStateAI:
         normalizes their fidelity scores without an autoregressive decoder.
     """
 
-    def __init__(self, config: NativeQuantumAIConfig) -> None:
+    def __init__(
+        self,
+        config: NativeQuantumAIConfig,
+        *,
+        tokenizer=None,
+        token_encoder=None,
+    ) -> None:
         self.config: NativeQuantumAIConfig = config
+        self._tokenizer = _extract_tokens if tokenizer is None else tokenizer
+        self._token_encoder = _token_gate_spec if token_encoder is None else token_encoder
         self._weights: list[QuantumWeightState] = []
         self._label_to_idx: dict[str, int] = {}
         self._cached_bytes = 0
@@ -295,10 +303,10 @@ class NativeQuantumStateAI:
         n = self.num_qubits
         if isinstance(user_input, str):
             limit = self.config.max_encoded_tokens
-            for pos, tok in enumerate(_extract_tokens(user_input)):
+            for pos, tok in enumerate(self._tokenizer(user_input)):
                 if limit is not None and pos >= limit:
                     raise ValidationError("Input exceeds the explicitly configured token budget.")
-                wires, ry_vals, rz_vals, bonds = _token_gate_spec(tok, n)
+                wires, ry_vals, rz_vals, bonds = self._token_encoder(tok, n)
                 yield from zip(wires, ry_vals, rz_vals, strict=True)
                 for b, angle in bonds:
                     yield b, angle, None
