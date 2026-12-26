@@ -21,6 +21,7 @@ from ..ir.observables import (
     _site_masks,
 )
 from ..ir.parameters import real
+from ._pauli_orbit import PauliOrbit
 from .pauli import _rotation_sign
 
 _AXES = "XYZ"
@@ -42,6 +43,7 @@ class PauliLindbladEstimate:
     jumps: int
     weight_bound: float
     backend: str = "python"
+    workers: int = 1
 
 
 class PauliLindbladPlan:
@@ -149,26 +151,57 @@ class PauliLindbladPlan:
         rates = np.cumsum(weights, dtype=float)
         return jumps, rates, max(0.0, coherent - decay)
 
-    def _orbit(self, seed, limit, *, keep_labels):
-        if not limit or (not self._growth and not keep_labels):
+    def _orbit(self, seed, limit, *, pack_limit=0):
+        pack = pack_limit > 0
+        if not limit or (not self._growth and not pack):
             return None, self._growth
         pending = [seed]
-        visited = {seed}
+        positions = {seed: 0}
+        offsets, targets, signs, cumulative, potential = [0], [], [], [], []
         worst = 0.0
         for x, z in pending:
-            jumps, _, growth = self._row(x, z)
+            jumps, rates, growth = self._row(x, z)
             worst = max(worst, growth)
-            if worst >= self._growth and not keep_labels:
+            if worst >= self._growth and not pack:
                 return None, self._growth
-            for px, pz, _ in jumps:
+            if len(rates) and not math.isfinite(rates[-1]):
+                raise ResourceError("Jump intensity exceeds finite precision.")
+            for px, pz, sign in jumps:
                 label = px, pz
-                if label in visited:
-                    continue
-                if len(visited) == limit:
-                    return None, self._growth
-                visited.add(label)
-                pending.append(label)
-        return pending, worst
+                if label not in positions:
+                    if len(pending) == limit:
+                        return None, self._growth
+                    if pack and len(pending) == pack_limit:
+                        pack = False
+                        offsets.clear()
+                        targets.clear()
+                        signs.clear()
+                        cumulative.clear()
+                        potential.clear()
+                        if worst >= self._growth:
+                            return None, self._growth
+                    positions[label] = len(pending)
+                    pending.append(label)
+                if pack:
+                    targets.append(positions[label])
+                    signs.append(sign)
+            if pack:
+                offsets.append(len(targets))
+                cumulative.extend(rates)
+                potential.append(growth)
+        orbit = (
+            PauliOrbit(
+                tuple(pending),
+                np.asarray(offsets, dtype=np.uintp),
+                np.asarray(targets, dtype=np.uintp),
+                np.asarray(signs, dtype=np.int8),
+                np.asarray(cumulative, dtype=np.float64),
+                np.asarray(potential, dtype=np.float64),
+            )
+            if pack
+            else None
+        )
+        return orbit, worst
 
     def estimate(
         self,
@@ -181,7 +214,9 @@ class PauliLindbladPlan:
         max_weight: float = 100.0,
         max_jumps: int = 5_000_000,
         max_orbit_states: int = 256,
-        backend: Literal["auto", "python", "rust"] = "auto",
+        backend: Literal["auto", "python", "rust", "triton"] = "auto",
+        workers: int | None = None,
+        device: str | None = None,
     ) -> PauliLindbladEstimate:
         """Estimate a Pauli expectation with Gillespie waiting times.
 
@@ -193,10 +228,12 @@ class PauliLindbladPlan:
         to zero to use the global bound directly. Weight and jump limits
         raise before returning a clipped estimate.
 
-        Auto can use Rust for large sample batches whose reachable orbit
-        fits the budgets. A user-supplied initial expectation runs on Python
-        by default. With explicit Rust it is evaluated once per reachable word.
+        Auto uses Rust when the reachable orbit fits the budgets. A compiled
+        backend evaluates an initial expectation once per reachable word.
         Pin both the backend and seed to reproduce an individual sample stream.
+        Rust uses the CPUs available to the process by default. Set workers to
+        override that limit. Small sample batches share a single shard.
+        Select Triton by requesting a CUDA device or backend="triton".
         """
         if not isinstance(observable, (PauliString, SparsePauliString)):
             raise ValidationError("Provide a single Pauli observable.")
@@ -211,8 +248,16 @@ class PauliLindbladPlan:
         count = integer(samples, "samples", 2)
         jump_limit = integer(max_jumps, "max_jumps", 1)
         orbit_limit = integer(max_orbit_states, "max_orbit_states")
-        if backend not in ("auto", "python", "rust"):
-            raise ValidationError("backend must be 'auto', 'python', or 'rust'.")
+        workers = 0 if workers is None else integer(workers, "workers", 1)
+        if workers > np.iinfo(np.uintp).max:
+            raise ValidationError("workers exceeds the platform integer range.")
+        if backend not in ("auto", "python", "rust", "triton"):
+            raise ValidationError("backend must be 'auto', 'python', 'rust', or 'triton'.")
+        if device is not None and backend in ("python", "rust"):
+            raise ValidationError("device is only supported by the Triton trajectory backend.")
+        use_triton = backend == "triton" or device is not None
+        if (use_triton or backend == "python") and workers:
+            raise ValidationError("workers controls the Rust CPU backend.")
         if duration < 0 or weight_limit < 1:
             raise ValidationError("Require nonnegative time and a weight budget of at least one.")
         observable_sites = _pauli_sites(observable)
@@ -220,7 +265,16 @@ class PauliLindbladPlan:
             return PauliLindbladEstimate(observable.coefficient, 0.0, count, 0, 1.0)
 
         native = None
-        if duration and (backend == "rust" or (backend == "auto" and initial_expectation is None)):
+        gpu = None
+        if duration and use_triton:
+            try:
+                from ._lindblad_triton import cuda_device
+            except ImportError as exc:
+                raise MissingDependencyError(
+                    "Install openqml[gpu] for Triton trajectories."
+                ) from exc
+            gpu = cuda_device(device)
+        elif duration and backend != "python":
             from ._rust import lindblad_kernel
 
             native = lindblad_kernel()
@@ -245,11 +299,22 @@ class PauliLindbladPlan:
         orbit_limit = min(
             orbit_limit, max(0, available - row_bytes) // (224 + 2 * self._word_bytes)
         )
-        labels, growth = (
-            self._orbit((x0, z0), orbit_limit, keep_labels=native is not None)
-            if duration
-            else (None, 0.0)
+        table_limit = min(orbit_limit, available // (4 * row_bytes + 256))
+        can_pack = (
+            (native is not None or gpu is not None)
+            and table_limit > 0
+            and max(count, jump_limit) <= np.iinfo(np.int64 if gpu is not None else np.uint64).max
         )
+        orbit, growth = None, 0.0
+        if duration:
+            require_packed = backend == "rust" or gpu is not None
+            limit = table_limit if require_packed else orbit_limit
+            orbit, growth = self._orbit((x0, z0), limit, pack_limit=table_limit if can_pack else 0)
+            if orbit is None and require_packed:
+                selected = "Triton" if gpu is not None else "Rust"
+                raise ResourceError(
+                    f"{selected} trajectories need a closed orbit within the supplied budgets."
+                )
         log_bound = growth * duration
         if log_bound > math.log(weight_limit):
             raise ResourceError("Lindblad trajectory weight may exceed max_weight.")
@@ -258,36 +323,42 @@ class PauliLindbladPlan:
             raise ResourceError("Weighted observable exceeds finite precision.")
         rng = np.random.default_rng(seed)
         scale = observable.coefficient * bound
-        if native is not None:
-            from ._rust import lindblad_estimate
+        if orbit is not None:
+            moments = orbit.moments(terminal)
+            raw_seed = int(rng.bit_generator.random_raw())
+            if gpu is not None:
+                from ._lindblad_triton import sample_orbit
 
-            # Pass row IDs across the ABI. Python retains the full-width bit masks.
-            table_bytes = 0 if labels is None else len(labels) * (4 * row_bytes + 256)
-            limit_u64 = np.iinfo(np.uint64).max
-            ready = (
-                labels is not None
-                and table_bytes <= available
-                and max(count, jump_limit) <= limit_u64
-            )
-            if ready and (backend == "rust" or count >= len(labels)):
-                mean, error, jumps = lindblad_estimate(
-                    native,
-                    labels,
-                    self._row,
-                    terminal,
-                    duration=duration,
+                mean, error, jumps = sample_orbit(
+                    orbit,
+                    moments,
+                    time=duration,
                     log_bound=log_bound,
-                    count=count,
-                    limit=jump_limit,
-                    seed=int(rng.bit_generator.random_raw()),
+                    samples=count,
+                    max_jumps=jump_limit,
+                    seed=raw_seed,
+                    workspace=available,
+                    device=gpu,
                 )
                 return PauliLindbladEstimate(
-                    scale * mean, abs(scale) * error, count, jumps, bound, "rust"
+                    scale * mean, abs(scale) * error, count, jumps, bound, "triton", 0
                 )
-            if backend == "rust":
-                raise ResourceError(
-                    "Rust trajectories need a closed orbit within the supplied budgets."
-                )
+            from ._rust import lindblad_estimate
+
+            mean, error, jumps, active_workers = lindblad_estimate(
+                native,
+                orbit,
+                moments,
+                duration=duration,
+                log_bound=log_bound,
+                count=count,
+                limit=jump_limit,
+                seed=raw_seed,
+                workers=workers,
+            )
+            return PauliLindbladEstimate(
+                scale * mean, abs(scale) * error, count, jumps, bound, "rust", active_workers
+            )
         # Cap the cache by memory and evict together if dynamics explores a new region.
         cache_size = max(1, available // (2 * row_bytes))
         rows = {}

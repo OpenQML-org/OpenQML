@@ -51,6 +51,40 @@ def test_rewound_gradient_on_10000_wires_without_saved_observable_maps():
         too_small.vjp(bindings, [1.0])
 
 
+def test_rust_rewind_matches_python_when_support_spans_multiple_machine_words():
+    from openqml.sim._rust import rewind_kernel
+
+    if rewind_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    width = 160
+    a = oq.Parameter("a")
+    circuit = (
+        oq.Circuit(width)
+        .cx(129, 0)
+        .rxx(a, 129, 0)
+        .ry(a * a, 65)
+        .h(128)
+        .rzz(a, 128, 32)
+        .iswap(32, 159)
+        .rz(a, 159)
+    )
+    dense_support = {wire: "Z" for wire in range(width) if wire != 65}
+    dense_support[65] = "Y"
+    observables = (
+        oq.SparsePauliString(width, dense_support),
+        oq.SparsePauliString(width, {0: "X", 65: "X", 129: "X"}, -0.7),
+    )
+    rust = oq.PauliRewindPlan(circuit, observables, backend="rust")
+    python = oq.PauliRewindPlan(circuit, observables, backend="python")
+    for angle in [0.0, -0.41, 0.79]:
+        values = {"a": angle}
+        np.testing.assert_allclose(rust.evaluate(values), python.evaluate(values), atol=5e-13)
+        rs, rv = rust.value_and_vjp(values, [0.3, -1.2])
+        ps, pv = python.value_and_vjp(values, [0.3, -1.2])
+        np.testing.assert_allclose([rs], [ps], atol=5e-13)
+        np.testing.assert_allclose(rv, pv, atol=5e-13)
+
+
 def _zero_angle_layer():
     circuit = oq.Circuit(130).ry(oq.Parameter("a"), 128).cx(128, 0)
     observable = oq.SparsePauliString(130, ((128, "X"), (0, "X")))

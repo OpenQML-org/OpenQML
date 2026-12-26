@@ -90,9 +90,11 @@ def test_rust_lindblad_initial_moments_and_optional_fallback(monkeypatch):
         np.testing.assert_allclose(rust.value, math.cos(0.5), atol=5 * rust.standard_error)
         assert len(calls) == len(set(calls)) == 2
         calls.clear()
-        assert (
-            model.estimate(observable, 0.5, samples=10, seed=7, initial_expectation=initial).backend
-            == "python"
+        auto = model.estimate(observable, 0.5, samples=10, seed=7, initial_expectation=initial)
+        assert auto.backend == "rust" and len(calls) == 2
+        calls.clear()
+        model.estimate(
+            observable, 0.5, samples=10, seed=7, initial_expectation=initial, backend="python"
         )
         assert len(calls) == 10
 
@@ -101,6 +103,35 @@ def test_rust_lindblad_initial_moments_and_optional_fallback(monkeypatch):
     assert model.estimate(observable, 0.5, samples=40, seed=13) == predicted
     with pytest.raises(oq.MissingDependencyError, match="Rust trajectory kernel"):
         model.estimate(observable, 0.5, samples=40, seed=13, backend="rust")
+
+
+def test_rust_lindblad_reuses_csr_rows_and_reduces_shards_in_fixed_order(monkeypatch):
+    if _rust.lindblad_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    model = PauliLindbladPlan(oq.Hamiltonian((oq.PauliString("X", 0.4),)), {(0, "X"): 0.7})
+    original = model._row
+    rows = []
+
+    def counted(x, z):
+        rows.append((x, z))
+        return original(x, z)
+
+    monkeypatch.setattr(model, "_row", counted)
+    opts = dict(samples=25_000, seed=93, backend="rust")
+    observable = oq.PauliString("Y")
+    serial = model.estimate(observable, 0.75, workers=1, **opts)
+    assert len(rows) == len(set(rows)) == 2
+    rows.clear()
+    parallel = model.estimate(observable, 0.75, workers=4, **opts)
+    assert len(rows) == len(set(rows)) == 2
+    assert parallel.workers == 4 and serial.workers == 1
+    assert (parallel.value, parallel.standard_error, parallel.jumps) == (
+        serial.value,
+        serial.standard_error,
+        serial.jumps,
+    )
+    with pytest.raises(oq.ResourceError, match="max_jumps"):
+        model.estimate(observable, 0.75, workers=4, max_jumps=50, **opts)
 
 
 def test_pauli_sampling_normalizes_born_law_and_respects_wire_order():

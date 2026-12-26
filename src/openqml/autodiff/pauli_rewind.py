@@ -5,12 +5,12 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from functools import lru_cache
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel
-from ..errors import NumericalError, ResourceError, ValidationError
+from ..errors import MissingDependencyError, NumericalError, ResourceError, ValidationError
 from ..ir.compiler import decompose
 from ..ir.core import Circuit, integer
 from ..ir.observables import _pauli_sites, _pauli_terms, _site_masks
@@ -20,6 +20,13 @@ from ..sim.readout import _backward_cone
 from ._common import _names, _observables, _real_array
 
 _Word = tuple[int, int]
+
+
+def _active_wires(mask):
+    while mask:
+        bit = mask & -mask
+        yield bit.bit_length() - 1
+        mask ^= bit
 
 
 class _Clifford(NamedTuple):
@@ -105,6 +112,7 @@ class PauliRewindPlan:
     support keys are recorded, so no per-gate coefficient maps are retained.
     Generic rotations can grow large support; budget violations raise
     ResourceError instead of returning a truncated gradient.
+    The default uses the Rust sweep when the installed package supplies it.
     """
 
     def __init__(
@@ -117,6 +125,7 @@ class PauliRewindPlan:
         max_work: int = 50_000_000,
         max_memory_mb: float = 256,
         max_operations: int = 100_000,
+        backend: Literal["auto", "python", "rust"] = "auto",
     ):
         if not isinstance(circuit, Circuit) or circuit.has_effects or circuit.has_runtime_control:
             raise ValidationError("Reversible Pauli gradients require a unitary circuit.")
@@ -124,6 +133,8 @@ class PauliRewindPlan:
         self.parameters = _names(parameters, self.symbols)
         self._max_terms = integer(max_terms, "max_terms", 1)
         self._max_work = integer(max_work, "max_work", 1)
+        if backend not in ("auto", "python", "rust"):
+            raise ValidationError("backend must be 'auto', 'python', or 'rust'.")
         self._memory = max_memory_mb
         kernel = get_compute_kernel()
         lowered = decompose(
@@ -180,6 +191,74 @@ class PauliRewindPlan:
                 )
             )
         self._gates = tuple(gates)
+        self.backend = "python"
+        if backend != "python":
+            from ..sim._rust import rewind_kernel
+
+            if rewind_kernel() is not None:
+                self._prepare_rust()
+                self.backend = "rust"
+            elif backend == "rust":
+                raise MissingDependencyError("This OpenQML build has no Rust Pauli rewind kernel.")
+
+    def _prepare_rust(self):
+        from ..sim._rust import REWIND_GATE_DTYPE
+
+        active = {q for terms in self._initial for (x, z), _ in terms for q in _active_wires(x | z)}
+        wires = [
+            gate.wires if isinstance(gate, _Clifford) else tuple(_active_wires(gate.x | gate.z))
+            for gate in self._gates
+        ]
+        for sites in wires:
+            active.update(sites)
+        positions = {q: index for index, q in enumerate(sorted(active))}
+        self._rust_masks = {
+            q: (2 * (i // 64), np.uint64(1 << (i % 64))) for q, i in positions.items()
+        }
+        self._rust_blocks = max(1, (len(positions) + 63) // 64)
+        self._rust_gates = np.zeros(len(self._gates), dtype=REWIND_GATE_DTYPE)
+        for record, gate, sites in zip(self._rust_gates, self._gates, wires, strict=True):
+            record["arity"] = len(sites)
+            record["wires"][: len(sites)] = [positions[q] for q in sites]
+            if isinstance(gate, _Clifford):
+                record["table"][: len(gate.table)] = [
+                    (target + 1) * sign for target, sign in gate.table
+                ]
+            else:
+                record["axis"] = bool(gate.x) + 2 * bool(gate.z)
+
+    def _rust_angles(self, bindings):
+        return np.fromiter(
+            (
+                real(gate.angle.evaluate(bindings)) if isinstance(gate, _Rotation) else 0.0
+                for gate in self._gates
+            ),
+            count=len(self._gates),
+            dtype=np.float64,
+        )
+
+    def _rust_sweep(self, terms, angles, capacity, work, *, reverse):
+        from ..sim._rust import rewind_sweep
+
+        if len(terms) > capacity:
+            raise ResourceError("Initial Pauli support exceeds its term or memory budget.")
+        words = np.zeros((len(terms), 2 * self._rust_blocks), dtype=np.uint64)
+        weights = np.empty(len(terms), dtype=np.float64)
+        for row, ((x, z), weight) in enumerate(terms):
+            weights[row] = weight
+            for mask, axis in ((x, 0), (z, 1)):
+                for q in _active_wires(mask):
+                    word, bit = self._rust_masks[q]
+                    words[row, word + axis] |= bit
+        return rewind_sweep(
+            words,
+            weights,
+            self._rust_gates,
+            angles,
+            capacity,
+            min(work, np.iinfo(np.uint64).max),
+            reverse=reverse,
+        )
 
     def _capacity(self):
         available = get_compute_kernel()._prepare_budget(self._memory).max_bytes - self._plan_bytes
@@ -223,6 +302,12 @@ class PauliRewindPlan:
         values = self._bindings(bindings)
         capacity, work = self._capacity(), self._max_work
         result = []
+        if self.backend == "rust":
+            angles = self._rust_angles(values)
+            for words in self._initial:
+                value, work, _ = self._rust_sweep(words, angles, capacity, work, reverse=False)
+                result.append(value)
+            return np.asarray(result, dtype=float)
         for words in self._initial:
             value, _, _, work = self._forward(dict(words), values, capacity, work, record=False)
             result.append(value)
@@ -248,6 +333,21 @@ class PauliRewindPlan:
         source = {key: val for key, val in source.items() if val}
         if not source:
             return 0.0, grad
+        if self.backend == "rust":
+            value, _, derivatives = self._rust_sweep(
+                source.items(),
+                self._rust_angles(values),
+                capacity,
+                work,
+                reverse=True,
+            )
+            for gate, derivative in zip(self._gates, derivatives, strict=True):
+                if derivative and isinstance(gate, _Rotation):
+                    for index, expr in gate.derivatives:
+                        grad[index] += derivative * real(expr.evaluate(values))
+            if not np.isfinite(grad).all():
+                raise NumericalError("Reversible Pauli gradient exceeds finite precision.")
+            return value, grad
         value, coefficients, tape, work = self._forward(source, values, capacity, work, record=True)
         adjoint = {(x, z): float(x == 0) for x, z in coefficients}
         for gate in reversed(self._gates):

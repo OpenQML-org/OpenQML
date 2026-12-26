@@ -1,6 +1,11 @@
 //! Signed continuous-time jumps on one precomputed reachable Pauli orbit.
 
-use std::{mem::size_of, slice};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+};
+
+use crate::ffi::buffer;
 
 #[repr(C)]
 pub struct Input {
@@ -17,6 +22,7 @@ pub struct Input {
     samples: u64,
     max_jumps: u64,
     seed: u64,
+    workers: usize,
 }
 
 #[derive(Debug)]
@@ -25,6 +31,7 @@ pub struct Estimate {
     mean: f64,
     standard_error: f64,
     jumps: u64,
+    workers: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -33,6 +40,32 @@ enum Error {
     BadInput = 1,
     JumpLimit = 2,
     NonFinite = 3,
+    Worker = 4,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Moments {
+    count: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Moments {
+    fn add(&mut self, score: f64) {
+        self.count += 1;
+        let difference = score - self.mean;
+        self.mean += difference / self.count as f64;
+        self.m2 += difference * (score - self.mean);
+    }
+
+    fn merge(&mut self, other: Self) {
+        let total = self.count + other.count;
+        let delta = other.mean - self.mean;
+        let fraction = other.count as f64 / total as f64;
+        self.mean += delta * fraction;
+        self.m2 += other.m2 + delta * delta * self.count as f64 * fraction;
+        self.count = total;
+    }
 }
 
 struct SplitMix64(u64);
@@ -57,6 +90,12 @@ struct Orbit<'a> {
     cumulative: &'a [f64],
     potential: &'a [f64],
     moments: &'a [f64],
+}
+
+struct Simulation {
+    time: f64,
+    log_bound: f64,
+    seed: u64,
 }
 
 impl Orbit<'_> {
@@ -111,14 +150,105 @@ impl Orbit<'_> {
                 mean,
                 standard_error: 0.0,
                 jumps: 0,
+                workers: 1,
             });
         }
 
-        let mut rng = SplitMix64(input.seed);
+        // Logical shards and their reduction order do not depend on CPU count.
+        // Bounding their number keeps memory independent of the shot count.
+        let max_intensity = self
+            .offsets
+            .windows(2)
+            .filter(|row| row[0] < row[1])
+            .map(|row| self.cumulative[row[1] - 1])
+            .fold(0.0, f64::max);
+        let per_shard = (4096.0 / (1.0 + max_intensity * input.time)).max(1.0) as u64;
+        let shards = input.samples.div_ceil(per_shard).min(256) as usize;
+        let available = thread::available_parallelism().map_or(1, usize::from);
+        let workers = if input.workers == 0 {
+            available
+        } else {
+            input.workers
+        }
+        .min(shards);
+        let mut results = vec![Moments::default(); shards];
+        let remaining = AtomicU64::new(input.max_jumps);
+        let samples = input.samples;
+        let simulation = Simulation {
+            time: input.time,
+            log_bound: input.log_bound,
+            seed: input.seed,
+        };
+        let run_group = |block: &mut [Moments], first: usize| {
+            for (index, output) in (first..).zip(block) {
+                let count =
+                    samples / shards as u64 + u64::from((index as u64) < samples % shards as u64);
+                *output = self.sample(&simulation, index as u64, count, &remaining)?;
+            }
+            Ok(())
+        };
+        if workers == 1 {
+            run_group(&mut results, 0)?;
+        } else {
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                let mut rest = results.as_mut_slice();
+                let mut first = 0;
+                for worker in 0..workers {
+                    let size = shards / workers + usize::from(worker < shards % workers);
+                    let (block, tail) = rest.split_at_mut(size);
+                    rest = tail;
+                    let handle = thread::Builder::new()
+                        .spawn_scoped(scope, move || run_group(block, first))
+                        .map_err(|_| Error::Worker)?;
+                    handles.push(handle);
+                    first += size;
+                }
+                for handle in handles {
+                    handle.join().map_err(|_| Error::Worker)??;
+                }
+                Ok(())
+            })?;
+        }
+        let mut stats = Moments::default();
+        for batch in results {
+            stats.merge(batch);
+        }
+        let standard_error =
+            (stats.m2.max(0.0) / (input.samples - 1) as f64 / input.samples as f64).sqrt();
+        if !stats.mean.is_finite() || !stats.m2.is_finite() || !standard_error.is_finite() {
+            return Err(Error::NonFinite);
+        }
+        Ok(Estimate {
+            mean: stats.mean,
+            standard_error,
+            jumps: input.max_jumps - remaining.into_inner(),
+            workers,
+        })
+    }
+
+    fn sample(
+        &self,
+        input: &Simulation,
+        shard: u64,
+        count: u64,
+        budget: &AtomicU64,
+    ) -> Result<Moments, Error> {
+        let mut rng = SplitMix64(input.seed ^ shard.wrapping_mul(0xd2b74407b1ce6e93));
+        let mut stats = Moments::default();
         let mut jumps = 0;
-        let mut mean = 0.0;
-        let mut m2 = 0.0;
-        for sample in 1..=input.samples {
+        // Charge the shared budget in batches to keep the trajectory loop free
+        // of contended atomics. Results are discarded on any budget failure.
+        let charge = |used| {
+            budget
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(used)
+                })
+                .map_err(|_| Error::JumpLimit)?;
+            Ok(())
+        };
+        let mut window = budget.load(Ordering::Relaxed).clamp(1, 256);
+        for _ in 0..count {
             let mut state = 0;
             let mut sign = 1.0;
             let mut remaining = input.time;
@@ -136,10 +266,12 @@ impl Orbit<'_> {
                 if wait >= remaining {
                     break;
                 }
-                if jumps == input.max_jumps {
-                    return Err(Error::JumpLimit);
-                }
                 jumps += 1;
+                if jumps == window {
+                    charge(jumps)?;
+                    jumps = 0;
+                    window = budget.load(Ordering::Relaxed).clamp(1, 256);
+                }
                 remaining -= wait;
                 let draw = rng.uniform() * total;
                 let edge = start + self.cumulative[start..end].partition_point(|&r| r <= draw);
@@ -148,21 +280,12 @@ impl Orbit<'_> {
                 state = self.targets[edge];
             }
             let score = sign * (log_weight - input.log_bound).exp() * self.moments[state];
-            let difference = score - mean;
-            mean += difference / sample as f64;
-            m2 += difference * (score - mean);
+            stats.add(score);
         }
-
-        let standard_error =
-            (m2.max(0.0) / (input.samples - 1) as f64 / input.samples as f64).sqrt();
-        if !mean.is_finite() || !m2.is_finite() || !standard_error.is_finite() {
-            return Err(Error::NonFinite);
+        if jumps > 0 {
+            charge(jumps)?;
         }
-        Ok(Estimate {
-            mean,
-            standard_error,
-            jumps,
-        })
+        Ok(stats)
     }
 }
 
@@ -186,6 +309,7 @@ mod tests {
             samples: 20_000,
             max_jumps: 100_000,
             seed: 613,
+            workers: 1,
         }
     }
 
@@ -205,6 +329,12 @@ mod tests {
         let expected = (-2.0 * rate * job.time).exp();
         assert!((result.mean - expected).abs() < 5.0 * result.standard_error);
         assert!(result.jumps > 0);
+        job.workers = 4;
+        let parallel = orbit.run(&job).unwrap();
+        assert_eq!(parallel.workers, 4);
+        assert_eq!(parallel.mean, result.mean);
+        assert_eq!(parallel.standard_error, result.standard_error);
+        assert_eq!(parallel.jumps, result.jumps);
         job.max_jumps = 1;
         assert_eq!(orbit.run(&job).unwrap_err(), Error::JumpLimit);
     }
@@ -238,17 +368,6 @@ mod tests {
     }
 }
 
-unsafe fn buffer<'a, T>(pointer: *const T, length: usize) -> Result<&'a [T], Error> {
-    if length == 0 {
-        return Ok(&[]);
-    }
-    if pointer.is_null() || !pointer.is_aligned() || length > isize::MAX as usize / size_of::<T>() {
-        return Err(Error::BadInput);
-    }
-    // The caller owns each contiguous array and keeps it alive for this call.
-    Ok(unsafe { slice::from_raw_parts(pointer, length) })
-}
-
 /// Borrow contiguous arrays for the duration of a single host call.
 ///
 /// # Safety
@@ -267,12 +386,12 @@ pub unsafe extern "C" fn openqml_lindblad_estimate(
         let offsets = input.row_count.checked_add(1).ok_or(Error::BadInput)?;
         let orbit = unsafe {
             Orbit {
-                offsets: buffer(input.offsets, offsets)?,
-                targets: buffer(input.targets, input.edge_count)?,
-                signs: buffer(input.signs, input.edge_count)?,
-                cumulative: buffer(input.cumulative, input.edge_count)?,
-                potential: buffer(input.potential, input.row_count)?,
-                moments: buffer(input.moments, input.row_count)?,
+                offsets: buffer(input.offsets, offsets).ok_or(Error::BadInput)?,
+                targets: buffer(input.targets, input.edge_count).ok_or(Error::BadInput)?,
+                signs: buffer(input.signs, input.edge_count).ok_or(Error::BadInput)?,
+                cumulative: buffer(input.cumulative, input.edge_count).ok_or(Error::BadInput)?,
+                potential: buffer(input.potential, input.row_count).ok_or(Error::BadInput)?,
+                moments: buffer(input.moments, input.row_count).ok_or(Error::BadInput)?,
             }
         };
         orbit.run(input)

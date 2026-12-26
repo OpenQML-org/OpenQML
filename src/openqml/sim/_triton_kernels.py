@@ -125,6 +125,22 @@ def _ensure_contiguous_resolved(t: Any) -> Any:
     return t if t.is_contiguous() else t.contiguous()
 
 
+def _validate_device(condition, message):
+    if condition.is_cuda:
+        torch._assert_async(condition, message)
+    elif not bool(condition):
+        raise ValueError(message)
+
+
+def _index_vector(values, device, *, upper=None, label="indices", dtype=None):
+    vector = torch.as_tensor(values, dtype=torch.int64 if dtype is None else dtype).reshape(-1)
+    if upper and vector.numel():
+        _validate_device(
+            ((vector >= 0) & (vector < upper)).all(), f"{label} must lie in [0, {upper})."
+        )
+    return vector.to(device=device, non_blocking=True).contiguous()
+
+
 @lru_cache(maxsize=2048)
 def _gate_geometry(
     qubits: tuple[int, ...], width: int
@@ -1229,22 +1245,20 @@ def launch_pauli_inner_product(bra, ket, flips, signs, y_mod4):
             f"bra and ket must have matching last dimension, got {tuple(bra.shape)} "
             f"vs {tuple(ket.shape)}."
         )
-    flips = torch.as_tensor(flips, device=ket.device, dtype=torch.int64).reshape(-1).contiguous()
-    signs = torch.as_tensor(signs, device=ket.device, dtype=torch.int64).reshape(-1).contiguous()
-    y_mod4 = torch.as_tensor(y_mod4, device=ket.device, dtype=torch.int32).reshape(-1).contiguous()
+    dim = ket.shape[-1]
+    flips = _index_vector(flips, ket.device, upper=dim, label="flips")
+    signs = _index_vector(signs, ket.device)
+    y_mod4 = _index_vector(y_mod4, ket.device, dtype=torch.int32)
     if flips.numel() != signs.numel() or flips.numel() != y_mod4.numel():
         raise ValueError(
             f"flips, signs, and y_mod4 must have equal length, got ({flips.numel()}, "
             f"{signs.numel()}, {y_mod4.numel()})."
         )
     batch_shape = torch.broadcast_shapes(bra.shape[:-1], ket.shape[:-1])
-    dim = ket.shape[-1]
     if dim > 0 and (dim & (dim - 1)) != 0:
         raise ValueError(f"State dimension must be a power of two, got {dim}.")
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
     num_paulis = int(flips.numel())
-    if num_paulis and dim > 0 and bool(((flips < 0) | (flips >= dim)).any()):
-        raise ValueError(f"flips must lie in [0, {dim}).")
     if rows == 0 or num_paulis == 0 or dim == 0:
         z = bra.real.new_zeros(batch_shape + (num_paulis,))
         return z, z.clone()
@@ -1933,7 +1947,7 @@ def launch_fused_batched_2q(state, matrix, wires, width):
     return out_buf.reshape(batch_shape + (dim,))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["dim", "num_obs", "state_row_stride", "out_row_stride"])
 def _fused_batched_pauli_exp_kernel(
     state_ptr,
     x_masks_ptr,
@@ -2018,17 +2032,15 @@ def launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4):
         raise ValueError(f"State dimension must be a power of two, got {dim}.")
     batch_shape = state.shape[:-1]
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
-    xm = torch.as_tensor(x_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
-    zm = torch.as_tensor(z_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
-    ym = torch.as_tensor(y_mod4, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
+    xm = _index_vector(x_masks, state.device, upper=dim, label="x_masks")
+    zm = _index_vector(z_masks, state.device)
+    ym = _index_vector(y_mod4, state.device)
     if xm.numel() != zm.numel() or xm.numel() != ym.numel():
         raise ValueError(
             f"x_masks, z_masks, and y_mod4 must have equal length, got ({xm.numel()}, "
             f"{zm.numel()}, {ym.numel()})."
         )
     num_obs = int(xm.numel())
-    if num_obs and dim > 0 and bool(((xm < 0) | (xm >= dim)).any()):
-        raise ValueError(f"x_masks must lie in [0, {dim}).")
     if rows == 0 or num_obs == 0 or dim == 0:
         return state.real.new_zeros(batch_shape + (num_obs,))
 
@@ -2614,16 +2626,14 @@ def launch_pauli_commutator_gradient(chi, psi, x_masks, z_masks, y_mod4s):
     if chi.device != psi.device or chi.dtype != psi.dtype:
         raise ValueError("chi and psi must share the same device and complex dtype.")
 
-    xm = torch.as_tensor(x_masks, device=chi.device, dtype=torch.int64).reshape(-1).contiguous()
-    zm = torch.as_tensor(z_masks, device=chi.device, dtype=torch.int64).reshape(-1).contiguous()
-    ym = torch.as_tensor(y_mod4s, device=chi.device, dtype=torch.int32).reshape(-1).contiguous()
+    xm = _index_vector(x_masks, chi.device, upper=dim, label="x_masks and z_masks entries")
+    zm = _index_vector(z_masks, chi.device, upper=dim, label="x_masks and z_masks entries")
+    ym = _index_vector(y_mod4s, chi.device, dtype=torch.int32)
     n_ops = int(xm.shape[0])
     if zm.shape[0] != n_ops or ym.shape[0] != n_ops:
         raise ValueError("x_masks, z_masks, and y_mod4s must have equal length.")
     if n_ops == 0:
         return chi.real.new_empty((0,))
-    if bool((xm < 0).any() or (xm >= dim).any() or (zm < 0).any() or (zm >= dim).any()):
-        raise ValueError("x_masks and z_masks entries must be in [0, dim).")
 
     c_in = _ensure_contiguous_resolved(chi)
     p_in = _ensure_contiguous_resolved(psi)
@@ -2743,16 +2753,14 @@ def launch_density_pauli_expectation(rho, x_masks, z_masks, y_mod4s):
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValueError(f"rho dimension must be a power of two >= 2; got {dim}.")
 
-    xm = torch.as_tensor(x_masks, device=rho.device, dtype=torch.int64).reshape(-1).contiguous()
-    zm = torch.as_tensor(z_masks, device=rho.device, dtype=torch.int64).reshape(-1).contiguous()
-    ym = torch.as_tensor(y_mod4s, device=rho.device, dtype=torch.int32).reshape(-1).contiguous()
+    xm = _index_vector(x_masks, rho.device, upper=dim, label="x_masks and z_masks entries")
+    zm = _index_vector(z_masks, rho.device, upper=dim, label="x_masks and z_masks entries")
+    ym = _index_vector(y_mod4s, rho.device, dtype=torch.int32)
     n_ops = int(xm.shape[0])
     if zm.shape[0] != n_ops or ym.shape[0] != n_ops:
         raise ValueError("x_masks, z_masks, and y_mod4s must have equal length.")
     if n_ops == 0:
         return rho.real.new_empty((0,))
-    if bool((xm < 0).any() or (xm >= dim).any() or (zm < 0).any() or (zm >= dim).any()):
-        raise ValueError("x_masks and z_masks entries must be in [0, dim).")
 
     r_in = _ensure_contiguous_resolved(rho)
     if not _use_triton_for(r_in):
@@ -4091,7 +4099,7 @@ def launch_mps_contract_2q_gate(left, right, matrix):
     return torch.complex(or_t, oi_t).to(dtype=left.dtype)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["chi_l", "chi_r", "s_idx", "t_idx", "accumulate"])
 def _mps_transfer_step_kernel(
     er_ptr,
     ei_ptr,
@@ -4207,7 +4215,7 @@ def launch_mps_transfer_left(env, site, pauli_code: int):
     return torch.complex(or_t, oi_t).to(dtype=site.dtype)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["chi_l", "chi_r", "s_idx", "t_idx", "accumulate"])
 def _mps_transfer_right_step_kernel(
     er_ptr,
     ei_ptr,
@@ -4381,7 +4389,7 @@ def launch_apply_phase_table(state, qubits, phases):
     return torch.complex(sr_all, si_all).reshape(state.shape).to(dtype=state.dtype)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["al", "ar", "bl", "br"])
 def _mps_overlap_step_kernel(
     er_ptr,
     ei_ptr,
@@ -4484,6 +4492,52 @@ def launch_mps_overlap(sites_a, sites_b):
     return torch.complex(er[0, 0], ei[0, 0]).to(dtype=sites_a[0].dtype)
 
 
+def _resident_mps_pauli_readout(sites, codes, starts, stops):
+    """Sweep device metadata as one batch, including each word's identity regions."""
+    from ._mps_readout import _ELEMENTS, _PAULI_CODES
+
+    device = sites[0].device
+    codes = codes.to(device, dtype=torch.int64, non_blocking=True)
+    starts = starts.to(device, dtype=torch.int64, non_blocking=True)
+    stops = stops.to(device, dtype=torch.int64, non_blocking=True)
+    words = starts.numel()
+    if (
+        codes.shape != (words, len(sites))
+        or starts.shape != (words,)
+        or stops.shape != starts.shape
+    ):
+        raise ValueError("MPS Pauli metadata must supply one code per site and word.")
+    if not words:
+        return torch.empty((0,), dtype=torch.float64, device=device)
+    axis = torch.arange(len(sites), device=device)
+    selected = (axis >= starts[:, None]) & (axis < stops[:, None])
+    codes = torch.where(selected, codes, 0)
+    _validate_device(
+        ((starts >= 0) & (starts <= stops) & (stops <= len(sites))).all(),
+        "MPS Pauli start and stop indices are out of range.",
+    )
+    _validate_device(
+        ((codes >= 0) & (codes < len(_PAULI_CODES))).all(), "MPS Pauli codes are out of range."
+    )
+    coefficients = [[0.0] * 4 for _ in _PAULI_CODES]
+    for axis, code in _PAULI_CODES.items():
+        for bra, ket, value in _ELEMENTS[axis]:
+            coefficients[code][2 * bra + ket] = value
+    table = torch.tensor(coefficients, device=device, dtype=sites[0].dtype)
+    env = sites[0].new_ones((words, 1, 1))
+    for q, site in enumerate(sites):
+        a, b = site[:, 0, :], site[:, 1, :]
+        left, right = env @ a, env @ b
+        weights = table.index_select(0, codes[:, q])[:, :, None, None]
+        env = (
+            weights[:, 0] * (a.mH @ left)
+            + weights[:, 1] * (a.mH @ right)
+            + weights[:, 2] * (b.mH @ left)
+            + weights[:, 3] * (b.mH @ right)
+        )
+    return env[:, 0, 0].real
+
+
 def launch_mps_pauli_expectation_batch(sites, codes, starts, stops):
     """Launch Triton GPU multi-term Pauli expectation batch with shared identity environments."""
     if not _TRITON_READY:
@@ -4504,6 +4558,8 @@ def launch_mps_pauli_expectation_batch(sites, codes, starts, stops):
     stops_t = (
         stops if isinstance(stops, torch.Tensor) else torch.as_tensor(stops, dtype=torch.int32)
     )
+    if codes_t.is_cuda or starts_t.is_cuda or stops_t.is_cuda:
+        return _resident_mps_pauli_readout(sites_c, codes_t, starts_t, stops_t)
     codes_cpu = codes_t.to(device="cpu", dtype=torch.int32).tolist()
     starts_cpu = starts_t.to(device="cpu", dtype=torch.int32).tolist()
     stops_cpu = stops_t.to(device="cpu", dtype=torch.int32).tolist()

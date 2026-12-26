@@ -733,10 +733,20 @@ class MPSBackend:
     )
     max_discarded_weight: float | None = None
     layout: str = "source"
+    device: str = "cpu"
 
     def __post_init__(self):
         if self.layout not in ("source", "auto"):
             raise ValidationError("MPS layout must be source or auto.")
+        if not isinstance(self.device, str) or (
+            self.device not in ("cpu", "cuda")
+            and not (
+                self.device.startswith("cuda:")
+                and self.device[5:].isascii()
+                and self.device[5:].isdigit()
+            )
+        ):
+            raise ValidationError("MPS device must be 'cpu', 'cuda', or 'cuda:<index>'.")
         if self.max_bond_dimension is not None:
             integer(self.max_bond_dimension, "max_bond_dimension", 1)
         for name in ("max_operations", "max_work"):
@@ -805,6 +815,40 @@ class MPSBackend:
         observables = _observables(
             observables, (circuit,), max_items=min(work_limit, budget // 8), allow_sparse=True
         )
+        if self.device != "cpu":
+            from ._mps_cuda import cuda_device, resident_readout
+            from ._readout_error import readout_targets
+
+            if type(strict) is not bool:
+                raise ValidationError("strict must be boolean.")
+            targets = (
+                None
+                if absolute_error is None
+                else readout_targets(absolute_error, len(observables))
+            )
+            torch, device = cuda_device(self.device)
+            result = resident_readout(
+                self,
+                (circuit,),
+                observables,
+                options,
+                torch,
+                device,
+                initial=initial_state,
+                truncate=absolute_error is not None or self.max_discarded_weight is not None,
+            )[0]
+            if (
+                strict
+                and targets is not None
+                and any(
+                    bound > target
+                    for bound, target in zip(result.absolute_error_bounds, targets, strict=True)
+                )
+            ):
+                raise ResourceError(
+                    "MPS bond or workspace did not meet the requested readout tolerance."
+                )
+            return result
         simulated_wires = None
         input_bonds = None
         if initial_state is not None:
@@ -1006,9 +1050,23 @@ class MPSBackend:
         budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
         if len(circuits) * len(observables) * 48 > budget:
             raise ResourceError("MPS batch readout output exceeds max_memory_mb.")
+        if self.device == "cpu":
+            reports = (self.readout(circuit, observables, options=options) for circuit in circuits)
+        else:
+            from ._mps_cuda import cuda_device, resident_readout
+
+            torch, device = cuda_device(self.device)
+            reports = resident_readout(
+                self,
+                circuits,
+                observables,
+                options,
+                torch,
+                device,
+                truncate=self.max_discarded_weight is not None,
+            )
         values = []
-        for circuit in circuits:
-            result = self.readout(circuit, observables, options=options)
+        for result in reports:
             if self.max_discarded_weight is not None and result.trace_distance_bound > (
                 math.sqrt(self.max_discarded_weight) * (1 + 16 * np.finfo(float).eps)
             ):

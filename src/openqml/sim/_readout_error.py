@@ -32,6 +32,23 @@ def _rewind(word, name, wires, mask, table, generator):
     return x & ~mask, z & ~mask, unknown | mask
 
 
+def readout_targets(absolute_error, count):
+    if isinstance(absolute_error, np.ndarray) and absolute_error.ndim == 0:
+        absolute_error = absolute_error.item()
+    if isinstance(absolute_error, Real):
+        targets = (real(absolute_error),) * count
+    else:
+        if isinstance(absolute_error, (str, bytes, Mapping, Set)):
+            raise ValidationError("absolute_error requires ordered readout tolerances.")
+        try:
+            targets = tuple(real(v) for v in islice(absolute_error, count + 1))
+        except TypeError as exc:
+            raise ValidationError("absolute_error requires real readout tolerances.") from exc
+    if len(targets) != count or any(t < 0 for t in targets):
+        raise ValidationError("Supply one nonnegative absolute_error per observable.")
+    return targets
+
+
 class ReadoutErrorBudget:
     def __init__(
         self, circuit, observables, absolute_error, splits, max_work, workspace, initial_order
@@ -39,19 +56,7 @@ class ReadoutErrorBudget:
         from ._mps import _routed
 
         count, width = len(observables), circuit.num_qubits
-        if isinstance(absolute_error, np.ndarray) and absolute_error.ndim == 0:
-            absolute_error = absolute_error.item()
-        if isinstance(absolute_error, Real):
-            targets = (real(absolute_error),) * count
-        else:
-            if isinstance(absolute_error, (str, bytes, Mapping, Set)):
-                raise ValidationError("absolute_error requires ordered readout tolerances.")
-            try:
-                targets = tuple(real(v) for v in islice(absolute_error, count + 1))
-            except TypeError as exc:
-                raise ValidationError("absolute_error requires real readout tolerances.") from exc
-        if len(targets) != count or any(t < 0 for t in targets):
-            raise ValidationError("Supply one nonnegative absolute_error per observable.")
+        targets = readout_targets(absolute_error, count)
         terms = [_pauli_terms(o) for o in observables]
         nterms = sum(map(len, terms))
         # Single-site gates also change the Pauli axes seen at earlier cuts.

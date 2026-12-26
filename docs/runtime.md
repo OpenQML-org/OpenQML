@@ -343,20 +343,31 @@ from openqml.sim import PauliLindbladPlan
 
 plan = PauliLindbladPlan(Hamiltonian((PauliString("X", 0.3),)), {(0, "X"): 0.5})
 estimate = plan.estimate(PauliString("Y"), 0.7, samples=12000, seed=19)
-print(estimate.value, estimate.standard_error, estimate.backend)
+print(estimate.value, estimate.standard_error, estimate.backend, estimate.workers)
 ```
 
 OpenQML wheels include a Rust kernel for the trajectory loop. The default
 `backend="auto"` can select it when the complete reachable orbit fits the
 orbit and memory budgets. Use `backend="python"` to sample on demand or
 `backend="rust"` to require the compiled kernel for a nontrivial evolution.
-Pin the backend and seed when saving a sample stream for later use. With
-explicit Rust, an initial expectation function is evaluated once per
-reachable word before sampling.
+Rust schedules independent sample shards across the CPUs available to the
+process. Pass `workers` to limit concurrency. The seed and shard reduction
+order are independent of the number of workers. For large sample counts,
+select `backend="triton"` or pass a CUDA device such as `device="cuda:0"` with
+`openqml[gpu]`. The Rust and Triton kernels share a sparse transition table and
+evaluate a supplied initial expectation once per reachable word. Pin the
+backend and seed when comparing individual sample streams.
 
 The scope is the local Pauli jump specialization of
 [Slezak et al.](https://arxiv.org/abs/2612.30780).
 Amplitude damping and general nonunital generators require other solvers.
+
+`MPSBackend(device="cuda")` accepts the same bound circuits and Pauli
+observables as the CPU backend. Compatible circuits share batched contraction,
+canonical QR sweeps, and bounded-rank SVD on the device. Readout returns the
+Schmidt loss and trace-distance bounds alongside expectation values. The
+batched device path retains the maximum allowed rank at each split to keep
+tensor shapes independent of individual states.
 
 `PauliZSamplingPlan` prepares conditional tables from diagonal Pauli moments
 using OpenQML's propagation and Walsh–Hadamard kernels. Pass a bound unitary

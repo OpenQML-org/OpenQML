@@ -3747,13 +3747,19 @@ def triton_batched_butterfly_apply(
         return torch.empty((n_tokens, top_k, dim), device=x.device, dtype=x.dtype)
 
     if validate_indices and n_tokens > 0 and top_k > 0:
-        min_idx = int(expert_indices.min().item())
-        max_idx = int(expert_indices.max().item())
-        if min_idx < 0 or max_idx >= num_experts:
-            raise ValidationError(
-                f"expert_indices values must be in [0, {num_experts - 1}]; "
-                f"got range [{min_idx}, {max_idx}]."
+        if expert_indices.is_cuda:
+            torch._assert_async(
+                ((expert_indices >= 0) & (expert_indices < num_experts)).all(),
+                f"expert_indices values must be in [0, {num_experts - 1}].",
             )
+        else:
+            min_idx = int(expert_indices.min().item())
+            max_idx = int(expert_indices.max().item())
+            if min_idx < 0 or max_idx >= num_experts:
+                raise ValidationError(
+                    f"expert_indices values must be in [0, {num_experts - 1}]; "
+                    f"got range [{min_idx}, {max_idx}]."
+                )
 
     if _should_use_triton(x):
         fn = _get_autograd_funcs()["batched_butterfly"]
