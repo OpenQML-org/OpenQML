@@ -177,14 +177,18 @@ Paulis without additional noise. Unlisted operations have zero modeled
 rate when an explicit map is supplied.
 
 ```python
-from openqml import Circuit, PauliString, SparsePauliLindbladModel, SparsePauliString, mitigate_pec
+import math
+
+from openqml import Circuit, NoisyDensityExecutor, PauliString, SparsePauliLindbladModel, mitigate_pec
 
 circuit = Circuit(2).h(0).cx(0, 1)
+single, pair = 0.002, 0.010
+executor = NoisyDensityExecutor(single_qubit_error=single, two_qubit_error=pair)
 model = SparsePauliLindbladModel(
-    operation_rates={1: [SparsePauliString(2, {0: "X", 1: "X"}, 0.015)]}
+    single_qubit_rates=(-math.log1p(-single) / 4,) * 3,
+    two_qubit_rate=-math.log1p(-pair) / 4,
 )
-# executor supplies run_expectation for circuits with virtual recovery Paulis.
-result = mitigate_pec(circuit, PauliString("ZI"), executor, model, bias_tolerance=0.01)
+result = mitigate_pec(circuit, PauliString("ZZ"), executor, model, bias_tolerance=0.01, seed=17)
 print(result.diagnostics["bias_bound"], result.sampling_overhead)
 ```
 
