@@ -97,12 +97,12 @@ def test_qinfo_pure_state_helpers_reject_effectful_and_dynamic_circuits(name, ci
         compress_state_adaptive(circ, max_rank=2)
 
 
-@pytest.mark.parametrize("bad_max", [1.0, 2.0, 3.0, 4.0, True, False, 0, 5, -1, "2"])
+@pytest.mark.parametrize("bad_max", [1.0, 2.0, 3.0, 4.0, True, False, 0, -1, "2"])
 def test_fuse_circuit_gates_rejects_non_int_and_invalid_max_fused_qubits(bad_max):
     circ = CircuitBuilder(3).h(0).cx(0, 1).cx(1, 2).build()
-    with pytest.raises(ValueError, match="max_fused_qubits must be 1, 2, 3, or 4"):
+    with pytest.raises(ValueError, match="max_fused_qubits.*positive integer"):
         _fusion.fuse_circuit_gates(circ.operations, 3, max_fused_qubits=bad_max)
-    with pytest.raises(ValueError, match="max_fused_qubits must be 1, 2, 3, or 4"):
+    with pytest.raises(ValueError, match="max_fused_qubits.*positive integer"):
         _fusion.fuse_circuit_gates(circ.operations, 3, max_qubits=bad_max)
 
 

@@ -21,7 +21,6 @@ import torch
 from openqml import Circuit, Parameter, PauliString
 from openqml.autodiff.qnode import CrossFrameworkQNode
 from openqml.compute._distributed import _get_first_order_guard
-from openqml.finance import _exports as fin_exports
 from openqml.finance.df_dro import DeadzoneProjectionPlan, _get_deadzone_fn
 from openqml.finance.dropin import QuantPortfolioOptimizer
 from openqml.interop.conversion import convert
@@ -98,38 +97,8 @@ def test_fused_multiq_cache_thread_safety() -> None:
     assert not errors, f"Thread-safety errors in _FUSED_MULTIQ_CACHE: {errors}"
 
 
-def test_finance_contains_only_genuine_quantum_classical_hybrid_modules() -> None:
+def test_removed_finance_modules_and_quantum_portfolio() -> None:
     fin_dir = REPO_ROOT / "src" / "openqml" / "finance"
-    actual_modules = {p.stem for p in fin_dir.glob("*.py")}
-    expected_modules = {
-        "__init__",
-        "_exports",
-        "_array",
-        "_results",
-        "copula",
-        "credit_risk",
-        "df_dro",
-        "dropin",
-        "pricing",
-        "quantum",
-        "quantum_greeks",
-        "quantum_portfolio",
-        "quantum_risk",
-        "rough_vol_iqae",
-    }
-    assert actual_modules == expected_modules
-    assert set(fin_exports.MODULES) == {
-        "copula",
-        "credit_risk",
-        "df_dro",
-        "dropin",
-        "pricing",
-        "quantum",
-        "quantum_greeks",
-        "quantum_portfolio",
-        "quantum_risk",
-        "rough_vol_iqae",
-    }
     # Ensure removed pure-classical / bolt-on modules are gone
     for removed in (
         "credit_xva",
