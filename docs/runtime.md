@@ -388,6 +388,10 @@ and the orbit after one tangent insertion. Rust builds the packed graph when
 available, and a sparse exponential action yields the expectation and derivative.
 
 ```python
+from openqml import Hamiltonian, PauliString
+from openqml.sim import PauliLindbladPlan
+
+plan = PauliLindbladPlan(Hamiltonian((PauliString("X", 0.3),)), {(0, "X"): 0.5})
 direction = Hamiltonian((PauliString("X"),))
 result = plan.value_and_jvp(PauliString("Y"), 0.7, hamiltonian_tangent=direction)
 print(result.value, result.jvp, result.orbit_states)
