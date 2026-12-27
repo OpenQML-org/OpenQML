@@ -68,8 +68,12 @@ layer = oq.CrossFrameworkQNode(
 
 `layer` accepts PyTorch tensors or JAX arrays. PyTorch uses an autograd
 callback and JAX uses a first-order custom VJP compatible with `jax.jit`.
-Those callbacks run sparse propagation on the CPU and recompute the primal
-during the VJP. The exact path is useful when the observable's support
+The callbacks pass entire batches to the Rust CPU kernel when available.
+The kernel shares the gate and observable tables across examples and runs
+independent bindings in parallel, subject to the workspace budget. Pass
+`workers=1` for a serial run, or leave it unset to use the available CPUs.
+The standalone plan accepts named array columns via `expectations` and
+`vjp_batch`. The exact path is useful when the observable's support
 stays sparse. The term, work and memory budgets fail explicitly on wider
 expansions. This follows the reversible approach of
 [Lin et al.](https://arxiv.org/abs/2607.15184).

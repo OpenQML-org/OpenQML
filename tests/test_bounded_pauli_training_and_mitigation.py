@@ -85,6 +85,57 @@ def test_rust_rewind_matches_python_when_support_spans_multiple_machine_words():
         np.testing.assert_allclose(rv, pv, atol=5e-13)
 
 
+def test_batched_native_rewind_follows_qnode_for_nonlinear_shared_angles():
+    from openqml.sim._rust import rewind_kernel
+
+    if rewind_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    a, b = oq.Parameter("a"), oq.Parameter("b")
+    circuit = oq.Circuit(4).h(0).ry(a * a - b, 3).rzz(a + b, 3, 1).cx(3, 0).rx(b, 1)
+    obs = (oq.PauliString("YIIX"), oq.PauliString("IZIZ"), oq.PauliString("IIII", 0.7))
+    theta = np.linspace(-1.1, 1.1, 32).reshape(4, 4, 2)
+    cot = np.zeros((4, 4, 3))
+    cot[::2, :, 0] = 1.0
+    cot[:, ::2, 1] = -0.7
+    cot[:, :, 2] = 0.4
+    rust = oq.CrossFrameworkQNode(circuit, obs, backend="pauli_prop", diff_method="pauli_rewind")
+    python = oq.CrossFrameworkQNode(
+        circuit,
+        obs,
+        backend="pauli_prop",
+        diff_method="pauli_rewind",
+        backend_kwargs={"backend": "python"},
+    )
+    np.testing.assert_allclose(rust(theta), python(theta), atol=2e-13)
+    np.testing.assert_allclose(rust.vjp(theta, cot), python.vjp(theta, cot), atol=2e-13)
+    assert rust(theta[:0]).shape == (0, 4, 3)
+    assert rust.vjp(theta[:0], cot[:0]).shape == (0, 4, 2)
+
+
+def test_batched_native_rewind_retries_large_support_in_shared_memory_budget():
+    from openqml.sim._rust import rewind_kernel
+
+    if rewind_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    a = oq.Parameter("a")
+    n = 7
+    circuit = oq.Circuit(n)
+    for q in range(n):
+        circuit = circuit.ry(a, q)
+    plan = oq.PauliRewindPlan(
+        circuit, (oq.PauliString("Z" * n),), backend="rust", max_memory_mb=0.09, workers=4
+    )
+    theta = np.linspace(-1.1, 0.9, 8)
+    np.testing.assert_allclose(
+        plan.expectations({"a": theta})[:, 0], np.cos(theta) ** n, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        plan.vjp_batch({"a": theta}, np.ones((8, 1)))[:, 0],
+        -n * np.cos(theta) ** (n - 1) * np.sin(theta),
+        atol=1e-12,
+    )
+
+
 def _zero_angle_layer():
     circuit = oq.Circuit(130).ry(oq.Parameter("a"), 128).cx(128, 0)
     observable = oq.SparsePauliString(130, ((128, "X"), (0, "X")))

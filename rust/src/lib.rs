@@ -6,5 +6,5 @@ mod rewind;
 
 #[no_mangle]
 pub extern "C" fn openqml_rust_abi_version() -> u32 {
-    2
+    3
 }

@@ -11,3 +11,14 @@ pub(crate) unsafe fn buffer<'a, T>(pointer: *const T, len: usize) -> Option<&'a 
     }
     Some(unsafe { slice::from_raw_parts(pointer, len) })
 }
+
+/// Borrow an initialized caller-owned array with exclusive access.
+pub(crate) unsafe fn buffer_mut<'a, T>(pointer: *mut T, len: usize) -> Option<&'a mut [T]> {
+    if len == 0 {
+        return Some(&mut []);
+    }
+    if pointer.is_null() || !pointer.is_aligned() || len > isize::MAX as usize / size_of::<T>() {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts_mut(pointer, len) })
+}

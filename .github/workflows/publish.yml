@@ -100,11 +100,14 @@ jobs:
         path = plan.estimate(oq.PauliString('Z'), .4, samples=8192, backend='rust', seed=2, workers=2);
         rewind = oq.PauliRewindPlan(oq.Circuit(1).ry(oq.Parameter('a'), 0), [oq.PauliString('Z')], backend='rust');
         gradient = rewind.vjp({'a': .3}, [1.0]);
+        angles = np.linspace(-.7, .9, 64);
+        batch_grad = rewind.vjp_batch({'a': angles}, np.ones((64, 1)));
         valid = (np.isclose(loss, 0) and all(callable(f) for f in (_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _cpu_kernels.state_transfer_loss, _cpu_kernels.born_readout))
         and np.allclose(oq.statevector(circuit, backend='numpy')[[0, 513]], 2 ** -.5)
         and np.isclose(mps_inner_product(sites, sites), 1) and path.backend == 'rust'
         and path.workers == 2 and path.jumps > 0 and abs(path.value - np.exp(-.24)) <= 5 * path.standard_error
-        and rewind.backend == 'rust' and np.allclose(gradient, [-np.sin(.3)]));
+        and rewind.backend == 'rust' and np.allclose(gradient, [-np.sin(.3)])
+        and np.allclose(batch_grad[:, 0], -np.sin(angles)));
         sys.exit(0 if valid else 'Native wheel smoke test failed.')"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -252,6 +255,8 @@ jobs:
               raise SystemExit('Published wheel failed the Rust Lindblad trajectory check.')
           rewind = oq.PauliRewindPlan(oq.Circuit(1).ry(oq.Parameter('a'), 0), [oq.PauliString('Z')], backend='rust')
           np.testing.assert_allclose(rewind.vjp({'a': 0.3}, [1]), [-math.sin(0.3)], atol=1e-14)
+          angles = np.linspace(-0.7, 0.9, 64)
+          np.testing.assert_allclose(rewind.vjp_batch({'a': angles}, np.ones((64, 1)))[:, 0], -np.sin(angles), atol=1e-14)
           params = HestonCOSParams(v0=0.04, kappa=1.5, theta=0.04, sigma_v=0.3, rho=-0.7, r=0.03, q=0.0)
           pricer = HestonCOSPricer(params)
           call = pricer.price(100.0, 105.0, 1.0, 'call').price

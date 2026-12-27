@@ -292,6 +292,10 @@ class CrossFrameworkQNode:
             )
         batch_shape = arr.shape[:-1]
         flat = arr.reshape(-1, self.n_params)
+        if self._rewind_plan is not None:
+            columns = {name: flat[:, i] for i, name in enumerate(self.param_names)}
+            out = self._rewind_plan.expectations(columns, batch_size=len(flat))
+            return out.reshape(batch_shape + (self.n_outputs,))
         if (
             self.backend == "statevector"
             and self.mitigation == "none"
@@ -349,6 +353,11 @@ class CrossFrameworkQNode:
             if self.diff_method == "adjoint" and len(flat_th):
                 columns = {name: flat_th[:, i] for i, name in enumerate(self.param_names)}
                 return self._adjoint_plan().vjp(columns, flat_cot).reshape(th_raw.shape)
+            if self._rewind_plan is not None:
+                columns = {name: flat_th[:, i] for i, name in enumerate(self.param_names)}
+                return self._rewind_plan.vjp_batch(
+                    columns, flat_cot, batch_size=len(flat_th)
+                ).reshape(th_raw.shape)
             grads = np.empty_like(flat_th)
             for i in range(flat_th.shape[0]):
                 grads[i] = self.vjp(flat_th[i], flat_cot[i])
