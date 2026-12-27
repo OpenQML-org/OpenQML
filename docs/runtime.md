@@ -350,13 +350,15 @@ OpenQML wheels include a Rust kernel for the trajectory loop. The default
 `backend="auto"` can select it when the complete reachable orbit fits the
 orbit and memory budgets. Use `backend="python"` to sample on demand or
 `backend="rust"` to require the compiled kernel for a nontrivial evolution.
-Rust schedules independent sample shards across the CPUs available to the
-process. Pass `workers` to limit concurrency. The seed and shard reduction
-order are independent of the number of workers. For large sample counts,
-select `backend="triton"` or pass a CUDA device such as `device="cuda:0"` with
-`openqml[gpu]`. The Rust and Triton kernels share a sparse transition table and
-evaluate a supplied initial expectation once per reachable word. Pin the
-backend and seed when comparing individual sample streams.
+Rust builds and retains the most recently used closed orbit for each plan.
+Repeated runs may change the seed, time, or initial expectation without
+rebuilding that orbit. Wide branching rows use constant-time alias sampling.
+CPU workers take independent shards as they become available. Pass `workers`
+to limit concurrency. The seed and reduction order are independent of the
+number of workers. For large sample counts, select `backend="triton"` or pass
+a CUDA device such as `device="cuda:0"` with `openqml[gpu]`. Both compiled
+backends evaluate a supplied initial expectation once per reachable word.
+Pin the release, backend, and seed when comparing individual sample streams.
 
 The scope is the local Pauli jump specialization of
 [Slezak et al.](https://arxiv.org/abs/2612.30780).

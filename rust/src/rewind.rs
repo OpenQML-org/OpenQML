@@ -1,8 +1,9 @@
 //! Sparse reversible Pauli sweeps and angle cotangents.
 
-use std::{collections::HashMap, sync::Arc, thread};
+use std::thread;
 
 use crate::ffi::{buffer, buffer_mut};
+use crate::pauli_words::{diagonal, digit, fingerprint, xor_digits, WordArena};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -46,56 +47,6 @@ enum Error {
     Worker = 5,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Word {
-    Inline([u64; 2]),
-    Wide(Arc<[u64]>),
-}
-
-impl Word {
-    fn from(blocks: &[u64]) -> Self {
-        match blocks {
-            [x, z] => Self::Inline([*x, *z]),
-            _ => Self::Wide(Arc::from(blocks)),
-        }
-    }
-
-    fn blocks(&self) -> &[u64] {
-        match self {
-            Self::Inline(blocks) => blocks,
-            Self::Wide(blocks) => blocks,
-        }
-    }
-
-    fn blocks_mut(&mut self) -> &mut [u64] {
-        match self {
-            Self::Inline(blocks) => blocks,
-            Self::Wide(blocks) => Arc::make_mut(blocks),
-        }
-    }
-
-    fn digit(&self, wire: usize) -> usize {
-        let offset = (wire / 64) * 2;
-        let shift = wire % 64;
-        let blocks = self.blocks();
-        (((blocks[offset] >> shift) & 1) | (((blocks[offset + 1] >> shift) & 1) << 1)) as usize
-    }
-
-    fn xor(&mut self, wires: &[usize], digits: &[usize]) {
-        let blocks = self.blocks_mut();
-        for (&wire, &digit) in wires.iter().zip(digits) {
-            let offset = (wire / 64) * 2;
-            let shift = wire % 64;
-            blocks[offset] ^= ((digit & 1) as u64) << shift;
-            blocks[offset + 1] ^= ((digit >> 1) as u64) << shift;
-        }
-    }
-
-    fn diagonal(&self) -> bool {
-        self.blocks().iter().step_by(2).all(|&x| x == 0)
-    }
-}
-
 impl Gate {
     fn inverse(&self, blocks: usize) -> Result<[i8; 16], Error> {
         if !(1..=2).contains(&self.arity) || self.axis > 3 {
@@ -123,28 +74,28 @@ impl Gate {
         &self.wires[..usize::from(self.arity)]
     }
 
-    fn clifford(&self, word: &mut Word, table: &[i8; 16]) -> f64 {
+    fn clifford(&self, word: &mut [u64], table: &[i8; 16]) -> f64 {
         let wires = self.wires();
         let mut encoded = 0;
         for &wire in wires {
-            encoded = (encoded << 2) | word.digit(wire);
+            encoded = (encoded << 2) | digit(word, wire);
         }
         let target = table[encoded];
         let different = encoded ^ usize::from(target.unsigned_abs() - 1);
         if different != 0 {
             let shifts = [different >> 2, different & 3];
-            word.xor(wires, &shifts[2 - wires.len()..]);
+            xor_digits(word, wires, &shifts[2 - wires.len()..]);
         }
         f64::from(target.signum())
     }
 
-    fn partner(&self, word: &Word) -> Option<(Word, f64)> {
+    fn partner(&self, word: &[u64], partner: &mut [u64]) -> Option<f64> {
         let axis = usize::from(self.axis);
         let wires = self.wires();
         let mut exponent = 1;
         let mut odd = false;
         for &wire in wires {
-            let digit = word.digit(wire);
+            let digit = digit(word, wire);
             odd ^= digit != 0 && digit != axis;
             // The phase of iGP depends only on the sites where G acts.
             exponent += i32::from(axis == 3) + i32::from(digit == 3)
@@ -154,47 +105,44 @@ impl Gate {
         if !odd {
             return None;
         }
-        let mut partner = word.clone();
-        partner.xor(wires, &[axis, axis]);
+        partner.copy_from_slice(word);
+        xor_digits(partner, wires, &[axis, axis]);
         let sign = if exponent.rem_euclid(4) == 0 {
             1.0
         } else {
             -1.0
         };
-        Some((partner, sign))
+        Some(sign)
     }
 }
 
-struct Entry {
-    word: Word,
-    value: f64,
-    adjoint: f64,
-}
-
-#[derive(Default)]
 struct Support {
-    entries: Vec<Entry>,
-    positions: HashMap<Word, usize>,
+    words: WordArena,
+    values: Vec<f64>,
+    adjoints: Vec<f64>,
+    partner: Vec<u64>,
 }
 
 impl Support {
-    fn push(&mut self, word: Word, value: f64) {
-        self.positions.insert(word.clone(), self.entries.len());
-        self.entries.push(Entry {
-            word,
-            value,
-            adjoint: 0.0,
-        });
+    fn new(stride: usize, capacity: usize) -> Self {
+        Self {
+            words: WordArena::new(stride, capacity),
+            values: Vec::with_capacity(capacity),
+            adjoints: Vec::with_capacity(capacity),
+            partner: vec![0; stride],
+        }
     }
 
     fn clifford(&mut self, gate: &Gate, table: &[i8; 16]) {
-        self.positions.clear();
-        for (index, entry) in self.entries.iter_mut().enumerate() {
-            let sign = gate.clifford(&mut entry.word, table);
-            entry.value *= sign;
-            entry.adjoint *= sign;
-            self.positions.insert(entry.word.clone(), index);
-        }
+        // Clifford conjugation is a permutation. Rotations need the index,
+        // but a run of Clifford gates can leave it stale until the next rotation.
+        let values = &mut self.values;
+        let adjoints = &mut self.adjoints;
+        self.words.for_each_mut(|index, word| {
+            let sign = gate.clifford(word, table);
+            values[index] *= sign;
+            adjoints[index] *= sign;
+        });
     }
 
     fn forward(
@@ -204,27 +152,30 @@ impl Support {
         cosine: f64,
         capacity: usize,
     ) -> Result<(), Error> {
-        for index in 0..self.entries.len() {
-            let entry = &self.entries[index];
-            let Some((partner, sign)) = gate.partner(&entry.word) else {
+        self.words.ensure_index();
+        for index in 0..self.values.len() {
+            let Some(sign) = gate.partner(self.words.word(index), &mut self.partner) else {
                 continue;
             };
-            let other = self.positions.get(&partner).copied();
+            let hash = fingerprint(&self.partner);
+            let other = self.words.find(&self.partner, hash);
             if other.is_some_and(|j| j < index) {
                 continue;
             }
-            let a = entry.value;
-            let b = other.map_or(0.0, |j| self.entries[j].value);
+            let a = self.values[index];
+            let b = other.map_or(0.0, |j| self.values[j]);
             let signed = sign * sine;
-            self.entries[index].value = cosine * a - signed * b;
+            self.values[index] = cosine * a - signed * b;
             let updated = signed * a + cosine * b;
             if let Some(j) = other {
-                self.entries[j].value = updated;
+                self.values[j] = updated;
             } else {
-                if self.entries.len() == capacity {
+                if self.values.len() == capacity {
                     return Err(Error::Support);
                 }
-                self.push(partner, updated);
+                self.words.push(&self.partner, hash);
+                self.values.push(updated);
+                self.adjoints.push(0.0);
             }
         }
         Ok(())
@@ -237,50 +188,65 @@ impl Support {
         cosine: f64,
         original: usize,
     ) -> Result<f64, Error> {
+        self.words.ensure_index();
         let mut derivative = 0.0;
-        for index in 0..self.entries.len() {
-            let a = &self.entries[index];
-            let Some((partner, sign)) = gate.partner(&a.word) else {
+        for index in 0..self.values.len() {
+            let Some(sign) = gate.partner(self.words.word(index), &mut self.partner) else {
                 continue;
             };
-            let other = *self.positions.get(&partner).ok_or(Error::Input)?;
+            let other = self
+                .words
+                .find(&self.partner, fingerprint(&self.partner))
+                .ok_or(Error::Input)?;
             if other < index {
                 continue;
             }
-            let b = &self.entries[other];
-            derivative += sign * (b.adjoint * a.value - a.adjoint * b.value);
+            let (a, b) = (self.values[index], self.values[other]);
+            let (u, v) = (self.adjoints[index], self.adjoints[other]);
+            derivative += sign * (v * a - u * b);
             let signed = sign * sine;
-            let left = (
-                cosine * a.value + signed * b.value,
-                cosine * a.adjoint + signed * b.adjoint,
-            );
-            let right = (
-                cosine * b.value - signed * a.value,
-                cosine * b.adjoint - signed * a.adjoint,
-            );
-            (self.entries[index].value, self.entries[index].adjoint) = left;
-            (self.entries[other].value, self.entries[other].adjoint) = right;
+            (self.values[index], self.values[other]) =
+                (cosine * a + signed * b, cosine * b - signed * a);
+            (self.adjoints[index], self.adjoints[other]) =
+                (cosine * u + signed * v, cosine * v - signed * u);
         }
-        for entry in self.entries.drain(original..) {
-            self.positions.remove(&entry.word);
-        }
+        self.words.truncate(original);
+        self.values.truncate(original);
+        self.adjoints.truncate(original);
         if !derivative.is_finite() {
             return Err(Error::NonFinite);
         }
         Ok(derivative)
     }
 
+    fn compact_nonzero(&mut self) {
+        let mut count = 0;
+        for index in 0..self.values.len() {
+            let value = self.values[index];
+            if value != 0.0 {
+                if count != index {
+                    self.words.retain_prefix_word(index, count);
+                    self.values[count] = value;
+                }
+                count += 1;
+            }
+        }
+        self.words.truncate(count);
+        self.values.truncate(count);
+        self.adjoints.truncate(count);
+    }
+
     fn seed_adjoint(&mut self) -> f64 {
         // Neumaier summation for diagonal terms with cancellation.
         let (mut sum, mut residue) = (0.0_f64, 0.0);
-        for entry in &mut self.entries {
-            if entry.word.diagonal() {
-                entry.adjoint = 1.0;
-                let next = sum + entry.value;
-                residue += if sum.abs() >= entry.value.abs() {
-                    (sum - next) + entry.value
+        for (index, (&value, adjoint)) in self.values.iter().zip(&mut self.adjoints).enumerate() {
+            if diagonal(self.words.word(index)) {
+                *adjoint = 1.0;
+                let next = sum + value;
+                residue += if sum.abs() >= value.abs() {
+                    (sum - next) + value
                 } else {
-                    (entry.value - next) + sum
+                    (value - next) + sum
                 };
                 sum = next;
             }
@@ -290,7 +256,8 @@ impl Support {
 }
 
 struct Program<'a> {
-    words: Vec<Word>,
+    words: &'a [u64],
+    stride: usize,
     offsets: &'a [usize],
     ids: &'a [usize],
     coefficients: &'a [f64],
@@ -298,7 +265,6 @@ struct Program<'a> {
     inverse: Vec<[i8; 16]>,
 }
 
-#[derive(Default)]
 struct Scratch {
     support: Support,
     factors: Vec<(f64, f64)>,
@@ -306,9 +272,22 @@ struct Scratch {
 }
 
 impl Scratch {
+    fn new(program: &Program, capacity: usize, reverse: bool) -> Self {
+        let initial = (program.words.len() / program.stride)
+            .saturating_mul(2)
+            .min(capacity)
+            .min(1024);
+        Self {
+            support: Support::new(program.stride, initial),
+            factors: Vec::with_capacity(program.gates.len()),
+            checkpoints: Vec::with_capacity(if reverse { program.gates.len() } else { 0 }),
+        }
+    }
+
     fn reset(&mut self) {
-        self.support.entries.clear();
-        self.support.positions.clear();
+        self.support.words.clear();
+        self.support.values.clear();
+        self.support.adjoints.clear();
     }
 
     fn add_observable(
@@ -320,15 +299,19 @@ impl Scratch {
     ) -> Result<(), Error> {
         let terms = program.offsets[observable]..program.offsets[observable + 1];
         for term in terms {
-            let word = &program.words[program.ids[term]];
+            let id = program.ids[term];
+            let word = &program.words[id * program.stride..(id + 1) * program.stride];
+            let hash = fingerprint(word);
             let value = weight * program.coefficients[term];
-            if let Some(&index) = self.support.positions.get(word) {
-                self.support.entries[index].value += value;
+            if let Some(index) = self.support.words.find(word, hash) {
+                self.support.values[index] += value;
             } else {
-                if self.support.entries.len() == capacity {
+                if self.support.values.len() == capacity {
                     return Err(Error::Support);
                 }
-                self.support.push(word.clone(), value);
+                self.support.words.push(word, hash);
+                self.support.values.push(value);
+                self.support.adjoints.push(0.0);
             }
         }
         Ok(())
@@ -344,10 +327,10 @@ impl Scratch {
         self.checkpoints.clear();
         for (gate, &(sine, cosine)) in program.gates.iter().zip(&self.factors) {
             *work = work
-                .checked_sub(self.support.entries.len() as u64)
+                .checked_sub(self.support.values.len() as u64)
                 .ok_or(Error::Work)?;
             if gradient.is_some() {
-                self.checkpoints.push(self.support.entries.len());
+                self.checkpoints.push(self.support.values.len());
             }
             if gate.axis == 0 {
                 self.support.clifford(gate, &gate.table);
@@ -356,19 +339,13 @@ impl Scratch {
             }
         }
         let value = self.support.seed_adjoint();
-        if !value.is_finite()
-            || self
-                .support
-                .entries
-                .iter()
-                .any(|entry| !entry.value.is_finite())
-        {
+        if !value.is_finite() || self.support.values.iter().any(|value| !value.is_finite()) {
             return Err(Error::NonFinite);
         }
         if let Some(gradient) = gradient.as_mut() {
             for index in (0..program.gates.len()).rev() {
                 *work = work
-                    .checked_sub(self.support.entries.len() as u64)
+                    .checked_sub(self.support.values.len() as u64)
                     .ok_or(Error::Work)?;
                 let gate = &program.gates[index];
                 if gate.axis == 0 {
@@ -410,22 +387,13 @@ impl Scratch {
                     self.add_observable(program, index, weight, capacity)?;
                 }
             }
-            if self
-                .support
-                .entries
-                .iter()
-                .any(|entry| !entry.value.is_finite())
-            {
+            if self.support.values.iter().any(|value| !value.is_finite()) {
                 return Err(Error::NonFinite);
             }
-            if self.support.entries.iter().any(|entry| entry.value == 0.0) {
-                self.support.entries.retain(|entry| entry.value != 0.0);
-                self.support.positions.clear();
-                for (index, entry) in self.support.entries.iter().enumerate() {
-                    self.support.positions.insert(entry.word.clone(), index);
-                }
+            if self.support.values.contains(&0.0) {
+                self.support.compact_nonzero();
             }
-            if self.support.entries.is_empty() {
+            if self.support.values.is_empty() {
                 output.fill(0.0);
             } else {
                 let (value, gradient) = output.split_at_mut(1);
@@ -495,7 +463,7 @@ impl Batch<'_> {
         let workers = rows.min(slots / minimum).min(requested);
         let capacity = max_terms.min(slots - scratch_slots);
         if workers <= 1 {
-            let mut scratch = Scratch::default();
+            let mut scratch = Scratch::new(&self.program, capacity, self.cotangents.is_some());
             for (index, row) in output.chunks_exact_mut(stride).enumerate() {
                 self.row(index, &mut scratch, capacity, row)?;
             }
@@ -516,7 +484,11 @@ impl Batch<'_> {
             {
                 let handle = thread::Builder::new()
                     .spawn_scoped(scope, move || {
-                        let mut scratch = Scratch::default();
+                        let mut scratch = Scratch::new(
+                            &self.program,
+                            parallel_capacity,
+                            self.cotangents.is_some(),
+                        );
                         for (offset, (row, status)) in
                             chunk.chunks_exact_mut(stride).zip(results).enumerate()
                         {
@@ -536,7 +508,7 @@ impl Batch<'_> {
             }
             Ok(())
         })?;
-        let mut scratch = Scratch::default();
+        let mut scratch = Scratch::new(&self.program, capacity, self.cotangents.is_some());
         for (index, (row, outcome)) in output.chunks_exact_mut(stride).zip(status).enumerate() {
             if outcome == Err(Error::Support) && parallel_capacity < capacity {
                 self.row(index, &mut scratch, capacity, row)?;
@@ -606,7 +578,8 @@ unsafe fn run(input: &Input, output: *mut f64) -> Result<(), Error> {
         return Err(Error::Input);
     }
     let program = Program {
-        words: words.chunks_exact(word_stride).map(Word::from).collect(),
+        words,
+        stride: word_stride,
         offsets,
         ids,
         coefficients,

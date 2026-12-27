@@ -136,6 +136,38 @@ def test_batched_native_rewind_retries_large_support_in_shared_memory_budget():
     )
 
 
+def test_rewind_ffi_owns_contiguous_typed_buffers_and_rejects_wrong_lengths():
+    from openqml.sim._rust import rewind_kernel, rewind_sweep
+
+    if rewind_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    a = oq.Parameter("a")
+    circuit = oq.Circuit(2).ry(a, 0).cx(0, 1).rx(a, 1)
+    plan = oq.PauliRewindPlan(circuit, [oq.PauliString("ZZ")], backend="rust")
+    program = plan._rust_program
+    gates = len(program.gates)
+    angles = np.linspace(-0.7, 0.9, 6 * gates).reshape(6, gates)
+    cotangent = np.ones((6, 1))
+    storage = np.empty((12, 2 * gates), dtype=">f8")
+    strided = storage[::2, ::2]
+    strided[:] = angles
+    backing = np.empty(cotangent.nbytes + 1, dtype=np.uint8)
+    unaligned = np.ndarray(cotangent.shape, dtype=np.float64, buffer=backing, offset=1)
+    unaligned[:] = cotangent
+    options = dict(capacity=100, slots=100, scratch_slots=3, work=500, workers=1)
+    expected = rewind_sweep(program, angles, cotangent, **options)
+    actual = rewind_sweep(
+        program._replace(words=program.words.astype(">u8")), strided, unaligned, **options
+    )
+    np.testing.assert_array_equal(actual, expected)
+    with pytest.raises(oq.ValidationError, match="buffers"):
+        rewind_sweep(
+            program._replace(coefficients=program.coefficients[:-1]), angles, cotangent, **options
+        )
+    with pytest.raises(oq.ValidationError, match="cotangents"):
+        rewind_sweep(program, angles, cotangent[:-1], **options)
+
+
 def _zero_angle_layer():
     circuit = oq.Circuit(130).ry(oq.Parameter("a"), 128).cx(128, 0)
     observable = oq.SparsePauliString(130, ((128, "X"), (0, "X")))

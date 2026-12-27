@@ -1,6 +1,7 @@
 """Compare sparse dynamics and structured compiler paths with exact references."""
 
 import math
+import pickle
 
 import numpy as np
 import pytest
@@ -105,25 +106,28 @@ def test_rust_lindblad_initial_moments_and_optional_fallback(monkeypatch):
         model.estimate(observable, 0.5, samples=40, seed=13, backend="rust")
 
 
-def test_rust_lindblad_reuses_csr_rows_and_reduces_shards_in_fixed_order(monkeypatch):
+def test_rust_lindblad_builds_one_orbit_and_reduces_shards_in_fixed_order(monkeypatch):
     if _rust.lindblad_kernel() is None:
         pytest.skip("The optional Rust library is unavailable.")
     model = PauliLindbladPlan(oq.Hamiltonian((oq.PauliString("X", 0.4),)), {(0, "X"): 0.7})
-    original = model._row
-    rows = []
+    original = _rust.prepare_lindblad
+    builds = []
 
-    def counted(x, z):
-        rows.append((x, z))
-        return original(x, z)
+    def counted(*args):
+        builds.append(args[-2])
+        return original(*args)
 
-    monkeypatch.setattr(model, "_row", counted)
+    def unexpected_row(*args):
+        pytest.fail("The Rust orbit should not construct rows in Python.")
+
+    monkeypatch.setattr(_rust, "prepare_lindblad", counted)
+    monkeypatch.setattr(model, "_row", unexpected_row)
     opts = dict(samples=25_000, seed=93, backend="rust")
     observable = oq.PauliString("Y")
     serial = model.estimate(observable, 0.75, workers=1, **opts)
-    assert len(rows) == len(set(rows)) == 2
-    rows.clear()
+    assert len(builds) == 1
     parallel = model.estimate(observable, 0.75, workers=4, **opts)
-    assert len(rows) == len(set(rows)) == 2
+    assert len(builds) == 1
     assert parallel.workers == 4 and serial.workers == 1
     assert (parallel.value, parallel.standard_error, parallel.jumps) == (
         serial.value,
@@ -132,6 +136,68 @@ def test_rust_lindblad_reuses_csr_rows_and_reduces_shards_in_fixed_order(monkeyp
     )
     with pytest.raises(oq.ResourceError, match="max_jumps"):
         model.estimate(observable, 0.75, workers=4, max_jumps=50, **opts)
+
+
+def test_native_orbit_preserves_multiword_labels_and_rebuilds_after_serialization():
+    if _rust.lindblad_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    from openqml.ir.observables import _site_masks
+
+    width = 133
+    hamiltonian = oq.SparseHamiltonian(
+        (
+            oq.SparsePauliString(width, {0: "Y", 132: "X", 128: "Z"}, 0.23),
+            oq.SparsePauliString(width, {66: "X", 129: "Y"}, -0.31),
+        )
+    )
+    model = PauliLindbladPlan(hamiltonian, {(66, "Y"): 0.29, (132, "X"): 0.55})
+    sites = tuple((wire, "Z" if wire != 129 else "X") for wire in range(65)) + (
+        (129, "X"),
+        (132, "Z"),
+    )
+    observable = oq.SparsePauliString(width, sites)
+    start = _site_masks(observable.sites)
+    reference, growth = model._orbit(start, 16, pack_limit=16)
+    native = model._prepare_rust_orbit(start, 16)
+    labels = []
+
+    def record(x, z):
+        labels.append((x, z))
+        return 0.0
+
+    native.moments(record)
+    assert tuple(labels) == reference.labels
+    np.testing.assert_allclose(native.growth, growth, atol=1e-15)
+    rebuilt = pickle.loads(pickle.dumps(model))
+    assert getattr(rebuilt, "_rust_orbit_cache", None) is None
+    opts = {"samples": 10_000, "seed": 9, "backend": "rust", "workers": 1}
+    assert rebuilt.estimate(observable, 0.63, **opts) == model.estimate(observable, 0.63, **opts)
+
+
+def test_high_fanout_alias_trajectory_matches_commuting_model():
+    if _rust.lindblad_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    width, rate, elapsed = 7, 0.13, 0.24
+    masks = [mask for mask in range(1, 1 << width) if mask.bit_count() & 1]
+    weights = [0.021 + 0.0003 * mask for mask in masks]
+    terms = tuple(
+        oq.SparsePauliString(width, {q: "X" for q in range(width) if mask >> q & 1}, weight)
+        for mask, weight in zip(masks, weights, strict=True)
+    )
+    plan = PauliLindbladPlan(oq.SparseHamiltonian(terms), {(q, "X"): rate for q in range(width)})
+    observable = oq.SparsePauliString(width, {q: "Z" for q in range(width)})
+    energies = [
+        math.fsum(
+            weight if (mask & basis).bit_count() % 2 == 0 else -weight
+            for mask, weight in zip(masks, weights, strict=True)
+        )
+        for basis in range(1 << width)
+    ]
+    exact = (
+        math.exp(-2 * width * rate * elapsed) * np.cos(2 * elapsed * np.asarray(energies)).mean()
+    )
+    report = plan.estimate(observable, elapsed, samples=160_000, seed=903, backend="rust")
+    np.testing.assert_allclose(report.value, exact, atol=5 * report.standard_error, rtol=0)
 
 
 def test_pauli_sampling_normalizes_born_law_and_respects_wire_order():

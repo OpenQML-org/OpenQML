@@ -120,6 +120,22 @@ class PauliLindbladPlan:
         self._growth = math.fsum(shortfall.values())
         if not math.isfinite(self._growth) or not all(map(math.isfinite, exits.values())):
             raise ValidationError("Lindblad rates exceed finite precision.")
+        self._rust_orbit_cache = None
+
+    def __getstate__(self):
+        return {name: value for name, value in vars(self).items() if name != "_rust_orbit_cache"}
+
+    def _prepare_rust_orbit(self, initial, limit):
+        from ._rust import prepare_lindblad
+
+        cached = getattr(self, "_rust_orbit_cache", None)
+        if cached is not None and cached[0] == initial and cached[1].rows <= limit:
+            return cached[1]
+        self._rust_orbit_cache = None
+        orbit = prepare_lindblad(self._hamiltonian, self._decay, initial, limit)
+        if orbit is not None:
+            self._rust_orbit_cache = initial, orbit
+        return orbit
 
     @property
     def weight_growth_rate_bound(self) -> float:
@@ -299,7 +315,7 @@ class PauliLindbladPlan:
         orbit_limit = min(
             orbit_limit, max(0, available - row_bytes) // (224 + 2 * self._word_bytes)
         )
-        table_limit = min(orbit_limit, available // (4 * row_bytes + 256))
+        table_limit = min(orbit_limit, available // (4 * row_bytes + 256), np.iinfo(np.uintp).max)
         can_pack = (
             (native is not None or gpu is not None)
             and table_limit > 0
@@ -307,14 +323,19 @@ class PauliLindbladPlan:
         )
         orbit, growth = None, 0.0
         if duration:
-            require_packed = backend == "rust" or gpu is not None
-            limit = table_limit if require_packed else orbit_limit
-            orbit, growth = self._orbit((x0, z0), limit, pack_limit=table_limit if can_pack else 0)
-            if orbit is None and require_packed:
+            initial = x0, z0
+            if gpu is not None and can_pack:
+                orbit, growth = self._orbit(initial, table_limit, pack_limit=table_limit)
+            elif native is not None and can_pack:
+                orbit = self._prepare_rust_orbit(initial, table_limit)
+                growth = orbit.growth if orbit is not None else self._growth
+            if orbit is None and (backend == "rust" or gpu is not None):
                 selected = "Triton" if gpu is not None else "Rust"
                 raise ResourceError(
                     f"{selected} trajectories need a closed orbit within the supplied budgets."
                 )
+            if orbit is None and (not can_pack or table_limit < orbit_limit):
+                _, growth = self._orbit(initial, orbit_limit)
         log_bound = growth * duration
         if log_bound > math.log(weight_limit):
             raise ResourceError("Lindblad trajectory weight may exceed max_weight.")
@@ -324,14 +345,13 @@ class PauliLindbladPlan:
         rng = np.random.default_rng(seed)
         scale = observable.coefficient * bound
         if orbit is not None:
-            moments = orbit.moments(terminal)
             raw_seed = int(rng.bit_generator.random_raw())
             if gpu is not None:
                 from ._lindblad_triton import sample_orbit
 
                 mean, error, jumps = sample_orbit(
                     orbit,
-                    moments,
+                    orbit.moments(terminal),
                     time=duration,
                     log_bound=log_bound,
                     samples=count,
@@ -348,7 +368,7 @@ class PauliLindbladPlan:
             mean, error, jumps, active_workers = lindblad_estimate(
                 native,
                 orbit,
-                moments,
+                None if initial_expectation is None else orbit.moments(terminal),
                 duration=duration,
                 log_bound=log_bound,
                 count=count,
