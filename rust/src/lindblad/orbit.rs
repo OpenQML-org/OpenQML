@@ -174,7 +174,7 @@ struct Sum {
 impl Sum {
     fn add(&mut self, value: f64) {
         let next = self.total + value;
-        self.residue += if self.total >= value {
+        self.residue += if self.total.abs() >= value.abs() {
             (self.total - next) + value
         } else {
             (value - next) + self.total
@@ -187,7 +187,7 @@ impl Sum {
     }
 }
 
-fn decay_rate(word: &[u64], local: &[f64]) -> f64 {
+pub(super) fn decay_rate(word: &[u64], local: &[f64]) -> f64 {
     let mut rate = Sum::default();
     for (block, masks) in word.chunks_exact(2).enumerate() {
         let (x, z) = (masks[0], masks[1]);
@@ -202,7 +202,7 @@ fn decay_rate(word: &[u64], local: &[f64]) -> f64 {
     rate.value()
 }
 
-fn transition_sign(word: &[u64], generator: &[u64], generator_phase: u32) -> Option<i8> {
+pub(super) fn transition_sign(word: &[u64], generator: &[u64], generator_phase: u32) -> Option<i8> {
     let mut parity = 0_u64;
     for (p, g) in word.chunks_exact(2).zip(generator.chunks_exact(2)) {
         parity ^= (g[0] & p[1]) ^ (g[1] & p[0]);

@@ -35,6 +35,57 @@ def _sites(x, z):
         active ^= bit
 
 
+def _hamiltonian_terms(hamiltonian):
+    combined = {}
+    for term in hamiltonian.terms:
+        sites = _pauli_sites(term)
+        if sites and term.coefficient:
+            combined.setdefault(_site_masks(sites), []).append(term.coefficient)
+    return tuple(
+        (x, z, coefficient)
+        for (x, z), values in combined.items()
+        if (coefficient := math.fsum(values))
+    )
+
+
+def _pauli_decay(rates, width, *, signed=False):
+    if not isinstance(rates, Mapping):
+        raise ValidationError("Provide jump rates keyed by (wire, axis).")
+    exit_rates = {}
+    for key, rate in rates.items():
+        if not isinstance(key, tuple) or len(key) != 2:
+            raise ValidationError("A jump rate needs a (wire, axis) key.")
+        q, axis = key
+        wire = integer(q, "jump wire")
+        value = real(rate)
+        if (
+            wire >= width
+            or not isinstance(axis, str)
+            or axis not in ("X", "Y", "Z")
+            or (not signed and value < 0)
+        ):
+            raise ValidationError(
+                "Jump rates require valid wires and axes and nonnegative primal rates."
+            )
+        if value:
+            for pauli in _AXES:
+                if pauli != axis:
+                    exit_rates.setdefault((wire, pauli), []).append(2 * value)
+    try:
+        decay = {key: math.fsum(values) for key, values in exit_rates.items()}
+    except (OverflowError, ValueError) as exc:
+        raise ValidationError("Lindblad rates exceed finite precision.") from exc
+    if not all(map(math.isfinite, decay.values())):
+        raise ValidationError("Lindblad rates exceed finite precision.")
+    return decay
+
+
+def _coherent_transitions(x, z, terms):
+    for gx, gz, value in terms:
+        if ((gx & z).bit_count() + (gz & x).bit_count()) & 1:
+            yield gx ^ x, gz ^ z, 2 * value * _rotation_sign(gx, gz, x, z)
+
+
 @dataclass(frozen=True)
 class PauliLindbladEstimate:
     value: float
@@ -44,6 +95,17 @@ class PauliLindbladEstimate:
     weight_bound: float
     backend: str = "python"
     workers: int = 1
+
+
+@dataclass(frozen=True)
+class PauliLindbladSensitivity:
+    """Pauli expectation and its directional derivative on the admitted orbit."""
+
+    value: float
+    jvp: float
+    orbit_states: int
+    primal_states: int
+    backend: str
 
 
 class PauliLindbladPlan:
@@ -72,41 +134,8 @@ class PauliLindbladPlan:
         self._word_bytes = (self.num_qubits + 7) // 8
         self._model_bytes = (len(hamiltonian.terms) + len(rates)) * (512 + 2 * self._word_bytes)
         get_compute_kernel().admit(self._model_bytes, max_memory_mb, itemsize=1)
-        combined = {}
-        for term in hamiltonian.terms:
-            sites = _pauli_sites(term)
-            if sites and term.coefficient:
-                combined.setdefault(_site_masks(sites), []).append(term.coefficient)
-        self._hamiltonian = tuple(
-            (x, z, coefficient)
-            for (x, z), values in combined.items()
-            if (coefficient := math.fsum(values))
-        )
-        local_rates = {}
-        for key, rate in rates.items():
-            if not isinstance(key, tuple) or len(key) != 2:
-                raise ValidationError("A jump rate needs a (wire, axis) key.")
-            q, axis = key
-            q = integer(q, "jump wire")
-            value = real(rate)
-            if (
-                q >= self.num_qubits
-                or not isinstance(axis, str)
-                or axis not in _AXES
-                or len(axis) != 1
-                or value < 0
-            ):
-                raise ValidationError(
-                    "Jump rates need valid wires, X/Y/Z axes and nonnegative values."
-                )
-            if value:
-                local_rates[(q, axis)] = value
-
-        exits = {}
-        for (q, axis), value in local_rates.items():
-            for other in _AXES:
-                if other != axis:
-                    exits[(q, other)] = exits.get((q, other), 0.0) + 2 * value
+        self._hamiltonian = _hamiltonian_terms(hamiltonian)
+        exits = _pauli_decay(rates, self.num_qubits)
         self._decay = exits
         demand = {}
         for x, z, value in self._hamiltonian:
@@ -150,11 +179,9 @@ class PauliLindbladPlan:
     def _row(self, x, z):
         jumps = []
         weights = []
-        for gx, gz, value in self._hamiltonian:
-            if ((gx & z).bit_count() + (gz & x).bit_count()) & 1:
-                coefficient = 2 * value * _rotation_sign(gx, gz, x, z)
-                jumps.append((gx ^ x, gz ^ z, 1 if coefficient > 0 else -1))
-                weights.append(abs(coefficient))
+        for px, pz, coefficient in _coherent_transitions(x, z, self._hamiltonian):
+            jumps.append((px, pz, 1 if coefficient > 0 else -1))
+            weights.append(abs(coefficient))
         coherent = math.fsum(weights)
         decay = math.fsum(self._decay.get(site, 0.0) for site in _sites(x, z))
         # Transfer equal positive mass to both parities at each target. This
@@ -218,6 +245,42 @@ class PauliLindbladPlan:
             else None
         )
         return orbit, worst
+
+    def value_and_jvp(
+        self,
+        observable: PauliString | SparsePauliString,
+        time: float,
+        *,
+        hamiltonian_tangent: Hamiltonian | SparseHamiltonian | None = None,
+        rate_tangents: Mapping[tuple[int, str], float] | None = None,
+        time_tangent: float = 0.0,
+        initial_expectation: Callable[[SparsePauliString], float] | None = None,
+        max_orbit_states: int = 4096,
+        max_work: int = 50_000_000,
+        backend: Literal["auto", "rust", "python"] = "auto",
+    ) -> PauliLindbladSensitivity:
+        """Differentiate a static Lindblad expectation in one parameter direction.
+
+        The closed Pauli graph includes the primal orbit and the words reachable
+        after one tangent insertion. A sparse Fréchet action differentiates the
+        evolution without sampling trajectories or building a density matrix.
+        Rate tangents are signed derivatives of the local jump coefficients.
+        Budgets apply to construction and the sparse exponential action.
+        """
+        from ._lindblad_sensitivity import value_and_jvp
+
+        return value_and_jvp(
+            self,
+            observable,
+            time,
+            hamiltonian_tangent,
+            rate_tangents,
+            time_tangent,
+            initial_expectation,
+            max_orbit_states,
+            max_work,
+            backend,
+        )
 
     def estimate(
         self,

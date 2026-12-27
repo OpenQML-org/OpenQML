@@ -11,6 +11,7 @@ use std::{
 use crate::{ffi::buffer, random::SplitMix64};
 
 mod orbit;
+mod sensitivity;
 use orbit::Orbit;
 
 #[repr(C)]

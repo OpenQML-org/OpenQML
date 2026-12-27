@@ -49,7 +49,37 @@ def _shift_center(torch, sites, center, target):
             )
 
 
-def _two_site(torch, sites, wires, matrix, bond_limit, truncate):
+def _range_split(torch, theta, rank, span, sketch_cache):
+    """Thin randomized Schmidt split with an explicit projection residual."""
+    rows, columns = theta.shape[-2:]
+    key = rows, columns, span, theta.device, theta.dtype
+    if sketch_cache.get("key") != key:
+        generator = torch.Generator(device=theta.device)
+        generator.manual_seed((rows << 32) ^ (columns << 12) ^ span)
+        sketch_cache.clear()
+        sketch_cache.update(
+            key=key,
+            omega=torch.randn(
+                (columns, span), dtype=theta.dtype, device=theta.device, generator=generator
+            ),
+        )
+    basis, _ = torch.linalg.qr(theta @ sketch_cache["omega"], mode="reduced")
+    dual, _ = torch.linalg.qr(theta.mH @ basis, mode="reduced")
+    basis, _ = torch.linalg.qr(theta @ dual, mode="reduced")
+    small, _, _ = torch.linalg.svd(basis.mH @ theta, full_matrices=False)
+    left = basis @ small[:, :, :rank]
+    right = left.mH @ theta
+    reconstruction = left @ right
+    norm = torch.linalg.vector_norm(theta, dim=(-2, -1))
+    projected_norm = torch.linalg.vector_norm(reconstruction, dim=(-2, -1))
+    residual = torch.linalg.vector_norm(theta - reconstruction, dim=(-2, -1))
+    # Projection onto the normalized reconstruction can only improve on the
+    # residual measured against the unnormalized reconstruction.
+    lost = (residual / norm).square().clamp(0, 1)
+    return left, right / projected_norm[:, None, None], lost
+
+
+def _two_site(torch, sites, wires, matrix, bond_limit, truncate, *, sketch_cache=None):
     a, b = sorted(wires)
     batch, left, _, mid = sites[a].shape
     right = sites[b].shape[-1]
@@ -61,15 +91,20 @@ def _two_site(torch, sites, wires, matrix, bond_limit, truncate):
     rank = min(rows, columns)
     discarded = None
     if truncate and rank > bond_limit:
-        u, s, vh = torch.linalg.svd(theta, full_matrices=False)
+        span = bond_limit + min(12, max(1, (rank - bond_limit) // 3))
+        use_sketch = sketch_cache is not None and span < rank and 3 * bond_limit <= 2 * rank
+        if use_sketch:
+            u, rem, discarded = _range_split(torch, theta, bond_limit, span, sketch_cache)
+        else:
+            u, s, vh = torch.linalg.svd(theta, full_matrices=False)
+            power = s.square()
+            discarded = (power[:, bond_limit:].sum(-1) / power.sum(-1)).clamp(0, 1)
+            kept = s[:, :bond_limit]
+            rem = (kept / torch.linalg.vector_norm(kept, dim=-1, keepdim=True))[:, :, None] * vh[
+                :, :bond_limit
+            ]
+            u = u[:, :, :bond_limit]
         rank = bond_limit
-        power = s.square()
-        discarded = (power[:, rank:].sum(-1) / power.sum(-1)).clamp(0, 1)
-        kept = s[:, :rank]
-        rem = (kept / torch.linalg.vector_norm(kept, dim=-1, keepdim=True))[:, :, None] * vh[
-            :, :rank
-        ]
-        u = u[:, :, :rank]
     elif rows <= columns:
         u = torch.eye(rank, device=theta.device, dtype=theta.dtype).expand(batch, rank, rank)
         rem = theta
@@ -151,7 +186,18 @@ def _readout(torch, sites, order, observables, work_limit):
 
 
 def _evolve(
-    torch, device, circuits, observables, order, profile, bond_limit, truncate, work_limit, initial
+    torch,
+    device,
+    circuits,
+    observables,
+    order,
+    profile,
+    bond_limit,
+    truncate,
+    work_limit,
+    initial,
+    *,
+    randomized=False,
 ):
     from ._mps import _routed
     from .dense import _FIXED, _gate_matrix, _TensorOps
@@ -162,7 +208,9 @@ def _evolve(
         sites = [zero.expand(batch, 1, 2, 1)] * width
     else:
         sites = [
-            torch.as_tensor(core.copy(), device=device, dtype=torch.complex128).unsqueeze(0)
+            torch.as_tensor(core.copy(), device=device, dtype=torch.complex128)
+            .unsqueeze(0)
+            .expand(batch, *core.shape)
             for core in initial.cores
         ]
     routes = [_routed(circuit, order.copy()) for circuit in circuits]
@@ -173,6 +221,7 @@ def _evolve(
     peak, center = max(max(s.shape[1], s.shape[-1]) for s in sites), 0
     ops = _TensorOps()
     matrices = {}
+    sketch_cache = {} if randomized else None
     for operations in zip(*routes, strict=True):
         wires = operations[0][1]
         gates = tuple(op for op, _ in operations)
@@ -201,7 +250,9 @@ def _evolve(
             a, b = sorted(wires)
             _shift_center(torch, sites, center, min(max(center, a), b))
             center = b
-        discarded, rank = _two_site(torch, sites, wires, matrix, bond_limit, truncate)
+        discarded, rank = _two_site(
+            torch, sites, wires, matrix, bond_limit, truncate, sketch_cache=sketch_cache
+        )
         peak = max(peak, rank)
         if discarded is not None:
             mass += discarded
@@ -313,6 +364,9 @@ def resident_readout(
             bytes_needed = (
                 profile["workspace_bytes"] + 16 * (boundary + 4) * profile["max_bond"] ** 2
             )
+            randomized = truncate and backend.cuda_truncation == "randomized"
+            if randomized:
+                bytes_needed += 128 * profile["max_bond"] ** 2
             chunk = available // (bytes_needed + 32 * len(local_observables))
             if not chunk:
                 raise ResourceError("CUDA MPS working tensors exceed max_memory_mb.")
@@ -330,6 +384,7 @@ def resident_readout(
                     truncate,
                     work_limit,
                     initial,
+                    randomized=randomized,
                 )
                 for (index, *_), report in zip(rows, reports, strict=True):
                     values, bounds, distance, peak, swaps, transfers, mass = report

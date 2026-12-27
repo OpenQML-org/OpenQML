@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "PauliZSamplingPlan": (".pauli_sampling", "PauliZSamplingPlan"),
     "PauliLindbladEstimate": (".pauli_lindblad", "PauliLindbladEstimate"),
+    "PauliLindbladSensitivity": (".pauli_lindblad", "PauliLindbladSensitivity"),
     "PauliLindbladPlan": (".pauli_lindblad", "PauliLindbladPlan"),
     "BitstringKrylovResult": (".bitstring_krylov", "BitstringKrylovResult"),
     "select_bitstring_subspace": (".bitstring_krylov", "select_bitstring_subspace"),
@@ -21,6 +22,8 @@ _EXPORTS = {
     "MPSBackend": ("._mps", "MPSBackend"),
     "certified_readout": (".readout", "certified_readout"),
     "MPSReadout": ("._mps", "MPSReadout"),
+    "SymmetryMPSReadout": (".symmetry_mps", "SymmetryMPSReadout"),
+    "symmetry_mps_readout": (".symmetry_mps", "symmetry_mps_readout"),
     "mps_encode_amplitudes": ("._mps", "mps_encode_amplitudes"),
     "statevector": (".dense", "statevector"),
     "expectation": (".dense", "expectation"),

@@ -63,6 +63,91 @@ def test_batched_mps_resident_algebra_on_cpu():
     assert abs(report.values[0]) <= report.absolute_error_bounds[0]
 
 
+def test_randomized_mps_split_uses_thin_svd_and_preserves_readout_error_bound(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from openqml.sim._mps_cuda import resident_readout
+
+    rng = np.random.default_rng(712)
+    initial = oq.mps_encode_amplitudes(
+        rng.normal(size=256) + 1j * rng.normal(size=256), max_bond_dimension=4
+    )
+    circuits = tuple(oq.Circuit(8).cx(3, 4).ry(angle, 4).cx(4, 3) for angle in (0.18, 0.72))
+    obs = (oq.PauliString("IIZXIIII"), oq.PauliString("IIIZIZII"))
+    opts = ExecutionOptions(max_memory_mb=64)
+    expected = [
+        MPSBackend(max_bond_dimension=16)
+        .readout(c, obs, options=opts, initial_state=initial)
+        .values
+        for c in circuits
+    ]
+    seen = []
+    svd = torch.linalg.svd
+
+    def capture(matrix, *args, **kwargs):
+        seen.append(tuple(matrix.shape))
+        return svd(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(torch.linalg, "svd", capture)
+    reports = resident_readout(
+        MPSBackend(max_bond_dimension=4, cuda_truncation="randomized"),
+        circuits,
+        obs,
+        opts,
+        torch,
+        torch.device("cpu"),
+        initial=initial,
+        truncate=True,
+    )
+    assert seen and all(shape[-2] == 5 and shape[-1] == 8 for shape in seen)
+    for report, exact in zip(reports, expected, strict=True):
+        assert np.all(
+            np.abs(np.asarray(report.values) - exact)
+            <= np.asarray(report.absolute_error_bounds) + 1e-12
+        )
+        assert report.max_bond_dimension <= 4
+
+
+def test_physical_cuda_randomized_schmidt_residual():
+    torch = _cuda()
+    from openqml.sim._mps_cuda import _range_split
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(418)
+    theta = torch.randn((8, 128, 112), generator=rng, device=device, dtype=torch.complex128)
+    sketches = {}
+    for _ in range(2):
+        left, right, lost = _range_split(torch, theta, 32, 44, sketches)
+    projected = left @ right
+    vector_norm = torch.linalg.vector_norm
+    norm = vector_norm(theta, dim=(-2, -1))
+    torch.testing.assert_close(
+        vector_norm(projected, dim=(-2, -1)), torch.ones(8, device=device, dtype=norm.dtype)
+    )
+    overlap = ((projected.conj() * theta).sum(dim=(-2, -1)) / norm).abs()
+    assert torch.all(1 - overlap.square() <= lost + 1e-12)
+    if directory := os.environ.get("OPENQML_HARDWARE_REPORT_DIR"):
+
+        def timing(operation):
+            start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+            start.record()
+            for _ in range(5):
+                operation()
+            stop.record()
+            stop.synchronize()
+            return start.elapsed_time(stop) / 5
+
+        timings = {
+            "shape": list(theta.shape),
+            "bond_rank": 32,
+            "full_svd_ms": timing(lambda: torch.linalg.svd(theta, full_matrices=False)),
+            "range_split_ms": timing(lambda: _range_split(torch, theta, 32, 44, sketches)),
+            "max_discarded_weight": float(lost.max()),
+        }
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "randomized-schmidt.json").write_text(json.dumps(timings, indent=2))
+
+
 def test_csr_trajectories_offline_cuda_compile():
     pytest.importorskip("triton")
     pytest.importorskip("torch")

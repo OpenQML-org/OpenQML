@@ -42,6 +42,29 @@ class _BuiltOrbit(Structure):
     _fields_ = [("orbit", c_void_p), ("rows", c_size_t), ("growth", c_double)]
 
 
+class _LindbladJvpInput(Structure):
+    _fields_ = [
+        (name, c_void_p) for name in ("terms", "weights", "decay", "decay_direction", "seed")
+    ]
+    _fields_ += [
+        (name, c_size_t)
+        for name in ("term_count", "wires", "row_limit", "edge_limit", "work_limit")
+    ]
+
+
+class _LindbladJvpOutput(Structure):
+    _fields_ = [("handle", c_void_p), ("labels", POINTER(c_uint64))]
+    for _prefix in ("base", "tangent"):
+        _fields_ += [
+            (f"{_prefix}_offsets", POINTER(c_size_t)),
+            (f"{_prefix}_targets", POINTER(c_int32)),
+            (f"{_prefix}_values", POINTER(c_double)),
+        ]
+    _fields_ += [
+        (name, c_size_t) for name in ("rows", "base_rows", "base_edges", "tangent_edges", "work")
+    ]
+
+
 class _LindbladInput(Structure):
     _fields_ = [
         ("moments", c_void_p),
@@ -228,7 +251,7 @@ def _library():
             version = library.openqml_rust_abi_version
             version.argtypes = []
             version.restype = c_uint32
-            if version() != 6:
+            if version() != 7:
                 continue
         except (OSError, AttributeError):
             continue
@@ -681,6 +704,107 @@ def _set_bits(mask):
         mask ^= bit
 
 
+def _physical_pauli_words(words, wires):
+    for row in words:
+        x = z = 0
+        for block in range(len(row) // 2):
+            base = 64 * block
+            for q in _set_bits(int(row[2 * block])):
+                x |= 1 << wires[base + q]
+            for q in _set_bits(int(row[2 * block + 1])):
+                z |= 1 << wires[base + q]
+        yield x, z
+
+
+def _pack_lindblad_words(keys):
+    active = 0
+    for x, z in keys:
+        active |= x | z
+    wires = tuple(_set_bits(active))
+    blocks = (len(wires) + 63) // 64
+    positions = {
+        wire: (2 * (index // 64), np.uint64(1 << (index % 64))) for index, wire in enumerate(wires)
+    }
+    packed = np.zeros((len(keys), 2 * blocks), dtype=np.uint64)
+    for row, (x, z) in zip(packed, keys, strict=True):
+        for mask, axis in ((x, 0), (z, 1)):
+            for wire in _set_bits(mask):
+                block, bit = positions[wire]
+                row[block + axis] |= bit
+    return packed, wires
+
+
+def _lindblad_local_decay(wires, rates):
+    return np.fromiter(
+        (rates.get((wire, axis), 0.0) for wire in wires for axis in "IXZY"),
+        dtype=np.float64,
+        count=4 * len(wires),
+    )
+
+
+@lru_cache(maxsize=1)
+def lindblad_jvp_api():
+    return (
+        _entrypoint(
+            "openqml_lindblad_jvp_compile",
+            [POINTER(_LindbladJvpInput), POINTER(_LindbladJvpOutput)],
+        ),
+        _entrypoint("openqml_lindblad_jvp_drop", [c_void_p], None),
+    )
+
+
+def lindblad_jvp_graph(api, terms, tangent_terms, rates, tangent_rates, initial, limits):
+    compile_graph, drop = api
+    weights = {}
+    for column, generator in enumerate((terms, tangent_terms)):
+        for x, z, coefficient in generator:
+            weights.setdefault((x, z), [0.0, 0.0])[column] = coefficient
+    packed, wires = _pack_lindblad_words((*weights, initial))
+    values = np.asarray(tuple(weights.values()), dtype=np.float64).reshape(-1, 2)
+    base_decay = _lindblad_local_decay(wires, rates)
+    tangent_decay = _lindblad_local_decay(wires, tangent_rates)
+    limit = int(np.iinfo(np.uintp).max)
+    inputs = _LindbladJvpInput(
+        packed.ctypes.data,
+        values.ctypes.data,
+        base_decay.ctypes.data,
+        tangent_decay.ctypes.data,
+        packed[-1].ctypes.data,
+        len(weights),
+        len(wires),
+        *(min(bound, limit) for bound in limits),
+    )
+    output = _LindbladJvpOutput()
+    status = compile_graph(byref(inputs), byref(output))
+    if status == 2:
+        raise ResourceError("Pauli Lindblad sensitivity exceeds its orbit, memory or work budget.")
+    if status == 3:
+        raise NumericalError("Pauli Lindblad sensitivity coefficients exceed finite precision.")
+    if status or output.handle is None:
+        raise ValidationError("Rust received an invalid Pauli Lindblad sensitivity model.")
+    try:
+        stride = packed.shape[1]
+        blocks = np.ctypeslib.as_array(output.labels, shape=(output.rows * stride,)).reshape(
+            output.rows, stride
+        )
+        labels = tuple(_physical_pauli_words(blocks, wires))
+        matrices = []
+        for prefix in ("base", "tangent"):
+            rows = output.rows if prefix == "base" else output.base_rows
+            edges = getattr(output, f"{prefix}_edges")
+            offsets = np.ctypeslib.as_array(
+                getattr(output, f"{prefix}_offsets"), shape=(rows + 1,)
+            ).copy()
+            targets = np.ctypeslib.as_array(
+                getattr(output, f"{prefix}_targets"), shape=(edges,)
+            ).copy()
+            data = np.ctypeslib.as_array(getattr(output, f"{prefix}_values"), shape=(edges,)).copy()
+            matrices.append((data, targets, offsets))
+        return labels, *matrices, output.work
+    finally:
+        drop(output.handle)
+
+
 class _NativeOrbit:
     def __init__(self, prepared, wires, blocks, drop, word_pointer):
         self.rows = prepared.rows
@@ -696,44 +820,16 @@ class _NativeOrbit:
         width = 2 * self._blocks
         view = np.ctypeslib.as_array(words, shape=(self.rows * width,)).reshape(self.rows, width)
 
-        def from_blocks():
-            for row in view:
-                x = z = 0
-                for block in range(self._blocks):
-                    base = 64 * block
-                    for q in _set_bits(int(row[2 * block])):
-                        x |= 1 << self._wires[base + q]
-                    for q in _set_bits(int(row[2 * block + 1])):
-                        z |= 1 << self._wires[base + q]
-                yield expectation(x, z)
-
-        return np.fromiter(from_blocks(), dtype=np.float64, count=self.rows)
+        moments = (expectation(x, z) for x, z in _physical_pauli_words(view, self._wires))
+        return np.fromiter(moments, dtype=np.float64, count=self.rows)
 
 
 def prepare_lindblad(terms, rates, initial, limit):
     compile_orbit, drop, word_pointer = _orbit_api()
-    active = initial[0] | initial[1]
-    for x, z, _ in terms:
-        active |= x | z
-    wires = tuple(_set_bits(active))
-    blocks = (len(wires) + 63) // 64
-    masks = {
-        wire: (2 * (index // 64), np.uint64(1 << (index % 64))) for index, wire in enumerate(wires)
-    }
-    packed = np.zeros((len(terms) + 1, 2 * blocks), dtype=np.uint64)
-    coefficients = np.empty(len(terms), dtype=np.float64)
-    for row, (x, z, weight) in enumerate(chain(terms, ((*initial, 0.0),))):
-        if row < len(terms):
-            coefficients[row] = weight
-        for mask, axis in ((x, 0), (z, 1)):
-            for wire in _set_bits(mask):
-                block, bit = masks[wire]
-                packed[row, block + axis] |= bit
-    decay = np.fromiter(
-        (rates.get((wire, axis), 0.0) for wire in wires for axis in "IXZY"),
-        dtype=np.float64,
-        count=4 * len(wires),
-    )
+    packed, wires = _pack_lindblad_words(tuple(chain(((x, z) for x, z, _ in terms), (initial,))))
+    blocks = packed.shape[1] // 2
+    coefficients = np.fromiter((v for _, _, v in terms), dtype=np.float64, count=len(terms))
+    decay = _lindblad_local_decay(wires, rates)
     model = _LindbladModel(
         packed.ctypes.data,
         coefficients.ctypes.data,

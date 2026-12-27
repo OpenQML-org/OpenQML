@@ -734,10 +734,13 @@ class MPSBackend:
     max_discarded_weight: float | None = None
     layout: str = "source"
     device: str = "cpu"
+    cuda_truncation: str = "svd"
 
     def __post_init__(self):
         if self.layout not in ("source", "auto"):
             raise ValidationError("MPS layout must be source or auto.")
+        if self.cuda_truncation not in ("svd", "randomized"):
+            raise ValidationError("cuda_truncation must be 'svd' or 'randomized'.")
         if not isinstance(self.device, str) or (
             self.device not in ("cpu", "cuda")
             and not (

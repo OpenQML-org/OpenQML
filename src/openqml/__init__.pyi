@@ -3,6 +3,8 @@
 from openqml.sim._mps import MPSTrainingResult as MPSTrainingResult
 from openqml.sim._mps import MPSVariationalTrainer as MPSVariationalTrainer
 from openqml.sim._mps import mps_encode_amplitudes as mps_encode_amplitudes
+from openqml.sim.symmetry_mps import SymmetryMPSReadout as SymmetryMPSReadout
+from openqml.sim.symmetry_mps import symmetry_mps_readout as symmetry_mps_readout
 from openqml.sim.tensor_train import DMRGResult as DMRGResult
 from openqml.sim.tensor_train import tt_dmrg_ground_state as tt_dmrg_ground_state
 

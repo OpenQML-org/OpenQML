@@ -380,12 +380,49 @@ The scope is the local Pauli jump specialization of
 [Slezak et al.](https://arxiv.org/abs/2612.30780).
 Amplitude damping and general nonunital generators require other solvers.
 
+Use `PauliLindbladPlan.value_and_jvp` for a deterministic directional derivative
+when the reachable Pauli graph fits the memory and work budgets. Pass a Pauli
+Hamiltonian direction, signed local jump rate tangents, an evolution-time
+tangent, or any combination of the three. The planner closes the primal orbit
+and the orbit after one tangent insertion. Rust builds the packed graph when
+available, and a sparse exponential action yields the expectation and derivative.
+
+```python
+direction = Hamiltonian((PauliString("X"),))
+result = plan.value_and_jvp(PauliString("Y"), 0.7, hamiltonian_tangent=direction)
+print(result.value, result.jvp, result.orbit_states)
+```
+
+## Symmetry-aware matrix product states
+
+Pass `initial_basis` in original wire order to `symmetry_mps_readout`.
+With `symmetry="u1"` the circuit conserves the number of ones. With
+`symmetry="z2"` it conserves parity. The simulator stores only allowed charge
+blocks, retains the largest Schmidt weights across all blocks at each split,
+and reports trace-distance and observable error bounds. The returned sector
+dimensions follow `simulated_wires` after routing.
+
+```python
+from openqml import Circuit, PauliString, symmetry_mps_readout
+
+circuit = Circuit(3).iswap(0, 2).rz(0.41, 2)
+result = symmetry_mps_readout(circuit, PauliString("IIZ"), initial_basis="100")
+print(result.values, result.bond_sectors)
+```
+
 `MPSBackend(device="cuda")` accepts the same bound circuits and Pauli
 observables as the CPU backend. Compatible circuits share batched contraction,
 canonical QR sweeps, and bounded-rank SVD on the device. Readout returns the
 Schmidt loss and trace-distance bounds alongside expectation values. The
 batched device path retains the maximum allowed rank at each split to keep
 tensor shapes independent of individual states.
+
+Set `cuda_truncation="randomized"` to use a batched range finder on eligible
+truncated splits. It factorizes a smaller matrix and computes the Frobenius
+residual of the retained approximation directly. The residual enters the
+trace-distance bound. `cuda_truncation="svd"` remains the default.
+
+## Sparse Z-basis sampling
 
 `PauliZSamplingPlan` prepares conditional tables from diagonal Pauli moments
 using OpenQML's propagation and Walsh–Hadamard kernels. Pass a bound unitary

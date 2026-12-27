@@ -539,6 +539,8 @@ EXPORTS = {
     "TTReport": (".sim.tensor_train", "TTReport"),
     "TensorTrainState": (".sim.tensor_train", "TensorTrainState"),
     "mps_encode_amplitudes": (".sim._mps", "mps_encode_amplitudes"),
+    "SymmetryMPSReadout": (".sim.symmetry_mps", "SymmetryMPSReadout"),
+    "symmetry_mps_readout": (".sim.symmetry_mps", "symmetry_mps_readout"),
     "TensorTrainOperator": (".sim.tensor_train", "TensorTrainOperator"),
     "tt_from_dense": (".sim.tensor_train", "tt_from_dense"),
     "tt_to_dense": (".sim.tensor_train", "tt_to_dense"),
