@@ -1,6 +1,6 @@
 """Quantum LDPC (qLDPC), Bivariate Bicycle Codes, and BP+OSD decoding.
 
-Pure-NumPy implementation of CSS quantum error-correcting codes, IBM-style
+CSS quantum error-correcting codes, IBM-style
 Bivariate Bicycle (BB) codes over the group algebra F_2[x, y]/(x^l - 1, y^m - 1),
 Belief Propagation with Ordered Statistics Decoding (BP+OSD-0 / OSD-CS),
 and syndrome extraction circuit compilation to OpenQML native IR.
@@ -12,11 +12,13 @@ import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import BackendError, ValidationError
 from ..ir.core import Circuit, Operation
+from ..sim import _rust
 
 __all__ = [
     "CSSCode",
@@ -891,6 +893,19 @@ class BPOSDResult:
     weight: int
 
 
+@dataclass(frozen=True)
+class _NumpyTannerLayout:
+    regular_checks: np.ndarray | None
+    variable_edges: np.ndarray | None
+    regular_variables: bool
+    single_checks: np.ndarray
+    single_edges: np.ndarray
+    multiple_checks: np.ndarray
+    multiple_edges: np.ndarray | None
+    multiple_mask: np.ndarray | None
+    valid_edges: np.ndarray | None
+
+
 class BPOSDDecoder:
     """Belief Propagation + Ordered Statistics Decoder (BP+OSD) over GF(2).
 
@@ -899,6 +914,9 @@ class BPOSDDecoder:
     ``H @ e == syndrome (mod 2)``, automatically falls back to Ordered Statistics
     Decoding (OSD-0 or OSD-CS) by ordering columns according to posterior
     reliability and performing GF(2) Gauss-Jordan elimination.
+
+    The Rust backend streams the Tanner edges and parallelizes independent
+    syndromes. ``workers`` limits the CPU workers used by that backend.
     """
 
     def __init__(
@@ -911,10 +929,19 @@ class BPOSDDecoder:
         ms_scaling_factor: float = 0.625,
         error_rate: float = 0.01,
         osd_method: str = "osd_cs",
+        backend: str = "auto",
+        workers: int | None = None,
     ) -> None:
         h_arr = _validate_binary_matrix(h_matrix, "h_matrix")
         max_iter_i = _validate_positive_int(max_iter, "max_iter", minimum=1)
         osd_order_i = _validate_positive_int(osd_order, "osd_order", minimum=0)
+        thread_limit = 0 if workers is None else _validate_positive_int(workers, "workers")
+        if backend not in ("auto", "rust", "python"):
+            raise ValidationError("backend must be 'auto', 'rust', or 'python'.")
+        if backend == "rust" and _rust.tanner_kernel() is None:
+            raise BackendError("The Rust BP decoder is unavailable.")
+        if max(max_iter_i, thread_limit) > np.iinfo(np.intp).max:
+            raise ValidationError("max_iter and workers must fit a platform integer.")
 
         if not isinstance(bp_method, str) or bp_method not in {"min_sum", "sum_product"}:
             raise ValidationError(
@@ -947,94 +974,70 @@ class BPOSDDecoder:
         self._ms_scaling_factor: float = ms_scale
         self._error_rate: float = err_p
         self._osd_method: str = osd_method
+        self._backend = backend
+        self._workers = thread_limit
 
         # Precompute flat CSR / edge-list Tanner graph structure once per decoder
         edge_checks, edge_vars = np.nonzero(h_arr)
-        self._edge_checks: np.ndarray = edge_checks.astype(np.intp)
         self._edge_vars: np.ndarray = edge_vars.astype(np.intp)
         self._num_edges: int = int(edge_checks.size)
 
-        check_degrees = np.bincount(self._edge_checks, minlength=self._m)
+        check_degrees = np.bincount(edge_checks, minlength=self._m)
         self._check_ptr: np.ndarray = np.empty(self._m + 1, dtype=np.intp)
         self._check_ptr[0] = 0
         np.cumsum(check_degrees, out=self._check_ptr[1:])
 
-        # Fast-path layout when all checks share a uniform degree >= 2
-        self._regular_deg: int = 0
-        self._edge_vars_2d: np.ndarray | None = None
-        self._row_arange: np.ndarray | None = None
-
-        # Variable-node incident edge index table for fast vectorized posterior accumulation
-        self._var_regular: bool = False
-        self._var_edges_mat: np.ndarray | None = None
-
-        # General padded 2D layout for irregular check degrees (including deg 0 / 1)
-        self._deg1_checks: np.ndarray = np.empty(0, dtype=np.intp)
-        self._deg1_edges: np.ndarray = np.empty(0, dtype=np.intp)
-        self._ge2_checks: np.ndarray = np.empty(0, dtype=np.intp)
-        self._ge2_edge_mat: np.ndarray | None = None
-        self._ge2_valid_mask: np.ndarray | None = None
-        self._ge2_valid_edges: np.ndarray | None = None
-        self._ge2_row_arange: np.ndarray | None = None
-        self._check_vars_mat: np.ndarray | None = None
-
-        if self._num_edges > 0:
-            max_deg = int(check_degrees.max())
-            min_deg = int(check_degrees.min())
-            if min_deg == max_deg and max_deg >= 2:
-                self._regular_deg = max_deg
-                self._edge_vars_2d = self._edge_vars.reshape(self._m, max_deg)
-                self._row_arange = np.arange(self._m, dtype=np.intp)
-            else:
-                self._deg1_checks = np.flatnonzero(check_degrees == 1)
-                if self._deg1_checks.size > 0:
-                    self._deg1_edges = self._check_ptr[self._deg1_checks]
-                self._ge2_checks = np.flatnonzero(check_degrees >= 2)
-                if self._ge2_checks.size > 0:
-                    ge2_max = int(check_degrees[self._ge2_checks].max())
-                    edge_mat = np.full(
-                        (self._ge2_checks.size, ge2_max), self._num_edges, dtype=np.intp
-                    )
-                    for idx_c, c in enumerate(self._ge2_checks.tolist()):
-                        s = int(self._check_ptr[c])
-                        e = int(self._check_ptr[c + 1])
-                        edge_mat[idx_c, : e - s] = np.arange(s, e, dtype=np.intp)
-                    valid_mask = edge_mat < self._num_edges
-                    self._ge2_edge_mat = edge_mat
-                    self._ge2_valid_mask = valid_mask
-                    self._ge2_valid_edges = edge_mat[valid_mask]
-                    self._ge2_row_arange = np.arange(self._ge2_checks.size, dtype=np.intp)
-
-                cv_mat = np.full((self._m, max_deg), self._n, dtype=np.intp)
-                for c in range(self._m):
-                    s = int(self._check_ptr[c])
-                    e = int(self._check_ptr[c + 1])
-                    if e > s:
-                        cv_mat[c, : e - s] = self._edge_vars[s:e]
-                self._check_vars_mat = cv_mat
-
-            # Precompute variable-to-edge incidence table for fast batched summation
-            var_degrees = np.bincount(self._edge_vars, minlength=self._n)
-            v_max = int(var_degrees.max())
-            v_min = int(var_degrees.min())
-            order_by_var = np.argsort(self._edge_vars, kind="stable")
-            if v_min == v_max and v_max >= 1:
-                self._var_regular = True
-                self._var_edges_mat = order_by_var.reshape(self._n, v_max)
-            elif v_max <= 32:
-                v_ptr = np.empty(self._n + 1, dtype=np.intp)
-                v_ptr[0] = 0
-                np.cumsum(var_degrees, out=v_ptr[1:])
-                ve_mat = np.full((self._n, v_max), self._num_edges, dtype=np.intp)
-                for v in range(self._n):
-                    s = int(v_ptr[v])
-                    e = int(v_ptr[v + 1])
-                    if e > s:
-                        ve_mat[v, : e - s] = order_by_var[s:e]
-                self._var_edges_mat = ve_mat
-
         self._default_prior_llr: np.ndarray = np.full(
-            self._n, math.log((1.0 - err_p) / err_p), dtype=np.float64
+            self._n, math.log1p(-err_p) - math.log(err_p), dtype=np.float64
+        )
+
+    @cached_property
+    def _nonempty_checks(self):
+        return np.flatnonzero(np.diff(self._check_ptr))
+
+    @cached_property
+    def _numpy_layout(self):
+        """Incidence tables used by the portable vectorized fallback."""
+        degrees = np.diff(self._check_ptr)
+        degree = int(degrees.max())
+        regular_checks = None
+        multiple_edges = multiple_mask = valid_edges = None
+        single = np.flatnonzero(degrees == 1)
+        multiple = np.flatnonzero(degrees >= 2)
+        if degree >= 2 and int(degrees.min()) == degree:
+            regular_checks = self._edge_vars.reshape(self._m, degree)
+        elif multiple.size:
+            multiple_edges = np.full((multiple.size, degree), self._num_edges, dtype=np.intp)
+            for index, check in enumerate(multiple):
+                start, end = self._check_ptr[check : check + 2]
+                multiple_edges[index, : end - start] = np.arange(start, end, dtype=np.intp)
+            multiple_mask = multiple_edges < self._num_edges
+            valid_edges = multiple_edges[multiple_mask]
+
+        var_degrees = np.bincount(self._edge_vars, minlength=self._n)
+        v_max = int(var_degrees.max())
+        regular_variables = v_max > 0 and v_max == int(var_degrees.min())
+        variable_edges = None
+        if 0 < v_max <= 32 or regular_variables:
+            order = np.argsort(self._edge_vars, kind="stable")
+            if regular_variables:
+                variable_edges = order.reshape(self._n, v_max)
+            else:
+                v_ptr = np.concatenate(([0], np.cumsum(var_degrees)))
+                variable_edges = np.full((self._n, v_max), self._num_edges, dtype=np.intp)
+                for q in np.flatnonzero(var_degrees):
+                    start, end = v_ptr[q : q + 2]
+                    variable_edges[q, : end - start] = order[start:end]
+        return _NumpyTannerLayout(
+            regular_checks,
+            variable_edges,
+            regular_variables,
+            single,
+            self._check_ptr[single],
+            multiple,
+            multiple_edges,
+            multiple_mask,
+            valid_edges,
         )
 
     @property
@@ -1057,17 +1060,36 @@ class BPOSDDecoder:
     def osd_order(self) -> int:
         return self._osd_order
 
+    @property
+    def backend(self) -> str:
+        """Active CPU backend for the BP sweeps."""
+        requested = getattr(self, "_backend", "auto")
+        return "rust" if requested != "python" and _rust.tanner_kernel() is not None else "python"
+
+    def _native_bp(self, syndromes, prior):
+        if self.backend == "rust":
+            return _rust.tanner_decode(
+                _rust.tanner_kernel(),
+                self._check_ptr,
+                self._edge_vars,
+                syndromes,
+                prior,
+                iterations=self._max_iter,
+                workers=getattr(self, "_workers", 0),
+                scale=self._ms_scaling_factor,
+                sum_product=self._bp_method == "sum_product",
+            )
+        return None
+
     def _syndrome_fast(self, error: np.ndarray) -> np.ndarray:
         """Compute ``(H @ error) % 2`` using the precomputed sparse Tanner graph."""
-        if self._num_edges == 0:
-            return np.zeros(self._m, dtype=np.uint8)
-        if self._edge_vars_2d is not None:
-            return np.bitwise_xor.reduce(error[self._edge_vars_2d], axis=1)
-        assert self._check_vars_mat is not None
-        pad = np.empty(self._n + 1, dtype=np.uint8)
-        pad[: self._n] = error
-        pad[self._n] = 0
-        return np.bitwise_xor.reduce(pad[self._check_vars_mat], axis=1)
+        syndrome = np.zeros(self._m, dtype=np.uint8)
+        checks = self._nonempty_checks
+        if checks.size:
+            syndrome[checks] = np.bitwise_xor.reduceat(
+                error[self._edge_vars], self._check_ptr[checks]
+            )
+        return syndrome
 
     def _compute_channel_llrs(
         self,
@@ -1104,7 +1126,7 @@ class BPOSDDecoder:
                 raise ValidationError(
                     "channel_probs entries must be finite and strictly in (0, 1)."
                 )
-            return np.log((1.0 - probs) / probs)
+            return np.log1p(-probs) - np.log(probs)
         if error_rate is None:
             return self._default_prior_llr.copy()
         if isinstance(error_rate, bool) or not isinstance(
@@ -1116,7 +1138,7 @@ class BPOSDDecoder:
         p = float(error_rate)
         if not (0.0 < p < 0.5) or not math.isfinite(p):
             raise ValidationError(f"error_rate must be strictly in (0, 0.5); got {p}.")
-        return np.full(self._n, math.log((1.0 - p) / p), dtype=np.float64)
+        return np.full(self._n, math.log1p(-p) - math.log(p), dtype=np.float64)
 
     def _run_bp(
         self,
@@ -1124,6 +1146,10 @@ class BPOSDDecoder:
         prior_llr: np.ndarray,
     ) -> tuple[np.ndarray, bool, int, np.ndarray]:
         """Run vectorized LLR-domain BP on the Tanner graph."""
+        native = self._native_bp(syndrome[None, :], prior_llr)
+        if native is not None:
+            hard, converged, iterations, post = native
+            return hard[0], bool(converged[0]), int(iterations[0]), post[0]
         if self._num_edges == 0:
             hard = (prior_llr < 0.0).astype(np.uint8)
             sat = bool(not np.any(syndrome))
@@ -1137,17 +1163,16 @@ class BPOSDDecoder:
         scale = self._ms_scaling_factor
 
         # Fast path: regular check degree >= 2 (zero-copy 2D reshape, no Python check loop)
-        if self._regular_deg >= 2:
+        layout = self._numpy_layout
+        if layout.regular_checks is not None:
             m = self._m
-            deg = self._regular_deg
-            row_arange = self._row_arange
-            assert row_arange is not None
-            edge_vars_2d = self._edge_vars_2d
-            assert edge_vars_2d is not None
+            edge_vars_2d = layout.regular_checks
+            deg = edge_vars_2d.shape[1]
+            row_arange = np.arange(m, dtype=np.intp)
             prefix = np.ones((m, deg), dtype=np.float64) if not use_min_sum else None
             suffix = np.ones((m, deg), dtype=np.float64) if not use_min_sum else None
-            var_edges_mat = self._var_edges_mat
-            var_regular = self._var_regular
+            var_edges_mat = layout.variable_edges
+            var_regular = layout.regular_variables
             posterior = prior_llr.copy()
             hard = np.zeros(n, dtype=np.uint8)
 
@@ -1190,15 +1215,13 @@ class BPOSDDecoder:
         # General path: irregular check degrees (including deg 0 and deg 1), fully vectorized
         num_edges = self._num_edges
         r_c2v = np.zeros(num_edges, dtype=np.float64)
-        deg1_checks = self._deg1_checks
-        deg1_edges = self._deg1_edges
-        ge2_checks = self._ge2_checks
-        ge2_edge_mat = self._ge2_edge_mat
-        ge2_valid_mask = self._ge2_valid_mask
-        ge2_valid_edges = self._ge2_valid_edges
-        ge2_row_arange = self._ge2_row_arange
-        check_vars_mat = self._check_vars_mat
-        assert check_vars_mat is not None
+        deg1_checks = layout.single_checks
+        deg1_edges = layout.single_edges
+        ge2_checks = layout.multiple_checks
+        ge2_edge_mat = layout.multiple_edges
+        ge2_valid_mask = layout.multiple_mask
+        ge2_valid_edges = layout.valid_edges
+        ge2_row_arange = np.arange(ge2_checks.size, dtype=np.intp)
 
         has_deg1 = deg1_checks.size > 0
         has_ge2 = ge2_checks.size > 0
@@ -1215,7 +1238,6 @@ class BPOSDDecoder:
                 prefix = np.ones(ge2_shape, dtype=np.float64)
                 suffix = np.ones(ge2_shape, dtype=np.float64)
 
-        hard_pad = np.zeros(n + 1, dtype=np.uint8)
         posterior = prior_llr.copy()
         hard = np.zeros(n, dtype=np.uint8)
 
@@ -1256,9 +1278,7 @@ class BPOSDDecoder:
 
             posterior = prior_llr + np.bincount(edge_vars, weights=r_c2v, minlength=n)
             hard = (posterior < 0.0).astype(np.uint8)
-            hard_pad[:n] = hard
-
-            if np.array_equal(np.bitwise_xor.reduce(hard_pad[check_vars_mat], axis=1), syndrome):
+            if np.array_equal(self._syndrome_fast(hard), syndrome):
                 return hard, True, iteration, posterior
 
             q_v2c = np.clip(posterior[edge_vars] - r_c2v, -50.0, 50.0)
@@ -1271,6 +1291,10 @@ class BPOSDDecoder:
         prior_llr: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Run batched vectorized BP across ``(B, m)`` syndromes simultaneously."""
+        if syndromes.shape[0]:
+            native = self._native_bp(syndromes, prior_llr)
+            if native is not None:
+                return native
         batch_size = syndromes.shape[0]
         n = self._n
         m = self._m
@@ -1288,7 +1312,8 @@ class BPOSDDecoder:
             return hard_out, conv_out, iters_out, post_out
 
         # For irregular graphs or single-shot batches, delegate to single-shot vectorized BP
-        if self._regular_deg < 2 or batch_size == 1:
+        layout = self._numpy_layout
+        if layout.regular_checks is None or batch_size == 1:
             for b in range(batch_size):
                 h_b, c_b, it_b, p_b = self._run_bp(syndromes[b], prior_llr)
                 hard_out[b] = h_b
@@ -1297,12 +1322,11 @@ class BPOSDDecoder:
                 post_out[b] = p_b
             return hard_out, conv_out, iters_out, post_out
 
-        deg = self._regular_deg
         edge_vars = self._edge_vars
-        edge_vars_2d = self._edge_vars_2d
-        assert edge_vars_2d is not None
-        var_edges_mat = self._var_edges_mat
-        var_regular = self._var_regular
+        edge_vars_2d = layout.regular_checks
+        deg = edge_vars_2d.shape[1]
+        var_edges_mat = layout.variable_edges
+        var_regular = layout.regular_variables
         use_min_sum = self._bp_method == "min_sum"
         scale = self._ms_scaling_factor
 
@@ -1547,6 +1571,7 @@ class BPOSDDecoder:
             bp_corrs, bp_convs, bp_iters, bp_posts = self._run_bp_batch(
                 syn_batch[active_indices], prior_llr
             )
+            bp_weights = bp_corrs.sum(axis=1)
             effective_order = 0 if self._osd_method == "osd_0" else self._osd_order
             for local_i, global_i in enumerate(active_indices.tolist()):
                 if bp_convs[local_i]:
@@ -1559,7 +1584,7 @@ class BPOSDDecoder:
                         iterations=int(bp_iters[local_i]),
                         osd_order=0,
                         llr_posterior=bp_posts[local_i],
-                        weight=int(np.sum(corr)),
+                        weight=int(bp_weights[local_i]),
                     )
                 else:
                     post = bp_posts[local_i]

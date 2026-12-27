@@ -102,9 +102,13 @@ def test_transfer_limits_zero_paths_and_wide_sparse_circuit():
         )
 
 
-def test_clifford_frame_fusion_preserves_full_unitaries_and_global_phase():
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_clifford_frame_fusion_preserves_full_unitaries_and_global_phase(backend):
+    from openqml.sim import _rust
     from openqml.simulator import _evolve_unitary, _TensorOps
 
+    if backend == "rust" and _rust.fusion_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
     a, b = q.Parameter("a"), q.Parameter("b")
     circuits = [
         q.Circuit(2).rzz(a, 0, 1).cx(0, 1).rz(b, 1).cx(0, 1),
@@ -116,7 +120,7 @@ def test_clifford_frame_fusion_preserves_full_unitaries_and_global_phase():
     ]
     for c in circuits:
         c = c.with_global_phase(a * b)
-        report = q.fuse_pauli_rotations(c)
+        report = q.fuse_pauli_rotations(c, backend=backend)
         for bindings in (dict(a=0.7, b=-0.4), dict(a=2 * np.pi, b=0.2)):
             matrices = []
             for program in (c, report.circuit):
@@ -129,15 +133,33 @@ def test_clifford_frame_fusion_preserves_full_unitaries_and_global_phase():
                 )
             if not arrays_close(*matrices, atol=2e-14):
                 pytest.fail("Numerical results differ.")
-    report = q.fuse_pauli_rotations(circuits[0])
+    report = q.fuse_pauli_rotations(circuits[0], backend=backend)
     if not (report.before.gates == 4 and report.after.gates == 1):
         pytest.fail("Unexpected result.")
     if report.after.multi_qubit_gates != 1:
         pytest.fail("Unexpected result.")
-    if q.fuse_pauli_rotations(circuits[-1]).fused_rotations != 0:
+    if q.fuse_pauli_rotations(circuits[-1], backend=backend).fused_rotations != 0:
         pytest.fail("Unexpected result.")
     with pytest.raises(q.ResourceError):
-        q.fuse_pauli_rotations(circuits[0], max_work=1)
+        q.fuse_pauli_rotations(circuits[0], max_work=1, backend=backend)
+
+
+def test_native_fusion_indexes_dependencies_across_wide_disjoint_rotations():
+    from openqml.sim import _rust
+
+    if _rust.fusion_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    width = 512
+    theta = q.Parameter("theta")
+    builder = q.CircuitBuilder(10_000)
+    for wire in range(0, width * 17, 17):
+        builder.rx(theta, wire)
+    for wire in range(0, width * 17, 17):
+        builder.rx(-theta, wire)
+    circuit = builder.build()
+    report = q.fuse_pauli_rotations(circuit, max_work=3 * width)
+    assert report.fused_rotations == width and report.circuit.operations == ()
+    assert report.work <= 3 * width
 
 
 def test_readout_contraction_reuse_reduces_work_and_does_not_cache_new_bindings():

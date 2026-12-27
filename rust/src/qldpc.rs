@@ -1,0 +1,319 @@
+//! Shared CSR Tanner graph with independent, bounded message sweeps per syndrome.
+
+use std::thread;
+
+use crate::ffi::{buffer, buffer_mut};
+
+const MESSAGE_CAP: f64 = 50.0;
+const TANH_CAP: f64 = 18.0;
+const PRODUCT_CAP: f64 = 1.0 - 1e-12;
+
+#[repr(C)]
+pub struct Input {
+    check_offsets: *const usize,
+    variables: *const usize,
+    syndromes: *const u8,
+    prior: *const f64,
+    checks: usize,
+    edges: usize,
+    bits: usize,
+    shots: usize,
+    iterations: usize,
+    workers: usize,
+    scale: f64,
+    sum_product: u8,
+}
+
+#[repr(C)]
+pub struct Output {
+    hard: *mut u8,
+    posterior: *mut f64,
+    iterations: *mut usize,
+    converged: *mut u8,
+}
+
+struct Graph<'a> {
+    offsets: &'a [usize],
+    variables: &'a [usize],
+    prior: &'a [f64],
+    max_degree: usize,
+    iterations: usize,
+    scale: f64,
+    sum_product: bool,
+}
+
+struct Messages {
+    incoming: Vec<f64>,
+    outgoing: Vec<f64>,
+    prefixes: Vec<f64>,
+    factors: Vec<f64>,
+}
+
+fn min_sum(incoming: &[f64], outgoing: &mut [f64], sign: f64, scale: f64) {
+    let mut negative = sign < 0.0;
+    let (mut minimum, mut second) = (f64::INFINITY, f64::INFINITY);
+    let mut first = 0;
+    for (edge, &message) in incoming.iter().enumerate() {
+        negative ^= message < 0.0;
+        let magnitude = message.abs();
+        if magnitude < minimum {
+            second = minimum;
+            minimum = magnitude;
+            first = edge;
+        } else {
+            second = second.min(magnitude);
+        }
+    }
+    for (edge, (&message, output)) in incoming.iter().zip(outgoing).enumerate() {
+        let signed_scale = if negative ^ (message < 0.0) {
+            -scale
+        } else {
+            scale
+        };
+        *output = signed_scale * if edge == first { second } else { minimum };
+    }
+}
+
+fn sum_product(
+    incoming: &[f64],
+    outgoing: &mut [f64],
+    sign: f64,
+    prefixes: &mut [f64],
+    factors: &mut [f64],
+) {
+    let mut prefix = 1.0;
+    for ((p, factor), &message) in prefixes.iter_mut().zip(&mut *factors).zip(incoming) {
+        *factor = (0.5 * message).clamp(-TANH_CAP, TANH_CAP).tanh();
+        *p = prefix;
+        prefix *= *factor;
+    }
+    let mut suffix = 1.0;
+    for ((output, &p), &factor) in outgoing
+        .iter_mut()
+        .zip(prefixes.iter())
+        .zip(factors.iter())
+        .rev()
+    {
+        *output = 2.0 * (sign * p * suffix).clamp(-PRODUCT_CAP, PRODUCT_CAP).atanh();
+        suffix *= factor;
+    }
+}
+
+impl Graph<'_> {
+    fn check_messages(&self, syndrome: &[u8], messages: &mut Messages) {
+        for (range, &bit) in self.offsets.windows(2).zip(syndrome) {
+            let (start, end) = (range[0], range[1]);
+            let outgoing = &mut messages.outgoing[start..end];
+            let sign = if bit == 0 { 1.0 } else { -1.0 };
+            let degree = end - start;
+            match degree {
+                0 => {}
+                1 => {
+                    outgoing[0] = sign
+                        * if self.sum_product {
+                            2.0 * TANH_CAP
+                        } else {
+                            self.scale * MESSAGE_CAP
+                        }
+                }
+                _ if self.sum_product => sum_product(
+                    &messages.incoming[start..end],
+                    outgoing,
+                    sign,
+                    &mut messages.prefixes[..degree],
+                    &mut messages.factors[..degree],
+                ),
+                _ => min_sum(&messages.incoming[start..end], outgoing, sign, self.scale),
+            }
+        }
+    }
+
+    fn satisfies(&self, hard: &[u8], syndrome: &[u8]) -> bool {
+        self.offsets.windows(2).zip(syndrome).all(|(range, &bit)| {
+            self.variables[range[0]..range[1]]
+                .iter()
+                .fold(0, |parity, &column| parity ^ hard[column])
+                == bit
+        })
+    }
+
+    fn decode(
+        &self,
+        syndrome: &[u8],
+        messages: &mut Messages,
+        hard: &mut [u8],
+        posterior: &mut [f64],
+    ) -> (usize, bool) {
+        if self.variables.is_empty() {
+            posterior.copy_from_slice(self.prior);
+            for (&value, bit) in posterior.iter().zip(hard.iter_mut()) {
+                *bit = u8::from(value < 0.0);
+            }
+            return (0, self.satisfies(hard, syndrome));
+        }
+        for (message, &column) in messages.incoming.iter_mut().zip(self.variables) {
+            *message = self.prior[column];
+        }
+        for iteration in 1..=self.iterations {
+            self.check_messages(syndrome, messages);
+            posterior.fill(0.0);
+            for (&column, &message) in self.variables.iter().zip(&messages.outgoing) {
+                posterior[column] += message;
+            }
+            for ((value, &prior), bit) in posterior.iter_mut().zip(self.prior).zip(hard.iter_mut())
+            {
+                *value += prior;
+                *bit = u8::from(*value < 0.0);
+            }
+            if self.satisfies(hard, syndrome) {
+                return (iteration, true);
+            }
+            for ((message, &outgoing), &column) in messages
+                .incoming
+                .iter_mut()
+                .zip(&messages.outgoing)
+                .zip(self.variables)
+            {
+                *message = (posterior[column] - outgoing).clamp(-MESSAGE_CAP, MESSAGE_CAP);
+            }
+        }
+        (self.iterations, false)
+    }
+
+    fn run(&self, syndromes: &[u8], outputs: Rows) {
+        let edges = self.variables.len();
+        let width = if self.sum_product { self.max_degree } else { 0 };
+        let mut messages = Messages {
+            incoming: vec![0.0; edges],
+            outgoing: vec![0.0; edges],
+            prefixes: vec![0.0; width],
+            factors: vec![0.0; width],
+        };
+        for (((syndrome, hard), posterior), (iterations, converged)) in syndromes
+            .chunks_exact(self.offsets.len() - 1)
+            .zip(outputs.hard.chunks_exact_mut(self.prior.len()))
+            .zip(outputs.posterior.chunks_exact_mut(self.prior.len()))
+            .zip(outputs.iterations.iter_mut().zip(outputs.converged))
+        {
+            let (count, done) = self.decode(syndrome, &mut messages, hard, posterior);
+            *iterations = count;
+            *converged = u8::from(done);
+        }
+    }
+}
+
+struct Rows<'a> {
+    hard: &'a mut [u8],
+    posterior: &'a mut [f64],
+    iterations: &'a mut [usize],
+    converged: &'a mut [u8],
+}
+
+unsafe fn decode(input: &Input, output: &Output) -> Result<(), i32> {
+    if input.checks == 0
+        || input.bits == 0
+        || input.shots == 0
+        || input.iterations == 0
+        || !input.scale.is_finite()
+        || !(0.0 < input.scale && input.scale <= 1.0)
+        || input.sum_product > 1
+    {
+        return Err(1);
+    }
+    let size = input.shots.checked_mul(input.bits).ok_or(1)?;
+    let (offsets, variables, syndromes, prior, rows) = unsafe {
+        (
+            buffer(input.check_offsets, input.checks.checked_add(1).ok_or(1)?).ok_or(1)?,
+            buffer(input.variables, input.edges).ok_or(1)?,
+            buffer(
+                input.syndromes,
+                input.shots.checked_mul(input.checks).ok_or(1)?,
+            )
+            .ok_or(1)?,
+            buffer(input.prior, input.bits).ok_or(1)?,
+            Rows {
+                hard: buffer_mut(output.hard, size).ok_or(1)?,
+                posterior: buffer_mut(output.posterior, size).ok_or(1)?,
+                iterations: buffer_mut(output.iterations, input.shots).ok_or(1)?,
+                converged: buffer_mut(output.converged, input.shots).ok_or(1)?,
+            },
+        )
+    };
+    if offsets[0] != 0
+        || offsets.last() != Some(&input.edges)
+        || offsets.windows(2).any(|pair| pair[0] > pair[1])
+        || syndromes.iter().any(|&bit| bit > 1)
+        || variables.iter().any(|&q| q >= input.bits)
+        || prior.iter().any(|value| !value.is_finite())
+    {
+        return Err(1);
+    }
+    let max_degree = offsets
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or(0);
+    let graph = Graph {
+        offsets,
+        variables,
+        prior,
+        max_degree,
+        iterations: input.iterations,
+        scale: input.scale,
+        sum_product: input.sum_product == 1,
+    };
+    let available = thread::available_parallelism().map_or(1, usize::from);
+    let requested = if input.workers == 0 {
+        available
+    } else {
+        input.workers.min(available)
+    };
+    let min_rows = 8192_usize.div_ceil(input.edges.max(input.bits)).max(2);
+    let workers = requested.min(input.shots.div_ceil(min_rows));
+    if workers <= 1 {
+        graph.run(syndromes, rows);
+        return Ok(());
+    }
+    let chunk = input.shots.div_ceil(workers);
+    thread::scope(|scope| {
+        let chunks = rows
+            .hard
+            .chunks_mut(chunk * input.bits)
+            .zip(rows.posterior.chunks_mut(chunk * input.bits))
+            .zip(
+                rows.iterations
+                    .chunks_mut(chunk)
+                    .zip(rows.converged.chunks_mut(chunk)),
+            );
+        for (syndromes, ((hard, posterior), (iterations, converged))) in
+            syndromes.chunks(chunk * input.checks).zip(chunks)
+        {
+            let graph = &graph;
+            thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    graph.run(
+                        syndromes,
+                        Rows {
+                            hard,
+                            posterior,
+                            iterations,
+                            converged,
+                        },
+                    );
+                })
+                .map_err(|_| 2)?;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openqml_qldpc_bp(input: *const Input, output: *const Output) -> i32 {
+    if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
+        return 1;
+    }
+    match unsafe { decode(&*input, &*output) } {
+        Ok(()) => 0,
+        Err(status) => status,
+    }
+}

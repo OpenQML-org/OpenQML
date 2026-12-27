@@ -226,6 +226,8 @@ Before exporting, `diagnose` checks whether the target SDK supports mid-circuit 
 
 `openqml.ir` provides transpilation, KAK / ZYZ / quantum Shannon decompositions, Pauli-rotation fusion, ZX-calculus optimization, lightcone reduction, dynamical Lie algebra analysis (`compute_dla`), QSP / QSVT transforms, circuit cutting, QIR and JSON IR export, and fault-tolerant qLDPC tooling such as `BivariateBicycleCode` and `LatticeSurgeryCompiler`.
 
+On long circuits, `fuse_pauli_rotations` uses a Rust index of wire dependencies to find merge candidates. It keeps angle arithmetic in the symbolic IR and respects barriers and noncommuting rotations. Set `backend="rust"` to require the indexed traversal.
+
 See [docs/interoperability.md](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md).
 
 ## Simulation, Backends, and Memory Safety

@@ -768,6 +768,12 @@ def _affine_support_packed(circuit, wires, active_wires=None):
     x_rows = _transpose_u64_bits(tableau.x, n_lanes)
     z_rows = _transpose_u64_bits(tableau.z, n_lanes)
     s_bits = np.unpackbits(tableau.sign.view(np.uint8), count=n_lanes, bitorder="little")
+    if n_lanes >= 32:
+        from ._rust import affine_reduce, affine_reduction_kernel
+
+        native = affine_reduction_kernel()
+        if native is not None:
+            return affine_reduce(native, x_rows, z_rows, s_bits)
     y_counts = _popcount_uint(x_rows & z_rows).sum(axis=1, dtype=np.uint64)
     phases = ((s_bits.astype(np.uint64) << _U64_ONE) + y_counts) & _U64_THREE
 
@@ -856,10 +862,12 @@ def _draw_packed(
             counts[raw[off : off + width].decode("ascii")] = int(frequencies[state_idx])
         return counts
 
+    from ._rust import affine_draw, affine_draw_kernel
+
+    native = affine_draw_kernel()
     # Method of Four Russians (8-bit block lookup) over 64-bit word-packed shots.
     n_bytes_r = (rank + 7) // 8
-    m_bytes = np.ascontiguousarray(m_out.view(np.uint8)[:, :n_bytes_r])
-    offset_words = np.where(offsets_out != 0, _U64_ALL, np.uint64(0))
+    m_bytes = offset_words = None
 
     counts = {}
     remaining = shots
@@ -869,33 +877,36 @@ def _draw_packed(
         if chunk < 1:
             raise ResourceError("Stabilizer sampling workspace exceeds max_memory_mb.")
         n_sw = (chunk + 63) // 64
-        v_u64 = np.zeros((n_bytes_r * 8, n_sw), dtype=np.uint64)
-        v_u64[:rank] = np.frombuffer(rng.bytes(rank * n_sw * 8), dtype=np.uint64).reshape(
-            rank, n_sw
-        )
-        out_u64 = np.broadcast_to(offset_words[:, None], (width, n_sw)).copy()
-        table = np.zeros((256, n_sw), dtype=np.uint64)
-        for b in range(n_bytes_r):
-            base = b * 8
-            table[0] = 0
-            limit = min(8, rank - base)
-            for k in range(limit):
-                step = 1 << k
-                table[step : step << 1] = table[:step] ^ v_u64[base + k]
-            out_u64 ^= table[m_bytes[:, b]]
+        random = np.frombuffer(rng.bytes(rank * n_sw * 8), dtype=np.uint64).reshape(rank, n_sw)
+        if native is not None and width * chunk >= 4096 and chunk >= 64:
+            raw = affine_draw(native, m_out, offsets_out, random, rank, chunk).tobytes()
+            chunk_keys = [raw[i : i + width].decode("ascii") for i in range(0, len(raw), width)]
+        else:
+            if m_bytes is None:
+                m_bytes = np.ascontiguousarray(m_out.view(np.uint8)[:, :n_bytes_r])
+                offset_words = np.where(offsets_out != 0, _U64_ALL, np.uint64(0))
+            out_u64 = np.broadcast_to(offset_words[:, None], (width, n_sw)).copy()
+            table = np.zeros((256, n_sw), dtype=np.uint64)
+            for b in range(n_bytes_r):
+                base = b * 8
+                table[0] = 0
+                for k in range(min(8, rank - base)):
+                    step = 1 << k
+                    table[step : step << 1] = table[:step] ^ random[base + k]
+                out_u64 ^= table[m_bytes[:, b]]
 
-        # Extract ASCII '0'/'1' bitstrings in 64-shot L1-cache-resident strips.
-        out_u8 = out_u64.view(np.uint8)
-        chunk_keys = []
-        for start in range(0, chunk, 64):
-            size = min(64, chunk - start)
-            strip = out_u8[:, start >> 3 : (start + size + 7) >> 3]
-            bits = np.unpackbits(strip, axis=1, count=size, bitorder="little")
-            bits += 48
-            raw = np.ascontiguousarray(bits.T).tobytes()
-            chunk_keys.extend(
-                raw[off : off + width].decode("ascii") for off in range(0, len(raw), width)
-            )
+            # Extract ASCII bitstrings in strips of 64 shots.
+            out_u8 = out_u64.view(np.uint8)
+            chunk_keys = []
+            for start in range(0, chunk, 64):
+                size = min(64, chunk - start)
+                strip = out_u8[:, start >> 3 : (start + size + 7) >> 3]
+                bits = np.unpackbits(strip, axis=1, count=size, bitorder="little")
+                bits += 48
+                raw = np.ascontiguousarray(bits.T).tobytes()
+                chunk_keys.extend(
+                    raw[off : off + width].decode("ascii") for off in range(0, len(raw), width)
+                )
 
         chunk_counts = Counter(chunk_keys)
         new_unique = sum(1 for k in chunk_counts if k not in counts)

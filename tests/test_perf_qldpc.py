@@ -24,6 +24,53 @@ from openqml.interop.qldpc import (
 )
 
 
+@pytest.mark.parametrize("method", ["min_sum", "sum_product"])
+def test_native_bp_matches_python_on_irregular_checks_and_keeps_batch_order(method):
+    from openqml.sim import _rust
+
+    if _rust.tanner_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    matrix = np.asarray(
+        [
+            [0, 0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0, 0],
+            [0, 1, 1, 0, 1, 0, 0],
+            [1, 0, 1, 1, 0, 1, 0],
+            [0, 1, 0, 1, 0, 0, 1],
+        ],
+        dtype=np.uint8,
+    )
+    rng = np.random.default_rng(114)
+    errors = (rng.random((1600, matrix.shape[1])) < 0.23).astype(np.uint8)
+    syndromes = (errors @ matrix.T) & 1
+    syndromes[::101, 0] = 1
+    probabilities = np.asarray([0.01, 0.05, 0.13, 0.65, 0.21, 0.31, 0.11])
+    options = dict(bp_method=method, max_iter=5, osd_order=1)
+    reference = BPOSDDecoder(matrix, backend="python", **options)
+    native = BPOSDDecoder(matrix, backend="rust", **options)
+    prior = reference._compute_channel_llrs(None, probabilities)
+    old = reference._run_bp_batch(syndromes, prior)
+    new = native._run_bp_batch(syndromes, prior)
+    serial = BPOSDDecoder(matrix, backend="rust", workers=1, **options)._run_bp_batch(
+        syndromes, prior
+    )
+    for independent, parallel in zip(serial, new, strict=True):
+        np.testing.assert_array_equal(independent, parallel)
+    for a, b in zip(old[:3], new[:3], strict=True):
+        np.testing.assert_array_equal(a, b)
+    np.testing.assert_allclose(old[3], new[3], atol=1e-12)
+    # Row zero is an impossible detector event and must remain a failed OSD result.
+    bad, good = native.decode_batch(syndromes[:2], channel_probs=probabilities)
+    assert bad.used_osd and not bad.syndrome_satisfied
+    assert good.syndrome_satisfied
+    np.testing.assert_array_equal((matrix @ good.correction) & 1, syndromes[1])
+    assert "_numpy_layout" not in native.__dict__
+    probabilities[0] = np.nextafter(0.0, 1.0)
+    assert np.all(
+        np.isfinite(native.decode(syndromes[1], channel_probs=probabilities).llr_posterior)
+    )
+
+
 def _ref_gf2_rref(matrix: np.ndarray, max_col: int | None = None) -> tuple[np.ndarray, list[int]]:
     """Naive byte-matrix GF(2) RREF reference."""
     mat = np.array(matrix, dtype=np.uint8, copy=True) & 1

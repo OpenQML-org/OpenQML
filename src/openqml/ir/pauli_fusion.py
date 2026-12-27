@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass, replace
 
-from ..errors import ResourceError, ValidationError
+import numpy as np
+
+from ..errors import BackendError, ResourceError, ValidationError
+from ..sim import _rust
 from ..sim.pauli import _CLIFFORD, _ROTATIONS, _clifford, _clifford_table
 from .compiler import _check_circuit_limits, _sum_angles, circuit_stats, simplify
 from .core import integer
@@ -10,6 +13,7 @@ from .parameters import expression
 
 _GADGETS = frozenset({"rx", "ry", "rz", "rxx", "ryy", "rzz"})
 _ZERO_EXPR = expression(0)
+_AXIS_DIGITS = {"X": 1, "Y": 3, "Z": 2}
 
 
 def _qubit_mask(qubits):
@@ -40,7 +44,53 @@ class PauliFusionResult:
     work: int
 
 
-def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=100_000):
+def _native_fusion(circuit, kernel, max_work):
+    ops = circuit.operations
+    wires = {q for op in ops if op.name in _GADGETS or op.name in _CLIFFORD for q in op.qubits}
+    positions = {wire: index for index, wire in enumerate(sorted(wires))}
+    gates = np.zeros(len(ops), dtype=_rust.REWIND_GATE_DTYPE)
+    output = list(ops)
+    for gate, op in zip(gates, ops, strict=True):
+        name = op.name
+        if name in _GADGETS and op.params[0] == _ZERO_EXPR:
+            gate["axis"] = 1
+            continue
+        if name in _GADGETS:
+            gate["axis"] = _AXIS_DIGITS[_ROTATIONS[name]]
+        elif name in _CLIFFORD:
+            table = _clifford_table(name)
+            gate["table"][: len(table)] = [(target + 1) * sign for target, sign in table]
+        else:
+            continue
+        gate["arity"] = len(op.qubits)
+        gate["wires"][: len(op.qubits)] = [positions[q] for q in op.qubits]
+
+    def merge(previous, incoming, sign):
+        op = output[previous]
+        angle = _sum_angles((op.params[0], sign * ops[incoming].params[0]))
+        if angle == _ZERO_EXPR:
+            return True
+        output[previous] = replace(op, params=(angle,))
+        return False
+
+    keep, fused, conjugations, work = _rust.fuse_rotations(
+        kernel, gates, len(wires), max_work, merge
+    )
+    before = circuit_stats(circuit)
+    candidate = (
+        circuit
+        if keep.all()
+        else replace(
+            circuit,
+            operations=tuple(op for op, retained in zip(output, keep, strict=True) if retained),
+        )
+    )
+    result = simplify(candidate)
+    after = before if result is circuit else circuit_stats(result)
+    return PauliFusionResult(result, before, after, fused, conjugations, work)
+
+
+def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=100_000, backend="auto"):
     """Fuse equal Pauli rotations across exact Clifford conjugations.
 
     Binary symplectic masks avoid matrices of size 2**n. An incoming rotation
@@ -48,11 +98,21 @@ def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=100_000)
     signed generator is tracked in the Clifford frame until a matching gate
     is found. Fusion preserves exact angles and uses the existing gate order.
     Barriers and unsupported gates stop the search.
+    The indexed Rust pass charges work for dependency lookups and skips
+    operations on disjoint wires.
     """
-    integer(max_work, "max_work", 1)
+    max_work = integer(max_work, "max_work", 1)
     _check_circuit_limits(circuit, max_operations=max_operations)
     if circuit.has_effects:
         raise ValidationError("Pauli fusion requires a unitary circuit without effects.")
+    if backend not in ("auto", "rust", "python"):
+        raise ValidationError("backend must be 'auto', 'rust', or 'python'.")
+    if backend == "rust" or (backend == "auto" and len(circuit.operations) >= 64):
+        kernel = _rust.fusion_kernel()
+        if kernel is not None:
+            return _native_fusion(circuit, kernel, max_work)
+        if backend == "rust":
+            raise BackendError("The Rust Pauli fusion pass is unavailable.")
 
     # Parallel arrays cache per-entry metadata (kind, Pauli masks, Clifford tables)
     # so backward scans never recompute generators, masks, or table lookups.

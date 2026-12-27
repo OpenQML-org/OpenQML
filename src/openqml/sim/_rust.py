@@ -2,6 +2,7 @@
 
 from ctypes import (
     CDLL,
+    CFUNCTYPE,
     POINTER,
     Structure,
     byref,
@@ -159,6 +160,44 @@ class _KrylovOutput(Structure):
     _fields_.append(("count", c_size_t))
 
 
+class _TannerInput(Structure):
+    _fields_ = [
+        ("offsets", c_void_p),
+        ("variables", c_void_p),
+        ("syndromes", c_void_p),
+        ("prior", c_void_p),
+        ("checks", c_size_t),
+        ("edges", c_size_t),
+        ("bits", c_size_t),
+        ("shots", c_size_t),
+        ("iterations", c_size_t),
+        ("workers", c_size_t),
+        ("scale", c_double),
+        ("sum_product", c_uint8),
+    ]
+
+
+class _TannerOutput(Structure):
+    _fields_ = [(field, c_void_p) for field in ("hard", "posterior", "iterations", "converged")]
+
+
+class _FusionStats(Structure):
+    _fields_ = [(field, c_size_t) for field in ("fused", "conjugations", "work")]
+
+
+_MergeRotation = CFUNCTYPE(c_int32, c_size_t, c_size_t, c_int32)
+
+
+class _AffineReduction(Structure):
+    _fields_ = [(field, c_void_p) for field in ("x", "z", "signs", "masks", "offsets")]
+    _fields_ += [("rows", c_size_t), ("words", c_size_t)]
+
+
+class _AffineDraw(Structure):
+    _fields_ = [(field, c_void_p) for field in ("masks", "offsets", "random")]
+    _fields_ += [(field, c_size_t) for field in ("width", "rank", "shots", "workers")]
+
+
 REWIND_GATE_DTYPE = np.dtype(
     [
         ("wires", np.uintp, 2),
@@ -189,7 +228,7 @@ def _library():
             version = library.openqml_rust_abi_version
             version.argtypes = []
             version.restype = c_uint32
-            if version() != 5:
+            if version() != 6:
                 continue
         except (OSError, AttributeError):
             continue
@@ -203,6 +242,154 @@ def _entrypoint(name, argtypes, restype=c_int32):
         function.argtypes = argtypes
         function.restype = restype
     return function
+
+
+@lru_cache(maxsize=1)
+def tanner_kernel():
+    return _entrypoint("openqml_qldpc_bp", [POINTER(_TannerInput), POINTER(_TannerOutput)])
+
+
+def tanner_decode(
+    kernel, offsets, variables, syndromes, prior, *, iterations, workers, scale, sum_product
+):
+    offsets = _native_array(offsets, np.intp)
+    variables = _native_array(variables, np.intp)
+    syndromes = _native_array(syndromes, np.uint8)
+    prior = _native_array(prior, np.float64)
+    shots, checks = syndromes.shape
+    if offsets.shape != (checks + 1,) or variables.ndim != 1 or prior.ndim != 1:
+        raise ValidationError("Invalid packed Tanner graph dimensions.")
+    hard = np.zeros((shots, prior.size), dtype=np.uint8)
+    posterior = np.zeros((shots, prior.size))
+    counts = np.zeros(shots, dtype=np.intp)
+    converged = np.zeros(shots, dtype=np.uint8)
+    inputs = _TannerInput(
+        offsets.ctypes.data,
+        variables.ctypes.data,
+        syndromes.ctypes.data,
+        prior.ctypes.data,
+        checks,
+        variables.size,
+        prior.size,
+        shots,
+        iterations,
+        workers,
+        scale,
+        sum_product,
+    )
+    outputs = _TannerOutput(
+        hard.ctypes.data, posterior.ctypes.data, counts.ctypes.data, converged.ctypes.data
+    )
+    status = kernel(byref(inputs), byref(outputs))
+    if status == 1:
+        raise ValidationError("The Rust BP decoder received an invalid Tanner graph or syndrome.")
+    if status:
+        raise ResourceError("Could not start the Rust BP decoder workers.")
+    return hard, converged.view(np.bool_), counts, posterior
+
+
+@lru_cache(maxsize=1)
+def fusion_kernel():
+    return _entrypoint(
+        "openqml_fuse_pauli",
+        [c_void_p, c_size_t, c_size_t, c_size_t, c_void_p, _MergeRotation, POINTER(_FusionStats)],
+    )
+
+
+def fuse_rotations(kernel, gates, width, max_work, merge):
+    gates = _native_array(gates, REWIND_GATE_DTYPE)
+    if gates.ndim != 1:
+        raise ValidationError("Invalid Pauli fusion gate buffer.")
+    keep = np.zeros(gates.size, dtype=np.uint8)
+    stats = _FusionStats()
+    error = None
+
+    @_MergeRotation
+    def merge_angles(previous, incoming, sign):
+        nonlocal error
+        try:
+            return int(merge(previous, incoming, sign))
+        except BaseException as exc:
+            error = exc
+            return -1
+
+    status = kernel(
+        gates.ctypes.data,
+        gates.size,
+        width,
+        min(max_work, int(np.iinfo(np.uintp).max)),
+        keep.ctypes.data,
+        merge_angles,
+        byref(stats),
+    )
+    if error is not None:
+        raise error
+    if status == 2:
+        raise ResourceError("Pauli fusion exceeds max_work.")
+    if status:
+        raise ValidationError("Rust Pauli fusion received an invalid circuit program.")
+    return keep, stats.fused, stats.conjugations, stats.work
+
+
+@lru_cache(maxsize=1)
+def affine_reduction_kernel():
+    return _entrypoint("openqml_stabilizer_affine", [POINTER(_AffineReduction)], c_size_t)
+
+
+def affine_reduce(kernel, x, z, signs):
+    x = np.require(x, dtype=np.uint64, requirements=("C", "A", "W"))
+    z = np.require(z, dtype=np.uint64, requirements=("C", "A", "W"))
+    signs = _native_array(signs, np.uint8)
+    if x.ndim != 2 or z.shape != x.shape or signs.shape != (x.shape[0],):
+        raise ValidationError("Invalid packed stabilizer rows.")
+    if np.may_share_memory(x, z):
+        z = z.copy()
+    if np.may_share_memory(signs, x) or np.may_share_memory(signs, z):
+        signs = signs.copy()
+    rows, words = x.shape
+    masks = np.zeros((rows, (rows + 63) // 64), dtype=np.uint64)
+    offsets = np.zeros(rows, dtype=np.uint8)
+    inputs = _AffineReduction(
+        x.ctypes.data,
+        z.ctypes.data,
+        signs.ctypes.data,
+        masks.ctypes.data,
+        offsets.ctypes.data,
+        rows,
+        words,
+    )
+    rank = kernel(byref(inputs))
+    if rank > rows:
+        raise ValidationError("Rust affine reduction received invalid stabilizer rows.")
+    return np.ascontiguousarray(masks[:, : max(1, (rank + 63) // 64)]), offsets, rank
+
+
+@lru_cache(maxsize=1)
+def affine_draw_kernel():
+    return _entrypoint("openqml_stabilizer_draw", [POINTER(_AffineDraw), c_void_p])
+
+
+def affine_draw(kernel, masks, offsets, random, rank, count):
+    masks = _native_array(masks, np.uint64)
+    offsets = _native_array(offsets, np.uint8)
+    random = _native_array(random, np.uint64)
+    width = offsets.size
+    if (
+        offsets.ndim != 1
+        or masks.shape != (width, (rank + 63) // 64)
+        or random.shape != (rank, (count + 63) // 64)
+    ):
+        raise ValidationError("Invalid packed stabilizer sampling tables.")
+    output = np.zeros((count, width), dtype=np.uint8)
+    inputs = _AffineDraw(
+        masks.ctypes.data, offsets.ctypes.data, random.ctypes.data, width, rank, count, 0
+    )
+    status = kernel(byref(inputs), output.ctypes.data)
+    if status == 1:
+        raise ValidationError("Rust affine sampling received invalid measurement data.")
+    if status:
+        raise ResourceError("Could not start the Rust stabilizer sampling workers.")
+    return output
 
 
 @lru_cache(maxsize=1)

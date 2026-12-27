@@ -2,16 +2,19 @@
 
 mod bitstring_krylov;
 mod ffi;
+mod fusion;
 mod lindblad;
 mod measurement;
 mod pauli_propagate;
 mod pauli_sampling;
 mod pauli_state;
 mod pauli_words;
+mod qldpc;
 mod random;
 mod rewind;
+mod stabilizer;
 
 #[no_mangle]
 pub extern "C" fn openqml_rust_abi_version() -> u32 {
-    5
+    6
 }

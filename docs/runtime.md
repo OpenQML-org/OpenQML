@@ -134,6 +134,11 @@ Scheduling draws on [Qonductor](https://arxiv.org/abs/2408.04312) and [Qurator](
 
 On CPU, `sample(circuit)` automatically uses the core stabilizer simulator for Clifford circuits (select it explicitly via `backend="stabilizer"`, or use optional Qiskit Aer via `aer-stabilizer`). It packs up to 64 shots per machine word and evaluates Pauli expectations directly. When a Clifford circuit exceeds dense memory limits in `execute(circuit, shots=1024)`, it returns stabilizer counts with `probabilities=None`.
 
+For large terminal measurements, Rust reduces packed Pauli rows to an affine
+outcome map. It samples that map in parallel 64-shot tiles using eight-bit
+parity tables. The random stream and bitstring order match the NumPy path for
+the same seed and memory budget.
+
 There is no fixed 24-qubit cap. A `complex128` statevector needs `16 * 2**n` bytes and dense admission reserves four buffers (`64 * 2**n` bytes per batch row):
 
 - 24 qubits: 1 GiB working budget
@@ -141,6 +146,17 @@ There is no fixed 24-qubit cap. A `complex128` statevector needs `16 * 2**n` byt
 - 30 qubits: 64 GiB working budget
 
 Use `ExecutionOptions.for_statevector(budget)` to derive the width cap for a given memory limit. Provider batching follows the [Qiskit V2 primitives contract](https://quantum.cloud.ibm.com/docs/en/api/qiskit/primitives) and [BitArray semantics](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.BitArray).
+
+### qLDPC decoding
+
+`BPOSDDecoder` uses Rust for belief propagation when the native library is
+available. The decoder streams check-to-variable and variable-to-check
+messages over a CSR Tanner graph and reuses scratch space for each worker.
+`decode_batch` distributes independent syndromes across available CPU workers.
+Both `bp_method="min_sum"` and `bp_method="sum_product"` support irregular
+check degrees. The decoder runs ordered statistics decoding upon BP failure.
+Set `workers=1` to cap the Rust sweeps at one worker, or select
+`backend="python"` to use the NumPy implementation.
 
 ## Physical noise and error mitigation
 

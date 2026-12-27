@@ -42,6 +42,25 @@ def _build_random_clifford(
     return builder.build()
 
 
+def test_native_affine_support_and_sampling_preserve_exact_seeded_counts(monkeypatch):
+    from openqml.sim import _rust
+
+    if _rust.affine_reduction_kernel() is None or _rust.affine_draw_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    circuit = _build_random_clifford(131, 12, seed=81, include_extended_cliffords=True)
+    wires = tuple(range(130, -1, -1))
+    masks, offsets, rank = _stabilizer._affine_support_packed(circuit, wires)
+    assert rank > 64
+    native = _stabilizer._draw_packed(masks, offsets, rank, 4403, 211, 64 << 20)
+    monkeypatch.setattr(_rust, "affine_reduction_kernel", lambda: None)
+    monkeypatch.setattr(_rust, "affine_draw_kernel", lambda: None)
+    fallback = _stabilizer._affine_support_packed(circuit, wires)
+    np.testing.assert_array_equal(fallback[0], masks)
+    np.testing.assert_array_equal(fallback[1], offsets)
+    assert fallback[2] == rank
+    assert native == _stabilizer._draw_packed(*fallback, 4403, 211, 64 << 20)
+
+
 def _build_ghz(num_qubits: int):
     builder = oq.CircuitBuilder(num_qubits)
     builder.h(0)
@@ -176,7 +195,9 @@ def test_exact_parity_measurement_distribution_vs_dense(num_qubits):
     # Empirical distribution matches uniform distribution over exact support.
     for bitstring in support:
         emp = counts.get(bitstring, 0) / shots
-        assert abs(emp - expected_p) < max(0.03, 5.0 * np.sqrt(expected_p * (1.0 - expected_p) / shots))
+        assert abs(emp - expected_p) < max(
+            0.03, 5.0 * np.sqrt(expected_p * (1.0 - expected_p) / shots)
+        )
 
     # Also verify BitPackedStabilizerTableau.measure_z samples strictly within exact support.
     base_tab = BitPackedStabilizerTableau(num_qubits).apply_circuit(circuit)
@@ -388,7 +409,7 @@ def test_perf_benchmark_128q_and_512q_bitpacked_vs_int8_tableau():
     # With identical RNG stream and pivot selection order, outcomes match bit-for-bit!
     np.testing.assert_array_equal(bit_bits, ref_bits)
     assert t_u64_128 < t_int8_128, (
-        f"Expected uint64 tableau ({t_u64_128*1e3:.2f}ms) to beat int8 CHP ({t_int8_128*1e3:.2f}ms)"
+        f"Expected uint64 tableau ({t_u64_128 * 1e3:.2f}ms) to beat int8 CHP ({t_int8_128 * 1e3:.2f}ms)"
     )
 
     # 512q depth-30: fast readouts, multi-shot sampling, and full tableau + measurement
