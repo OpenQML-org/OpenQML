@@ -674,6 +674,41 @@ def _decode_basis_xz(gx: int, gz: int, width: int) -> str:
     return "".join(_CODE_TO_PAULI[((gx >> q) & 1) | (((gz >> q) & 1) << 1)] for q in range(width))
 
 
+def _measurement_groups(sorted_words, width):
+    if len(sorted_words) >= 16:
+        from ._rust import group_measurements
+
+        native = group_measurements(sorted_words, width)
+        if native is not None:
+            bases, assignments = native
+            rows = [[] for _ in bases]
+            for word, index in zip(sorted_words, assignments, strict=True):
+                rows[index].append(word)
+            return tuple(zip(bases, rows, strict=True))
+    wx, wz, ws = _encode_pauli_words_xz(sorted_words, width)
+    g_x: list[int] = []
+    g_z: list[int] = []
+    g_s: list[int] = []
+    g_paulis: list[list[str]] = []
+    for word, x, z, s in zip(sorted_words, wx, wz, ws, strict=True):
+        for idx in range(len(g_s)):
+            if (((g_x[idx] ^ x) | (g_z[idx] ^ z)) & (g_s[idx] & s)) == 0:
+                g_x[idx] |= x
+                g_z[idx] |= z
+                g_s[idx] |= s
+                g_paulis[idx].append(word)
+                break
+        else:
+            g_x.append(x)
+            g_z.append(z)
+            g_s.append(s)
+            g_paulis.append([word])
+    return tuple(
+        (_decode_basis_xz(x, z, width), items)
+        for x, z, items in zip(g_x, g_z, g_paulis, strict=True)
+    )
+
+
 def measurement_plan(observables):
     """Greedy qubit-wise commuting groups shared across every output observable.
 
@@ -740,42 +775,25 @@ def measurement_plan(observables):
         sort_weights = {w: -float(np.abs(c / scale).sum()) for w, c in words.items()}
         sorted_words = sorted(words, key=lambda w: (sort_weights[w], w))
 
-    wx, wz, ws = _encode_pauli_words_xz(sorted_words, width)
-    g_x: list[int] = []
-    g_z: list[int] = []
-    g_s: list[int] = []
-    g_paulis: list[list[str]] = []
-    for word, x, z, s in zip(sorted_words, wx, wz, ws, strict=True):
-        for idx in range(len(g_s)):
-            if (((g_x[idx] ^ x) | (g_z[idx] ^ z)) & (g_s[idx] & s)) == 0:
-                g_x[idx] |= x
-                g_z[idx] |= z
-                g_s[idx] |= s
-                g_paulis[idx].append(word)
-                break
-        else:
-            g_x.append(x)
-            g_z.append(z)
-            g_s.append(s)
-            g_paulis.append([word])
+    groups = _measurement_groups(sorted_words, width)
 
     if num_obs == 1:
         built_groups = tuple(
             MeasurementGroup(
-                _decode_basis_xz(gx, gz, width),
+                basis,
                 tuple(paulis),
                 (tuple(words[p] for p in paulis),),
             )
-            for gx, gz, paulis in zip(g_x, g_z, g_paulis, strict=True)
+            for basis, paulis in groups
         )
     else:
         built_groups = tuple(
             MeasurementGroup(
-                _decode_basis_xz(gx, gz, width),
+                basis,
                 tuple(paulis),
                 tuple(tuple(row) for row in np.stack([words[p] for p in paulis], axis=1)),
             )
-            for gx, gz, paulis in zip(g_x, g_z, g_paulis, strict=True)
+            for basis, paulis in groups
         )
     return MeasurementPlan(width, num_obs, constants, built_groups)
 

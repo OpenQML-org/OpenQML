@@ -20,6 +20,26 @@ from openqml import (
 from tests._comparison import arrays_close, arrays_equal
 
 
+def test_native_measurement_groups_match_python_for_words_across_blocks(monkeypatch):
+    from openqml.sim import _rust
+
+    if _rust._group_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    rng = np.random.default_rng(33)
+    observables = []
+    for _ in range(128):
+        word = ["I"] * 135
+        for q, axis in zip(
+            rng.choice(135, 12, replace=False), rng.choice(list("XYZ"), 12), strict=True
+        ):
+            word[q] = axis
+        observables.append(PauliString("".join(word), float(rng.normal())))
+    hamiltonian = Hamiltonian(observables)
+    plan = measurement_plan(hamiltonian)
+    monkeypatch.setattr(_rust, "_group_kernel", lambda: None)
+    assert plan == measurement_plan(hamiltonian)
+
+
 def test_empty_estimate_batches_and_large_shot_quotas():
     observables = (PauliString("X"), PauliString("Z", 3))
     shots = (1 << 63) - 1

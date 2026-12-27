@@ -248,6 +248,29 @@ def test_pauli_verify_wire_map_bindings_and_custom_generators():
         pytest.fail(f"Targeted generator rejection failed: {rej}")
 
 
+def test_native_verification_batches_preserve_generator_order_and_work(monkeypatch):
+    from openqml.sim import _rust
+
+    if _rust.propagation_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    a, b = Circuit(512), Circuit(512)
+    for q in range(24):
+        wire = 11 * q
+        a = a.ry(0.41, wire)
+        b = b.ry(0.31, wire).ry(0.1, wire)
+    # A change in the last generator must retain its index after batched work.
+    b = b.rz(0.16, 11 * 23)
+    options = {"tolerance": 1e-5, "max_terms": 32}
+    native = verify_approximate(a, b, **options)
+    capped = verify_approximate(a, b, max_work=100, **options)
+    monkeypatch.setattr(_rust, "propagation_kernel", lambda: None)
+    reference = verify_approximate(a, b, **options)
+    assert native.status == reference.status == "rejected"
+    assert native.checked_generators == reference.checked_generators == 47
+    assert capped.status == "inconclusive"
+    np.testing.assert_allclose(native.lower_infidelity, reference.lower_infidelity, atol=1e-13)
+
+
 def test_quasistatic_k_local_triggers_explicit_virtual_and_custom_evaluator():
     # 3-qubit correlated ZZZ fluctuator with custom trigger predicate
     src3 = PauliFluctuator(

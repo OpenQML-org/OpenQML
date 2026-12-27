@@ -54,6 +54,15 @@ pub(crate) fn diagonal(word: &[u64]) -> bool {
     word.iter().step_by(2).all(|&x| x == 0)
 }
 
+pub(crate) fn anticommutes(a: &[u64], b: &[u64]) -> bool {
+    a.chunks_exact(2)
+        .zip(b.chunks_exact(2))
+        .fold(0, |parity, (a, b)| parity ^ (a[0] & b[1]) ^ (a[1] & b[0]))
+        .count_ones()
+        & 1
+        != 0
+}
+
 pub(crate) struct WordArena {
     stride: usize,
     blocks: Vec<u64>,

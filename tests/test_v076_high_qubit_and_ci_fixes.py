@@ -16,7 +16,7 @@ from openqml.finance.rough_vol_iqae import IterativeQuantumAmplitudeEstimator
 from openqml.ir.observables import SparseHamiltonian, SparsePauliString
 from openqml.qml.dropin import QuantumLinear
 from openqml.qml.reservoir import QuantumReservoirComputer
-from openqml.sim import _cpu_kernels
+from openqml.sim import _cpu_kernels, _rust
 from openqml.sim.pauli_prop import PauliPropagationPlan
 from openqml.sim.router import EngineKind, RouterConfig, UnifiedSimRouter
 
@@ -51,18 +51,50 @@ def test_pauli_prop_c99_mw_matches_python_fallback(n_qubits: int) -> None:
             SparsePauliString(n_qubits, ((64, "X"),), coefficient=0.3),
         )
     )
-    plan_c99 = PauliPropagationPlan(c, obs, tau=1e-5, w_max=6, max_terms=10_000)
+    plan_c99 = PauliPropagationPlan(c, obs, tau=1e-5, w_max=6, max_terms=10_000, backend="c99")
     assert plan_c99._c99_mw_ready is True
     res_c99 = plan_c99.run()
 
-    plan_py = PauliPropagationPlan(c, obs, tau=1e-5, w_max=6, max_terms=10_000)
-    plan_py._c99_ready = False
+    plan_py = PauliPropagationPlan(c, obs, tau=1e-5, w_max=6, max_terms=10_000, backend="python")
     res_py = plan_py.run()
 
     assert math.isclose(res_c99.expectation, res_py.expectation, abs_tol=1e-12)
     assert math.isclose(res_c99.eps_trunc_hs, res_py.eps_trunc_hs, abs_tol=1e-12)
     assert math.isclose(res_c99.eps_trunc_op, res_py.eps_trunc_op, abs_tol=1e-12)
     assert res_c99.final_terms == res_py.final_terms
+
+
+def test_rust_pauli_propagation_applies_noise_and_certifies_truncation_across_words():
+    if _rust.propagation_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    circuit = oq.Circuit(138)
+    for q in range(67):
+        circuit = circuit.x(q)
+    theta = oq.Parameter("theta")
+    circuit = circuit.ry(theta, 137).cx(137, 65).u(0.7, 0.4, -0.3, 65).iswap(65, 66)
+    observable = SparseHamiltonian(
+        (
+            SparsePauliString(138, {0: "Z", 66: "Z", 137: "Z"}, 0.83),
+            SparsePauliString(138, {137: "X", 65: "Y"}, -0.31),
+        )
+    )
+    bindings = {"theta": 0.71}
+    noise = 0.13
+    exact = PauliPropagationPlan(
+        circuit, observable, backend="python", tau=0, w_max=None, depolarizing_rate=noise
+    ).run(bindings)
+    native = PauliPropagationPlan(
+        circuit, observable, backend="rust", tau=0, w_max=None, depolarizing_rate=noise
+    ).run(bindings)
+    np.testing.assert_allclose(native.expectation, exact.expectation, atol=1e-13)
+    truncated = PauliPropagationPlan(
+        circuit, observable, backend="rust", tau=0.04, w_max=3, max_terms=2, depolarizing_rate=noise
+    ).run(bindings)
+    assert truncated.final_terms <= 2
+    assert truncated.truncated_terms > 0
+    assert abs(truncated.expectation - exact.expectation) <= truncated.eps_trunc_op + 1e-14
+    with pytest.raises(ResourceError, match="max_memory_mb"):
+        PauliPropagationPlan(circuit, observable, backend="rust", max_memory_mb=0.001)
 
 
 def test_pauli_prop_and_router_10000_qubits_sparse_observable() -> None:

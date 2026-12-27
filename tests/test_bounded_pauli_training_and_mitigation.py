@@ -277,6 +277,31 @@ def test_shaded_lightcone_includes_nonclifford_suffix_and_truncation_error():
         pytest.fail("Exhausting the arithmetic budget must use a conservative bound.")
 
 
+@pytest.mark.parametrize("max_work", [0, 64, 20_000])
+def test_rust_shaded_lightcone_matches_python_when_work_is_bounded(max_work):
+    from openqml.sim import _rust
+    from openqml.sim._shaded_lightcone import _bounds
+
+    if _rust.shaded_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    circuit = oq.Circuit(130)
+    channels = []
+    for _ in range(8):
+        channels.extend(
+            (
+                (len(circuit.operations), ((0, "Z"),), 0.04),
+                (len(circuit.operations) + 1, ((129, "X"),), 0.1),
+                (len(circuit.operations) + 2, ((64, "Z"),), 0.08),
+            )
+        )
+        circuit = circuit.u(0.37, -0.03, 0.19, 0).rxx(0.51, 0, 129).h(64)
+    observable = oq.SparsePauliString(130, {0: "Y", 129: "Z"})
+    native = _bounds(circuit, observable, channels, 10, max_work)
+    reference = _bounds(circuit, observable, channels, 10, max_work, native=False)
+    np.testing.assert_allclose(native, reference, atol=1e-12)
+    np.testing.assert_array_equal(native[2::3], np.zeros(8))
+
+
 def test_grouped_sampling_measures_only_support_after_existing_classical_bits(monkeypatch):
     from openqml.sim import batch
 

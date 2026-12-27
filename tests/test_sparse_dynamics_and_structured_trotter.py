@@ -13,7 +13,10 @@ from openqml.quantumai.domain_transfer import bures_wasserstein_sq
 from openqml.sim import PauliLindbladPlan, PauliZSamplingPlan, _rust, select_bitstring_subspace
 
 
-def test_bitstring_solver_preserves_wide_complex_matrix_elements():
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_bitstring_solver_preserves_wide_complex_matrix_elements(backend):
+    if backend == "rust" and _rust.krylov_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
     width = 70
     xxyy = oq.SparseHamiltonian(
         (
@@ -22,10 +25,14 @@ def test_bitstring_solver_preserves_wide_complex_matrix_elements():
         )
     )
     seed = 1 << 69
-    result = select_bitstring_subspace(xxyy, [seed], imaginary_time=1, max_basis_states=2)
+    result = select_bitstring_subspace(
+        xxyy, [seed], imaginary_time=1, max_basis_states=2, backend=backend
+    )
     np.testing.assert_array_equal(result.basis, (seed, 1))
     np.testing.assert_allclose([result.energy, result.residual_norm], [-2.0, 0.0], atol=1e-13)
-    truncated = select_bitstring_subspace(xxyy, [seed], imaginary_time=1, max_basis_states=1)
+    truncated = select_bitstring_subspace(
+        xxyy, [seed], imaginary_time=1, max_basis_states=1, backend=backend
+    )
     np.testing.assert_allclose([truncated.energy, truncated.residual_norm], [0, 2])
 
 
@@ -210,6 +217,15 @@ def test_pauli_sampling_normalizes_born_law_and_respects_wire_order():
     np.testing.assert_allclose(raw[:, 0].mean(), math.sin(0.71 / 2) ** 2, atol=0.015)
     if plan.discarded_context or plan.truncation_tv_bound != 0:
         pytest.fail("Independent full component contexts are exact.")
+    if plan.backend == "rust":
+        np.testing.assert_array_equal(raw, plan.draw(15_000, seed=10, workers=1))
+
+
+def test_rust_pauli_sampling_handles_a_register_without_operations():
+    if _rust.sample_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    plan = PauliZSamplingPlan(oq.Circuit(128), qubits=[127, 0, 65], backend="rust")
+    np.testing.assert_array_equal(plan.draw(5_000, seed=5), np.zeros((5_000, 3), dtype=np.uint8))
 
 
 def test_pauli_sampling_connected_register_spans_words():

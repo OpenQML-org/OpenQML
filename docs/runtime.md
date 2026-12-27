@@ -380,7 +380,17 @@ be too short even when every moment is computed exactly. Inspect
 `discarded_context` and `truncation_tv_bound`: the latter bounds propagation
 truncation relative to the same exact contexts, excluding the effect of
 shortening them. `draw(shots, seed=...)` returns a two-dimensional bit array.
+The Rust backend prepares many moments per compiled circuit and distributes
+independent draws over the CPUs available to the process. Use
+`draw(shots, seed=..., workers=1)` to run the same Rust sample stream on one
+worker. Seeded streams are specific to each backend.
 See [Minervini et al.](https://arxiv.org/abs/2612.06260).
+
+`PauliPropagationPlan` compacts active wires on sparse wide circuits when
+the Rust kernel is available. Use `backend="rust"` to select it explicitly
+and `max_memory_mb` to limit its workspace. Both operator and Hilbert–Schmidt
+truncation bounds are reported. The planner also exposes `backend="c99"`
+and `backend="python"` for CPU portability.
 
 ## Sparse bitstring subspaces
 
@@ -393,3 +403,6 @@ resulting sparse projected Hamiltonian and reports the Ritz energy,
 coefficients, and residual against the unprojected operator. The highest bit
 of each integer represents qubit zero. A diagonal Hamiltonian has no
 off-diagonal edges to explore, so the seed list determines its search space.
+The Rust backend keeps reachable bitstrings and frontier entries in packed
+storage, and SciPy solves the projected eigenproblem. Set `backend="rust"`
+or `backend="python"` to select a specific projection implementation.

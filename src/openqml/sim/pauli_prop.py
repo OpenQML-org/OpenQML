@@ -14,10 +14,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..compute.kernel import get_compute_kernel
+from ..errors import BackendError, ResourceError, ValidationError
 from ..ir.core import Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
 from ..ir.parameters import Expression, real
+from . import _rust
+from ._pauli_native import PackedPauliCircuit
 
 try:
     from . import _cpu_kernels as _CK
@@ -686,13 +689,14 @@ class PauliPropagationResult:
 
 
 class PauliPropagationPlan:
-    """Heisenberg-picture Pauli-propagation simulator scaling to 100-1000+ qubits in pure Python.
+    """Sparse Heisenberg-picture Pauli propagation with CPU kernel selection.
 
     Back-propagates O = sum_P c_P P through Clifford gates (exact O(1) bitwise symplectic
     updates, zero branching) and non-Clifford Pauli rotations R_G(theta) (branching only when
     {G, P}=0), applying coefficient cutoff `tau`, Pauli-weight cap `w_max`, and optional local
     depolarizing damping `(1 - p)^{w(P)}`. Returns exact <0|O_tilde|0> alongside strict
     certified Hilbert-Schmidt (`eps_trunc_hs`) and operator-norm (`eps_trunc_op`) bounds.
+    Select ``backend="rust"`` to use a compact active register and a bounded native workspace.
     """
 
     def __init__(
@@ -704,6 +708,8 @@ class PauliPropagationPlan:
         w_max: int | None = 8,
         max_terms: int = 100_000,
         depolarizing_rate: float = 0.0,
+        backend: str = "auto",
+        max_memory_mb: float = 256,
     ) -> None:
         if not isinstance(circuit, Circuit):
             raise ValidationError("circuit must be an OpenQML Circuit.")
@@ -725,6 +731,8 @@ class PauliPropagationPlan:
             isinstance(w_max, bool) or not isinstance(w_max, (int, np.integer)) or int(w_max) < 0
         ):
             raise ValidationError("w_max must be an integer >= 0 or None.")
+        if backend not in ("auto", "c99", "rust", "python"):
+            raise ValidationError("backend must be 'auto', 'c99', 'rust', or 'python'.")
         self.circuit = circuit
         self.num_qubits = circuit.num_qubits
         self.tau = float(tau)
@@ -732,17 +740,54 @@ class PauliPropagationPlan:
         self.max_terms = int(max_terms)
         self.depolarizing_rate = float(depolarizing_rate)
         self._init_map = self._parse_observable(observable)
-        self._compiled_ops = self._compile_ops(circuit.operations)
         self._c99_u64_ready = (
-            _CK is not None and hasattr(_CK, "pauli_prop_run_u64") and 1 <= self.num_qubits <= 64
+            backend in ("auto", "c99")
+            and _CK is not None
+            and hasattr(_CK, "pauli_prop_run_u64")
+            and 1 <= self.num_qubits <= 64
         )
         self._c99_mw_ready = (
-            not self._c99_u64_ready
+            backend in ("auto", "c99")
             and _CK is not None
             and hasattr(_CK, "pauli_prop_run_mw")
             and self.num_qubits > 64
         )
         self._c99_ready = self._c99_u64_ready or self._c99_mw_ready
+        self._rust_program = None
+        if backend == "rust" or (backend == "auto" and not self._c99_u64_ready):
+            if _rust.propagation_kernel() is not None:
+                observed = {q for x, z in self._init_map for q in _rust._set_bits(x | z)}
+                program = PackedPauliCircuit.compile(
+                    circuit,
+                    observed,
+                    fewer_than_blocks=(self.num_qubits + 63) // 64 if self._c99_ready else None,
+                )
+                if program is None and backend == "rust":
+                    raise ValidationError(
+                        "The circuit contains a gate unsupported by Rust Pauli propagation."
+                    )
+                if program is not None:
+                    budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
+                    size = (16 * program.blocks + 8) * len(self._init_map)
+                    size += program.gates.nbytes + program.steps.nbytes + 24 * program.gates.size
+                    slots = program.scratch_slots(budget - size)
+                    if not slots:
+                        if backend == "rust" or not self._c99_ready:
+                            raise ResourceError("Pauli propagation setup exceeds max_memory_mb.")
+                    else:
+                        self._rust_program = program
+                        self._rust_words = program.words(self._init_map)
+                        self._rust_coefficients = np.fromiter(
+                            self._init_map.values(), dtype=np.float64
+                        )
+                        self._rust_offsets = np.asarray([0, len(self._init_map)], dtype=np.uintp)
+                        self._rust_slots = slots
+                        self._c99_ready = False
+            elif backend == "rust":
+                raise BackendError("The Rust Pauli propagation kernel is unavailable.")
+        self._compiled_ops = (
+            self._compile_ops(circuit.operations) if self._rust_program is None else ()
+        )
         if self._c99_ready:
             n_init = len(self._init_map)
             if self._c99_u64_ready:
@@ -784,6 +829,15 @@ class PauliPropagationPlan:
                 self._c99_q0s = np.asarray(q0s, dtype=np.int32)
                 self._c99_q1s = np.asarray(q1s, dtype=np.int32)
                 self._c99_param_specs = tuple(param_specs)
+        if backend == "c99" and not self._c99_ready:
+            raise BackendError("The C99 Pauli propagation kernel cannot run this circuit.")
+
+    @property
+    def backend(self) -> str:
+        """CPU backend selected for this plan."""
+        if self._rust_program is not None:
+            return "rust"
+        return "c99" if self._c99_ready else "python"
 
     def _compile_ops(self, operations: tuple[Operation, ...]) -> tuple[tuple, ...]:
         """Pre-compile reversed circuit operations with pre-shifted bitmasks and 2q LUTs."""
@@ -1118,6 +1172,22 @@ class PauliPropagationPlan:
             else:
                 bind[name] = real(value)
         real(self.circuit.global_phase.evaluate(bind))
+
+        if self._rust_program is not None:
+            estimate = _rust.propagate_pauli(
+                self._rust_words,
+                self._rust_coefficients,
+                self._rust_offsets,
+                self._rust_program,
+                self._rust_program.angles(bind),
+                tau=self.tau,
+                weight=self.w_max,
+                limit=self.max_terms,
+                slots=self._rust_slots,
+                noise=self.depolarizing_rate,
+                overlap=read_coefficient,
+            )[0]
+            return PauliPropagationResult(*estimate.tolist(), n_qubits=self.num_qubits)
 
         if self._c99_ready:
             n_ops = len(self._c99_param_specs)

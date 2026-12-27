@@ -3,8 +3,11 @@
 import math
 from heapq import nlargest
 
+from ..compute.kernel import get_compute_kernel
 from ..errors import NumericalError
 from ..ir.observables import _pauli_sites, _pauli_terms, _site_masks
+from . import _rust
+from ._pauli_native import PackedPauliCircuit
 from .pauli import _CLIFFORD, _ROTATIONS, _clifford, _clifford_table, _rotation_sign
 
 
@@ -40,20 +43,56 @@ def _rotations(op):
     return ()
 
 
-def _bounds(circuit, observable, channels, max_terms, max_work):
-    """Bound ||P O P - O|| / 2 at each channel, using ideal suffixes."""
+def _coalesce_observable(observable):
     terms = {}
-    live = 0
     for term in _pauli_terms(observable):
         x, z = key = _site_masks(_pauli_sites(term))
         if x or z:
             terms[key] = terms.get(key, 0.0) + term.coefficient
-    terms = {key: value for key, value in terms.items() if value}
+    return {key: value for key, value in terms.items() if value}
+
+
+def _native_bounds(circuit, terms, channels, channel_masks, max_terms, max_work, observable_bound):
+    wires = {
+        q for masks in (terms, channel_masks) for x, z in masks for q in _rust._set_bits(x | z)
+    }
+    program = PackedPauliCircuit.compile(circuit, wires)
+    if program is None:
+        return None
+    packed_bytes = 24 * (1 + len(terms) + len(channels)) * program.blocks
+    packed_bytes += program.steps.nbytes + program.gates.nbytes + 24 * program.gates.size
+    budget = get_compute_kernel()._prepare_budget().max_bytes
+    slots = program.scratch_slots(budget - packed_bytes)
+    if slots < max(len(terms), 2 * max_terms):
+        return None
+    return _rust.shaded_bounds(
+        program.words(terms),
+        tuple(terms.values()),
+        program,
+        [index for index, _, _ in channels],
+        program.words(channel_masks),
+        max_terms,
+        slots,
+        max_work,
+        observable_bound,
+    )
+
+
+def _bounds(circuit, observable, channels, max_terms, max_work, *, native=True):
+    """Bound ||P O P - O|| / 2 at each channel, using ideal suffixes."""
+    terms = _coalesce_observable(observable)
     observable_bound = math.fsum(abs(v) for v in terms.values())
+    channel_masks = tuple(_site_masks(sites) for _, sites, _ in channels)
+    if native and len(channels) >= 16 and _rust.shaded_kernel() is not None:
+        result = _native_bounds(
+            circuit, terms, channels, channel_masks, max_terms, max_work, observable_bound
+        )
+        if result is not None:
+            return result
+    live = 0
     for x, z in terms:
         live |= x | z
     terms, discarded = _truncate(terms, max_terms)
-    channel_masks = tuple(_site_masks(sites) for _, sites, _ in channels)
     bounds = [0.0] * len(channels)
     cursor = len(channels) - 1
     for index in range(len(circuit.operations) - 1, -1, -1):

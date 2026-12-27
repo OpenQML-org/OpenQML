@@ -87,6 +87,78 @@ class _RewindInput(Structure):
     ]
 
 
+class _PropagationInput(Structure):
+    _fields_ = [
+        ("words", c_void_p),
+        ("coefficients", c_void_p),
+        ("observables", c_void_p),
+        ("gates", c_void_p),
+        ("angles", c_void_p),
+        ("steps", c_void_p),
+        ("term_count", c_size_t),
+        ("observable_count", c_size_t),
+        ("gate_count", c_size_t),
+        ("step_count", c_size_t),
+        ("blocks", c_size_t),
+        ("max_terms", c_size_t),
+        ("max_weight", c_size_t),
+        ("capacity", c_size_t),
+        ("scratch_slots", c_size_t),
+        ("tau", c_double),
+        ("noise", c_double),
+        ("overlap", c_uint8),
+    ]
+
+
+_PROPAGATION_ESTIMATE = np.dtype(
+    [(name, np.float64) for name in ("expectation", "hs", "op", "deficit")]
+    + [(name, np.uintp) for name in ("peak", "terms", "dropped")],
+    align=True,
+)
+
+
+class _SampleInput(Structure):
+    _fields_ = [
+        ("order", c_void_p),
+        ("parents", c_void_p),
+        ("parent_offsets", c_void_p),
+        ("probabilities", c_void_p),
+        ("probability_offsets", c_void_p),
+        ("width", c_size_t),
+        ("parent_count", c_size_t),
+        ("probability_count", c_size_t),
+        ("shots", c_size_t),
+        ("workers", c_size_t),
+        ("seed", c_uint64),
+    ]
+
+
+class _KrylovInput(Structure):
+    _fields_ = [
+        ("diagonal_masks", c_void_p),
+        ("diagonal_values", c_void_p),
+        ("flips", c_void_p),
+        ("phase_masks", c_void_p),
+        ("phase_values", c_void_p),
+        ("group_offsets", c_void_p),
+        ("seeds", c_void_p),
+        ("blocks", c_size_t),
+        ("diagonal_count", c_size_t),
+        ("groups", c_size_t),
+        ("terms", c_size_t),
+        ("seed_count", c_size_t),
+        ("limit", c_size_t),
+        ("time", c_double),
+    ]
+
+
+class _KrylovOutput(Structure):
+    _fields_ = [
+        (name, c_void_p) for name in ("basis", "diagonal", "offsets", "targets", "couplings")
+    ]
+    _fields_.append(("count", c_size_t))
+
+
 REWIND_GATE_DTYPE = np.dtype(
     [
         ("wires", np.uintp, 2),
@@ -117,7 +189,7 @@ def _library():
             version = library.openqml_rust_abi_version
             version.argtypes = []
             version.restype = c_uint32
-            if version() != 4:
+            if version() != 5:
                 continue
         except (OSError, AttributeError):
             continue
@@ -143,6 +215,257 @@ def lindblad_kernel():
 @lru_cache(maxsize=1)
 def rewind_kernel():
     return _entrypoint("openqml_pauli_rewind", [POINTER(_RewindInput), c_void_p])
+
+
+@lru_cache(maxsize=1)
+def propagation_kernel():
+    return _entrypoint("openqml_propagate_pauli", [POINTER(_PropagationInput), c_void_p])
+
+
+def _propagation_input(
+    words, coefficients, offsets, program, angles, *, tau, weight, limit, slots, noise, overlap
+):
+    gates, steps = program.gates, program.steps
+    arrays = (
+        _native_array(words, np.uint64),
+        _native_array(coefficients, np.float64),
+        _native_array(offsets, np.uintp),
+        _native_array(gates, REWIND_GATE_DTYPE),
+        _native_array(angles, np.float64),
+        _native_array(steps, np.uintp),
+    )
+    words, coefficients, offsets, gates, angles, steps = arrays
+    blocks = program.blocks
+    if (
+        words.shape != (coefficients.size, 2 * blocks)
+        or coefficients.ndim != 1
+        or offsets.ndim != 1
+        or offsets.size < 2
+        or steps.ndim != 1
+        or steps.size == 0
+        or gates.ndim != 1
+        or angles.shape != gates.shape
+    ):
+        raise ValidationError("Invalid packed Pauli propagation buffers.")
+    maximum = int(np.iinfo(np.uintp).max)
+    limit = min(maximum, limit)
+    slots = min(maximum, slots)
+    capacity = max(
+        1, coefficients.size if offsets.size == 2 else int(np.diff(offsets).max()), 3 * limit
+    )
+    inputs = _PropagationInput(
+        *(arr.ctypes.data for arr in arrays),
+        coefficients.size,
+        offsets.size - 1,
+        gates.size,
+        steps.size - 1,
+        blocks,
+        limit,
+        maximum if weight is None else min(weight, maximum),
+        min(capacity, maximum),
+        slots,
+        tau,
+        noise,
+        overlap,
+    )
+    return inputs, arrays
+
+
+def _propagation_status(status):
+    if status == 1:
+        raise ValidationError("Rust Pauli propagation received an invalid program.")
+    if status == 3:
+        raise NumericalError("Pauli coefficients or error bounds exceed finite precision.")
+    if status == 2:
+        raise ResourceError("Rust Pauli support exceeds its memory budget.")
+    if status:
+        raise ResourceError("Could not run the Rust Pauli workers.")
+
+
+def propagate_pauli(
+    words,
+    coefficients,
+    offsets,
+    program,
+    angles,
+    *,
+    tau,
+    weight,
+    limit,
+    slots,
+    noise=0.0,
+    overlap=False,
+):
+    inputs, buffers = _propagation_input(
+        words,
+        coefficients,
+        offsets,
+        program,
+        angles,
+        tau=tau,
+        weight=weight,
+        limit=limit,
+        slots=slots,
+        noise=noise,
+        overlap=overlap,
+    )
+    result = np.zeros(inputs.observable_count, dtype=_PROPAGATION_ESTIMATE)
+    _propagation_status(propagation_kernel()(byref(inputs), result.ctypes.data))
+    # Keep the backing arrays alive until the native call returns.
+    del buffers
+    return result
+
+
+@lru_cache(maxsize=1)
+def shaded_kernel():
+    return _entrypoint(
+        "openqml_shaded_lightcone",
+        [POINTER(_PropagationInput), c_void_p, c_void_p, c_size_t, c_size_t, c_double, c_void_p],
+    )
+
+
+def shaded_bounds(
+    words, coefficients, program, channels, masks, limit, slots, work, observable_bound
+):
+    inputs, buffers = _propagation_input(
+        words,
+        coefficients,
+        [0, len(coefficients)],
+        program,
+        program.angles({}),
+        tau=0.0,
+        weight=None,
+        limit=limit,
+        slots=slots,
+        noise=0.0,
+        overlap=False,
+    )
+    order = _native_array(channels, np.uintp)
+    masks = _native_array(masks, np.uint64)
+    if order.ndim != 1 or masks.shape != (order.size, 2 * program.blocks):
+        raise ValidationError("Invalid packed shaded lightcone channels.")
+    result = np.zeros(order.size)
+    _propagation_status(
+        shaded_kernel()(
+            byref(inputs),
+            order.ctypes.data,
+            masks.ctypes.data,
+            order.size,
+            min(work, int(np.iinfo(np.uintp).max)),
+            observable_bound,
+            result.ctypes.data,
+        )
+    )
+    del buffers
+    return result
+
+
+@lru_cache(maxsize=1)
+def sample_kernel():
+    return _entrypoint("openqml_sample_pauli", [POINTER(_SampleInput), c_void_p])
+
+
+def sample_pauli(tables, shots, seed, workers):
+    arrays = tuple(
+        _native_array(values, dtype)
+        for values, dtype in zip(
+            tables, (np.uintp, np.uintp, np.uintp, np.float64, np.uintp), strict=True
+        )
+    )
+    order, parents, parent_offsets, probabilities, probability_offsets = arrays
+    if any(array.ndim != 1 for array in arrays) or (
+        parent_offsets.size != order.size + 1 or probability_offsets.size != order.size + 1
+    ):
+        raise ValidationError("Invalid packed Pauli sampling tables.")
+    output = np.zeros((shots, order.size), dtype=np.uint8)
+    inputs = _SampleInput(
+        *(array.ctypes.data for array in arrays),
+        order.size,
+        parents.size,
+        probabilities.size,
+        shots,
+        workers,
+        seed,
+    )
+    _propagation_status(sample_kernel()(byref(inputs), output.ctypes.data))
+    return output
+
+
+@lru_cache(maxsize=1)
+def krylov_kernel():
+    return _entrypoint("openqml_bitstring_krylov", [POINTER(_KrylovInput), POINTER(_KrylovOutput)])
+
+
+def krylov_project(model, limit, time):
+    arrays = tuple(
+        _native_array(values, dtype)
+        for values, dtype in zip(
+            model,
+            (np.uint64, np.float64, np.uint64, np.uint64, np.float64, np.uintp, np.uint64),
+            strict=True,
+        )
+    )
+    diagonal_masks, diagonal_values, flips, phase_masks, phase_values, group_offsets, seeds = arrays
+    seed_count, blocks = seeds.shape
+    degree, terms = len(flips), len(phase_values)
+    if (
+        diagonal_masks.shape != (diagonal_values.size, blocks)
+        or diagonal_values.ndim != 1
+        or flips.shape != (degree, blocks)
+        or phase_masks.shape != (terms, blocks)
+        or phase_values.shape != (terms, 2)
+        or group_offsets.shape != (degree + 1,)
+    ):
+        raise ValidationError("Invalid packed bitstring Krylov model.")
+    outputs = (
+        np.zeros((limit, blocks), dtype=np.uint64),
+        np.zeros(limit),
+        np.zeros(limit + 1, dtype=np.uintp),
+        np.zeros(limit * degree, dtype=np.intp),
+        np.zeros((limit * degree, 2)),
+    )
+    request = _KrylovInput(
+        *(array.ctypes.data for array in arrays),
+        blocks,
+        diagonal_values.size,
+        degree,
+        terms,
+        seed_count,
+        limit,
+        time,
+    )
+    response = _KrylovOutput(*(array.ctypes.data for array in outputs), 0)
+    status = krylov_kernel()(byref(request), byref(response))
+    if status == 3:
+        raise NumericalError("Bitstring Krylov matrix elements or scores exceed finite precision.")
+    if status:
+        raise ValidationError("Rust bitstring Krylov received an invalid model.")
+    basis, diagonal, offsets, targets, couplings = outputs
+    count = response.count
+    edges = offsets[count]
+    return basis[:count], diagonal[:count], offsets[: count + 1], targets[:edges], couplings[:edges]
+
+
+@lru_cache(maxsize=1)
+def _group_kernel():
+    return _entrypoint(
+        "openqml_group_measurements", [c_void_p, c_size_t, c_size_t, c_void_p, c_void_p], c_size_t
+    )
+
+
+def group_measurements(words, width):
+    kernel = _group_kernel()
+    if kernel is None:
+        return None
+    raw = np.frombuffer("".join(words).encode("ascii"), dtype=np.uint8)
+    if raw.size != len(words) * width:
+        raise ValidationError("Rust measurement grouping requires a common Pauli width.")
+    assignment = np.zeros(len(words), dtype=np.uintp)
+    bases = np.zeros((len(words), width), dtype=np.uint8)
+    groups = kernel(raw.ctypes.data, len(words), width, assignment.ctypes.data, bases.ctypes.data)
+    if not groups:
+        raise ValidationError("Rust measurement grouping received invalid Pauli words.")
+    return tuple(row.tobytes().decode("ascii") for row in bases[:groups]), assignment
 
 
 def _native_array(values, dtype):

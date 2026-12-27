@@ -8,7 +8,7 @@ use std::{
     thread,
 };
 
-use crate::ffi::buffer;
+use crate::{ffi::buffer, random::SplitMix64};
 
 mod orbit;
 use orbit::Orbit;
@@ -66,21 +66,6 @@ impl Moments {
         self.mean += delta * fraction;
         self.m2 += other.m2 + delta * delta * self.count as f64 * fraction;
         self.count = total;
-    }
-}
-
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn uniform(&mut self) -> f64 {
-        // SplitMix64, by Steele, Lea, and Flood. The midpoint of each 52-bit
-        // cell is strictly between zero and one, including the endpoint cells.
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut word = self.0;
-        word = (word ^ (word >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        word = (word ^ (word >> 27)).wrapping_mul(0x94d049bb133111eb);
-        word ^= word >> 31;
-        ((word >> 12) as f64 + 0.5) * (1.0 / (1u64 << 52) as f64)
     }
 }
 

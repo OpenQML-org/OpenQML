@@ -1,8 +1,11 @@
 """Tolerance-aware unitary compilation checks in the Hermitian Pauli basis."""
 
 import math
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+
+import numpy as np
 
 from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
@@ -10,6 +13,8 @@ from ..ir._clifford import CLIFFORD_GATES, PackedPaulis
 from ..ir.core import Circuit, integer
 from ..ir.observables import SparsePauliString
 from ..ir.parameters import real
+from ..sim import _rust
+from ..sim._pauli_native import PackedPauliCircuit
 from ..sim.pauli_prop import _SUPPORTED_GATES, PauliPropagationPlan
 
 
@@ -165,13 +170,6 @@ def verify_approximate(
     total = len(gen_list)
     if not active:
         return PauliVerificationReport("accepted", 0.0, 0.0, tol, 0, 0, 0)
-    # Python fallback dictionaries and the native multi-word branching scratch
-    # both scale with the number of retained Pauli words, not 2**width.
-    words = (width + 63) // 64
-    get_compute_kernel().admit(
-        16 * limit * (8 + 2 * words) + 16 * (len(a) + len(b)),
-        max_memory_mb,
-    )
     miter = Circuit(width, operations=a).compose(Circuit(width, operations=b).inverse())
     if any(op.name not in _SUPPORTED_GATES | {"id", "barrier"} for op in miter.operations):
         raise ValidationError("Inverse lowering produced an unsupported Pauli gate.")
@@ -196,20 +194,69 @@ def verify_approximate(
         upper = min(1.0, flipped.bit_count() + 0.5 * different.bit_count())
         status = "accepted" if upper <= tol else "rejected" if lower > tol else "inconclusive"
         return PauliVerificationReport(status, lower, upper, tol, total, total, 1)
+    kernel = get_compute_kernel()
+    program = None
+    pending = deque()
+    if total >= 16 and _rust.propagation_kernel() is not None:
+        program = PackedPauliCircuit.compile(miter, (q for q, _ in gen_list))
+    if program is not None:
+        setup = program.steps.nbytes + program.gates.nbytes + 24 * len(program.gates)
+        setup += 64 * (16 * program.blocks + 32)
+        slots = program.scratch_slots(kernel._prepare_budget(max_memory_mb).max_bytes - setup)
+        if slots < min(3 * limit, max(3, 3 * (work_limit // max(1, len(miter.operations))))):
+            raise ResourceError("Pauli verification workspace exceeds max_memory_mb.")
+        angles = program.angles({})
+    else:
+        words = (width + 63) // 64
+        kernel.admit(16 * limit * (8 + 2 * words) + 16 * (len(a) + len(b)), max_memory_mb)
     lower = upper = 0.0
     checked = peak = work = 0
     ops = max(1, len(miter.operations))
     for q, axis in gen_list:
         if work + ops > work_limit:
             return PauliVerificationReport("inconclusive", lower, 1.0, tol, checked, total, peak)
-        plan = PauliPropagationPlan(
-            miter,
-            SparsePauliString(width, ((q, axis),)),
-            tau=cutoff,
-            w_max=None,
-            max_terms=min(limit, max(1, (work_limit - work) // ops)),
-        )
-        coefficient, truncation, terms = plan.generator_overlap()
+        affordable = (work_limit - work) // ops
+        term_cap = min(limit, affordable)
+        if program is None:
+            plan = PauliPropagationPlan(
+                miter,
+                SparsePauliString(width, ((q, axis),)),
+                tau=cutoff,
+                w_max=None,
+                max_terms=term_cap,
+                max_memory_mb=max_memory_mb,
+            )
+            coefficient, truncation, terms = plan.generator_overlap()
+        else:
+            if not pending:
+                # Reserve the worst-case peak of each preceding generator.
+                # This preserves the sequential work cap and report order.
+                count = min(64, total - checked, 1 + (affordable - term_cap) // (3 * term_cap))
+                keys = [
+                    (1 << wire if p != "Z" else 0, 1 << wire if p != "X" else 0)
+                    for wire, p in gen_list[checked : checked + count]
+                ]
+                estimates = _rust.propagate_pauli(
+                    program.words(keys),
+                    np.ones(count),
+                    np.arange(count + 1, dtype=np.uintp),
+                    program,
+                    angles,
+                    tau=cutoff,
+                    weight=None,
+                    limit=term_cap,
+                    slots=slots,
+                    overlap=True,
+                )
+                pending.extend(
+                    zip(
+                        estimates["expectation"].tolist(),
+                        estimates["hs"].tolist(),
+                        estimates["peak"].tolist(),
+                        strict=True,
+                    )
+                )
+            coefficient, truncation, terms = pending.popleft()
         if not math.isfinite(coefficient) or not math.isfinite(truncation):
             raise ResourceError("Nonfinite Pauli propagation result.")
         error = truncation + margin * ops
