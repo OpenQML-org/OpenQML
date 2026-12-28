@@ -120,12 +120,13 @@ def cuda_device(device):
 
 def sample_orbit(orbit, moments, *, time, log_bound, samples, max_jumps, seed, workspace, device):
     # Keep indices signed on the device for portable Triton pointer arithmetic.
+    offsets, targets, signs, cumulative, potential = orbit.csr()
     host = (
-        orbit.offsets.astype(np.int64, copy=False),
-        orbit.targets.astype(np.int64, copy=False),
-        orbit.signs,
-        orbit.cumulative,
-        orbit.potential,
+        offsets.astype(np.int64, copy=False),
+        targets.astype(np.int64, copy=False),
+        signs,
+        cumulative,
+        potential,
         moments,
         np.array([time, log_bound], dtype=np.float64),
         np.array([seed], dtype=np.uint64).view(np.int64),

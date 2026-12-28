@@ -14,7 +14,16 @@ class PauliOrbit:
     cumulative: np.ndarray
     potential: np.ndarray
 
-    def moments(self, expectation):
+    def csr(self):
+        return self.offsets, self.targets, self.signs, self.cumulative, self.potential
+
+    def moments(self, expectation=None):
+        if expectation is None:
+            expectation = _zero_state_moment
         return np.fromiter(
             (expectation(x, z) for x, z in self.labels), dtype=np.float64, count=len(self.labels)
         )
+
+
+def _zero_state_moment(x, z):
+    return float(x == 0)

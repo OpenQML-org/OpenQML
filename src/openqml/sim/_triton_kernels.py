@@ -3868,143 +3868,172 @@ def launch_adjoint_vjp_tape(
     return s_work.to(dtype=state.dtype), c_work.to(dtype=costate.dtype), out_grads
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch", "chi_l", "chi_r", "sb", "sl", "sp", "sr", "mb", "mr", "mc"])
 def _mps_apply_1q_site_kernel(
-    site_re_ptr,
-    site_im_ptr,
-    u_ptr,
+    site_ptr,
+    matrix_ptr,
+    output_ptr,
+    batch,
     chi_l,
     chi_r,
+    sb,
+    sl,
+    sp,
+    sr,
+    mb,
+    mr,
+    mc,
     BLOCK: tl.constexpr,
 ):
-    """Apply a 2x2 unitary in-place to an MPS site tensor (chi_L, 2, chi_R)."""
-    pid = tl.program_id(0).to(tl.int64)
-    idx = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    total = chi_l.to(tl.int64) * chi_r.to(tl.int64)
-    mask = idx < total
-    u00r = tl.load(u_ptr + 0)
-    u00i = tl.load(u_ptr + 1)
-    u01r = tl.load(u_ptr + 2)
-    u01i = tl.load(u_ptr + 3)
-    u10r = tl.load(u_ptr + 4)
-    u10i = tl.load(u_ptr + 5)
-    u11r = tl.load(u_ptr + 6)
-    u11i = tl.load(u_ptr + 7)
-    a = idx // chi_r
-    c = idx - a * chi_r
-    off0 = (2 * a) * chi_r + c
-    off1 = (2 * a + 1) * chi_r + c
+    """Fused batched interleaved-complex one-site update."""
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    pairs = chi_l.to(tl.int64) * chi_r
+    valid = index < batch.to(tl.int64) * pairs
+    row = index // pairs
+    local = index % pairs
+    a = local // chi_r
+    c = local % chi_r
+    base = row * sb + a * sl + c * sr
+    ubase = row * mb
+    s0r = tl.load(site_ptr + base, valid, 0.0)
+    s0i = tl.load(site_ptr + base + 1, valid, 0.0)
+    s1r = tl.load(site_ptr + base + sp, valid, 0.0)
+    s1i = tl.load(site_ptr + base + sp + 1, valid, 0.0)
+    for u in tl.static_range(2):
+        u0r = tl.load(matrix_ptr + ubase + u * mr, valid, 0.0)
+        u0i = tl.load(matrix_ptr + ubase + u * mr + 1, valid, 0.0)
+        u1r = tl.load(matrix_ptr + ubase + u * mr + mc, valid, 0.0)
+        u1i = tl.load(matrix_ptr + ubase + u * mr + mc + 1, valid, 0.0)
+        re = u0r * s0r - u0i * s0i + u1r * s1r - u1i * s1i
+        im = u0r * s0i + u0i * s0r + u1r * s1i + u1i * s1r
+        dest = 2 * (((row * chi_l + a) * 2 + u) * chi_r + c)
+        tl.store(output_ptr + dest, re, valid)
+        tl.store(output_ptr + dest + 1, im, valid)
 
-    s0r = tl.load(site_re_ptr + off0, mask=mask, other=0.0)
-    s0i = tl.load(site_im_ptr + off0, mask=mask, other=0.0)
-    s1r = tl.load(site_re_ptr + off1, mask=mask, other=0.0)
-    s1i = tl.load(site_im_ptr + off1, mask=mask, other=0.0)
 
-    n0r = (u00r * s0r - u00i * s0i) + (u01r * s1r - u01i * s1i)
-    n0i = (u00r * s0i + u00i * s0r) + (u01r * s1i + u01i * s1r)
-    n1r = (u10r * s0r - u10i * s0i) + (u11r * s1r - u11i * s1i)
-    n1i = (u10r * s0i + u10i * s0r) + (u11r * s1i + u11i * s1r)
-
-    tl.store(site_re_ptr + off0, n0r, mask=mask)
-    tl.store(site_im_ptr + off0, n0i, mask=mask)
-    tl.store(site_re_ptr + off1, n1r, mask=mask)
-    tl.store(site_im_ptr + off1, n1i, mask=mask)
+def _mps_interleaved_matrix(torch, matrix, device, dtype, batch, dim):
+    value = matrix if isinstance(matrix, torch.Tensor) else torch.as_tensor(matrix)
+    if value.numel() not in (dim * dim, batch * dim * dim):
+        raise ValueError("MPS gate matrix must be shared or match the site batch.")
+    value = value.to(device=device, dtype=dtype).resolve_conj().resolve_neg().reshape(-1, dim, dim)
+    real = torch.view_as_real(value)
+    stride = real.stride()
+    return real, (0 if value.shape[0] == 1 else stride[0], stride[1], stride[2])
 
 
 def launch_mps_apply_1q_site(site, matrix):
-    """Launch fused Triton GPU 1-qubit MPS site contraction on (chi_L, 2, chi_R) tensors."""
+    """Apply a shared or batched 2x2 gate to rank-three or rank-four sites."""
     if not _TRITON_READY:
         _ensure_triton()
     import torch
 
     if not isinstance(site, torch.Tensor):
         raise TypeError("launch_mps_apply_1q_site requires a torch.Tensor site.")
-    if site.ndim != 3 or site.shape[1] != 2:
-        raise ValueError(f"Expected MPS site shape (chi_L, 2, chi_R), got {tuple(site.shape)}.")
-    chi_l, _, chi_r = int(site.shape[0]), int(site.shape[1]), int(site.shape[2])
-    if chi_l == 0 or chi_r == 0:
+    if site.ndim not in (3, 4) or site.shape[-2] != 2:
+        raise ValueError(
+            f"Expected MPS site shape (..., chi_L, 2, chi_R), got {tuple(site.shape)}."
+        )
+    single = site.ndim == 3
+    work = site.unsqueeze(0) if single else site
+    batch, chi_l, _, chi_r = map(int, work.shape)
+    if not batch or not chi_l or not chi_r:
         return site
-    dev = site.device
-    mat_t = (
-        matrix
-        if isinstance(matrix, torch.Tensor)
-        else torch.as_tensor(matrix, device=dev, dtype=torch.complex128)
-    )
-    u_dev = torch.view_as_real(
-        mat_t.detach()
-        .to(device=dev, dtype=torch.complex128)
-        .reshape(2, 2)
-        .resolve_conj()
-        .resolve_neg()
-        .contiguous()
-    ).reshape(-1)
-
-    work = site.to(dtype=torch.complex128).contiguous()
-    sr = work.real.contiguous()
-    si = work.imag.contiguous()
-    total = chi_l * chi_r
-    block = 256 if total >= 256 else 64
-    grid_n = (total + block - 1) // block
-    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
-        _mps_apply_1q_site_kernel[(grid_n,)](
-            sr,
-            si,
-            u_dev,
+    dtype = work.dtype if work.is_complex() else torch.complex128
+    work = work.to(dtype=dtype).resolve_conj().resolve_neg()
+    source = torch.view_as_real(work)
+    mat, strides = _mps_interleaved_matrix(torch, matrix, site.device, dtype, batch, 2)
+    output = torch.empty_like(work, memory_format=torch.contiguous_format)
+    total = batch * chi_l * chi_r
+    block = 128
+    with torch.cuda.device(site.device) if site.is_cuda else nullcontext():
+        _mps_apply_1q_site_kernel[(triton.cdiv(total, block),)](
+            source,
+            mat,
+            torch.view_as_real(output),
+            batch,
             chi_l,
             chi_r,
+            *source.stride()[:4],
+            *strides,
             BLOCK=block,
             num_warps=4,
         )
-    return torch.complex(sr, si).to(dtype=site.dtype)
+    return (output[0] if single else output).to(dtype=site.dtype)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "chi_l",
+        "chi_m",
+        "chi_r",
+        "lb",
+        "ll",
+        "lp",
+        "lm",
+        "rb",
+        "rm",
+        "rp",
+        "rr",
+        "mb",
+        "mr",
+        "mc",
+    ]
+)
 def _mps_contract_2q_gate_kernel(
-    lr_ptr,
-    li_ptr,
-    rr_ptr,
-    ri_ptr,
-    mr_ptr,
-    mi_ptr,
-    or_ptr,
-    oi_ptr,
+    left_ptr,
+    right_ptr,
+    matrix_ptr,
+    output_ptr,
+    batch,
     chi_l,
     chi_m,
     chi_r,
-    BLOCK_C: tl.constexpr,
+    lb,
+    ll,
+    lp,
+    lm,
+    rb,
+    rm,
+    rp,
+    rr,
+    mb,
+    mr,
+    mc,
+    BLOCK: tl.constexpr,
 ):
-    """Fused 2-site MPS contraction + 4x4 gate directly into (2*chi_L, 2*chi_R) SVD layout."""
-    a = tl.program_id(0)
-    c_blk = tl.program_id(1)
-    c = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
-    mask = c < chi_r
-
-    b00r = tl.zeros((BLOCK_C,), dtype=tl.float64)
-    b00i = tl.zeros((BLOCK_C,), dtype=tl.float64)
-    b01r = tl.zeros((BLOCK_C,), dtype=tl.float64)
-    b01i = tl.zeros((BLOCK_C,), dtype=tl.float64)
-    b10r = tl.zeros((BLOCK_C,), dtype=tl.float64)
-    b10i = tl.zeros((BLOCK_C,), dtype=tl.float64)
-    b11r = tl.zeros((BLOCK_C,), dtype=tl.float64)
-    b11i = tl.zeros((BLOCK_C,), dtype=tl.float64)
-
-    l0_base = (2 * a) * chi_m
-    l1_base = (2 * a + 1) * chi_m
-
-    b = 0
-    while b < chi_m:
-        l0r = tl.load(lr_ptr + l0_base + b)
-        l0i = tl.load(li_ptr + l0_base + b)
-        l1r = tl.load(lr_ptr + l1_base + b)
-        l1i = tl.load(li_ptr + l1_base + b)
-
-        r0_off = (2 * b) * chi_r + c
-        r1_off = (2 * b + 1) * chi_r + c
-        r0r = tl.load(rr_ptr + r0_off, mask=mask, other=0.0)
-        r0i = tl.load(ri_ptr + r0_off, mask=mask, other=0.0)
-        r1r = tl.load(rr_ptr + r1_off, mask=mask, other=0.0)
-        r1i = tl.load(ri_ptr + r1_off, mask=mask, other=0.0)
-
+    """Contract batched interleaved sites and apply the gate in one launch."""
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    pairs = chi_l.to(tl.int64) * chi_r
+    valid = index < batch.to(tl.int64) * pairs
+    row = index // pairs
+    local = index % pairs
+    a = local // chi_r
+    c = local % chi_r
+    lbase = row * lb + a * ll
+    rbase = row * rb + c * rr
+    dtype = left_ptr.dtype.element_ty
+    b00r = tl.zeros((BLOCK,), dtype=dtype)
+    b00i = tl.zeros((BLOCK,), dtype=dtype)
+    b01r = tl.zeros((BLOCK,), dtype=dtype)
+    b01i = tl.zeros((BLOCK,), dtype=dtype)
+    b10r = tl.zeros((BLOCK,), dtype=dtype)
+    b10i = tl.zeros((BLOCK,), dtype=dtype)
+    b11r = tl.zeros((BLOCK,), dtype=dtype)
+    b11i = tl.zeros((BLOCK,), dtype=dtype)
+    for b in range(chi_m):
+        l0 = lbase + b * lm
+        l1 = l0 + lp
+        r0 = rbase + b * rm
+        r1 = r0 + rp
+        l0r = tl.load(left_ptr + l0, valid, 0.0)
+        l0i = tl.load(left_ptr + l0 + 1, valid, 0.0)
+        l1r = tl.load(left_ptr + l1, valid, 0.0)
+        l1i = tl.load(left_ptr + l1 + 1, valid, 0.0)
+        r0r = tl.load(right_ptr + r0, valid, 0.0)
+        r0i = tl.load(right_ptr + r0 + 1, valid, 0.0)
+        r1r = tl.load(right_ptr + r1, valid, 0.0)
+        r1i = tl.load(right_ptr + r1 + 1, valid, 0.0)
         b00r += l0r * r0r - l0i * r0i
         b00i += l0r * r0i + l0i * r0r
         b01r += l0r * r1r - l0i * r1i
@@ -4013,90 +4042,95 @@ def _mps_contract_2q_gate_kernel(
         b10i += l1r * r0i + l1i * r0r
         b11r += l1r * r1r - l1i * r1i
         b11i += l1r * r1i + l1i * r1r
-        b += 1
-
-    out_cols = 2 * chi_r
-    for uv in range(0, 4):
-        u = uv // 2
-        v = uv - 2 * u
-        m0r = tl.load(mr_ptr + uv * 4 + 0)
-        m0i = tl.load(mi_ptr + uv * 4 + 0)
-        m1r = tl.load(mr_ptr + uv * 4 + 1)
-        m1i = tl.load(mi_ptr + uv * 4 + 1)
-        m2r = tl.load(mr_ptr + uv * 4 + 2)
-        m2i = tl.load(mi_ptr + uv * 4 + 2)
-        m3r = tl.load(mr_ptr + uv * 4 + 3)
-        m3i = tl.load(mi_ptr + uv * 4 + 3)
-
-        acc_r = (
-            (m0r * b00r - m0i * b00i)
-            + (m1r * b01r - m1i * b01i)
-            + (m2r * b10r - m2i * b10i)
-            + (m3r * b11r - m3i * b11i)
+    for uv in tl.static_range(4):
+        base = row * mb + uv * mr
+        m0r = tl.load(matrix_ptr + base, valid, 0.0)
+        m0i = tl.load(matrix_ptr + base + 1, valid, 0.0)
+        m1r = tl.load(matrix_ptr + base + mc, valid, 0.0)
+        m1i = tl.load(matrix_ptr + base + mc + 1, valid, 0.0)
+        m2r = tl.load(matrix_ptr + base + 2 * mc, valid, 0.0)
+        m2i = tl.load(matrix_ptr + base + 2 * mc + 1, valid, 0.0)
+        m3r = tl.load(matrix_ptr + base + 3 * mc, valid, 0.0)
+        m3i = tl.load(matrix_ptr + base + 3 * mc + 1, valid, 0.0)
+        re = (
+            m0r * b00r
+            - m0i * b00i
+            + m1r * b01r
+            - m1i * b01i
+            + m2r * b10r
+            - m2i * b10i
+            + m3r * b11r
+            - m3i * b11i
         )
-        acc_i = (
-            (m0r * b00i + m0i * b00r)
-            + (m1r * b01i + m1i * b01r)
-            + (m2r * b10i + m2i * b10r)
-            + (m3r * b11i + m3i * b11r)
+        im = (
+            m0r * b00i
+            + m0i * b00r
+            + m1r * b01i
+            + m1i * b01r
+            + m2r * b10i
+            + m2i * b10r
+            + m3r * b11i
+            + m3i * b11r
         )
-        o_off = (2 * a + u) * out_cols + v * chi_r + c
-        tl.store(or_ptr + o_off, acc_r, mask=mask)
-        tl.store(oi_ptr + o_off, acc_i, mask=mask)
+        dest = 2 * (((row * chi_l + a) * 2 + uv // 2) * (2 * chi_r) + (uv % 2) * chi_r + c)
+        tl.store(output_ptr + dest, re, valid)
+        tl.store(output_ptr + dest + 1, im, valid)
 
 
 def launch_mps_contract_2q_gate(left, right, matrix):
-    "Launch fused Triton GPU 2-site MPS contraction + 4x4 gate directly into (2*chi_L, 2*chi_R)."
+    """Fused two-site update for unbatched or batched sites, in SVD layout."""
     if not _TRITON_READY:
         _ensure_triton()
     import torch
 
     if not isinstance(left, torch.Tensor) or not isinstance(right, torch.Tensor):
         raise TypeError("launch_mps_contract_2q_gate requires torch.Tensor left and right sites.")
-    if left.ndim != 3 or left.shape[1] != 2 or right.ndim != 3 or right.shape[1] != 2:
-        raise ValueError("Expected MPS sites of shape (chi_L, 2, chi_M) and (chi_M, 2, chi_R).")
-    chi_l, _, chi_m = int(left.shape[0]), int(left.shape[1]), int(left.shape[2])
-    chi_r = int(right.shape[2])
-    if int(right.shape[0]) != chi_m:
-        raise ValueError("MPS bond dimensions must match between left and right sites.")
-    if chi_l == 0 or chi_r == 0:
-        return torch.empty((2 * chi_l, 2 * chi_r), dtype=left.dtype, device=left.device)
-
-    l_c = left.to(dtype=torch.complex128).contiguous()
-    r_c = right.to(dtype=torch.complex128).contiguous()
-    m_t = (
-        matrix
-        if isinstance(matrix, torch.Tensor)
-        else torch.as_tensor(matrix, dtype=torch.complex128)
-    )
-    m_c = m_t.to(device=left.device, dtype=torch.complex128).reshape(4, 4).contiguous()
-
-    lr, li = l_c.real.contiguous(), l_c.imag.contiguous()
-    rr, ri = r_c.real.contiguous(), r_c.imag.contiguous()
-    mr, mi = m_c.real.contiguous(), m_c.imag.contiguous()
-    or_t = torch.empty((2 * chi_l, 2 * chi_r), dtype=torch.float64, device=left.device)
-    oi_t = torch.empty((2 * chi_l, 2 * chi_r), dtype=torch.float64, device=left.device)
-
-    dev = left.device
-    block_c = 64 if chi_r <= 64 else 128
-    grid = (chi_l, (chi_r + block_c - 1) // block_c)
-    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
-        _mps_contract_2q_gate_kernel[grid](
-            lr,
-            li,
-            rr,
-            ri,
-            mr,
-            mi,
-            or_t,
-            oi_t,
-            chi_l,
-            chi_m,
-            chi_r,
-            BLOCK_C=block_c,
-            num_warps=4,
+    if (
+        left.ndim not in (3, 4)
+        or left.ndim != right.ndim
+        or left.shape[-2] != 2
+        or right.shape[-2] != 2
+    ):
+        raise ValueError(
+            "Expected MPS sites of shape (..., chi_L, 2, chi_M) and (..., chi_M, 2, chi_R)."
         )
-    return torch.complex(or_t, oi_t).to(dtype=left.dtype)
+    if (
+        left.device != right.device
+        or left.shape[:-3] != right.shape[:-3]
+        or left.shape[-1] != right.shape[-3]
+    ):
+        raise ValueError("MPS batch, bond dimensions and devices must match.")
+    single = left.ndim == 3
+    lhs = left.unsqueeze(0) if single else left
+    rhs = right.unsqueeze(0) if single else right
+    batch, chi_l, _, chi_m = map(int, lhs.shape)
+    chi_r = int(rhs.shape[-1])
+    dtype = torch.promote_types(lhs.dtype, rhs.dtype)
+    if dtype not in (torch.complex64, torch.complex128):
+        dtype = torch.complex128
+    output = torch.empty((batch, 2 * chi_l, 2 * chi_r), dtype=dtype, device=left.device)
+    if batch and chi_l and chi_r:
+        lv = torch.view_as_real(lhs.to(dtype=dtype).resolve_conj().resolve_neg())
+        rv = torch.view_as_real(rhs.to(dtype=dtype).resolve_conj().resolve_neg())
+        mat, strides = _mps_interleaved_matrix(torch, matrix, left.device, dtype, batch, 4)
+        block = 64
+        with torch.cuda.device(left.device) if left.is_cuda else nullcontext():
+            _mps_contract_2q_gate_kernel[(triton.cdiv(batch * chi_l * chi_r, block),)](
+                lv,
+                rv,
+                mat,
+                torch.view_as_real(output),
+                batch,
+                chi_l,
+                chi_m,
+                chi_r,
+                *lv.stride()[:4],
+                *rv.stride()[:4],
+                *strides,
+                BLOCK=block,
+                num_warps=4,
+            )
+    return (output[0] if single else output).to(dtype=left.dtype)
 
 
 @triton.jit(do_not_specialize=["chi_l", "chi_r", "s_idx", "t_idx", "accumulate"])

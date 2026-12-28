@@ -388,8 +388,10 @@ rebuilding that orbit. Wide branching rows use constant-time alias sampling.
 CPU workers take independent shards as they become available. Pass `workers`
 to limit concurrency. The seed and reduction order are independent of the
 number of workers. For large sample counts, select `backend="triton"` or pass
-a CUDA device such as `device="cuda:0"` with `openqml[gpu]`. Both compiled
-backends evaluate a supplied initial expectation once per reachable word.
+a CUDA device such as `device="cuda:0"` with `openqml[gpu]`. Triton uploads
+the CSR graph from the same cached Rust orbit when available; otherwise it
+uses the Python graph builder. Both compiled backends evaluate a supplied
+initial expectation once per reachable word.
 Pin the release, backend, and seed when comparing individual sample streams.
 
 The scope is the local Pauli jump specialization of

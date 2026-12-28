@@ -453,11 +453,12 @@ def test_triton_fp64_ptx_preserves_scalar_precision() -> None:
         (
             tk._mps_apply_1q_site_kernel,
             {
-                "site_re_ptr": "*fp64",
-                "site_im_ptr": "*fp64",
-                "u_ptr": "*fp64",
-                "chi_l": "i32",
-                "chi_r": "i32",
+                "site_ptr": "*fp64",
+                "matrix_ptr": "*fp64",
+                "output_ptr": "*fp64",
+                **dict.fromkeys(
+                    ("batch", "chi_l", "chi_r", "sb", "sl", "sp", "sr", "mb", "mr", "mc"), "i32"
+                ),
             },
             {"BLOCK": 64},
         ),

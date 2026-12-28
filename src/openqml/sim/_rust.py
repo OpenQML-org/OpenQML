@@ -7,6 +7,7 @@ from ctypes import (
     Structure,
     byref,
     c_double,
+    c_int8,
     c_int32,
     c_size_t,
     c_uint8,
@@ -40,6 +41,18 @@ class _LindbladModel(Structure):
 
 class _BuiltOrbit(Structure):
     _fields_ = [("orbit", c_void_p), ("rows", c_size_t), ("growth", c_double)]
+
+
+class _OrbitCsr(Structure):
+    _fields_ = [
+        ("offsets", POINTER(c_size_t)),
+        ("targets", POINTER(c_size_t)),
+        ("signs", POINTER(c_int8)),
+        ("cumulative", POINTER(c_double)),
+        ("potential", POINTER(c_double)),
+        ("moments", POINTER(c_double)),
+        ("edges", c_size_t),
+    ]
 
 
 class _LindbladJvpInput(Structure):
@@ -256,7 +269,7 @@ def _library():
             version = library.openqml_rust_abi_version
             version.argtypes = []
             version.restype = c_uint32
-            if version() != 7:
+            if version() != 8:
                 continue
         except (OSError, AttributeError):
             continue
@@ -748,6 +761,7 @@ def _orbit_api():
         _entrypoint("openqml_lindblad_compile", [POINTER(_LindbladModel), POINTER(_BuiltOrbit)]),
         _entrypoint("openqml_lindblad_orbit_drop", [c_void_p], None),
         _entrypoint("openqml_lindblad_orbit_words", [c_void_p], POINTER(c_uint64)),
+        _entrypoint("openqml_lindblad_orbit_csr", [c_void_p, POINTER(_OrbitCsr)]),
     )
 
 
@@ -860,13 +874,14 @@ def lindblad_jvp_graph(api, terms, tangent_terms, rates, tangent_rates, initial,
 
 
 class _NativeOrbit:
-    def __init__(self, prepared, wires, blocks, drop, word_pointer):
+    def __init__(self, prepared, wires, blocks, drop, word_pointer, csr_pointer):
         self.rows = prepared.rows
         self.growth = prepared.growth
         self._handle = prepared.orbit
         self._wires = wires
         self._blocks = blocks
         self._word_pointer = word_pointer
+        self._csr_pointer = csr_pointer
         finalize(self, drop, self._handle)
 
     def labels(self):
@@ -874,15 +889,39 @@ class _NativeOrbit:
         width = 2 * self._blocks
         view = np.ctypeslib.as_array(words, shape=(self.rows * width,)).reshape(self.rows, width)
 
-        return _physical_pauli_words(view, self._wires)
+        yield from _physical_pauli_words(view, self._wires)
 
-    def moments(self, expectation):
+    def _csr_buffers(self):
+        buffers = _OrbitCsr()
+        if self._csr_pointer(self._handle, byref(buffers)):
+            raise ValidationError("Rust received an invalid Lindblad orbit.")
+        return buffers
+
+    def csr(self):
+        buffers = self._csr_buffers()
+        # Copies own their storage independently of the cached native handle,
+        # including when an asynchronous device upload outlives this call.
+        return tuple(
+            np.ctypeslib.as_array(getattr(buffers, field), shape=(size,)).copy()
+            for field, size in (
+                ("offsets", self.rows + 1),
+                ("targets", buffers.edges),
+                ("signs", buffers.edges),
+                ("cumulative", buffers.edges),
+                ("potential", self.rows),
+            )
+        )
+
+    def moments(self, expectation=None):
+        if expectation is None:
+            buffers = self._csr_buffers()
+            return np.ctypeslib.as_array(buffers.moments, shape=(self.rows,)).copy()
         moments = (expectation(x, z) for x, z in self.labels())
         return np.fromiter(moments, dtype=np.float64, count=self.rows)
 
 
 def prepare_lindblad(terms, rates, initial, limit):
-    compile_orbit, drop, word_pointer = _orbit_api()
+    compile_orbit, drop, word_pointer, csr_pointer = _orbit_api()
     packed, wires = _pack_lindblad_words(tuple(chain(((x, z) for x, z, _ in terms), (initial,))))
     blocks = packed.shape[1] // 2
     coefficients = np.fromiter((v for _, _, v in terms), dtype=np.float64, count=len(terms))
@@ -905,7 +944,7 @@ def prepare_lindblad(terms, rates, initial, limit):
     if status or outcome.orbit is None:
         raise ValidationError("Rust received an invalid Lindblad model.")
     try:
-        return _NativeOrbit(outcome, wires, blocks, drop, word_pointer)
+        return _NativeOrbit(outcome, wires, blocks, drop, word_pointer, csr_pointer)
     except BaseException:
         drop(outcome.orbit)
         raise

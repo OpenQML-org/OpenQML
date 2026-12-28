@@ -175,6 +175,20 @@ def test_native_orbit_preserves_multiword_labels_and_rebuilds_after_serializatio
     native.moments(record)
     assert tuple(labels) == reference.labels
     np.testing.assert_allclose(native.growth, growth, atol=1e-15)
+    for actual, expected in zip(native.csr(), reference.csr(), strict=True):
+        np.testing.assert_allclose(actual, expected, atol=1e-15)
+    np.testing.assert_array_equal(native.moments(), reference.moments())
+    # The copied buffers remain valid across replacement of the cached orbit.
+    csr = native.csr()
+    words = native.labels()
+    empty = model._prepare_rust_orbit((0, 0), 1)
+    assert empty.rows == 1
+    np.testing.assert_array_equal(empty.csr()[0], [0, 0])
+    assert all(array.size == 0 for array in empty.csr()[1:4])
+    del native
+    assert tuple(words) == reference.labels
+    for actual, expected in zip(csr, reference.csr(), strict=True):
+        np.testing.assert_allclose(actual, expected, atol=1e-15)
     rebuilt = pickle.loads(pickle.dumps(model))
     assert getattr(rebuilt, "_rust_orbit_cache", None) is None
     opts = {"samples": 10_000, "seed": 9, "backend": "rust", "workers": 1}

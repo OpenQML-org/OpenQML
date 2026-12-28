@@ -2,6 +2,7 @@
 
 import math
 from collections import defaultdict
+from itertools import islice
 
 import numpy as np
 
@@ -86,8 +87,18 @@ def _two_site(torch, sites, wires, matrix, bond_limit, truncate, *, sketch_cache
     if wires[0] != a:
         matrix = matrix.reshape(batch, 2, 2, 2, 2).permute(0, 2, 1, 4, 3).reshape(batch, 4, 4)
     rows, columns = 2 * left, 2 * right
-    theta = sites[a].reshape(batch, rows, mid) @ sites[b].reshape(batch, mid, columns)
-    theta = (matrix[:, None] @ theta.reshape(batch, left, 4, right)).reshape(batch, rows, columns)
+    theta = None
+    # Low-rank MPS is dominated by launch/temporary traffic rather than GEMM.
+    # Keep larger Schmidt contractions on the vendor batched GEMM path.
+    if mid <= 8:
+        from ._device_ops import contract_device_mps_2q_gate
+
+        theta = contract_device_mps_2q_gate(sites[a], sites[b], matrix)
+    if theta is None:
+        theta = sites[a].reshape(batch, rows, mid) @ sites[b].reshape(batch, mid, columns)
+        theta = (matrix[:, None] @ theta.reshape(batch, left, 4, right)).reshape(
+            batch, rows, columns
+        )
     rank = min(rows, columns)
     discarded = None
     if truncate and rank > bond_limit:
@@ -185,6 +196,47 @@ def _readout(torch, sites, order, observables, work_limit):
     return torch.stack(values, dim=1), bounds, transfers
 
 
+def _matrix_batches(torch, device, routes, batch, tile_limit):
+    """Keep fixed gates resident and transfer variable gate matrices in bounded tiles."""
+    from .dense import _FIXED, _gate_matrix, _TensorOps
+
+    operations = zip(*routes, strict=True)
+    ops = _TensorOps()
+    fixed = {}
+    while tile := list(islice(operations, tile_limit)):
+        layouts = []
+        size = 0
+        for group in tile:
+            op, wires = group[0]
+            key = "swap" if op is None else op.name
+            if key in _FIXED:
+                layouts.append((key, 0, 0))
+            else:
+                dim = 1 << len(wires)
+                layouts.append((None, size, dim))
+                size += batch * dim * dim
+        buffer = None
+        if size:
+            host = np.empty(size, dtype=np.complex128)
+            for group, (key, offset, dim) in zip(tile, layouts, strict=True):
+                if key is not None:
+                    continue
+                view = host[offset : offset + batch * dim * dim].reshape(batch, dim, dim)
+                for row, (op, _) in enumerate(group):
+                    view[row] = _gate_matrix(
+                        op.name, tuple(p.evaluate({}) for p in op.params), ops, op.matrix
+                    )
+            buffer = torch.from_numpy(host).to(device, non_blocking=True)
+        for group, (key, offset, dim) in zip(tile, layouts, strict=True):
+            if key is not None:
+                if key not in fixed:
+                    fixed[key] = torch.tensor(_FIXED[key], device=device, dtype=torch.complex128)
+                matrix = fixed[key].expand(batch, *fixed[key].shape)
+            else:
+                matrix = buffer[offset : offset + batch * dim * dim].reshape(batch, dim, dim)
+            yield group[0][1], matrix
+
+
 def _evolve(
     torch,
     device,
@@ -198,9 +250,9 @@ def _evolve(
     initial,
     *,
     randomized=False,
+    tile_limit=1,
 ):
     from ._mps import _routed
-    from .dense import _FIXED, _gate_matrix, _TensorOps
 
     batch, width = len(circuits), circuits[0].num_qubits
     if initial is None:
@@ -219,32 +271,14 @@ def _evolve(
     distance = torch.zeros(batch, dtype=torch.float64, device=device)
     mass = torch.zeros_like(distance)
     peak, center = max(max(s.shape[1], s.shape[-1]) for s in sites), 0
-    ops = _TensorOps()
-    matrices = {}
     sketch_cache = {} if randomized else None
-    for operations in zip(*routes, strict=True):
-        wires = operations[0][1]
-        gates = tuple(op for op, _ in operations)
-        # Reuse fixed gate batches and assemble parameterized matrices on the host.
-        key = None if gates[0] is None else gates[0].name
-        if key is None or key in _FIXED:
-            if key not in matrices:
-                matrix = _FIXED["swap" if key is None else key]
-                matrices[key] = torch.tensor(matrix, device=device, dtype=torch.complex128).expand(
-                    batch, *matrix.shape
-                )
-            matrix = matrices[key]
-        else:
-            host = np.stack(
-                [
-                    _gate_matrix(op.name, tuple(p.evaluate({}) for p in op.params), ops, op.matrix)
-                    for op in gates
-                ]
-            )
-            matrix = torch.from_numpy(host).to(device, dtype=torch.complex128, non_blocking=True)
+    for wires, matrix in _matrix_batches(torch, device, routes, batch, tile_limit):
         if len(wires) == 1:
+            from ._device_ops import apply_device_mps_1q_site
+
             site = sites[wires[0]]
-            sites[wires[0]] = matrix[:, None] @ site
+            updated = apply_device_mps_1q_site(site, matrix)
+            sites[wires[0]] = matrix[:, None] @ site if updated is None else updated
             continue
         if truncate:
             a, b = sorted(wires)
@@ -367,12 +401,31 @@ def resident_readout(
             randomized = truncate and backend.cuda_truncation == "randomized"
             if randomized:
                 bytes_needed += 128 * profile["max_bond"] ** 2
-            chunk = available // (bytes_needed + 32 * len(local_observables))
-            if not chunk:
+            from .dense import _FIXED
+
+            keys = {op.name for op in circuit.operations}
+            if profile["routing_swaps"]:
+                keys.add("swap")
+            # A single set of fixed matrices persists throughout each batch.
+            fixed_bytes = sum(_FIXED[key].nbytes for key in keys if key in _FIXED)
+            variable = bool(keys - _FIXED.keys() - {"barrier"})
+            # Reserve two tiles (host + device for each) and route metadata. The
+            # maximum gate matrix here is 4x4 complex128, not a full operator.
+            per_gate_row = 4 * 16 * np.dtype(np.complex128).itemsize + 128 if variable else 0
+            base_per_row = bytes_needed + 32 * len(local_observables)
+            chunk = (available - fixed_bytes) // (base_per_row + per_gate_row)
+            if chunk < 1:
                 raise ResourceError("CUDA MPS working tensors exceed max_memory_mb.")
             for off in range(0, len(group), chunk):
                 rows = group[off : off + chunk]
                 batch = [row[1] for row in rows]
+                tile_limit = 1
+                if variable:
+                    staging = available - fixed_bytes - len(rows) * base_per_row
+                    tile_limit = min(
+                        max(1, len(circuit.operations) + profile["routing_swaps"]),
+                        staging // (len(rows) * per_gate_row),
+                    )
                 reports = _evolve(
                     torch,
                     device,
@@ -385,6 +438,7 @@ def resident_readout(
                     work_limit,
                     initial,
                     randomized=randomized,
+                    tile_limit=tile_limit,
                 )
                 for (index, *_), report in zip(rows, reports, strict=True):
                     values, bounds, distance, peak, swaps, transfers, mass = report

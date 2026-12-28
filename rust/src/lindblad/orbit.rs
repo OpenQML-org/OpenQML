@@ -24,6 +24,17 @@ pub struct BuiltOrbit {
     growth: f64,
 }
 
+#[repr(C)]
+pub struct OrbitCsr {
+    offsets: *const usize,
+    targets: *const usize,
+    signs: *const i8,
+    cumulative: *const f64,
+    potential: *const f64,
+    moments: *const f64,
+    edges: usize,
+}
+
 #[derive(Clone, Copy)]
 struct Alias {
     probability: f64,
@@ -364,6 +375,30 @@ pub unsafe extern "C" fn openqml_lindblad_orbit_words(orbit: *const Orbit) -> *c
         return std::ptr::null();
     }
     unsafe { &*orbit }.words.as_ptr()
+}
+
+/// Borrow immutable CSR buffers for the lifetime of the native orbit.
+#[no_mangle]
+pub unsafe extern "C" fn openqml_lindblad_orbit_csr(
+    orbit: *const Orbit,
+    output: *mut OrbitCsr,
+) -> i32 {
+    if orbit.is_null() || !orbit.is_aligned() || output.is_null() || !output.is_aligned() {
+        return Error::BadInput as i32;
+    }
+    let orbit = unsafe { &*orbit };
+    unsafe {
+        output.write(OrbitCsr {
+            offsets: orbit.offsets.as_ptr(),
+            targets: orbit.targets.as_ptr(),
+            signs: orbit.signs.as_ptr(),
+            cumulative: orbit.cumulative.as_ptr(),
+            potential: orbit.potential.as_ptr(),
+            moments: orbit.moments.as_ptr(),
+            edges: orbit.targets.len(),
+        });
+    }
+    0
 }
 
 #[no_mangle]

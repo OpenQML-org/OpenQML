@@ -148,7 +148,8 @@ def test_physical_cuda_randomized_schmidt_residual():
         (path / "randomized-schmidt.json").write_text(json.dumps(timings, indent=2))
 
 
-def test_csr_trajectories_offline_cuda_compile():
+@pytest.mark.parametrize("sm", (80, 89, 90, 100, 120))
+def test_csr_trajectories_offline_cuda_compile(sm):
     pytest.importorskip("triton")
     pytest.importorskip("torch")
     from triton.backends.compiler import GPUTarget
@@ -174,33 +175,132 @@ def test_csr_trajectories_offline_cuda_compile():
     signature = dict(zip(_sample_csr.arg_names[: len(types)], types, strict=True))
     kernel = compile(
         ASTSource(_sample_csr, signature, {"BLOCK": 128, "CUDA": True}),
-        target=GPUTarget("cuda", 80, 32),
+        target=GPUTarget("cuda", sm, 32),
     )
     assert kernel.asm["cubin"]
 
 
-def test_csr_trajectories_interpreter_matches_analytic_dynamics():
+@pytest.mark.parametrize("sm", (80, 89, 90, 100, 120))
+@pytest.mark.parametrize("dtype", ("fp32", "fp64"))
+def test_batched_mps_offline_cuda_compile(sm, dtype):
+    pytest.importorskip("triton")
+    pytest.importorskip("torch")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile
+
+    from openqml.sim import _triton_kernels as kernels
+
+    kernels._ensure_triton()
+    for fn, pointers in (
+        (kernels._mps_apply_1q_site_kernel, 3),
+        (kernels._mps_contract_2q_gate_kernel, 4),
+    ):
+        types = ["*" + dtype] * pointers + ["i32"] * (len(fn.arg_names) - pointers - 1)
+        signature = dict(zip(fn.arg_names[:-1], types, strict=True))
+        compiled = compile(
+            ASTSource(fn, signature, {"BLOCK": 64}), target=GPUTarget("cuda", sm, 32)
+        )
+        assert compiled.asm["cubin"]
+
+
+@pytest.mark.parametrize("dtype", ("complex64", "complex128"))
+def test_batched_mps_interleaved_device_contractions(dtype):
+    pytest.importorskip("triton")
+    torch = pytest.importorskip("torch")
+    if torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
+        device = torch.device("cuda")
+    elif os.environ.get("TRITON_INTERPRET") == "1":
+        device = torch.device("cpu")
+    else:
+        pytest.skip("Requires CUDA or the Triton interpreter.")
+    from openqml.sim._device_ops import apply_device_mps_1q_site, contract_device_mps_2q_gate
+
+    dtype = getattr(torch, dtype)
+    rng = torch.Generator(device=device).manual_seed(184)
+
+    def rand(*shape):
+        return torch.randn(shape, generator=rng, device=device, dtype=dtype)
+
+    # Real strided and broadcast inputs: each row may have a different gate.
+    for batch, mid in ((1, 1), (3, 3), (17, 8)):
+        left = rand(1, 3, 2, mid).expand(batch, -1, -1, -1)
+        right = rand(batch, mid, 5, 2).transpose(-1, -2)
+        one = rand(batch, 2, 2).transpose(-1, -2)
+        two = rand(batch, 4, 4).transpose(-1, -2)
+        actual = apply_device_mps_1q_site(left, one)
+        torch.testing.assert_close(actual, one[:, None] @ left)
+        actual = contract_device_mps_2q_gate(left, right, two)
+        theta = left.reshape(batch, 6, mid) @ right.reshape(batch, mid, 10)
+        expected = (two[:, None] @ theta.reshape(batch, 3, 4, 5)).reshape(batch, 6, 10)
+        torch.testing.assert_close(actual, expected)
+        shared = contract_device_mps_2q_gate(left[0], right[0], two[0])
+        torch.testing.assert_close(shared, expected[0])
+
+
+def test_resident_mps_packs_parameter_gate_uploads(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from openqml.sim._mps_cuda import resident_readout
+
+    circuits = []
+    for row in range(5):
+        c = oq.Circuit(8)
+        for gate in range(41):
+            c = c.ry((row + gate + 1) / 50, gate % 8).rz(gate / 17, gate % 8)
+        circuits.append(c.cx(0, 1))
+    observables = (oq.PauliString("ZIIIIIII"), oq.PauliString("XXIIIIII"))
+    backend = MPSBackend(max_bond_dimension=4)
+    options = ExecutionOptions(max_memory_mb=8)
+    expected = backend.expectations_batch(circuits, observables, options=options)
+    uploads = []
+    original = torch.from_numpy
+
+    def track(array):
+        uploads.append(array.size)
+        return original(array)
+
+    monkeypatch.setattr(torch, "from_numpy", track)
+    reports = resident_readout(backend, circuits, observables, options, torch, torch.device("cpu"))
+    np.testing.assert_allclose([report.values for report in reports], expected, atol=2e-12)
+    assert uploads == [5 * 82 * 4]
+
+
+@pytest.mark.parametrize("native", (False, True))
+def test_csr_trajectories_interpreter_matches_analytic_dynamics(native, monkeypatch):
     pytest.importorskip("triton")
     torch = pytest.importorskip("torch")
     if os.environ.get("TRITON_INTERPRET") != "1":
         pytest.skip("Requires Triton's interpreter at process startup.")
-    from openqml.sim._lindblad_triton import sample_orbit
+    from openqml.sim import _lindblad_triton, _rust
 
-    orbit, growth = _lindblad()._orbit((1, 1), 8, pack_limit=8)
-    moments = orbit.moments(lambda x, z: float(x == 0))
-    kwargs = dict(
-        time=0.7,
-        log_bound=growth * 0.7,
-        samples=4099,
-        seed=613,
-        workspace=4096,
-        device=torch.device("cpu"),
+    # Test the real Triton kernel and the normal planner on the interpreter;
+    # the production CUDA device validation remains unchanged.
+    monkeypatch.setattr(_lindblad_triton, "cuda_device", lambda device: torch.device("cpu"))
+    plan = _lindblad()
+    if native:
+        if _rust.lindblad_kernel() is None:
+            pytest.skip("The optional Rust library is unavailable.")
+
+        def unexpected_row(*args):
+            pytest.fail("Triton must reuse the Rust orbit rather than rebuild Python rows.")
+
+        monkeypatch.setattr(plan, "_row", unexpected_row)
+    else:
+        monkeypatch.setattr(_rust, "lindblad_kernel", lambda: None)
+    observable = oq.PauliString("Y")
+    kwargs = dict(samples=4099, seed=613, backend="triton")
+    result = plan.estimate(observable, 0.7, max_jumps=10_000, **kwargs)
+    assert result.backend == "triton" and result.jumps > 0
+    np.testing.assert_allclose(
+        result.value, -math.exp(-0.7) * math.sin(0.42), atol=5 * result.standard_error
     )
-    value, error, jumps = sample_orbit(orbit, moments, max_jumps=10_000, **kwargs)
-    assert jumps > 0
-    np.testing.assert_allclose(value, -math.exp(-0.7) * math.sin(0.42), atol=5 * error)
+    cached = plan._rust_orbit_cache
+    if native:
+        assert cached is not None
+    else:
+        assert cached is None
     with pytest.raises(oq.ResourceError, match="max_jumps"):
-        sample_orbit(orbit, moments, max_jumps=1, **kwargs)
+        plan.estimate(observable, 0.7, max_jumps=1, **kwargs)
+    assert plan._rust_orbit_cache is cached
 
 
 def test_physical_cuda_resident_mps_and_triton_matches_reference():

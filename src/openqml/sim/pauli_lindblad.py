@@ -369,7 +369,7 @@ class PauliLindbladPlan:
                     "Install openqml[gpu] for Triton trajectories."
                 ) from exc
             gpu = cuda_device(device)
-        elif duration and backend != "python":
+        if duration and backend != "python":
             from ._rust import lindblad_kernel
 
             native = lindblad_kernel()
@@ -419,11 +419,11 @@ class PauliLindbladPlan:
         orbit, growth = None, 0.0
         if duration:
             initial = x0, z0
-            if gpu is not None and can_pack:
-                orbit, growth = self._orbit(initial, table_limit, pack_limit=table_limit)
-            elif native is not None and can_pack:
+            if native is not None and can_pack:
                 orbit = self._prepare_rust_orbit(initial, table_limit)
                 growth = orbit.growth if orbit is not None else self._growth
+            elif gpu is not None and can_pack:
+                orbit, growth = self._orbit(initial, table_limit, pack_limit=table_limit)
             if orbit is None and (backend == "rust" or gpu is not None):
                 selected = "Triton" if gpu is not None else "Rust"
                 raise ResourceError(
@@ -444,8 +444,10 @@ class PauliLindbladPlan:
             if readout is not None:
                 labels = orbit.labels if isinstance(orbit, PauliOrbit) else tuple(orbit.labels())
                 moments = readout.read(labels)[0]
-            elif initial_expectation is not None or gpu is not None:
+            elif initial_expectation is not None:
                 moments = orbit.moments(terminal)
+            elif gpu is not None:
+                moments = orbit.moments()
             raw_seed = int(rng.bit_generator.random_raw())
             if gpu is not None:
                 from ._lindblad_triton import sample_orbit
