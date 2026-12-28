@@ -774,15 +774,6 @@ def _parse_monomial_term(term: object, name: str) -> tuple[int, int]:
     )
 
 
-def _cyclic_shift_matrix(size: int, power: int) -> np.ndarray:
-    """Construct ``S_size ** power`` where ``(S_size)_{i, (i+1) % size} = 1``."""
-    shift = power % size
-    mat = np.zeros((size, size), dtype=np.uint8)
-    idx = np.arange(size)
-    mat[idx, (idx + shift) % size] = 1
-    return mat
-
-
 def _group_algebra_polynomial(
     ell: int,
     m: int,

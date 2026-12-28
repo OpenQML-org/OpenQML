@@ -301,16 +301,6 @@ class QuantumGraphOperator:
         )
         return self._spectrum_cache
 
-    def _cs_matrices(self, t: float) -> tuple[np.ndarray, np.ndarray]:
-        spec = self.spectrum
-        V = spec.eigenvectors
-        lam = spec.eigenvalues
-        theta = np.remainder(float(t) * lam, 2.0 * math.pi)
-        Vt = V.T
-        C = (V * np.cos(theta)[None, :]) @ Vt
-        S = -(V * np.sin(theta)[None, :]) @ Vt
-        return C, S
-
     def propagator(self, times: float | np.ndarray) -> np.ndarray:
         """Compute CTQW unitary U(t) = exp(-i t L_sym) for scalar or 1D times."""
         t_arr = _as_finite_real_array(times, "times")

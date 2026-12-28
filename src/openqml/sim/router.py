@@ -28,7 +28,7 @@ import numpy as np
 
 from .._math import as_ir_circuit
 from ..errors import ResourceError, ValidationError
-from ..ir.core import LOOP_OPERATIONS, UNITARY_GATES, Circuit, Operation
+from ..ir.core import LOOP_OPERATIONS, UNITARY_GATES, Circuit, Operation, integer
 from ..ir.observables import (
     Hamiltonian,
     PauliString,
@@ -79,53 +79,46 @@ class RouterConfig:
     ext_stab_min_qubits: int = 17
     ext_stab_max_non_clifford: int = 10
     mps_max_bond_dim: int = 64
-    mps_max_bandwidth: int = 4
+    mps_max_bandwidth: int | None = None
     pp_max_terms: int = 200_000
-    pp_max_2q_depth: int = 12
+    pp_max_2q_depth: int | None = None
     pp_trunc_coeff: float = 1e-5
     fusion_max_qubits: int = 3
     trajectory_samples: int = 512
     trajectory_seed: int | None = None
     force_engine: EngineKind | None = None
+    pp_max_weight: int | None = None
 
     def __post_init__(self) -> None:
+        for name, minimum in (
+            ("ext_stab_min_qubits", 1),
+            ("ext_stab_max_non_clifford", 0),
+            ("mps_max_bond_dim", 1),
+            ("pp_max_terms", 1),
+            ("fusion_max_qubits", 1),
+            ("trajectory_samples", 4),
+        ):
+            object.__setattr__(self, name, integer(getattr(self, name), name, minimum))
+        for name in ("sv_max_qubits", "mps_max_bandwidth", "pp_max_2q_depth", "pp_max_weight"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, integer(value, name))
+        if self.force_engine is not None:
+            try:
+                object.__setattr__(self, "force_engine", EngineKind(self.force_engine))
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(f"Unknown simulator engine {self.force_engine!r}.") from exc
         if not math.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0.0:
             raise ValidationError(
                 f"max_memory_mb must be finite and > 0; got {self.max_memory_mb!r}."
             )
         if not math.isfinite(self.eps_target) or self.eps_target < 0.0:
             raise ValidationError(f"eps_target must be finite and >= 0; got {self.eps_target!r}.")
-        if self.sv_max_qubits is not None and self.sv_max_qubits < 0:
-            raise ValidationError(
-                f"sv_max_qubits must be >= 0 or None; got {self.sv_max_qubits!r}."
-            )
-        if self.ext_stab_min_qubits < 1:
-            raise ValidationError(
-                f"ext_stab_min_qubits must be >= 1; got {self.ext_stab_min_qubits!r}."
-            )
-        if self.ext_stab_max_non_clifford < 0:
-            raise ValidationError(
-                f"ext_stab_max_non_clifford must be >= 0; got {self.ext_stab_max_non_clifford!r}."
-            )
-        if self.mps_max_bond_dim < 1:
-            raise ValidationError(f"mps_max_bond_dim must be >= 1; got {self.mps_max_bond_dim!r}.")
-        if self.mps_max_bandwidth < 0:
-            raise ValidationError(
-                f"mps_max_bandwidth must be >= 0; got {self.mps_max_bandwidth!r}."
-            )
-        if self.pp_max_terms < 1:
-            raise ValidationError(f"pp_max_terms must be >= 1; got {self.pp_max_terms!r}.")
-        if self.pp_max_2q_depth < 0:
-            raise ValidationError(f"pp_max_2q_depth must be >= 0; got {self.pp_max_2q_depth!r}.")
         if not math.isfinite(self.pp_trunc_coeff) or self.pp_trunc_coeff < 0.0:
             raise ValidationError(
                 f"pp_trunc_coeff must be finite and >= 0; got {self.pp_trunc_coeff!r}."
             )
-        if self.fusion_max_qubits < 1 or self.fusion_max_qubits > 4:
-            raise ValidationError(
-                f"fusion_max_qubits must be in [1, 4]; got {self.fusion_max_qubits!r}."
-            )
-        if self.trajectory_samples < 4 or self.trajectory_samples % 2 != 0:
+        if self.trajectory_samples % 2 != 0:
             raise ValidationError(
                 f"trajectory_samples must be even and >= 4; got {self.trajectory_samples!r}."
             )
@@ -510,7 +503,10 @@ class UnifiedSimRouter:
         )
 
     def estimate_all(self, profile: CircuitProfile) -> dict[EngineKind, ResourceEstimate]:
+        from ..compute.kernel import get_compute_kernel
+
         cfg = self.config
+        memory_mb = get_compute_kernel()._prepare_budget(cfg.max_memory_mb).memory_mb
         n = profile.n_qubits
         width = _estimate_float(n)
         t = profile.non_clifford_count
@@ -527,12 +523,12 @@ class UnifiedSimRouter:
             and t == 0
             and pure_unitary
             and profile.observable_is_pauli
-            and stab_mb <= cfg.max_memory_mb
+            and stab_mb <= memory_mb
         )
         if cliff_ok:
             cliff_reason = ""
-        elif stab_mb > cfg.max_memory_mb:
-            cliff_reason = f"tableau RAM {stab_mb:.3g}MB > budget {cfg.max_memory_mb:.3g}MB"
+        elif stab_mb > memory_mb:
+            cliff_reason = f"tableau RAM {stab_mb:.3g}MB > budget {memory_mb:.3g}MB"
         else:
             cliff_reason = f"requires noiseless t=0 & unitary Pauli obs (got t={t})"
         out[EngineKind.CLIFFORD_TABLEAU] = ResourceEstimate(
@@ -545,6 +541,8 @@ class UnifiedSimRouter:
 
         # 2. Fused Statevector + Native C/OpenMP Kernel (or exact density/control-flow fallback)
         def _pow2_scaled(base: float, exp_bits: int) -> float:
+            if base == 0.0:
+                return 0.0
             try:
                 return math.ldexp(base, exp_bits)
             except OverflowError:
@@ -552,14 +550,12 @@ class UnifiedSimRouter:
 
         if pure_unitary:
             sv_mb = _pow2_scaled((4.0 * elem_bytes) / mb, n)
-            sv_flops = _pow2_scaled(float(profile.n_raw_gates * 8), min(n, 1000))
+            sv_flops = _pow2_scaled(_estimate_float(profile.n_raw_gates * 8), n)
         else:
             sv_mb = _pow2_scaled((4.0 * elem_bytes) / mb, 2 * n)
-            sv_flops = _pow2_scaled(float(max(1, profile.n_raw_gates) * 8), min(2 * n, 1000))
+            sv_flops = _pow2_scaled(_estimate_float(max(1, profile.n_raw_gates) * 8), 2 * n)
         sv_width_ok = cfg.sv_max_qubits is None or n <= cfg.sv_max_qubits
-        sv_ok = (
-            noiseless and profile.observable_is_pauli and sv_width_ok and sv_mb <= cfg.max_memory_mb
-        )
+        sv_ok = noiseless and profile.observable_is_pauli and sv_width_ok and sv_mb <= memory_mb
         out[EngineKind.FUSED_STATEVECTOR_C] = ResourceEstimate(
             engine=EngineKind.FUSED_STATEVECTOR_C,
             peak_memory_mb=sv_mb,
@@ -579,7 +575,7 @@ class UnifiedSimRouter:
             and profile.ext_stab_compatible
             and pure_unitary
             and profile.observable_is_pauli
-            and ext_mb <= cfg.max_memory_mb
+            and ext_mb <= memory_mb
         )
         out[EngineKind.EXTENDED_STABILIZER] = ResourceEstimate(
             engine=EngineKind.EXTENDED_STABILIZER,
@@ -592,7 +588,7 @@ class UnifiedSimRouter:
                 f"requires n>={cfg.ext_stab_min_qubits}, 1<=t<="
                 f"{cfg.ext_stab_max_non_clifford}, supported gates"
             ),
-            params={"max_branches": int(branches) if t <= 30 else -1},
+            params={"max_branches": 1 << t if math.isfinite(branches) else -1},
         )
 
         # 4. Heisenberg Pauli Propagation
@@ -604,8 +600,8 @@ class UnifiedSimRouter:
             and profile.observable_is_pauli
             and profile.pauli_prop_compatible
             and profile.max_gate_arity <= 2
-            and profile.two_qubit_depth <= cfg.pp_max_2q_depth
-            and pp_mb <= cfg.max_memory_mb
+            and (cfg.pp_max_2q_depth is None or profile.two_qubit_depth <= cfg.pp_max_2q_depth)
+            and pp_mb <= memory_mb
         )
         out[EngineKind.HEISENBERG_PAULI_PROP] = ResourceEstimate(
             engine=EngineKind.HEISENBERG_PAULI_PROP,
@@ -614,14 +610,14 @@ class UnifiedSimRouter:
             feasible=pp_ok,
             reason=""
             if pp_ok
-            else f"requires shallow <=2Q unitary Pauli obs (d2q={profile.two_qubit_depth})",
+            else f"requires <=2Q gates and depth/memory budget (depth={profile.two_qubit_depth})",
             params={"max_terms": cfg.pp_max_terms, "trunc_coeff": cfg.pp_trunc_coeff},
         )
 
         # 5. MPS Tensor-Train (include two-site SVD/LAPACK workspace reserve matching _mps._layout)
         mps_fixed_bytes = 288.0 * max(1, width) + 2048.0
         mps_bytes_per_chi2 = 2.0 * elem_bytes * max(1, width) + 2048.0
-        max_mem_bytes = cfg.max_memory_mb * mb
+        max_mem_bytes = memory_mb * mb
         if math.isfinite(max_mem_bytes):
             avail_mps_bytes = max(0.0, max_mem_bytes - mps_fixed_bytes)
             max_chi_mem = (
@@ -637,11 +633,19 @@ class UnifiedSimRouter:
             and pure_unitary
             and profile.observable_is_pauli
             and profile.max_gate_arity <= 2
-            and profile.two_qubit_bandwidth <= cfg.mps_max_bandwidth
-            and mps_mb <= cfg.max_memory_mb
+            and (
+                cfg.mps_max_bandwidth is None
+                or profile.two_qubit_bandwidth <= cfg.mps_max_bandwidth
+            )
+            and mps_mb <= memory_mb
         )
         try:
-            mps_flops = float(profile.n_raw_gates) * (float(chi) ** 3) * 8.0
+            mps_flops = (
+                float(profile.n_raw_gates)
+                * (float(chi) ** 3)
+                * 8.0
+                * _estimate_float(max(1, profile.two_qubit_bandwidth))
+            )
         except OverflowError:
             mps_flops = float("inf")
         out[EngineKind.MPS_TENSOR_TRAIN] = ResourceEstimate(
@@ -651,23 +655,23 @@ class UnifiedSimRouter:
             feasible=mps_ok,
             reason=""
             if mps_ok
-            else f"bandwidth={profile.two_qubit_bandwidth} > {cfg.mps_max_bandwidth} or >2Q gates",
+            else f"requires <=2Q gates within budgets (span={profile.two_qubit_bandwidth})",
             params={"max_bond_dim": chi},
         )
 
         # 6. Quantum Trajectory MCWF (governed by RAM budget)
-        traj_mb = math.ldexp(2.0 * elem_bytes / mb, n) if n <= 60 else float("inf")
+        traj_mb = _pow2_scaled(2.0 * elem_bytes / mb, n)
         traj_ok = (
             profile.has_noise_model
             and pure_unitary
             and profile.observable_is_pauli
-            and traj_mb <= cfg.max_memory_mb
+            and traj_mb <= memory_mb
         )
         out[EngineKind.QUANTUM_TRAJECTORY] = ResourceEstimate(
             engine=EngineKind.QUANTUM_TRAJECTORY,
             peak_memory_mb=traj_mb,
-            estimated_flops=float(
-                cfg.trajectory_samples * profile.n_raw_gates * (1 << min(n, 24)) * 8
+            estimated_flops=_pow2_scaled(
+                _estimate_float(cfg.trajectory_samples * profile.n_raw_gates * 8), n
             ),
             feasible=traj_ok,
             reason="" if traj_ok else "requires noise_model within RAM budget",
@@ -676,11 +680,11 @@ class UnifiedSimRouter:
         from ._iqp import _workspace_bytes
 
         iqp_n = profile.iqp_active_qubits
-        iqp_mb = math.inf if iqp_n is None else _workspace_bytes(iqp_n) / mb
+        iqp_mb = math.inf if iqp_n is None else _pow2_scaled(_workspace_bytes(0) / mb, iqp_n)
         iqp_ok = (
             iqp_n is not None
             and (cfg.sv_max_qubits is None or iqp_n <= cfg.sv_max_qubits)
-            and iqp_mb <= cfg.max_memory_mb
+            and iqp_mb <= memory_mb
             and noiseless
             and pure_unitary
             and profile.observable_is_pauli
@@ -688,7 +692,9 @@ class UnifiedSimRouter:
         out[EngineKind.IQP_FWHT] = ResourceEstimate(
             engine=EngineKind.IQP_FWHT,
             peak_memory_mb=iqp_mb if iqp_n is not None else 0.0,
-            estimated_flops=math.inf if iqp_n is None else float((3 * iqp_n + 16) << iqp_n),
+            estimated_flops=(
+                math.inf if iqp_n is None else _pow2_scaled(_estimate_float(3 * iqp_n + 16), iqp_n)
+            ),
             feasible=iqp_ok,
             reason="" if iqp_ok else "requires a bound IQP phase layer within statevector budgets",
         )
@@ -701,6 +707,9 @@ class UnifiedSimRouter:
         estimates: Mapping[EngineKind, ResourceEstimate],
     ) -> list[EngineKind]:
         """Return ordered preference chain of feasible engines."""
+        from ..compute.kernel import get_compute_kernel
+
+        budget_mb = get_compute_kernel()._prepare_budget(self.config.max_memory_mb).memory_mb
         if self.config.force_engine is not None:
             est = estimates[self.config.force_engine]
             if (
@@ -712,10 +721,10 @@ class UnifiedSimRouter:
                     f"circuit with a noise_model; use {EngineKind.QUANTUM_TRAJECTORY.value!r} "
                     "or omit force_engine."
                 )
-            if est.peak_memory_mb > self.config.max_memory_mb:
+            if est.peak_memory_mb > budget_mb:
                 raise MemoryBudgetExceededError(
                     f"Forced engine {est.engine.value} needs {est.peak_memory_mb:.1f} MB "
-                    f"> budget {self.config.max_memory_mb:.1f} MB."
+                    f"> budget {budget_mb:.1f} MB."
                 )
             if not est.feasible:
                 raise ValidationError(
@@ -726,39 +735,20 @@ class UnifiedSimRouter:
 
         if profile.has_noise_model:
             order = [EngineKind.QUANTUM_TRAJECTORY]
-        elif (
-            self.config.sv_max_qubits is not None and profile.n_qubits <= self.config.sv_max_qubits
-        ) or (self.config.sv_max_qubits is None and profile.n_qubits <= 18):
-            order = [
-                EngineKind.CLIFFORD_TABLEAU,
-                EngineKind.FUSED_STATEVECTOR_C,
-                EngineKind.EXTENDED_STABILIZER,
-                EngineKind.MPS_TENSOR_TRAIN,
-                EngineKind.HEISENBERG_PAULI_PROP,
-            ]
         else:
-            prefer_mps = profile.two_qubit_bandwidth <= self.config.mps_max_bandwidth
-            large_n_approx = (
-                [EngineKind.MPS_TENSOR_TRAIN, EngineKind.HEISENBERG_PAULI_PROP]
-                if prefer_mps
-                else [EngineKind.HEISENBERG_PAULI_PROP, EngineKind.MPS_TENSOR_TRAIN]
-            )
             order = [
                 EngineKind.CLIFFORD_TABLEAU,
-                EngineKind.EXTENDED_STABILIZER,
-                *large_n_approx,
+                *sorted(
+                    (
+                        EngineKind.FUSED_STATEVECTOR_C,
+                        EngineKind.IQP_FWHT,
+                        EngineKind.EXTENDED_STABILIZER,
+                        EngineKind.MPS_TENSOR_TRAIN,
+                        EngineKind.HEISENBERG_PAULI_PROP,
+                    ),
+                    key=lambda engine: estimates[engine].estimated_flops,
+                ),
             ]
-
-        iq = estimates.get(EngineKind.IQP_FWHT)
-        if iq is not None and iq.feasible:
-            if EngineKind.FUSED_STATEVECTOR_C in order:
-                index = order.index(EngineKind.FUSED_STATEVECTOR_C)
-                sv = estimates[EngineKind.FUSED_STATEVECTOR_C]
-                if sv.feasible and sv.estimated_flops < iq.estimated_flops:
-                    index += 1
-                order.insert(index, iq.engine)
-            else:
-                order.insert(1, iq.engine)
 
         chain = [eng for eng in order if estimates[eng].feasible]
         if not chain:
@@ -767,7 +757,7 @@ class UnifiedSimRouter:
             }
             raise MemoryBudgetExceededError(
                 f"No feasible simulator for n={profile.n_qubits}, t={profile.non_clifford_count} "
-                f"within {self.config.max_memory_mb:.1f} MB: {summary}"
+                f"within {budget_mb:.1f} MB: {summary}"
             )
         return chain
 
@@ -890,7 +880,7 @@ class UnifiedSimRouter:
                 "two_qubit_bandwidth": source.two_qubit_bandwidth,
                 "source_framework": source.source_framework,
                 "estimated_mb": round(estimates[eng].peak_memory_mb, 3),
-                "memory_budget_mb": self.config.max_memory_mb,
+                "memory_budget_mb": budget.memory_mb,
                 "fallback_chain": attempted,
             }
             if sparse:
@@ -948,52 +938,66 @@ class UnifiedSimRouter:
         needs_clifford_lowering: bool = True,
     ) -> SimulationReport:
         if engine is EngineKind.FUSED_STATEVECTOR_C:
-            from ._fusion import fuse_circuit_gates
+            from ..compute.kernel import get_compute_kernel
+            from ..ir.parameters import real
+            from ._fusion import _fusion_width_for_bytes, fuse_circuit_gates
             from .dense import (
                 _cpu_kernels,
-                _expectation_from_state,
+                _evolve_fused,
+                _expectations_from_state,
+                _initial_state,
+                _resource_check,
                 _TensorOps,
-                expectation,
                 expectations,
-                statevector,
             )
 
             is_effectful = profile.has_effects or profile.has_runtime_control
+            fusion_width = None
             if is_effectful:
                 n_blocks = profile.n_raw_gates
                 fusion_ratio = 1.0
                 vals = tuple(
                     float(np.real(v))
                     for v in expectations(
-                        circuit, obs_tuple, max_memory_mb=self.config.max_memory_mb
+                        circuit,
+                        obs_tuple,
+                        max_qubits=self.config.sv_max_qubits,
+                        max_memory_mb=self.config.max_memory_mb,
                     )
                 )
             else:
+                _resource_check(circuit, self.config.sv_max_qubits, self.config.max_memory_mb)
+                budget = get_compute_kernel()._prepare_budget(self.config.max_memory_mb)
+                n = circuit.num_qubits
+                state_bytes = 16 << n
+                fusion_width = _fusion_width_for_bytes(
+                    self.config.fusion_max_qubits, n, budget.max_bytes - 2 * state_bytes
+                )
+                # Group the actual execution, not a second, diagnostic-only fusion pass.
                 blocks = fuse_circuit_gates(
                     circuit.operations,
-                    circuit.num_qubits,
-                    max_qubits=self.config.fusion_max_qubits,
-                    fold_constants=True,
+                    n,
+                    max_qubits=fusion_width,
+                    fold_constants=fusion_width <= 4,
                 )
                 n_blocks = len(blocks)
                 fusion_ratio = profile.n_raw_gates / max(1, n_blocks)
-                if len(obs_tuple) > 1:
-                    state = statevector(circuit, max_memory_mb=self.config.max_memory_mb)
-                    ops = _TensorOps("numpy")
-                    vals = tuple(
-                        float(np.real(_expectation_from_state(state, o, circuit.num_qubits, ops)))
-                        for o in obs_tuple
-                    )
-                else:
-                    vals = (
-                        float(
-                            np.real(
-                                expectation(
-                                    circuit, obs_tuple[0], max_memory_mb=self.config.max_memory_mb
-                                )
-                            )
-                        ),
-                    )
+                # The global phase cancels in Pauli expectations, but must still be valid.
+                real(circuit.global_phase.evaluate({}))
+                ops = _TensorOps("numpy")
+                state = _evolve_fused(
+                    _initial_state(n, (), ops),
+                    circuit.operations,
+                    {},
+                    n,
+                    ops,
+                    self.config.max_memory_mb,
+                    precomputed_groups=blocks,
+                    max_fused_qubits=fusion_width,
+                )
+                vals = tuple(
+                    float(np.real(v)) for v in _expectations_from_state(state, obs_tuple, n, ops)
+                )
             return SimulationReport(
                 value=vals[0] if single else vals,
                 engine_used=engine,
@@ -1003,6 +1007,7 @@ class UnifiedSimRouter:
                 diagnostics={
                     "c_kernel_active": _cpu_kernels is not None,
                     "n_fused_blocks": n_blocks,
+                    "fusion_max_qubits": fusion_width,
                 },
             )
 
@@ -1083,21 +1088,13 @@ class UnifiedSimRouter:
             max_err = 0.0
             kept = 0
             for o in obs_tuple:
-                if isinstance(o, SparsePauliString):
-                    obs_max_w = len(o.sites)
-                elif isinstance(o, SparseHamiltonian):
-                    obs_max_w = max((len(t.sites) for t in o.terms), default=0)
-                else:
-                    terms_o = _pauli_terms(o)
-                    obs_max_w = max(
-                        (sum(1 for ch in t.paulis if ch != "I") for t in terms_o), default=0
-                    )
                 pp = PauliPropagationPlan(
                     circuit,
                     o,
                     tau=self.config.pp_trunc_coeff,
-                    w_max=min(profile.n_qubits, max(8, obs_max_w)),
+                    w_max=self.config.pp_max_weight,
                     max_terms=self.config.pp_max_terms,
+                    max_memory_mb=self.config.max_memory_mb,
                 )
                 rep = pp.run()
                 vals.append(float(rep.expectation))

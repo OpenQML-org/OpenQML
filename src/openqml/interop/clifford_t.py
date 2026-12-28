@@ -561,16 +561,6 @@ def _gc_decompose(delta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return s_mat @ v0 @ s_dag, s_mat @ w0 @ s_dag
 
 
-def _su2_mat_key(m: np.ndarray) -> tuple[float, ...]:
-    v = m.ravel()
-    for x in v:
-        if abs(x) > 1e-9:
-            if x.real < -1e-9 or (abs(x.real) <= 1e-9 and x.imag < -1e-9):
-                m = -m
-            break
-    return tuple(np.round(m.real.ravel(), 7)) + tuple(np.round(m.imag.ravel(), 7))
-
-
 def _su2_batch_keys(mats: np.ndarray) -> list[tuple[int, int, int, int]]:
     """Canonical integer keys (modulo +-1) for a batch of SU(2) matrices (N, 2, 2)."""
     # Every SU(2) matrix is uniquely determined by (u00.real, u00.imag, u01.real, u01.imag).
@@ -745,28 +735,11 @@ def _z_mul(x: tuple[int, int, int, int], y: tuple[int, int, int, int]) -> tuple[
     )
 
 
-def _z_conj(x: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    return (x[0], -x[3], -x[2], -x[1])
-
-
-def _z_norm_rel(x: tuple[int, int, int, int]) -> tuple[int, int]:
-    a, b, c, d = x
-    return (a * a + b * b + c * c + d * d, a * b + b * c + c * d - d * a)
-
-
 def _z_norm_abs(x: tuple[int, int, int, int]) -> int:
     a, b, c, d = x
     a_val = a * a + b * b + c * c + d * d
     b_val = a * b + b * c + c * d - d * a
     return a_val * a_val - 2 * b_val * b_val
-
-
-def _round_div(num: int, den: int) -> int:
-    if den < 0:
-        num, den = -num, -den
-    if num >= 0:
-        return (num + (den >> 1)) // den
-    return -((-num + (den >> 1)) // den)
 
 
 def _z_div(
@@ -1761,10 +1734,6 @@ class CliffordTCompiler:
     def __init__(self, max_depth: int = 2, basis_depth: int = 5, *, optimize: bool = True) -> None:
         self.synthesizer = SolovayKitaevSynthesizer(max_depth=max_depth, basis_depth=basis_depth)
         self.optimize = bool(optimize)
-
-    def _emit_gates(self, gates: Sequence[str], qubit: int, out: list[Operation]) -> None:
-        for g in gates:
-            out.append(Operation(name=g, qubits=(qubit,)))
 
     def _emit_tuples(
         self, gates: Sequence[str], qubit: int, out: list[tuple[str, int, int]]

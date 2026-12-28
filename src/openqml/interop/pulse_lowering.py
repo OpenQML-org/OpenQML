@@ -1209,11 +1209,6 @@ def _emit_1q_zyz(
         append(_fast_1p_op("rz", q, phi))
 
 
-def _emit_1q_native(ops: list[Operation], q: int, U: np.ndarray, basis: NativeBasis) -> None:
-    phi, theta, lam = _su2_zyz_angles(U)
-    _emit_1q_zyz(ops, q, phi, theta, lam, basis)
-
-
 @functools.lru_cache(maxsize=2048)
 def _cached_fixed_ops(basis: NativeBasis, gate_name: str, q: int) -> tuple[Operation, ...]:
     template = _FIXED_NATIVE_TEMPLATES[basis][gate_name]

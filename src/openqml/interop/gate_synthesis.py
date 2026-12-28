@@ -1579,35 +1579,6 @@ def _emit_mcx_dirty_ancillae(
             _emit_toffoli(controls[i + 1], anc[i - 1], anc[i], ops)
 
 
-def _emit_controlled_1q_su2(
-    u2_su2: np.ndarray,
-    control: int,
-    target: int,
-    ops: list[Operation],
-    tol: float = _PHASE_TOL,
-) -> None:
-    """Exact controlled-V for V in SU(2) using {ry, rz, cx}."""
-    _, phi, theta, lam = _zyz_angles(u2_su2)
-    c_ang = 0.5 * (lam - phi)
-    b_rz = -0.5 * (phi + lam)
-    b_ry = -0.5 * theta
-    a_ry = 0.5 * theta
-    a_rz = phi
-
-    if abs(c_ang) > tol:
-        ops.append(_op("rz", (target,), (c_ang,)))
-    ops.append(_op("cx", (control, target)))
-    if abs(b_rz) > tol:
-        ops.append(_op("rz", (target,), (b_rz,)))
-    if abs(b_ry) > tol:
-        ops.append(_op("ry", (target,), (b_ry,)))
-    ops.append(_op("cx", (control, target)))
-    if abs(a_ry) > tol:
-        ops.append(_op("ry", (target,), (a_ry,)))
-    if abs(a_rz) > tol:
-        ops.append(_op("rz", (target,), (a_rz,)))
-
-
 def _emit_mcx_no_ancilla(controls: tuple[int, ...], target: int, ops: list[Operation]) -> None:
     """Barenco decomposition of C^k(X) with 0 external ancillae."""
     k = len(controls)

@@ -326,18 +326,6 @@ def _extract_state_rep(
     )
 
 
-def _extract_density_matrix(
-    state: np.ndarray | Circuit,
-    *,
-    bindings: Mapping[str, Any] | None = None,
-) -> tuple[np.ndarray, bool]:
-    """Return ``(rho, is_pure_input)`` for a Circuit, statevector, or density matrix."""
-    arr, is_pure, _ = _extract_state_rep(state, bindings=bindings)
-    if is_pure:
-        return np.outer(arr, arr.conj()), True
-    return arr, False
-
-
 def _validate_priors(priors: Sequence[float] | None, count: int) -> np.ndarray:
     if count < 1:
         raise ValidationError("Ensemble must contain at least one state.")

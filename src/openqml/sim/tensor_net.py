@@ -682,60 +682,6 @@ class TensorNetworkSimulator:
         self.last_cost_report = cost_rep
         return val_arr, plan, cost_rep
 
-    def _build_ket_network(
-        self,
-        operations,
-        active_qubits: Sequence[int],
-        resolved: Mapping[str, object],
-        *,
-        bra_bits: Mapping[int, int] | None = None,
-    ) -> tuple[list[np.ndarray], list[tuple[str, ...]], dict[str, int]]:
-        ops = self._tensor_ops
-        tensors: list[np.ndarray] = []
-        edges_list: list[tuple[str, ...]] = []
-        size_dict: dict[str, int] = {}
-        edge_counter = 0
-
-        def new_edge() -> str:
-            nonlocal edge_counter
-            name = f"e{edge_counter}"
-            edge_counter += 1
-            size_dict[name] = 2
-            return name
-
-        # Initial |0> state vectors on active qubits.
-        ket0 = self._ket0
-        wire_edge: dict[int, str] = {}
-        for q in active_qubits:
-            e = new_edge()
-            wire_edge[q] = e
-            tensors.append(ket0)
-            edges_list.append((e,))
-
-        # Local gate tensors.
-        for op in operations:
-            if op.name == "barrier":
-                continue
-            mat = _gate_matrix(
-                op.name, [p.evaluate(resolved) for p in op.params], ops, op.matrix
-            ).astype(self.dtype, copy=False)
-            k = len(op.qubits)
-            gate_tensor = mat.reshape((2,) * (2 * k))
-            in_edges = [wire_edge[q] for q in op.qubits]
-            out_edges = [new_edge() for _ in op.qubits]
-            for q, oe in zip(op.qubits, out_edges, strict=False):
-                wire_edge[q] = oe
-            tensors.append(gate_tensor)
-            edges_list.append(tuple(out_edges) + tuple(in_edges))
-
-        if bra_bits is not None:
-            for q in active_qubits:
-                bit = bra_bits[q]
-                tensors.append(self._ket0 if bit == 0 else self._ket1)
-                edges_list.append((wire_edge[q],))
-
-        return tensors, edges_list, size_dict
-
     def _build_absorbed_amplitude_network(
         self,
         operations: Sequence,
@@ -909,67 +855,6 @@ class TensorNetworkSimulator:
                 rem_edges.append(e)
 
         return rem_tensors, rem_edges, size_dict, scalar_factor
-
-    def _build_overlap_network(
-        self,
-        ops_a: Sequence,
-        ops_b: Sequence,
-        num_qubits: int,
-        resolved_a: Mapping[str, object],
-        resolved_b: Mapping[str, object],
-    ) -> tuple[list[np.ndarray], list[tuple[str, ...]], dict[str, int]]:
-        ops = self._tensor_ops
-        tensors: list[np.ndarray] = []
-        edges_list: list[tuple[str, ...]] = []
-        size_dict: dict[str, int] = {}
-        edge_counter = 0
-
-        def new_edge() -> str:
-            nonlocal edge_counter
-            name = f"e{edge_counter}"
-            edge_counter += 1
-            size_dict[name] = 2
-            return name
-
-        ket0 = self._ket0
-        bra0 = self._ket0
-        wire: dict[int, str] = {}
-        for q in range(num_qubits):
-            e = new_edge()
-            wire[q] = e
-            tensors.append(ket0)
-            edges_list.append((e,))
-
-        for op in ops_b:
-            mat = _gate_matrix(
-                op.name, [p.evaluate(resolved_b) for p in op.params], ops, op.matrix
-            ).astype(self.dtype, copy=False)
-            k = len(op.qubits)
-            in_edges = [wire[q] for q in op.qubits]
-            out_edges = [new_edge() for _ in op.qubits]
-            for q, oe in zip(op.qubits, out_edges, strict=False):
-                wire[q] = oe
-            tensors.append(mat.reshape((2,) * (2 * k)))
-            edges_list.append(tuple(out_edges) + tuple(in_edges))
-
-        for op in reversed(ops_a):
-            mat = _gate_matrix(
-                op.name, [p.evaluate(resolved_a) for p in op.params], ops, op.matrix
-            ).astype(self.dtype, copy=False)
-            k = len(op.qubits)
-            adj = mat.conj().T.reshape((2,) * (2 * k))
-            in_edges = [wire[q] for q in op.qubits]
-            out_edges = [new_edge() for _ in op.qubits]
-            for q, oe in zip(op.qubits, out_edges, strict=False):
-                wire[q] = oe
-            tensors.append(adj)
-            edges_list.append(tuple(out_edges) + tuple(in_edges))
-
-        for q in range(num_qubits):
-            tensors.append(bra0)
-            edges_list.append((wire[q],))
-
-        return tensors, edges_list, size_dict
 
     def _build_absorbed_overlap_network(
         self,
@@ -1452,13 +1337,6 @@ class TensorNetworkSimulator:
             bindings_b=bindings_b,
         )
         return float(abs(ov) ** 2)
-
-    def _lightcone_operations(
-        self, operations: Sequence, target_qubits: set[int]
-    ) -> tuple[list, tuple[int, ...]]:
-        """Prune gates outside the causal lightcone of target_qubits."""
-        kept_indexed, active_qubits = self._lightcone_indexed(operations, target_qubits, None)
-        return [op for _, op in kept_indexed], active_qubits
 
     def _lightcone_indexed(
         self,

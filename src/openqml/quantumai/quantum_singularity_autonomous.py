@@ -31,11 +31,6 @@ def _comm(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
     return X @ Y - Y @ X
 
 
-def _proj_su_skew(X: np.ndarray) -> np.ndarray:
-    S = 0.5 * (X - X.conj().T)
-    return S - (np.trace(S) / S.shape[0]) * np.eye(S.shape[0], dtype=np.complex128)
-
-
 def _proj_stiefel(X: np.ndarray, G: np.ndarray) -> np.ndarray:
     XhG = X.conj().T @ G
     return G - 0.5 * X @ (XhG + XhG.conj().T)

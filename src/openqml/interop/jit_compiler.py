@@ -274,12 +274,6 @@ def _append_expr_bytes(chunks: list[bytes], expr: Expression) -> None:
                 stack.append(arg)
 
 
-def _hash_expr(hasher: Any, expr: Expression) -> None:
-    chunks: list[bytes] = []
-    _append_expr_bytes(chunks, expr)
-    hasher.update(b"".join(chunks))
-
-
 def _circuit_fingerprint(circuit: Circuit) -> bytes:
     """Compact 160-bit structural fingerprint of a unitary circuit."""
     chunks: list[bytes] = []
@@ -850,36 +844,6 @@ def _identity_rotation_phase(op: Operation, *, atol: float = 1e-12) -> float | N
                 return math.pi
         return None
     return None
-
-
-def _commutes_with_z_on_qubit(op: Operation, qubit: int) -> bool:
-    if op.name == "barrier":
-        return bool(op.qubits) and qubit not in op.qubits
-    if qubit not in op.qubits:
-        return True
-    name = op.name
-    if name in _Z_COMMUTE_ALL:
-        return True
-    if name in {"cx", "cy", "crx", "cry", "crz", "ch", "cswap"} and op.qubits[0] == qubit:
-        return True
-    if name == "ccx" and qubit in op.qubits[:2]:
-        return True
-    return False
-
-
-def _commutes_with_x_on_qubit(op: Operation, qubit: int) -> bool:
-    if op.name == "barrier":
-        return bool(op.qubits) and qubit not in op.qubits
-    if qubit not in op.qubits:
-        return True
-    name = op.name
-    if name == "rxx":
-        return True
-    if name == "cx" and op.qubits[1] == qubit:
-        return True
-    if name == "ccx" and op.qubits[2] == qubit:
-        return True
-    return False
 
 
 def _merge_same_axis_op(

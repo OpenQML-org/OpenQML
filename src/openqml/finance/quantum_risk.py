@@ -280,16 +280,6 @@ def build_payoff_circuit(
     return builder.build()
 
 
-def _with_payoff(preparation: Circuit, vals: np.ndarray) -> Circuit:
-    n_dist = preparation.num_qubits - 1
-    if vals.size < 1 << n_dist:
-        vals = np.pad(vals, (0, (1 << n_dist) - vals.size))
-    builder = CircuitBuilder.from_circuit(preparation)
-    payoff_angles = 2.0 * np.arcsin(np.sqrt(vals))
-    _append_ucry(builder, list(range(n_dist)), n_dist, payoff_angles)
-    return builder.build()
-
-
 @dataclass(frozen=True)
 class QuantumTailRiskResult:
     """Result of Quantum VaR and CVaR (Expected Shortfall) estimation via IQAE."""

@@ -265,15 +265,6 @@ def _angle(value):
     return {("expression", atom): Fraction(1)}
 
 
-def _frozen_angle(value):
-    result = dict(value)
-    if _PI in result:
-        result[_PI] %= 2
-        if not result[_PI]:
-            del result[_PI]
-    return tuple(sorted(result.items()))
-
-
 def _expression_digest(root, memo):
     root_id = id(root)
     cached = memo.get(root_id)

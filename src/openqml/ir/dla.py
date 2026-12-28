@@ -202,40 +202,6 @@ def _sparse_dot(a: dict[tuple[int, int], float], b: dict[tuple[int, int], float]
     return total
 
 
-def _sparse_norm(a: dict[tuple[int, int], float]) -> float:
-    return float(np.sqrt(sum(v * v for v in a.values())))
-
-
-def _mgs_project(
-    vec: dict[tuple[int, int], float],
-    basis: Sequence[dict[tuple[int, int], float]],
-    tol: float,
-) -> dict[tuple[int, int], float] | None:
-    """Two-pass Modified Gram-Schmidt in sparse real Pauli coordinates."""
-    if not vec:
-        return None
-    work = dict(vec)
-    init_norm = _sparse_norm(work)
-    if init_norm <= tol:
-        return None
-    prune = tol * 1e-3
-    for _ in range(2):
-        for b in basis:
-            proj = _sparse_dot(work, b)
-            if abs(proj) > 0.0:
-                for k, bv in b.items():
-                    nv = work.get(k, 0.0) - proj * bv
-                    if abs(nv) <= prune:
-                        work.pop(k, None)
-                    else:
-                        work[k] = nv
-    norm = _sparse_norm(work)
-    if norm <= tol * max(1.0, init_norm):
-        return None
-    inv = 1.0 / norm
-    return {k: v * inv for k, v in work.items() if abs(v * inv) > prune}
-
-
 def _to_sparse_pauli(
     item: PauliString | Hamiltonian | str, num_qubits: int, tol: float
 ) -> dict[tuple[int, int], float]:
@@ -1445,15 +1411,6 @@ class GSimPlan:
                     self._pauli_steps[gidx] = ("givens", (i_idx, j_idx, omega))
                 else:
                     self._pauli_steps[gidx] = ("rodrigues", (2.0 * coeff, ad_mat))
-
-    def _expm_skew(self, mat: np.ndarray) -> np.ndarray:
-        """Exact matrix exponential of a real skew-symmetric matrix via Hermitian eigh."""
-        # A = -i * (i A), where H = i A is Hermitian with real eigenvalues w.
-        # exp(A) = U diag(exp(-i w)) U^H, purely real.
-        evals, evecs = np.linalg.eigh(1.0j * mat)
-        phases = np.exp(-1.0j * evals)
-        out = (evecs * phases) @ evecs.conj().T
-        return np.real(out)
 
     def _apply_step(self, gidx: int, angle: float, vec: np.ndarray) -> np.ndarray:
         """Apply exp(-angle * ad_{i H_{gidx}}) to vec."""

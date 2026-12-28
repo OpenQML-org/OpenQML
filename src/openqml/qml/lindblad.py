@@ -969,21 +969,6 @@ class LindbladPlan:
         ordered = tuple(pieces[idx] for idx in self._obs_perm_order)
         return xp.stack(ordered, dim=-1) if is_torch else xp.stack(ordered, axis=-1)
 
-    def _advance(self, rho, hamiltonian, rates, duration, ops):
-        if self._commuting:
-            for component in self._components:
-                rho = self._map(rho, component, hamiltonian, rates, duration, ops)
-            return rho
-        dt = duration / self.substeps
-        for _ in range(self.substeps):
-            for component in self._components[:-1]:
-                rho = self._map(rho, component, hamiltonian, rates, dt * 0.5, ops)
-            if self._components:
-                rho = self._map(rho, self._components[-1], hamiltonian, rates, dt, ops)
-            for component in reversed(self._components[:-1]):
-                rho = self._map(rho, component, hamiltonian, rates, dt * 0.5, ops)
-        return rho
-
     def _error(self, hamiltonian, rates, duration, mask, ops):
         total = ops.xp.zeros_like(duration)
         for kind, index, _, scale in self._components:

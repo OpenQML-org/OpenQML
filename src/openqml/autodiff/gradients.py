@@ -49,18 +49,6 @@ def _coefficient(value, bindings):
     return value
 
 
-def _eval_coeff_batch(value, bindings):
-    if isinstance(value, Expression):
-        if value.op is None:
-            terms = value.terms
-            if not terms:
-                return value.constant
-            if len(terms) == 1 and value.constant == 0.0 and terms[0][1] == 1.0:
-                return bindings[terms[0][0]]
-        return value.evaluate(bindings)
-    return value
-
-
 def _as_expression(value):
     return value if isinstance(value, Expression) else expression(float(value))
 

@@ -63,12 +63,6 @@ def _rz(angle: float) -> np.ndarray:
     )
 
 
-def _rx(angle: float) -> np.ndarray:
-    c = np.cos(0.5 * angle)
-    s = -1.0j * np.sin(0.5 * angle)
-    return np.array([[c, s], [s, c]], dtype=np.complex128)
-
-
 @dataclass
 class MBQCInferenceReport:
     """Exact verification metrics for MBQC cluster-state cognition."""

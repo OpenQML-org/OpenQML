@@ -44,20 +44,6 @@ def _validate_real(value, name: str, *, strictly_positive: bool = False) -> floa
     return val
 
 
-def _phi1_complex(z: np.ndarray) -> np.ndarray:
-    """Numerically stable (exp(z) - 1) / z with Taylor fallback for |z| < 1e-4."""
-    z_sq = z.real * z.real + z.imag * z.imag
-    small = z_sq < 1e-8
-    if not np.any(small):
-        return np.expm1(z) / z
-    out = np.empty_like(z)
-    large = ~small
-    out[large] = np.expm1(z[large]) / z[large]
-    zs = z[small]
-    out[small] = 1.0 + zs * (0.5 + zs * (1.0 / 6.0 + zs / 24.0))
-    return out
-
-
 def _exp_and_phi1_complex(z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Compute (exp(z), (exp(z) - 1) / z) reusing exp(z) with Taylor fallback for |z| < 1e-4."""
     a_bar = np.exp(z)

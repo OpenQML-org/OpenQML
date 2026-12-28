@@ -1734,37 +1734,6 @@ class QuantumTrajectoryPlan:
             return 0.5 * (raw[0::2] + raw[1::2])
         return raw
 
-    def _run_single_antithetic_half(
-        self,
-        rng: np.random.Generator,
-        compiled_gates: list[tuple[str, tuple[int, ...], np.ndarray]],
-        observables: tuple[PauliString | Hamiltonian, ...],
-        *,
-        complement: bool,
-    ) -> np.ndarray:
-        states = np.zeros((1, 1 << self.n_qubits), dtype=np.complex128)
-        states[0, 0] = 1.0 + 0.0j
-        jumps = 0
-        for name, wires, mat in compiled_gates:
-            states = _apply_numpy(states, mat, wires, self.n_qubits)
-            for ch in self.noise_model.channels_for(name, len(wires)):
-                for target_wires in self._resolve_channel_targets(ch, wires):
-                    u_val = rng.random()
-                    u = np.array(
-                        [np.nextafter(1.0, 0.0) - u_val if complement else u_val], dtype=np.float64
-                    )
-                    if ch.is_unitary_mixture:
-                        self._apply_unitary_mixture(states, target_wires, ch, u)
-                    else:
-                        self._apply_non_unitary_kraus(states, target_wires, ch, u)
-                        jumps += 1
-                        if jumps % self.config.renorm_interval == 0:
-                            self._renormalize_batch(states)
-        self._renormalize_batch(states)
-        return np.array(
-            [float(_expect_batch(states, obs)[0]) for obs in observables], dtype=np.float64
-        )
-
     def _run_batch(
         self,
         group_seeds: Sequence[np.random.SeedSequence],

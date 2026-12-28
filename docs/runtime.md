@@ -287,6 +287,29 @@ The native Rust library builds complex phases in parallel on large registers.
 The transform is exact up to floating-point roundoff and has no MPS truncation
 error. See the [IQP contraction study](https://arxiv.org/abs/2612.32103).
 
+## Adaptive simulator routing and batches
+
+The unified simulator considers all compatible engines and ranks feasible
+non-tableau routes by their estimated work. A statevector route is not discarded
+at a fixed register width; the effective compute-policy memory budget and any
+explicit `sv_max_qubits` constraint govern admission.
+
+For the fused CPU route, `RouterConfig(fusion_max_qubits=...)` requests a maximum
+block width. The actual width is reduced when the circuit or local matrix
+workspace is smaller. MPS can route nonadjacent two-wire gates, and Pauli
+propagation can traverse deeper circuits and higher-weight Pauli words. The
+`mps_max_bandwidth`, `pp_max_2q_depth`, and `pp_max_weight` options are optional
+limits when a specific workload requires them. Bond and term budgets still
+bound the approximation, and the report includes its error estimate.
+
+The CPU `HPCBatchSimulator` also accepts any positive
+`HPCBatchConfig.max_fused_qubits`. Native specialized kernels handle small
+blocks, with the general local-matrix contraction used for larger blocks.
+Execution chunks are sized against the modeled state, matrix, result and
+readout workspace, and an explicit `chunk_size` is an additional upper bound.
+When a returned dense array cannot fit, the simulator raises `ResourceError`
+rather than attempting an oversized allocation.
+
 ## Shape-only route admission
 
 When a workload is described by gate names and multiplicities rather than

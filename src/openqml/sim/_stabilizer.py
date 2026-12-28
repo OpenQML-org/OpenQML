@@ -823,19 +823,6 @@ def _affine_support_packed(circuit, wires, active_wires=None):
     return np.ascontiguousarray(m_rows[:, :n_r_u64]), offsets, rank
 
 
-def _affine_support(circuit, wires):
-    """Return each measured bit as (parity mask, offset) on uniform free bits."""
-    m_rows, offsets, rank = _affine_support_packed(circuit, wires)
-    raw_bytes = m_rows.tobytes()
-    row_stride = m_rows.shape[1] * 8
-    expressions = {}
-    for i, wire in enumerate(wires):
-        off = i * row_stride
-        mask_int = int.from_bytes(raw_bytes[off : off + row_stride], "little") if rank else 0
-        expressions[wire] = (mask_int, int(offsets[i]))
-    return expressions, rank
-
-
 def _draw_packed(
     m_out: np.ndarray, offsets_out: np.ndarray, rank: int, shots: int, seed, budget: int
 ):
@@ -923,21 +910,6 @@ def _draw_packed(
                 counts[key] = counts.get(key, 0) + cnt
         remaining -= chunk
     return counts
-
-
-def _draw(expressions, rank, shots, seed, budget):
-    width = len(expressions)
-    if rank == 0:
-        return {"".join(str(offset) for _, offset in expressions): shots}
-    n_r_u64 = max(1, (rank + 63) // 64)
-    stride = n_r_u64 * 8
-    m_out = np.zeros((width, n_r_u64), dtype=np.uint64)
-    offsets_out = np.empty(width, dtype=np.uint8)
-    for i, (mask, offset) in enumerate(expressions):
-        if mask:
-            m_out[i] = np.frombuffer(mask.to_bytes(stride, "little"), dtype=np.uint64)
-        offsets_out[i] = offset
-    return _draw_packed(m_out, offsets_out, rank, shots, seed, budget)
 
 
 def _branch_rank(operations, num_qubits):

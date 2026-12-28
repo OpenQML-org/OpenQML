@@ -823,33 +823,6 @@ class HybridSSAGraph:
         return "\n".join(lines) + "\n"
 
 
-def _validate_circuit_for_ssa(circuit: Circuit) -> None:
-    if not isinstance(circuit, Circuit):
-        raise ValidationError(
-            f"circuit must be an openqml.ir.Circuit; got {type(circuit).__name__}."
-        )
-    for op in circuit.operations:
-        name = op.name
-        if name in _DYNAMIC_CONTROL_OPS or op.condition is not None or op.blocks:
-            raise ValidationError(
-                f"Dynamic control flow operation {name!r} cannot be lowered to static SSA."
-            )
-        if op.kraus is not None:
-            raise ValidationError(
-                f"Non-unitary Kraus operation {name!r} cannot be lowered to static SSA."
-            )
-        if name in _NON_UNITARY_QASM3_OPS:
-            raise ValidationError(
-                "lower_to_ssa only supports unitary circuits (measurements, resets, "
-                "and channels are not supported)."
-            )
-        if name not in UNITARY_GATES and name != "barrier":
-            raise conversion_error(
-                "UNKNOWN_GATE",
-                f"Unknown or unsupported gate {name!r} cannot be lowered to SSA.",
-            )
-
-
 def _fresh_ssa_name(base: str, defined: set[str]) -> str:
     if base not in defined:
         return base

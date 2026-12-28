@@ -1,12 +1,14 @@
 """Regression and contract tests for cross-subsystem generalizations."""
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from openqml import Circuit, PauliString
 from openqml.autodiff.gradients import finite_difference_jacobian
+from openqml.compute.kernel import ComputePolicy, compute_context
 from openqml.finance.quantum_greeks import (
     QuantumAsianPricer,
     QuantumAutocallablePricer,
@@ -24,7 +26,13 @@ from openqml.quantumai.barren_plateau import diagnose_barren_plateau, estimate_d
 from openqml.quantumai.native_quantumai import NativeQuantumAIConfig, NativeQuantumStateAI
 from openqml.sim._fusion import fuse_circuit_gates
 from openqml.sim.multi_node import MultiNodeStateSimulator, NodeTopologyConfig
-from openqml.sim.router import EngineKind, RouterConfig, UnifiedSimRouter
+from openqml.sim.router import (
+    EngineKind,
+    MemoryBudgetExceededError,
+    RouterConfig,
+    UnifiedSimRouter,
+    inspect_circuit,
+)
 
 
 def test_finite_difference_arbitrary_even_order():
@@ -60,12 +68,92 @@ def test_fusion_wider_block_and_router_unclamped():
         pytest.fail(f"Expected single 5Q fused block, got {len(fused)} blocks.")
 
     router = UnifiedSimRouter(RouterConfig(max_memory_mb=1e18))
-    from openqml.sim.router import inspect_circuit
-
     _, prof = inspect_circuit(Circuit(41).h(0), PauliString("Z" + "I" * 40))
     est = router.estimate_all(prof)
     if not math.isfinite(est[EngineKind.FUSED_STATEVECTOR_C].peak_memory_mb):
         pytest.fail("Router still hard-clamped statevector memory at n > 40.")
+
+
+def test_router_admits_feasible_dense_engine_beyond_previous_preference_width():
+    c = Circuit(19).ry(0.23, 0).ccx(0, 9, 18)
+    obs = PauliString("Z" + "I" * 18)
+    router = UnifiedSimRouter(RouterConfig(max_memory_mb=100))
+    report = router.run(c, obs)
+    assert report.engine_used is EngineKind.FUSED_STATEVECTOR_C
+    assert report.value == pytest.approx(math.cos(0.23))
+    with pytest.raises(MemoryBudgetExceededError):
+        UnifiedSimRouter(RouterConfig(max_memory_mb=100, sv_max_qubits=18)).run(c, obs)
+    with compute_context(policy=ComputePolicy(max_memory_mb=1)):
+        assert not router.estimate_all(inspect_circuit(c, obs)[1])[
+            EngineKind.FUSED_STATEVECTOR_C
+        ].feasible
+        with pytest.raises(MemoryBudgetExceededError):
+            router.run(c, obs)
+
+
+def test_router_uses_requested_wide_fusion_and_bounds_large_requests(monkeypatch):
+    from openqml.sim import dense
+
+    c = Circuit(6).ry(0.37, 0)
+    for i in range(5):
+        c = c.cx(i, i + 1)
+    c = c.rz(0.23, 5)
+    obs = (PauliString("ZIIIII"), PauliString("XXXXXX"))
+    expected = dense.expectations(c, obs, backend="numpy", fusion=False)
+    seen = []
+    evolve = dense._evolve_fused
+
+    def record(*args, **kwargs):
+        seen.extend(len(block.qubits) for block in kwargs["precomputed_groups"])
+        return evolve(*args, **kwargs)
+
+    monkeypatch.setattr(dense, "_evolve_fused", record)
+    router = UnifiedSimRouter(
+        RouterConfig(force_engine="fused_statevector_c", fusion_max_qubits=10**6)
+    )
+    report = router.run(c, obs)
+    assert seen == [6]
+    assert report.diagnostics["fusion_max_qubits"] == 6
+    assert report.diagnostics["n_fused_blocks"] == 1
+    np.testing.assert_allclose(report.value, expected, atol=1e-13)
+
+
+def test_router_large_width_estimates_do_not_overflow():
+    profile = inspect_circuit(Circuit(1100).h(0))[1]
+    profile = replace(profile, iqp_active_qubits=1100, has_noise_model=True)
+    router = UnifiedSimRouter()
+    estimates = router.estimate_all(profile)
+    assert math.isinf(estimates[EngineKind.IQP_FWHT].peak_memory_mb)
+    assert math.isinf(estimates[EngineKind.QUANTUM_TRAJECTORY].estimated_flops)
+    assert not estimates[EngineKind.IQP_FWHT].feasible
+    profile = replace(profile, n_qubits=65, iqp_active_qubits=None)
+    estimate = router.estimate_all(profile)[EngineKind.QUANTUM_TRAJECTORY]
+    assert math.isfinite(estimate.peak_memory_mb)
+    assert estimate.estimated_flops == 512 * 8 * 2**65
+
+
+def test_router_mps_nonlocal_gates_and_deep_pauli_growth():
+    from openqml.errors import ValidationError
+
+    far = Circuit(10).ry(0.37, 0).cx(0, 9)
+    z = PauliString("I" * 9 + "Z")
+    router = UnifiedSimRouter(RouterConfig(force_engine=EngineKind.MPS_TENSOR_TRAIN))
+    assert router.run(far, z).value == pytest.approx(math.cos(0.37))
+    with pytest.raises(ValidationError, match="not feasible"):
+        UnifiedSimRouter(
+            RouterConfig(force_engine=EngineKind.MPS_TENSOR_TRAIN, mps_max_bandwidth=4)
+        ).run(far, z)
+
+    chain = Circuit(15).ry(0.41, 0)
+    for i in range(14):
+        chain = chain.cx(i, i + 1)
+    z = PauliString("I" * 14 + "Z")
+    cfg = RouterConfig(force_engine=EngineKind.HEISENBERG_PAULI_PROP, pp_trunc_coeff=0)
+    report = UnifiedSimRouter(cfg).run(chain, z)
+    assert report.value == pytest.approx(math.cos(0.41))
+    assert report.certified_error_bound == pytest.approx(0)
+    with pytest.raises(ValidationError, match="not feasible"):
+        UnifiedSimRouter(replace(cfg, pp_max_2q_depth=12)).run(chain, z)
 
 
 def test_interop_extensible_ftqc_dialects_and_clifford_t_override():

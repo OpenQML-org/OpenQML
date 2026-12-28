@@ -437,7 +437,7 @@ def _embed_nd_plan(qubits: tuple[int, ...], target: tuple[int, ...]):
 
 
 def embed_numpy_nd(matrix, qubits, target):
-    """Embed a (..., 2**k, 2**k) matrix on `qubits` into `target` (len <= 4)."""
+    """Embed a (..., 2**k, 2**k) matrix on `qubits` into the ordered target wires."""
     qubits_t = tuple(qubits)
     target_t = tuple(target)
     if qubits_t == target_t:
@@ -463,7 +463,7 @@ def embed_numpy_nd(matrix, qubits, target):
 
 @dataclass(frozen=True)
 class FusedGateBlock:
-    """Greedy 2Q/3Q/4Q fused unitary block with pre-folded constant sub-blocks."""
+    """Greedy local unitary block with optional pre-folded constant sub-blocks."""
 
     qubits: tuple[int, ...]
     operations: tuple
@@ -477,19 +477,14 @@ def _fuse_block_group(operations, qubits, *, max_qubits=3, fold_constants=True):
 
     operations = tuple(operations)
     raw_qubits = tuple(qubits)
-    if len(raw_qubits) > max_qubits:
-        params = (
-            tuple(sorted({name for op in operations for p in op.params for name in p.parameters}))
-            if fold_constants
-            else ()
-        )
-        return GateGroup(operations[0].qubits, operations, operations, params)
-    qubits = tuple(sorted(raw_qubits))
-    if not fold_constants:
-        return GateGroup(qubits, operations, operations, ())
     parameters = tuple(
         sorted({name for op in operations for p in op.params for name in p.parameters})
     )
+    if len(raw_qubits) > max_qubits:
+        return GateGroup(operations[0].qubits, operations, operations, parameters)
+    qubits = tuple(sorted(raw_qubits))
+    if not fold_constants:
+        return GateGroup(qubits, operations, operations, parameters)
     pieces, combined, kernel = [], None, get_compute_kernel()
     has_budget = kernel.policy.max_memory_mb is not None
 
@@ -669,11 +664,12 @@ def fuse_circuit_gates(
     max_block_ops: int = 64,
     fold_constants: bool = True,
 ):
-    """Greedy 2Q/3Q/4Q circuit gate-fusion pass returning a tuple of FusedGateBlock."""
+    """Group local unitary gates up to the requested width and available workspace."""
     effective_max = max_fused_qubits if max_qubits is None else max_qubits
     if isinstance(effective_max, bool) or not isinstance(effective_max, int) or effective_max < 1:
         raise ValueError("max_fused_qubits must be a positive integer >= 1.")
-    if effective_max > 4:
+    effective_max = max(1, min(effective_max, num_qubits))
+    if effective_max > 4 and fold_constants:
         from ..compute.kernel import check_qubit_memory_budget
 
         check_qubit_memory_budget(
@@ -737,3 +733,9 @@ def fuse_circuit_gates(
         )
         for g in groups
     )
+
+
+def _fusion_width_for_bytes(requested: int, num_qubits: int, available: int) -> int:
+    """Bound fused width by three complex matrix workspaces, without exponential allocation."""
+    entries = max(0, available) // (3 * 16)
+    return max(1, min(requested, num_qubits, (entries.bit_length() - 1) // 2))

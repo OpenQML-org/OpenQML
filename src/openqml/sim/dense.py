@@ -1099,7 +1099,18 @@ def _constant_cpu_tape(groups):
     return tuple(array.tobytes() for array in _pack_cpu_tape(gates))
 
 
-def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, apply_matrix=None):
+def _evolve_fused(
+    state,
+    operations,
+    bindings,
+    num_qubits,
+    ops,
+    max_memory_mb,
+    apply_matrix=None,
+    *,
+    precomputed_groups=None,
+    max_fused_qubits=None,
+):
     from ._fusion import DiagonalGroup, FixedMatrix, embed_native, embed_numpy_nd, fusion_program
 
     kernel = get_compute_kernel()
@@ -1145,7 +1156,10 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
         )
     )
     max_group_qubits = 4 if use_4q_fusion else (3 if use_3q_fusion else 2)
-    if use_4q_fusion or use_3q_fusion:
+    if precomputed_groups is not None:
+        groups = precomputed_groups
+        max_group_qubits = max_fused_qubits
+    elif use_4q_fusion or use_3q_fusion:
         groups = _cached_multiq_groups(operations, num_qubits, max_group_qubits)
     else:
         groups = fusion_program(

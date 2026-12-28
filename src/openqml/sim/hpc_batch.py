@@ -13,8 +13,9 @@ import numpy as np
 
 from ..autodiff._common import _names, _observables, _real_array
 from ..autodiff.adjoint import _costate, _derivative_matrix
-from ..errors import ValidationError
-from ..ir.core import Circuit, _require_circuit
+from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
+from ..errors import ResourceError, ValidationError
+from ..ir.core import Circuit, _require_circuit, integer
 from ..ir.observables import (
     Hamiltonian,
     PauliString,
@@ -25,7 +26,13 @@ from ..ir.observables import (
     _pauli_terms,
 )
 from ._device_ops import matrix_cotangent
-from ._fusion import FixedMatrix, FusedGateBlock, embed_numpy_nd, fuse_circuit_gates
+from ._fusion import (
+    FixedMatrix,
+    FusedGateBlock,
+    _fusion_width_for_bytes,
+    embed_numpy_nd,
+    fuse_circuit_gates,
+)
 from .dense import (
     _apply_numpy,
     _numpy_gate_matrix,
@@ -57,7 +64,8 @@ def _as_f64_contig(arr: np.ndarray) -> np.ndarray:
     """Fast-path contiguous float64 view without copying when already contiguous."""
     if isinstance(arr, np.ndarray) and arr.dtype == np.float64 and arr.flags.c_contiguous:
         return arr
-    return np.ascontiguousarray(arr, dtype=np.float64)
+    # ascontiguousarray would promote a 0-D non-float64 input to length one.
+    return np.asarray(arr, dtype=np.float64, order="C")
 
 
 @dataclass(frozen=True)
@@ -73,8 +81,9 @@ class HPCBatchConfig:
     max_memory_mb: float | None = None
 
     def __post_init__(self) -> None:
-        if self.max_fused_qubits not in (2, 3, 4):
-            raise ValidationError("max_fused_qubits must be 2, 3, or 4.")
+        object.__setattr__(
+            self, "max_fused_qubits", integer(self.max_fused_qubits, "max_fused_qubits", 1)
+        )
         if not isinstance(self.use_cpu_kernels, bool):
             raise ValidationError("use_cpu_kernels must be a bool.")
         if not isinstance(self.reuse_buffers, bool):
@@ -464,32 +473,7 @@ def _apply_numpy_batched(
                 out=target.reshape(rows * left, dim_k),
             )
             return target
-        return _apply_numpy(state, matrix, qubits, num_qubits, out=out)
-
-    rows = state.shape[0]
-    psi = state.reshape((rows,) + (2,) * num_qubits)
-    axes = (
-        (0,)
-        + tuple(1 + q for q in qubits)
-        + tuple(1 + q for q in range(num_qubits) if q not in qubits)
-    )
-    inv_axes = np.argsort(axes)
-    perm = np.transpose(psi, axes).reshape(rows, 1 << k, -1)
-    out_perm = matrix @ perm if matrix.ndim == 2 else np.matmul(matrix, perm)
-    res = np.transpose(out_perm.reshape((rows,) + (2,) * num_qubits), inv_axes).reshape(
-        rows, 1 << num_qubits
-    )
-    if (
-        out is not None
-        and out.shape == state.shape
-        and out.dtype == np.complex128
-        and out.flags.c_contiguous
-        and out.flags.writeable
-        and not np.shares_memory(out, state)
-    ):
-        np.copyto(out, res)
-        return out
-    return _as_c128_contig(res)
+    return _apply_numpy(state, matrix, qubits, num_qubits, out=out)
 
 
 def _apply_diagonal_inplace_numpy(
@@ -612,12 +596,12 @@ class HPCBatchSimulator:
         self._tls = threading.local()
         self._cache_lock = threading.Lock()
         self._fusion_cache: dict[tuple, tuple[FusedGateBlock, ...]] = {}
-        self._fusion_id_cache: dict[int, tuple[tuple, tuple[FusedGateBlock, ...]]] = {}
+        self._fusion_id_cache: dict[tuple, tuple[tuple, tuple[FusedGateBlock, ...]]] = {}
         self._fixed_block_mat_cache: dict[int, tuple[FusedGateBlock, np.ndarray]] = {}
         self._fixed_block_diag_cache: dict[int, tuple[FusedGateBlock, np.ndarray]] = {}
         self._fixed_gate_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._prefix_cache: dict[tuple, tuple[int, np.ndarray]] = {}
-        self._prefix_id_cache: dict[int, tuple[tuple, int, np.ndarray]] = {}
+        self._prefix_id_cache: dict[tuple, tuple[tuple, int, np.ndarray]] = {}
         self._prefix_cache_bytes: int = 0
         self._obs_plan_cache: dict[tuple, _ObservablePlan] = {}
 
@@ -633,16 +617,19 @@ class HPCBatchSimulator:
         self._has_z_exp = use_c and hasattr(_cpu_kernels, "expectation_pauli_z_batch")
         self._has_pauli_exp = use_c and hasattr(_cpu_kernels, "pauli_expectation_batch")
 
-    def _get_fused_blocks(self, circuit: Circuit) -> tuple[FusedGateBlock, ...]:
+    def _get_fused_blocks(
+        self, circuit: Circuit, matrix_workspace: int
+    ) -> tuple[FusedGateBlock, ...]:
         ops_tuple = circuit.operations
-        ops_id = id(ops_tuple)
+        n = circuit.num_qubits
+        width = _fusion_width_for_bytes(self.config.max_fused_qubits, n, matrix_workspace)
+        ops_id = (id(ops_tuple), n, width)
         with self._cache_lock:
             id_entry = self._fusion_id_cache.get(ops_id)
         if id_entry is not None and id_entry[0] is ops_tuple:
             return id_entry[1]
 
-        n = circuit.num_qubits
-        key = (ops_tuple, n, self.config.max_fused_qubits)
+        key = (ops_tuple, n, width)
         try:
             with self._cache_lock:
                 cached = self._fusion_cache.get(key)
@@ -659,8 +646,9 @@ class HPCBatchSimulator:
         blocks = fuse_circuit_gates(
             ops_tuple,
             n,
-            max_fused_qubits=self.config.max_fused_qubits,
-            fold_constants=True,
+            max_fused_qubits=width,
+            # Wide blocks are materialized one at a time, not retained in the plan cache.
+            fold_constants=width <= 4,
         )
         with self._cache_lock:
             if key is not None:
@@ -671,6 +659,44 @@ class HPCBatchSimulator:
                 self._fusion_id_cache.clear()
             self._fusion_id_cache[ops_id] = (ops_tuple, blocks)
         return blocks
+
+    def _state_budget(self, circuit: Circuit) -> int:
+        return check_qubit_memory_budget(
+            circuit.num_qubits,
+            copies=2,
+            max_memory_mb=self.config.max_memory_mb,
+            max_qubits=self.config.max_qubits,
+            label="HPCBatchSimulator statevector",
+        )
+
+    def _batch_plan(
+        self,
+        circuit,
+        budget,
+        rows,
+        output_bytes,
+        *,
+        reserved_bytes=0,
+        state_buffers=5,
+        readout_row_bytes=0,
+    ):
+        """Size a chunk from the actual state, local matrix, and returned-array workspace."""
+        available = budget - output_bytes - reserved_bytes
+        if available < 0:
+            raise ResourceError("HPCBatchSimulator output and inputs exceed the memory budget.")
+        if not rows:
+            return (), 0
+        state_bytes = 16 << circuit.num_qubits
+        blocks = self._get_fused_blocks(
+            circuit, available - state_buffers * state_bytes - readout_row_bytes
+        )
+        max_arity = max((len(block.qubits) for block in blocks), default=0)
+        matrix_bytes = (48 << (2 * max_arity)) if blocks else 0
+        row_bytes = state_buffers * state_bytes + matrix_bytes + readout_row_bytes
+        chunk = min(rows, available // row_bytes, self.config.chunk_size or rows)
+        if chunk < 1:
+            raise ResourceError("HPCBatchSimulator cannot fit one row in the memory budget.")
+        return blocks, chunk
 
     def _get_state_buffers(
         self, rows: int, dim: int, *, init_zero: bool = True
@@ -741,7 +767,7 @@ class HPCBatchSimulator:
         col_dict: dict[str, np.ndarray],
         ops: _TensorOps,
     ) -> np.ndarray:
-        if not block.parameters:
+        if not block.parameters and len(block.qubits) <= 4:
             with self._cache_lock:
                 entry = self._fixed_block_mat_cache.get(id(block))
             if entry is not None and entry[0] is block:
@@ -845,7 +871,7 @@ class HPCBatchSimulator:
 
         assert combined is not None
         out = _as_c128_contig(combined)
-        if not block.parameters:
+        if not block.parameters and len(block.qubits) <= 4:
             with self._cache_lock:
                 if len(self._fixed_block_mat_cache) >= _MAX_CACHE_ENTRIES:
                     self._fixed_block_mat_cache.clear()
@@ -858,7 +884,7 @@ class HPCBatchSimulator:
         col_dict: dict[str, np.ndarray],
         ops: _TensorOps,
     ) -> np.ndarray:
-        if not block.parameters:
+        if not block.parameters and len(block.qubits) <= 4:
             with self._cache_lock:
                 entry = self._fixed_block_diag_cache.get(id(block))
             if entry is not None and entry[0] is block:
@@ -900,7 +926,7 @@ class HPCBatchSimulator:
             diag = d_bcast if diag is None else (diag * d_bcast)
 
         assert diag is not None
-        if not block.parameters:
+        if not block.parameters and len(block.qubits) <= 4:
             diag = _as_c128_contig(diag)
             with self._cache_lock:
                 if len(self._fixed_block_diag_cache) >= _MAX_CACHE_ENTRIES:
@@ -1048,11 +1074,11 @@ class HPCBatchSimulator:
         blocks: tuple[FusedGateBlock, ...],
     ) -> tuple[int, np.ndarray | None]:
         """Compute and cache the shared statevector of leading non-parameterized blocks."""
-        ops_tuple = circuit.operations
-        ops_id = id(ops_tuple)
+        n = circuit.num_qubits
+        ops_id = (id(blocks), n)
         with self._cache_lock:
             id_entry = self._prefix_id_cache.get(ops_id)
-        if id_entry is not None and id_entry[0] is ops_tuple:
+        if id_entry is not None and id_entry[0] is blocks:
             return id_entry[1], id_entry[2]
 
         prefix_len = 0
@@ -1063,16 +1089,14 @@ class HPCBatchSimulator:
         if prefix_len == 0:
             return 0, None
 
-        n = circuit.num_qubits
         dim = 1 << n
         entry_bytes = dim * 16
         if entry_bytes > _MAX_PREFIX_ENTRY_BYTES:
             return 0, None
 
         key: tuple | None = (
-            ops_tuple,
+            blocks,
             n,
-            self.config.max_fused_qubits,
             self.config.enable_diagonal_fusion,
         )
         try:
@@ -1085,7 +1109,7 @@ class HPCBatchSimulator:
             with self._cache_lock:
                 if len(self._prefix_id_cache) >= _MAX_CACHE_ENTRIES:
                     self._prefix_id_cache.clear()
-                self._prefix_id_cache[ops_id] = (ops_tuple, cached[0], cached[1])
+                self._prefix_id_cache[ops_id] = (blocks, cached[0], cached[1])
             return cached
 
         p_state = np.zeros((1, dim), dtype=np.complex128)
@@ -1108,7 +1132,7 @@ class HPCBatchSimulator:
                 self._prefix_cache_bytes += entry_bytes
             if len(self._prefix_id_cache) >= _MAX_CACHE_ENTRIES:
                 self._prefix_id_cache.clear()
-            self._prefix_id_cache[ops_id] = (ops_tuple, prefix_len, prefix_vec)
+            self._prefix_id_cache[ops_id] = (blocks, prefix_len, prefix_vec)
         return prefix_len, prefix_vec
 
     def _run_chunk(
@@ -1189,6 +1213,11 @@ class HPCBatchSimulator:
                     xyz_entries.append((idx, j, coeff))
 
         dim = 1 << n
+        budget = resolve_memory_budget_bytes(self.config.max_memory_mb)
+        weight_bytes = 8 * num_obs * (len(z_words) + len(xyz_words))
+        if weight_bytes > budget:
+            raise ResourceError("HPCBatchSimulator observable weights exceed the memory budget.")
+        table_budget = min(_MAX_OBS_PLAN_TABLE_BYTES, (budget - weight_bytes) // 4)
 
         z_masks: np.ndarray | None = None
         z_weights: np.ndarray | None = None
@@ -1213,7 +1242,7 @@ class HPCBatchSimulator:
                 active_z_cols.size > 0
                 and n <= 63
                 and z_masks is not None
-                and dim * active_z_cols.size * 8 <= _MAX_OBS_PLAN_TABLE_BYTES
+                and dim * active_z_cols.size * 8 <= table_budget
             ):
                 basis = np.arange(dim, dtype=np.int64)
                 diag_mat = np.zeros((dim, active_z_cols.size), dtype=np.float64)
@@ -1231,6 +1260,7 @@ class HPCBatchSimulator:
                             diag_mat[:, col_i] += c * eigs
                 z_diag_matrix = np.ascontiguousarray(diag_mat)
                 z_diag_cols = active_z_cols
+                table_budget -= z_diag_matrix.nbytes
 
         xyz_flips: np.ndarray | None = None
         xyz_signs: np.ndarray | None = None
@@ -1308,7 +1338,7 @@ class HPCBatchSimulator:
                     and xyz_signs is not None
                     and xyz_y_cnts is not None
                     and half_dim > 0
-                    and half_dim * 16 <= _MAX_OBS_PLAN_TABLE_BYTES
+                    and half_dim * 16 <= table_budget
                 ):
                     groups_by_flip: dict[int, list[int]] = {}
                     for idx in general_indices:
@@ -1321,6 +1351,9 @@ class HPCBatchSimulator:
                     budget_ok = True
 
                     for f_int, word_indices in groups_by_flip.items():
+                        if total_table_bytes + half_dim * 16 > table_budget:
+                            budget_ok = False
+                            break
                         pivot = 1 << (f_int.bit_length() - 1)
                         idx_a = ((base_range & -pivot) << 1) | (base_range & (pivot - 1))
                         idx_b = idx_a ^ f_int
@@ -1335,7 +1368,7 @@ class HPCBatchSimulator:
                             active_re = np.flatnonzero(np.any(sub_w != 0.0, axis=0))
                             if active_re.size > 0:
                                 need = half_dim * (2 * 8 + active_re.size * 8)
-                                if total_table_bytes + need > _MAX_OBS_PLAN_TABLE_BYTES:
+                                if total_table_bytes + need > table_budget:
                                     budget_ok = False
                                     break
                                 mat_re = np.zeros((half_dim, active_re.size), dtype=np.float64)
@@ -1364,7 +1397,7 @@ class HPCBatchSimulator:
                             active_im = np.flatnonzero(np.any(sub_w != 0.0, axis=0))
                             if active_im.size > 0:
                                 need = half_dim * (2 * 8 + active_im.size * 8)
-                                if total_table_bytes + need > _MAX_OBS_PLAN_TABLE_BYTES:
+                                if total_table_bytes + need > table_budget:
                                     budget_ok = False
                                     break
                                 mat_im = np.zeros((half_dim, active_im.size), dtype=np.float64)
@@ -1425,6 +1458,20 @@ class HPCBatchSimulator:
             xyz_strided_2q=tuple(strided_2q_list),
             xyz_flip_groups=xyz_flip_groups,
             xyz_fallback_indices=tuple(fallback_indices),
+        )
+
+    @staticmethod
+    def _observable_plan_bytes(plan: _ObservablePlan) -> int:
+        groups = (
+            *plan.xyz_strided_1q,
+            *plan.xyz_strided_2q,
+            *(plan.xyz_flip_groups or ()),
+        )
+        return sum(
+            value.nbytes
+            for item in (plan, *groups)
+            for value in vars(item).values()
+            if isinstance(value, np.ndarray)
         )
 
     def _get_observable_plan(self, observables, n: int) -> _ObservablePlan:
@@ -1646,43 +1693,45 @@ class HPCBatchSimulator:
         _require_circuit(circuit)
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        from ..compute.kernel import check_qubit_memory_budget
-
-        check_qubit_memory_budget(
-            n,
-            exponent_scale=1,
-            itemsize=16,
-            copies=2,
-            max_memory_mb=self.config.max_memory_mb,
-            max_qubits=self.config.max_qubits,
-            label="HPCBatchSimulator statevector",
-        )
-
+        budget = self._state_budget(circuit)
         batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
-        blocks = self._get_fused_blocks(circuit)
         obs_plan = self._get_observable_plan(observables, n) if observables is not None else None
-
-        chunk = (
-            batch_size
-            if self.config.chunk_size is None
-            else min(batch_size, self.config.chunk_size)
+        if obs_plan is None:
+            shape, dtype = (batch_size, 1 << n), np.dtype(np.complex128)
+            readout_bytes = plan_bytes = 0
+        else:
+            shape = (batch_size,) if obs_plan.single else (batch_size, obs_plan.num_obs)
+            dtype = np.dtype(np.float64)
+            readout_bytes = 8 * (
+                len(obs_plan.z_words) + len(obs_plan.xyz_words) + 2 * obs_plan.num_obs
+            )
+            plan_bytes = self._observable_plan_bytes(obs_plan)
+        blocks, chunk = self._batch_plan(
+            circuit,
+            budget,
+            batch_size,
+            math.prod(shape) * dtype.itemsize,
+            reserved_bytes=plan_bytes + sum(v.nbytes for v in col_dict.values()),
+            readout_row_bytes=readout_bytes,
         )
+        if not batch_size:
+            return np.empty(shape, dtype=dtype)
         if chunk == batch_size:
             state = self._run_chunk(circuit, blocks, col_dict, batch_size)
             if obs_plan is None:
                 return state.copy() if self.config.reuse_buffers else state
             return self._compute_expectations(state, observables, n, plan=obs_plan)
 
-        outputs = []
+        output = np.empty(shape, dtype=dtype)
         for start in range(0, batch_size, chunk):
             end = min(batch_size, start + chunk)
             sub_cols = {k: v[start:end] for k, v in col_dict.items()}
             state = self._run_chunk(circuit, blocks, sub_cols, end - start)
             if obs_plan is None:
-                outputs.append(state.copy() if self.config.reuse_buffers else state)
+                output[start:end] = state
             else:
-                outputs.append(self._compute_expectations(state, observables, n, plan=obs_plan))
-        return np.concatenate(outputs, axis=0)
+                output[start:end] = self._compute_expectations(state, observables, n, plan=obs_plan)
+        return output
 
     def probabilities_batch(
         self,
@@ -1693,28 +1742,19 @@ class HPCBatchSimulator:
         _require_circuit(circuit)
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        from ..compute.kernel import check_qubit_memory_budget
-
-        check_qubit_memory_budget(
-            n,
-            exponent_scale=1,
-            itemsize=16,
-            copies=2,
-            max_memory_mb=self.config.max_memory_mb,
-            max_qubits=self.config.max_qubits,
-            label="HPCBatchSimulator statevector",
-        )
+        budget = self._state_budget(circuit)
 
         batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
         dim = 1 << n
         if batch_size == 0:
             return np.empty((0, dim), dtype=np.float64)
 
-        blocks = self._get_fused_blocks(circuit)
-        chunk = (
-            batch_size
-            if self.config.chunk_size is None
-            else min(batch_size, self.config.chunk_size)
+        blocks, chunk = self._batch_plan(
+            circuit,
+            budget,
+            batch_size,
+            8 * batch_size * dim,
+            reserved_bytes=sum(v.nbytes for v in col_dict.values()),
         )
         if chunk == batch_size:
             state = self._run_chunk(circuit, blocks, col_dict, batch_size)
@@ -1751,18 +1791,20 @@ class HPCBatchSimulator:
         if batch_size == 0:
             return [] if return_counts else np.empty((0, shots), dtype=np.int64)
 
+        budget = resolve_memory_budget_bytes(self.config.max_memory_mb)
+        if probs.nbytes + (batch_size + 2) * shots * 8 > budget:
+            raise ResourceError("HPCBatchSimulator samples exceed the memory budget.")
         rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
-        cdf = np.cumsum(probs, axis=-1)
+        cdf = np.cumsum(probs, axis=-1, out=probs)
         row_totals = cdf[:, -1:]
         safe_totals = np.where(row_totals > 0.0, row_totals, 1.0)
         cdf /= safe_totals
         cdf[:, -1] = 1.0
 
-        uniform = rng.random((batch_size, shots))
         samples = np.empty((batch_size, shots), dtype=np.int64)
         max_idx = dim - 1
         for b in range(batch_size):
-            idx = np.searchsorted(cdf[b], uniform[b], side="right")
+            idx = np.searchsorted(cdf[b], rng.random(shots), side="right")
             np.minimum(idx, max_idx, out=samples[b])
 
         if not return_counts:
@@ -1787,8 +1829,16 @@ class HPCBatchSimulator:
             raise ValidationError("batch_size must be a positive integer.")
 
         n = circuit.num_qubits
+        budget = self._state_budget(circuit)
         dim = 1 << n
         param_names = sorted(circuit.parameters)
+        blocks, _ = self._batch_plan(
+            circuit,
+            budget,
+            batch_size,
+            16 * batch_size * dim,
+            reserved_bytes=8 * batch_size * len(param_names),
+        )
         if param_names:
             rng = np.random.default_rng(seed)
             bindings_list = [
@@ -1797,8 +1847,6 @@ class HPCBatchSimulator:
             ]
         else:
             bindings_list = [{} for _ in range(batch_size)]
-
-        blocks = self._get_fused_blocks(circuit)
 
         # Warmup buffer allocation when reuse_buffers is enabled
         if self.config.reuse_buffers:
@@ -1915,19 +1963,9 @@ class HPCBatchSimulator:
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
             raise ValidationError("batch_size must be a positive integer.")
         n = circuit.num_qubits
-        from ..compute.kernel import check_qubit_memory_budget
-
-        check_qubit_memory_budget(
-            n,
-            exponent_scale=1,
-            itemsize=16,
-            copies=2,
-            max_memory_mb=self.config.max_memory_mb,
-            max_qubits=self.config.max_qubits,
-            label="HPCBatchSimulator statevector",
-        )
+        budget = self._state_budget(circuit)
         dim = 1 << n
-        blocks = self._get_fused_blocks(circuit)
+        blocks = self._get_fused_blocks(circuit, budget - 5 * dim * 16)
         flops_per_circuit = 0.0
         diag_blocks = 0
         max_mat_bytes = 0
@@ -1978,17 +2016,7 @@ class HPCBatchSimulator:
         _require_circuit(circuit)
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        from ..compute.kernel import check_qubit_memory_budget
-
-        check_qubit_memory_budget(
-            n,
-            exponent_scale=1,
-            itemsize=16,
-            copies=2,
-            max_memory_mb=self.config.max_memory_mb,
-            max_qubits=self.config.max_qubits,
-            label="HPCBatchSimulator statevector",
-        )
+        budget = self._state_budget(circuit)
 
         batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
         single_obs = isinstance(
@@ -2038,23 +2066,30 @@ class HPCBatchSimulator:
                                 "Circuit gate parameter evaluated to a non-finite value."
                             )
 
-        result = np.zeros((batch_size, len(names)), dtype=np.float64)
+        output_bytes = 8 * batch_size * len(names)
+        reserved_bytes = values.nbytes + sum(v.nbytes for v in col_dict.values())
+        if output_bytes + reserved_bytes > budget:
+            raise ResourceError("HPCBatchSimulator VJP inputs and output exceed the memory budget.")
         if batch_size == 0 or not any(derivatives):
-            return result
+            return np.zeros((batch_size, len(names)), dtype=np.float64)
+        blocks, chunk = self._batch_plan(
+            circuit,
+            budget,
+            batch_size,
+            output_bytes,
+            reserved_bytes=reserved_bytes,
+            state_buffers=8,
+            readout_row_bytes=8 * (len(obs) + len(names)),
+        )
+        result = np.zeros((batch_size, len(names)), dtype=np.float64)
 
         first_param_op = next(i for i, d in enumerate(derivatives) if d)
         active_ops = circuit.operations[first_param_op:]
         active_derivs = derivatives[first_param_op:]
         num_active_ops = len(active_ops)
 
-        blocks = self._get_fused_blocks(circuit)
         ops = self._ops
         dim = 1 << n
-        chunk = (
-            batch_size
-            if self.config.chunk_size is None
-            else min(batch_size, self.config.chunk_size)
-        )
 
         for start in range(0, batch_size, chunk):
             end = min(batch_size, start + chunk)

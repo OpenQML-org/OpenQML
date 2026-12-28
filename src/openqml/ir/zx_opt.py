@@ -8,7 +8,6 @@ import math
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 from typing import Literal
 
 import numpy as np
@@ -26,7 +25,6 @@ _EIGHTH_PI = 0.125 * math.pi
 _INV_PI = 1.0 / math.pi
 _INV_TWO_PI = 1.0 / _TWO_PI
 
-_DYADIC_DENOMS = (1, 2, 4, 8, 16)
 _ROT_AXES = frozenset({"rx", "ry", "rz"})
 _PHASE_GATE_NAMES = frozenset({"z", "s", "sdg", "t", "tdg"})
 _PHASE_SHIFT_NAMES = frozenset({"p", "s", "sdg", "t", "tdg", "z"})
@@ -41,16 +39,6 @@ _SPIDER_X = 2
 
 def _wrap_angle(theta: float) -> float:
     return float(math.remainder(float(theta), _TWO_PI))
-
-
-def _as_exact_dyadic(theta: float, tol: float = 1e-11) -> Fraction | None:
-    """Detect if theta / pi is an exact dyadic rational k / 2^m (Clifford+T)."""
-    ratio = math.remainder(float(theta), _TWO_PI) * _INV_PI
-    for denom in _DYADIC_DENOMS:
-        k = round(ratio * denom)
-        if abs(ratio - k / denom) <= tol:
-            return Fraction(k, denom)
-    return None
 
 
 def _is_t_angle(theta: float, tol: float = 1e-11) -> bool:
@@ -101,14 +89,6 @@ def _count_t_and_cnots(circuit: Circuit) -> tuple[int, int]:
             if _is_t_angle(_eval_angle(op.params[0])):
                 t_total += 1
     return t_total, cx_total
-
-
-def _count_t_gates(circuit: Circuit) -> int:
-    return _count_t_and_cnots(circuit)[0]
-
-
-def _count_cnots(circuit: Circuit) -> int:
-    return _count_t_and_cnots(circuit)[1]
 
 
 def _matrix_to_bitmasks(mat: np.ndarray) -> list[int]:

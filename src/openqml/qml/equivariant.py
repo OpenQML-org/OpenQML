@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -127,10 +126,6 @@ def equivariant_ansatz(
     raise ValidationError(
         f"Unsupported symmetry {symmetry!r}. Expected 'su2', 'z2_flip', 'z2_parity', or 'sn'."
     )
-
-
-def _permute_pauli(paulis: str, perm: Sequence[int]) -> str:
-    return "".join(paulis[i] for i in perm)
 
 
 def twirl_observable(

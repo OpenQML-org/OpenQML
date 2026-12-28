@@ -779,9 +779,6 @@ class _CHFormState:
             if (F[p] & ctrl_mask).bit_count() & 1:
                 F[p] ^= bt
 
-    def _right_cx(self, a: int, b: int) -> None:
-        self._right_cx_fanout(a, 1 << b)
-
     def left_h(self, q: int) -> None:
         self._amp_tables = None
         self._gt_int_cache = None

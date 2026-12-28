@@ -2226,30 +2226,6 @@ def _lightsabre_route_dag(
     return routed, initial_layout, final_layout, swap_count
 
 
-def _lightsabre_route(
-    circuit: Circuit,
-    target: BackendTarget,
-    *,
-    lookahead_size: int = 20,
-    lookahead_weight: float = 0.5,
-    decay_delta: float = 0.001,
-    seed: int | None = None,
-) -> tuple[Circuit, dict[int, int], dict[int, int], int]:
-    """LightSABRE-style SWAP router with lookahead, decay, and release-valve deadlock breaker."""
-    dag = _build_routing_dag(circuit)
-    routed, init_layout, final_layout, swap_count = _lightsabre_route_dag(
-        dag,
-        circuit,
-        target,
-        lookahead_size=lookahead_size,
-        lookahead_weight=lookahead_weight,
-        decay_delta=decay_delta,
-        seed=seed,
-    )
-    assert routed is not None
-    return routed, init_layout, final_layout, swap_count
-
-
 @dataclass(frozen=True)
 class TranspileResult:
     """Output of hardware-aware transpilation with layout and routing telemetry."""

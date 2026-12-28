@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from openqml.autodiff.adjoint import adjoint_vjp
-from openqml.errors import ValidationError
+from openqml.errors import ResourceError, ValidationError
 from openqml.ir.core import Circuit
 from openqml.ir.observables import (
     Hamiltonian,
@@ -55,8 +55,7 @@ def _make_bindings_list(
     rng = np.random.default_rng(seed)
     names = sorted(circuit.parameters)
     return [
-        {name: float(rng.uniform(-math.pi, math.pi)) for name in names}
-        for _ in range(batch_size)
+        {name: float(rng.uniform(-math.pi, math.pi)) for name in names} for _ in range(batch_size)
     ]
 
 
@@ -244,12 +243,75 @@ class TestHPCBatchCorrectness:
         got = sim.vjp_batch(c, bindings, obs, cotangents)
 
         names = sorted(c.parameters)
-        ref = np.asarray(adjoint_vjp(c, obs, bindings, cotangents, parameters=names), dtype=np.float64)
+        ref = np.asarray(
+            adjoint_vjp(c, obs, bindings, cotangents, parameters=names), dtype=np.float64
+        )
 
         assert np.max(np.abs(got - ref)) < 1e-10
 
 
 class TestHPCBatchCachingAndValidation:
+    @pytest.mark.parametrize("scalar", [1, np.float32(0.25), np.array(0.5, dtype=np.float32)])
+    def test_scalar_binding_broadcast_is_dtype_independent(self, scalar):
+        c = Circuit(2).ry(Parameter("a"), 0).rx(Parameter("b"), 1)
+        sim = HPCBatchSimulator()
+        values = np.array([0.2, 0.4, 0.7])
+        actual = sim.run_batch(c, {"a": scalar, "b": values})
+        expected = statevector(c, {"a": float(scalar), "b": values}, backend="numpy")
+        np.testing.assert_allclose(actual, expected, atol=1e-13)
+
+    def test_prefix_cache_distinguishes_register_widths(self):
+        first = Circuit(1).h(0)
+        wide = Circuit(3, first.operations)
+        assert first.operations is wide.operations
+        sim = HPCBatchSimulator()
+        for circuit in (first, wide, first, wide):
+            expected = statevector(circuit, backend="numpy")
+            result = sim.run_batch(circuit, None)
+            assert result.shape == (1, 1 << circuit.num_qubits)
+            np.testing.assert_allclose(result[0], expected, atol=1e-13)
+
+    @pytest.mark.parametrize("width", [1, 5, 6, 1000])
+    @pytest.mark.parametrize("use_cpu", [False, True])
+    def test_general_fusion_widths_and_parameterized_blocks(self, width, use_cpu):
+        theta = Parameter("theta")
+        c = Circuit(6).h(0)
+        for i in range(5):
+            c = c.cx(i, i + 1)
+        c = c.ry(theta, 5).rzz(0.2, 5, 0).rx(theta / 3, 1)
+        values = {"theta": np.array([0.17, 0.41, 0.73])}
+        sim = HPCBatchSimulator(HPCBatchConfig(max_fused_qubits=width, use_cpu_kernels=use_cpu))
+        expected = statevector(c, values, backend="numpy", fusion=False)
+        np.testing.assert_allclose(sim.run_batch(c, values), expected, atol=1e-13)
+        obs = PauliString("ZIIIIZ")
+        ref = adjoint_vjp(c, (obs,), values, np.ones((3, 1)))
+        np.testing.assert_allclose(
+            sim.vjp_batch(c, values, (obs,), np.ones((3, 1))), ref, atol=1e-12
+        )
+
+    def test_adaptive_batch_chunks_and_output_memory_admission(self, monkeypatch):
+        c = Circuit(5).ry(Parameter("a"), 0).cx(0, 4)
+        sim = HPCBatchSimulator(HPCBatchConfig(max_memory_mb=0.015, max_fused_qubits=10))
+        rows = np.linspace(0.1, 0.5, 12)
+        obs = PauliString("IIIIZ")
+        chunks = []
+        run = sim._run_chunk
+
+        def record(circuit, blocks, columns, size):
+            chunks.append(size)
+            return run(circuit, blocks, columns, size)
+
+        monkeypatch.setattr(sim, "_run_chunk", record)
+        actual = sim.run_batch(c, {"a": rows}, observables=obs)
+        np.testing.assert_allclose(actual, np.cos(rows), atol=1e-13)
+        assert sum(chunks) == len(rows) and max(chunks) < len(rows)
+        with pytest.raises(ResourceError, match="memory budget"):
+            sim.run_batch(c, {"a": np.zeros(64)})
+        with pytest.raises(ResourceError, match="memory budget"):
+            sim.probabilities_batch(c, {"a": np.zeros(64)})
+        with pytest.raises(ResourceError, match="samples"):
+            sim.sample_batch(c, {"a": 0.1}, shots=5000)
+
     def test_shared_prefix_and_observable_plan_caches(self) -> None:
         c = _make_vqe_circuit(6, layers=2, prefix_layers=2)
         bindings = _make_bindings_list(c, 8, seed=11)
@@ -320,9 +382,7 @@ class TestHPCBatchCachingAndValidation:
 def test_strict_lazy_imports_subprocess() -> None:
     repo_src = str(Path(__file__).resolve().parents[1] / "src")
     env = dict(os.environ)
-    env["PYTHONPATH"] = (
-        f"{repo_src}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_src
-    )
+    env["PYTHONPATH"] = f"{repo_src}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_src
     code = (
         "import sys, openqml, openqml.sim, openqml.sim.hpc_batch; "
         "bad = [m for m in ('torch', 'triton', 'jax', 'flax', 'optax') if m in sys.modules]; "

@@ -700,18 +700,6 @@ def _score_wire_assignments_batch(
     return best_score, assigns[best_i].copy()
 
 
-def _evaluate_wire_partition_cost(
-    circuit: Circuit, op_to_part: list[int]
-) -> tuple[int, int, int] | None:
-    """Return (num_cuts, max_qubits, size_diff) or None if any partition is empty or >= n qubits."""
-    non_barrier, first_ops, edge_u, edge_v = _prepare_wire_cost_arrays(circuit)
-    assign_arr = np.asarray(op_to_part, dtype=np.uint8).reshape(1, -1)
-    res = _score_wire_assignments_batch(
-        assign_arr, circuit.num_qubits, non_barrier, first_ops, edge_u, edge_v
-    )
-    return None if res is None else res[0]
-
-
 def _auto_bisect_wire_cut(circuit: Circuit) -> tuple[tuple[int, ...], ...]:
     """Find a bisection of circuit operations minimizing cut wires with max_qubits < n."""
     n = circuit.num_qubits
