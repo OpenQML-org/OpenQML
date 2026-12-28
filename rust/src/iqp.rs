@@ -1,13 +1,13 @@
 //! Fused phase materialization for Walsh evaluation of diagonal circuits.
 
-use std::thread;
+use std::{mem::MaybeUninit, thread};
 
 use crate::ffi::{buffer, buffer_mut};
 
-fn phase_chunk(angles: &[f64], out: &mut [[f64; 2]]) {
+fn phase_chunk(angles: &[f64], out: &mut [MaybeUninit<[f64; 2]>]) {
     for (&angle, pair) in angles.iter().zip(out) {
         let (sin, cos) = angle.sin_cos();
-        *pair = [cos, -sin];
+        pair.write([cos, -sin]);
     }
 }
 
@@ -20,7 +20,9 @@ pub unsafe extern "C" fn openqml_iqp_phases(
     let (Some(phases), Some(output)) = (unsafe {
         (
             buffer(phases, length),
-            buffer_mut(output.cast::<[f64; 2]>(), length),
+            // Python allocates an empty NumPy buffer. Only a successful
+            // return tells the caller every complex lane was initialized.
+            buffer_mut(output.cast::<MaybeUninit<[f64; 2]>>(), length),
         )
     }) else {
         return 0;
