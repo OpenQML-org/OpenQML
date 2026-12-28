@@ -157,3 +157,10 @@ The OpenQML implementation includes an explicit martingale normalization and
 should be evaluated against classical models on held-out market observations.
 It is opt-in: it does not replace the established pricing paths, establish
 cross-maturity arbitrage freedom.
+
+
+## Sparse circuit execution for cardinality portfolios
+
+`CardinalityQAOAPlan.value_and_gradient(weights)` returns the exact circuit energy and gradient together through a reusable Pauli rewind plan. Choose `backend="pauli-rewind"` in `expectation` for a batch of concrete weight vectors. Use `prepare_rewind` to configure native execution, support and work budgets explicitly. Framework training can use the same circuit and observables through `to_spec()` and the sparse gradient method.
+
+For shot-based portfolio candidates, `sample` and `solve` accept `backend="mps"`. The shared simulator can also select MPS measurement automatically when a connected unitary component cannot fit its dense statevector in the memory budget. This path retains the full admitted MPS bond spaces and does not relax the cardinality constraint or bypass the classical cost-gain check. Exact support and bond dimensions can still be expensive on strongly entangling problems; admitted circuit size is determined by the memory and execution budgets.

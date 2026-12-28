@@ -5,6 +5,7 @@ import math
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import NamedTuple
 
 import numpy as np
@@ -496,6 +497,26 @@ class CardinalityQAOAPlan:
         values = _fixed(weights, (len(self.spec.weight_parameters),))
         return self.spec.circuit.bind(dict(zip(self.spec.weight_parameters, values, strict=True)))
 
+    def prepare_rewind(self, **options):
+        """Compile the exact sparse energy and gradient engine for repeated optimization."""
+        from ..autodiff.pauli_rewind import PauliRewindPlan
+
+        options.setdefault("max_memory_mb", self.problem.max_memory_mb)
+        options.setdefault("max_operations", self.max_operations)
+        return PauliRewindPlan(
+            self.spec.circuit, self.spec.observables, self.spec.weight_parameters, **options
+        )
+
+    @cached_property
+    def _rewind(self):
+        return self.prepare_rewind()
+
+    def value_and_gradient(self, weights):
+        """Return exact energy and gradient using the reusable native sparse sweep."""
+        values = _fixed(weights, (len(self.spec.weight_parameters),))
+        bindings = dict(zip(self.spec.weight_parameters, values, strict=True))
+        return self._rewind.value_and_vjp(bindings, [1.0])
+
     def expectation(self, weights, *, backend=None, dense_qubit_limit=16, **options):
         from ..sim.dense import expectations
 
@@ -503,10 +524,29 @@ class CardinalityQAOAPlan:
         w = ops.real(weights)
         if w.shape[-1:] != (len(self.spec.weight_parameters),):
             raise ValidationError("QAOA weight width differs from the circuit.")
+        if options.get("max_qubits") is not None and self.problem.num_assets > integer(
+            options["max_qubits"], "max_qubits", 1
+        ):
+            raise ResourceError("QAOA source exceeds the explicit max_qubits limit.")
         if not self.spec.weight_parameters:
-            return ops.sum(w) * 0
+            selection = (
+                self.problem._diagonal_seed()
+                if self.initial_selection is None
+                else _bits(self.initial_selection, self.problem.num_assets)
+            )
+            return ops.sum(w, axis=-1) * 0 + self.problem.cost(selection)
         options.setdefault("max_memory_mb", self.problem.max_memory_mb)
         selected = ops.name if backend is None else backend
+        if isinstance(selected, str) and selected == "pauli-rewind":
+            values = _fixed(w)
+            flat = values.reshape(-1, len(self.spec.weight_parameters))
+            plan = (
+                self._rewind
+                if options["max_memory_mb"] == self.problem.max_memory_mb
+                else self.prepare_rewind(max_memory_mb=options["max_memory_mb"])
+            )
+            columns = {name: flat[:, j] for j, name in enumerate(self.spec.weight_parameters)}
+            return plan.expectations(columns, batch_size=len(flat))[:, 0].reshape(values.shape[:-1])
         scalable_req = isinstance(selected, str) and selected in {"mps", "pauli_prop", "router"}
         auto_scalable = selected in {"auto", "numpy"} and self.problem.num_assets > int(
             dense_qubit_limit
@@ -518,15 +558,23 @@ class CardinalityQAOAPlan:
             obs = self.spec.observables[0]
             engine = selected if scalable_req else "mps"
             if engine == "mps":
+                from ..runtime.backends import ExecutionOptions
                 from ..sim._mps import MPSBackend
 
                 mps = MPSBackend()
+                opts = ExecutionOptions(
+                    max_memory_mb=options["max_memory_mb"], max_qubits=options.get("max_qubits")
+                )
                 for idx_r, row in enumerate(flat_rows):
-                    out_vals[idx_r] = float(np.real(mps.readout(self.bound(row), (obs,)).values[0]))
+                    out_vals[idx_r] = float(
+                        np.real(mps.readout(self.bound(row), (obs,), options=opts).values[0])
+                    )
             elif engine == "pauli_prop":
                 from ..sim.pauli_prop import PauliPropagationPlan
 
-                plan = PauliPropagationPlan(self.spec.circuit, obs)
+                plan = PauliPropagationPlan(
+                    self.spec.circuit, obs, max_memory_mb=options["max_memory_mb"]
+                )
                 for idx_r, row in enumerate(flat_rows):
                     bind = dict(zip(self.spec.weight_parameters, row, strict=True))
                     out_vals[idx_r] = float(plan.run(bind).expectation)

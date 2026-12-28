@@ -61,6 +61,12 @@ Qiskit and OpenQASM 3 along with JSON and IR preserve lowered stores. The built-
 
 Assignment-by-copy semantics follow the [OpenQASM specification](https://openqasm.com/language/classical.html). Control-versus-data storage separation follows compiler practice discussed in [QuCtrl-BELL (arXiv:2605.22433)](https://arxiv.org/abs/2605.22433) without targeting its hardware controller.
 
+## Shared native execution
+
+`UnifiedExecutionSession(backend="mps")` samples converted, bound unitary circuits and terminal classical records through the simulator's exact CPU MPS engine. The shared native sampler contracts each realized measurement prefix once and uses multiple CPU threads when the workload warrants it. With automatic local sampling, connected circuit components that exceed dense-state memory can use this engine without an explicit backend selection. Mid-circuit measurements and feedback still use their corresponding dynamic-circuit execution paths.
+
+Sampler results preserve the requested bit order and report the actual simulator backend. Sparse Pauli strings and Hamiltonians remain sparse during OpenQML observable conversion, including when wire order reverses. This avoids constructing full-width Pauli words for sparse estimator workloads.
+
 ## Convert a circuit
 
 ```python

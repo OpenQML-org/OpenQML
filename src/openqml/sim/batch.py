@@ -452,10 +452,13 @@ def execute_batch(
 
     for c in values:
         check_effects(c, device)
+    from ._mps import MPSBackend
+
     if (
         shots is not None
         and device.capabilities.native_sampling
         and not isinstance(device, StabilizerBackend)
+        and not (classical_bits is not None and isinstance(device, MPSBackend))
     ):
         if max_loop_steps != 100_000 and any(c.has_runtime_control for c in values):
             raise ValidationError("max_loop_steps applies to local NumPy execution.")

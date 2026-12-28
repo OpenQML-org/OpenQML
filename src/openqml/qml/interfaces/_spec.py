@@ -28,6 +28,8 @@ def default_layer_backend(
     """
     if backend is not None:
         return backend
+    if gradient_method == "pauli-rewind":
+        return "numpy"
     if native_contract:
         return native
     from ...runtime.backends import _LOCK, _REGISTRY, ExecutionOptions, get_backend
@@ -190,7 +192,7 @@ class LayerSpecMixin:
             isinstance(backend, str)
             and backend == "numpy"
             and "reduce_readout" not in kwargs
-            and kwargs.get("gradient_method") != "adjoint"
+            and kwargs.get("gradient_method") not in {"adjoint", "pauli-rewind"}
             and not spec.circuit.has_effects
             and isinstance(observables, (tuple, list))
             and any(isinstance(o, (SparsePauliString, SparseHamiltonian)) for o in observables)
@@ -571,18 +573,19 @@ def resolve_gradient_method(circuit, backend, method, limits):
         "parameter-shift",
         "batched-shift",
         "adjoint",
+        "pauli-rewind",
     }:
         raise ValidationError(
-            "gradient_method must be auto, parameter-shift, batched-shift or adjoint."
+            "gradient_method must be auto, parameter-shift, batched-shift, adjoint or pauli-rewind."
         )
     native = isinstance(backend, str) and backend in {"torch", "jax"}
     if method == "auto":
         return "backprop" if native else "parameter-shift"
     if native:
         raise ValidationError("Explicit numerical gradient methods require an external backend.")
-    if method == "adjoint":
+    if method in {"adjoint", "pauli-rewind"}:
         if not isinstance(backend, str) or backend != "numpy":
-            raise ValidationError("Adjoint gradients require backend='numpy'.")
+            raise ValidationError("Adjoint and Pauli rewind gradients require backend='numpy'.")
         # AdjointPlan checks the source limit and budgets each readout cone
         # during prepare_gradients. A dense-only admission here would reject it.
     return method
@@ -653,6 +656,18 @@ def prepare_gradients(layer):
     names = tuple(
         name for name in layer.input_parameters + layer.weight_parameters if name in active
     )
+    if layer.gradient_method == "pauli-rewind":
+        from ...autodiff.pauli_rewind import PauliRewindPlan
+
+        maximum = layer.limits["max_qubits"]
+        if maximum is not None and layer.circuit.num_qubits > integer(maximum, "max_qubits", 1):
+            raise ResourceError("Circuit width exceeds the explicit max_qubits limit.")
+        return PauliRewindPlan(
+            layer.circuit,
+            layer.observables,
+            names,
+            max_memory_mb=layer.limits["max_memory_mb"],
+        ), None
     if layer.gradient_method == "adjoint":
         from ...autodiff.adjoint import AdjointPlan
 
@@ -718,6 +733,9 @@ def numeric_linearization(layer, weights, inputs):
 
 
 def numeric_expectations(layer, weights, inputs):
+    if layer.gradient_method == "pauli-rewind":
+        columns, count = numeric_columns(layer, weights, inputs)
+        return layer.adjoint_plan.expectations(columns, batch_size=count)
     if layer.adjoint_plan is not None:
         columns, count = numeric_columns(layer, weights, inputs)
         return layer.adjoint_plan.expectations(
@@ -817,7 +835,12 @@ def numeric_vjp(layer, weights, inputs, cotangents, *, input_grad=True, weight_g
         if name in active
     )
     cotangents = np.asarray(cotangents).reshape(count, len(layer.observables))
-    if layer.adjoint_plan is not None:
+    if layer.gradient_method == "pauli-rewind":
+        plan = layer.adjoint_plan
+        grad = plan.vjp_batch(columns, cotangents, batch_size=count)
+        positions = {name: i for i, name in enumerate(plan.parameters)}
+        values = grad[:, [positions[name] for name in selected]]
+    elif layer.adjoint_plan is not None:
         values = layer.adjoint_plan.vjp(
             columns,
             cotangents,
@@ -869,7 +892,22 @@ def numeric_jvp(layer, weights, inputs, weight_tangent, input_tangent):
         count, len(layer.weight_parameters)
     )
     directions = np.concatenate((dx, dw), axis=-1)[:, indices]
-    if layer.adjoint_plan is not None:
+    if layer.gradient_method == "pauli-rewind":
+        plan = layer.adjoint_plan
+        positions = {name: i for i, name in enumerate(names)}
+        direction = directions[:, [positions[name] for name in plan.parameters]]
+        get_compute_kernel().admit(
+            count * (2 * len(layer.observables) + 3 * len(names)), layer.limits["max_memory_mb"]
+        )
+        result = np.empty((count, len(layer.observables)))
+        cotangent = np.zeros_like(result)
+        for j in range(len(layer.observables)):
+            cotangent[:, j] = 1.0
+            result[:, j] = np.sum(
+                plan.vjp_batch(columns, cotangent, batch_size=count) * direction, axis=1
+            )
+            cotangent[:, j] = 0.0
+    elif layer.adjoint_plan is not None:
         result = layer.adjoint_plan.jvp(
             columns,
             directions,

@@ -4,6 +4,22 @@ Hybrid training in OpenQML runs inside your deep learning framework's own loss a
 
 Start with the [layer examples](deep-learning.md#neural-network-layers). For external hardware execution and shifted gradient costs, see [runtime dispatch](runtime.md#cost-aware-training).
 
+## Reversible sparse gradients
+
+PyTorch, JAX and Flax quantum layers accept `gradient_method="pauli-rewind"` for exact first-order expectation training on supported unitary circuits. When no backend is specified, this selects the CPU simulator bridge. Rust processes batches of bindings and weighted observable cotangents in parallel when the native library is installed. It propagates an observable backward and reconstructs its support during the reverse sweep rather than storing dense quantum states or repeating one shifted circuit per parameter.
+
+```python
+from openqml.qml.interfaces.torch import QuantumLayer
+
+
+def make_sparse_layer(spec):
+    return QuantumLayer.from_spec(spec, gradient_method="pauli-rewind")
+```
+
+The external bridge supports reverse-mode gradients with respect to inputs and weights, as well as first-order directional derivatives. JAX can compile the surrounding computation with `jit`; the simulator call itself remains a host callback, not a GPU-native XLA operation. Choose a native tensor backend for higher derivatives. Exact sparse support may still grow exponentially, in which case the plan raises a resource error. This option does not truncate Pauli terms or alter the objective.
+
+The `MPSBornMachine.sample` method uses the same right-canonical measurement kernel as the simulator, with `backend="auto"` and workload-based CPU threading by default. Its output remains an int8 binary array. Seeds select independent joint samples in row order; the sequence of draws differs from older column-by-column versions.
+
 ## Truncation bounds on decisions and gradients
 
 For unitary layers backed by truncated tensor networks, OpenQML can certify individual classification decisions and weight gradients.

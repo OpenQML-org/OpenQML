@@ -2511,15 +2511,32 @@ def _execute(
             from ._sparse_sampling import sample_components
 
             try:
-                counts = sample_components(bound, shots, options, classical_bits)
+                measured = sample_components(
+                    bound, shots, options, classical_bits, report_backend=True
+                )
             except ResourceError:
                 if not dense_fits:
                     raise
             else:
-                if counts is not None:
+                if measured is not None:
+                    counts, engine = measured
                     return ExecutionResult(
-                        "numpy", None, None, counts, classical_bits=classical_bits
+                        engine, None, None, counts, classical_bits=classical_bits
                     )
+    if shots is not None:
+        from ._mps import MPSBackend
+
+        if isinstance(device, MPSBackend):
+            from ._sparse_sampling import sample_components
+
+            if not device.capabilities.native_sampling:
+                raise ValidationError("MPS sampling requires the exact CPU backend.")
+            counts = sample_components(bound, shots, options, classical_bits, mps=device)
+            if counts is None:
+                raise ValidationError(
+                    "MPS sampling requires a unitary circuit with terminal writes."
+                )
+            return ExecutionResult(device.name, None, None, counts, classical_bits=classical_bits)
     if adaptive:
         device = get_backend("numpy")
     if (

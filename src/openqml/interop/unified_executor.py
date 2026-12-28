@@ -380,6 +380,25 @@ class EndiannessNormalizer:
                 f"Expected one of {sorted(allowed_formats)}."
             )
 
+        if fmt == "openqml" and isinstance(obs, (SparsePauliString, SparseHamiltonian)):
+            if obs.num_qubits != nq:
+                raise ValidationError("Sparse observable width differs from the program.")
+            terms = (obs,) if isinstance(obs, SparsePauliString) else obs.terms
+            groups = {}
+            for term in terms:
+                sites = tuple(
+                    sorted(
+                        (nq - 1 - q, axis) if src != tgt else (q, axis) for q, axis in term.sites
+                    )
+                )
+                groups.setdefault(sites, []).append(term.coefficient)
+            combined = [
+                SparsePauliString(nq, sites, value)
+                for sites, coeffs in groups.items()
+                if (value := math.fsum(coeffs)) != 0.0
+            ] or [SparsePauliString(nq, (), 0.0)]
+            return combined[0] if len(combined) == 1 else SparseHamiltonian(tuple(combined))
+
         raw_terms = cls._parse_observable_terms(obs, nq)
         flip = src != tgt
         grouped: dict[str, list[float]] = {}
@@ -573,6 +592,9 @@ class UnifiedExecutionSession:
                 base_meta["requested_backend"] = backend_name
                 base_meta["backend"] = "numpy"
             sim_res = _dense_execute(circuit, backend=dense_backend, shots=n_shots, seed=run_seed)
+            if sim_res.backend != base_meta["backend"]:
+                base_meta.setdefault("requested_backend", backend_name)
+                base_meta["backend"] = sim_res.backend
             raw_counts = dict(sim_res.counts)
             bit_len = (
                 len(next(iter(raw_counts)))
@@ -638,17 +660,25 @@ class UnifiedExecutionSession:
             base_meta["shots"] = n_shots
         else:
             rng = np.random.default_rng(None if run_seed is None else int(run_seed))
-            terms = (obs_openqml,) if isinstance(obs_openqml, PauliString) else obs_openqml.terms
+            terms = (
+                (obs_openqml,)
+                if isinstance(obs_openqml, (PauliString, SparsePauliString))
+                else obs_openqml.terms
+            )
             exp_val = 0.0
             for term in terms:
-                if set(term.paulis) <= {"I"}:
+                if isinstance(term, SparsePauliString):
+                    identity = not term.sites
+                    unit = SparsePauliString(n_qubits, term.sites, 1.0)
+                else:
+                    identity = set(term.paulis) <= {"I"}
+                    unit = PauliString(term.paulis, 1.0)
+                if identity:
                     est_term = 1.0
                 else:
                     exact_mu = float(
                         np.clip(
-                            _dense_expectation(
-                                circuit, PauliString(term.paulis, 1.0), backend=active_backend
-                            ),
+                            _dense_expectation(circuit, unit, backend=active_backend),
                             -1.0,
                             1.0,
                         )

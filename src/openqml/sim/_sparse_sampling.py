@@ -121,7 +121,34 @@ def _apply_permutations(ones, permutations):
             ones.symmetric_difference_update((qs[-1],))
 
 
-def sample_components(circuit, shots, options, classical_bits):
+def _extend_mps(counts, child, keep, width, remaining, rng, backend):
+    """Join samples from a connected MPS block into the existing histogram."""
+    # The prior histogram remains resident. Give each of the new histogram
+    # and the streamed measurements its own bounded workspace.
+    histogram = remaining // 2
+    work = remaining - histogram
+    item_bytes = 160 + (width + len(keep) + 6) // 7
+    if histogram < item_bytes:
+        raise ResourceError("MPS sample histogram exceeds max_memory_mb.")
+    parents = iter(counts.items())
+    prefix, multiplicity = next(parents)
+    result = {}
+    shift = len(keep)
+    padding = (-shift) % 8
+    for block in backend._sample_bits(child, keep, sum(counts.values()), rng, work):
+        packed = np.packbits(block, axis=1, bitorder="big")
+        for row in packed:
+            if multiplicity == 0:
+                prefix, multiplicity = next(parents)
+            outcome = (prefix << shift) | (int.from_bytes(row, "big") >> padding)
+            if outcome not in result and (len(result) + 1) * item_bytes > histogram:
+                raise ResourceError("MPS sample histogram exceeds max_memory_mb.")
+            result[outcome] = result.get(outcome, 0) + 1
+            multiplicity -= 1
+    return result
+
+
+def sample_components(circuit, shots, options, classical_bits, *, mps=None, report_backend=False):
     """Return joint counts, or defer programs with effects to the density backend."""
     from .dense import statevector
     from .measurement import marginal_probabilities
@@ -163,6 +190,7 @@ def sample_components(circuit, shots, options, classical_bits):
             required.update(op.qubits)
     rng = np.random.default_rng(options.seed)
     counts, lanes = {0: shots}, []
+    used_mps = mps is not None
     for wires, _, child in components:
         keep = [i for i, q in enumerate(wires) if required is None or q in required]
         if not keep:
@@ -170,14 +198,34 @@ def sample_components(circuit, shots, options, classical_bits):
         remaining = budget - len(counts) * (160 + (len(lanes) + 6) // 7)
         if remaining <= 0:
             raise ResourceError("Component sampling exceeds max_memory_mb.")
-        state = statevector(child, backend="numpy", max_memory_mb=remaining / 2**20)
-        probabilities = np.abs(state) ** 2
-        del state
-        if len(keep) != len(wires):
-            probabilities = marginal_probabilities(probabilities, keep)
+        probabilities = None
+        if mps is None:
+            try:
+                state = statevector(child, backend="numpy", max_memory_mb=remaining / 2**20)
+            except ResourceError:
+                pass
+            else:
+                probabilities = np.abs(state) ** 2
+                del state
+        if probabilities is None:
+            from ._mps import MPSBackend
+
+            counts = _extend_mps(
+                counts,
+                child,
+                keep,
+                len(lanes),
+                remaining,
+                rng,
+                mps if mps is not None else MPSBackend(layout="auto"),
+            )
+            used_mps = True
+        else:
+            if len(keep) != len(wires):
+                probabilities = marginal_probabilities(probabilities, keep)
+            counts = _extend(counts, probabilities, len(lanes) + len(keep), budget, rng)
+            del probabilities
         lanes.extend(wires[i] for i in keep)
-        counts = _extend(counts, probabilities, len(lanes), budget, rng)
-        del probabilities
 
     budget -= len(counts) * (160 + (len(lanes) + 6) // 7)
     result = {}
@@ -202,4 +250,4 @@ def sample_components(circuit, shots, options, classical_bits):
             if budget < width:
                 raise ResourceError("Sample count strings exceed max_memory_mb.")
         result[key] = result.get(key, 0) + multiplicity
-    return result
+    return (result, "mps" if used_mps else "numpy") if report_backend else result

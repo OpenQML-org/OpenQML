@@ -401,8 +401,14 @@ class MPSBornMachine:
         max_bond_dim: int = 16,
         cutoff: float = 1e-10,
         seed: int | None = None,
+        max_memory_mb: float | None = None,
     ) -> None:
+        from ..compute.kernel import resolve_memory_budget_bytes
+        from ..errors import ResourceError
+
         seed = resolve_seed(seed)
+        self._max_memory_mb = max_memory_mb
+        budget = resolve_memory_budget_bytes(max_memory_mb)
         self.num_qubits = integer(num_qubits, "num_qubits", 2)
         self.max_bond_dim = integer(max_bond_dim, "max_bond_dim", 1)
         if bond_dim is None:
@@ -428,12 +434,24 @@ class MPSBornMachine:
             )
         rng = np.random.default_rng(int(seed))
         self.cores: list[np.ndarray] = []
+        if 256 * self.num_qubits > budget:
+            raise ResourceError("Born machine tensor descriptions exceed max_memory_mb.")
         b_dims = [
             1
             if k == 0 or k == self.num_qubits
-            else min(self.bond_dim, 1 << min(k, self.num_qubits - k, 10))
+            else min(
+                self.bond_dim, 1 << min(k, self.num_qubits - k, (self.bond_dim - 1).bit_length())
+            )
             for k in range(self.num_qubits + 1)
         ]
+        resident = sum(
+            16 * left * right + 256 for left, right in zip(b_dims[:-1], b_dims[1:], strict=True)
+        )
+        largest = 16 * max(
+            left * right for left, right in zip(b_dims[:-1], b_dims[1:], strict=True)
+        )
+        if resident + 32 * largest > budget:
+            raise ResourceError("Born machine initialization exceeds max_memory_mb.")
         for k in range(self.num_qubits):
             dl, dr = b_dims[k], b_dims[k + 1]
             # Near-uniform initialization plus small random perturbation
@@ -488,30 +506,40 @@ class MPSBornMachine:
         """Exact mean negative log-likelihood -(1/B) sum log p(x)."""
         return float(-np.mean(self.log_prob(samples)))
 
-    def sample(self, num_samples: int, *, seed: int | None = None) -> np.ndarray:
-        """Exact O(N * chi^2) autoregressive ancestral sampling (zero MCMC burn-in)."""
+    def sample(
+        self,
+        num_samples: int,
+        *,
+        seed: int | None = None,
+        backend="auto",
+        workers=0,
+        max_memory_mb=None,
+    ) -> np.ndarray:
+        """Independent exact Born measurements using the shared native MPS sampler."""
+        from ..compute.kernel import resolve_memory_budget_bytes
+        from ..errors import ResourceError
+        from ..sim._mps_sampling import _CanonicalMPSSampler
+
         seed = resolve_seed(seed)
         n_samp = integer(num_samples, "num_samples", 1)
+        budget = resolve_memory_budget_bytes(
+            getattr(self, "_max_memory_mb", None) if max_memory_mb is None else max_memory_mb
+        )
+        resident = sum(core.nbytes + 256 for core in self.cores)
+        largest = max(core.nbytes for core in self.cores)
+        output = n_samp * self.num_qubits
+        if resident + 32 * largest + output > budget:
+            raise ResourceError("Born machine measurements exceed max_memory_mb.")
         self._right_canonicalize()
-        rng = np.random.default_rng(int(seed))
+        resident = sum(core.nbytes + 256 for core in self.cores)
+        sampler = _CanonicalMPSSampler(
+            self.cores, budget - resident - output, backend=backend, workers=workers
+        )
         out = np.empty((n_samp, self.num_qubits), dtype=np.int8)
-        # Because cores[k+1:] are right-isometric, the right environment at site k is I!
-        # Thus p(x_k = s | x_{<k}) = || v_{<k} @ A_k[:, s, :] ||^2 / || v_{<k} ||^2.
-        v = np.ones((n_samp, 1), dtype=np.float64)
-        for k in range(self.num_qubits):
-            c0 = self.cores[k][:, 0, :]  # (chi_l, chi_r)
-            c1 = self.cores[k][:, 1, :]  # (chi_l, chi_r)
-            v0 = v @ c0
-            v1 = v @ c1
-            p0 = np.sum(v0 * v0, axis=1)
-            p1 = np.sum(v1 * v1, axis=1)
-            denom = np.maximum(p0 + p1, 1e-300)
-            prob1 = p1 / denom
-            bits = (rng.random(n_samp) < prob1).astype(np.int8)
-            out[:, k] = bits
-            v = np.where(bits[:, None] == 1, v1, v0)
-            norms = np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-300)
-            v = v / norms
+        start = 0
+        for block in sampler.batches(n_samp, np.random.default_rng(int(seed))):
+            out[start : start + len(block)] = block
+            start += len(block)
         return out
 
     def fit(

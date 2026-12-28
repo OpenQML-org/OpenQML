@@ -716,6 +716,88 @@ class MPSReadout:
     discarded_weight: float = 0.0
 
 
+def _admit_layout(backend, circuit, budget, work_limit, bond_limit, tolerance, input_bonds=None):
+    profile, reason = _layout(
+        circuit,
+        bond_limit,
+        work_limit,
+        truncate=tolerance is not None,
+        initial_bonds=input_bonds,
+    )
+    initial_order = range(circuit.num_qubits)
+    inputs = len(circuit.operations)
+    if (
+        input_bonds is None
+        and backend.layout == "auto"
+        and 384 * (circuit.num_qubits + inputs) <= budget
+        and 4 * circuit.num_qubits + inputs * (4 + inputs.bit_length()) <= work_limit
+    ):
+        candidate = _interaction_order(circuit)
+        if any(q != i for i, q in enumerate(candidate)):
+            trial, trial_reason = _layout(
+                circuit,
+                bond_limit,
+                work_limit,
+                truncate=tolerance is not None,
+                initial_order=candidate,
+            )
+
+            def score(p):
+                if p is None or not p["analysis_complete"]:
+                    return (True, True)
+                return (
+                    False,
+                    p["workspace_bytes"] > budget,
+                    p["split_work"],
+                    p["routing_swaps"],
+                    p["workspace_bytes"],
+                )
+
+            if score(trial) < score(profile):
+                initial_order, profile, reason = candidate, trial, trial_reason
+    if profile is None or not profile["analysis_complete"]:
+        raise ResourceError("MPS admission rejected the circuit: " + reason)
+    if profile["workspace_bytes"] > budget:
+        raise ResourceError("Routed MPS working tensors exceed max_memory_mb.")
+    return profile, initial_order
+
+
+def _evolve_sites(circuit, sites, order, bond_limit, tolerance, controller, input_bonds):
+    from .dense import _FIXED, _gate_matrix, _TensorOps
+
+    ops, center, angle = _TensorOps(), 0, 0.0
+    peak = 1 if input_bonds is None else max(input_bonds)
+    total_discarded = 0.0
+    for gate, wires in _routed(circuit, order):
+        matrix = (
+            _FIXED["swap"]
+            if gate is None
+            else _gate_matrix(
+                gate.name,
+                tuple(v.evaluate({}) for v in gate.params),
+                ops,
+                gate.matrix,
+            )
+        )
+        if len(wires) == 1:
+            q = wires[0]
+            sites[q] = _apply_1q_site(sites[q], matrix, in_place=True)
+        else:
+            if tolerance is not None:
+                a_w = min(wires)
+                _shift_center_to_pair(sites, center, a_w, a_w + 1)
+                center = a_w + 1
+            cutoff = min(tolerance, controller.cutoff()) if controller is not None else tolerance
+            weight, size = _two_site(sites, wires, matrix, bond_limit, cutoff)
+            if controller is not None:
+                controller.record(weight)
+            total_discarded += max(float(weight), 0.0)
+            angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
+            peak = max(peak, size)
+    distance = math.sin(min(angle, math.pi / 2))
+    return distance, peak, total_discarded
+
+
 @dataclass(frozen=True)
 class MPSBackend:
     """Route unitary gates on an MPS; None bond limit derives capacity from memory."""
@@ -730,6 +812,8 @@ class MPSBackend:
         deterministic_expectations=True,
         exact_expectations=True,
         sparse_observables=True,
+        native_sampling=True,
+        classical_writes=True,
     )
     max_discarded_weight: float | None = None
     layout: str = "source"
@@ -761,7 +845,13 @@ class MPSBackend:
                 raise ValidationError("max_discarded_weight must be in [0, 1).")
             object.__setattr__(self, "max_discarded_weight", tolerance)
             object.__setattr__(
-                self, "capabilities", replace(self.capabilities, exact_expectations=False)
+                self,
+                "capabilities",
+                replace(self.capabilities, exact_expectations=False, native_sampling=False),
+            )
+        if self.device != "cpu":
+            object.__setattr__(
+                self, "capabilities", replace(self.capabilities, native_sampling=False)
             )
 
     def _effective_bond_limit(self, budget: int) -> int:
@@ -794,7 +884,6 @@ class MPSBackend:
         """Reduce sparse readouts to their union cone and optionally bound Schmidt loss."""
         from ._mps_readout import projector_word, read_words, readout_word, sparse_readout_cone
         from .batch import _observables
-        from .dense import _FIXED, _gate_matrix, _TensorOps
 
         _require_circuit(circuit)
         options = ExecutionOptions() if options is None else options
@@ -892,48 +981,9 @@ class MPSBackend:
             raise ValidationError("strict must be boolean.")
         if absolute_error is not None and tolerance is None:
             tolerance = 1.0
-        profile, reason = _layout(
-            circuit,
-            bond_limit,
-            work_limit,
-            truncate=tolerance is not None,
-            initial_bonds=input_bonds,
+        profile, initial_order = _admit_layout(
+            self, circuit, budget, work_limit, bond_limit, tolerance, input_bonds
         )
-        initial_order = range(circuit.num_qubits)
-        inputs = len(circuit.operations)
-        if (
-            initial_state is None
-            and self.layout == "auto"
-            and 384 * (circuit.num_qubits + inputs) <= budget
-            and 4 * circuit.num_qubits + inputs * (4 + inputs.bit_length()) <= work_limit
-        ):
-            candidate = _interaction_order(circuit)
-            if any(q != i for i, q in enumerate(candidate)):
-                trial, trial_reason = _layout(
-                    circuit,
-                    bond_limit,
-                    work_limit,
-                    truncate=tolerance is not None,
-                    initial_order=candidate,
-                )
-
-                def score(p):
-                    if p is None or not p["analysis_complete"]:
-                        return (True, True)
-                    return (
-                        False,
-                        p["workspace_bytes"] > budget,
-                        p["split_work"],
-                        p["routing_swaps"],
-                        p["workspace_bytes"],
-                    )
-
-                if score(trial) < score(profile):
-                    initial_order, profile, reason = candidate, trial, trial_reason
-        if profile is None or not profile["analysis_complete"]:
-            raise ResourceError("MPS admission rejected the circuit: " + reason)
-        if profile["workspace_bytes"] > budget:
-            raise ResourceError("Routed MPS working tensors exceed max_memory_mb.")
         controller = None
         if absolute_error is not None:
             from ._readout_error import ReadoutErrorBudget
@@ -958,38 +1008,9 @@ class MPSBackend:
                 np.array(core, dtype=np.complex128, order="C", copy=True)
                 for core in canonical.cores
             ]
-        ops, center, angle = _TensorOps(), 0, 0.0
-        peak = 1 if input_bonds is None else max(input_bonds)
-        total_discarded = 0.0
-        for gate, wires in _routed(circuit, order):
-            matrix = (
-                _FIXED["swap"]
-                if gate is None
-                else _gate_matrix(
-                    gate.name,
-                    tuple(v.evaluate({}) for v in gate.params),
-                    ops,
-                    gate.matrix,
-                )
-            )
-            if len(wires) == 1:
-                q = wires[0]
-                sites[q] = _apply_1q_site(sites[q], matrix, in_place=True)
-            else:
-                if tolerance is not None:
-                    a_w = min(wires)
-                    _shift_center_to_pair(sites, center, a_w, a_w + 1)
-                    center = a_w + 1
-                cutoff = (
-                    min(tolerance, controller.cutoff()) if controller is not None else tolerance
-                )
-                weight, size = _two_site(sites, wires, matrix, bond_limit, cutoff)
-                if controller is not None:
-                    controller.record(weight)
-                total_discarded += max(float(weight), 0.0)
-                angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
-                peak = max(peak, size)
-        distance = math.sin(min(angle, math.pi / 2))
+        distance, peak, total_discarded = _evolve_sites(
+            circuit, sites, order, bond_limit, tolerance, controller, input_bonds
+        )
         targets = achieved = None
         if controller is not None:
             targets, achieved = controller.targets, controller.used
@@ -1043,6 +1064,74 @@ class MPSBackend:
             readout_transfers=int(transfers),
             discarded_weight=float(total_discarded),
         )
+
+    def _sample_bits(self, circuit, keep, shots, rng, budget):
+        """Evolve once and stream selected logical bits from the shared sampler."""
+        from ..ir.compiler import decompose
+        from ._mps_sampling import _CanonicalMPSSampler
+
+        if not self.capabilities.native_sampling or circuit.has_effects or circuit.parameters:
+            raise ValidationError("MPS sampling requires an exact CPU unitary circuit.")
+        circuit = decompose(
+            circuit,
+            basis=self.capabilities.gates,
+            max_operations=self._effective_operation_limit(budget),
+        )
+        if 256 * circuit.num_qubits > budget:
+            raise ResourceError("MPS site bookkeeping exceeds max_memory_mb.")
+        bond_limit = self._effective_bond_limit(budget)
+        _, initial_order = _admit_layout(self, circuit, budget, self._work_limit, bond_limit, None)
+        order = list(initial_order)
+        sites = [np.array([[[1.0], [0.0]]], dtype=complex) for _ in order]
+        _evolve_sites(circuit, sites, order, bond_limit, None, None, None)
+        resident = sum(site.nbytes + 256 for site in sites)
+        rank = max(max(site.shape) for site in sites)
+        if resident + 512 * rank**2 > budget:
+            raise ResourceError("MPS measurement canonicalization exceeds max_memory_mb.")
+        for k in range(len(sites) - 1, 0, -1):
+            _move_center(sites, k, k - 1)
+        inverse = [0] * len(order)
+        for pos, wire in enumerate(order):
+            inverse[wire] = pos
+        selected = [inverse[q] for q in keep]
+        # Reserve the selected-bit output and bit-packing scratch in addition
+        # to the complete joint measurement batch.
+        sampler = _CanonicalMPSSampler(sites, (budget - resident) * 3 // 4)
+        for block in sampler.batches(shots, rng):
+            yield block[:, selected]
+
+    def sample_batch(self, circuits, shots, *, options):
+        """Sample exact terminal circuit records without dense statevectors."""
+        from ._sparse_sampling import sample_components
+
+        if not self.capabilities.native_sampling:
+            raise ValidationError("MPS sampling requires the exact CPU backend.")
+        shots = integer(shots, "shots", 1)
+        if not isinstance(options, ExecutionOptions):
+            raise ValidationError("options must be ExecutionOptions.")
+        available = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
+        result = []
+        for i, circuit in enumerate(circuits):
+            _require_circuit(circuit)
+            if options.max_qubits is not None and circuit.num_qubits > options.max_qubits:
+                raise ResourceError("Circuit exceeds the requested qubit limit.")
+            if available <= 0:
+                raise ResourceError("MPS sample batch exceeds max_memory_mb.")
+            local = replace(
+                options,
+                max_memory_mb=available / 2**20,
+                seed=None if options.seed is None else options.seed + i,
+            )
+            counts = sample_components(circuit, shots, local, None, mps=self)
+            if counts is None:
+                raise ValidationError(
+                    "MPS sampling requires a unitary circuit with terminal writes."
+                )
+            available -= sum(len(bits) + 128 for bits in counts) + 128
+            if available < 0:
+                raise ResourceError("MPS sample batch exceeds max_memory_mb.")
+            result.append(counts)
+        return result
 
     def expectations_batch(self, circuits, observables, *, options):
         from .batch import _observables
