@@ -55,7 +55,7 @@ In `mode="auto"`:
 - With `cardinality=None`, the optimizer runs continuous classical optimization.
 - With an integer `cardinality`, it selects an asset subset and optimizes weights over that subset.
 
-Check `alloc.mode_used` and `alloc.is_quantum_path` to confirm which solver ran. For a direct single-call entry point on fixed-cardinality problems, use `optimize_cardinality_portfolio`.
+Check `alloc.mode_used` and `alloc.is_quantum_path` to confirm which solver ran. For a direct single-call entry point on fixed-cardinality problems, use `optimize_cardinality_portfolio`. Its automatic method selects the exact minimum mean-variance objective directly when only one asset can be held. For other cardinalities, the quantum subset-selection step is heuristic and is followed by bounded continuous weight optimization; the combined result is not a certificate of global optimality.
 
 Supply the rebalance interval, lookback, transaction costs, slippage, risk-free rate and periods per year to `.backtest(returns, **settings)` to fit weights on rolling historical windows and evaluate out-of-sample performance. Position weights drift with realized returns between rebalances. Configure `transaction_cost_bps` and `slippage_bps` for one-way trading costs. Set `periods_per_year` to match your observation frequency when computing annualized statistics.
 

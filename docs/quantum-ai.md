@@ -115,7 +115,7 @@ The angular encoder maps finite coordinates through arctangent and sizes token r
 
 ### Prototype classification (`NativeQuantumStateAI`)
 
-`NativeQuantumStateAI` encodes text or continuous vectors into normalized `n`-qubit Matrix Product States (MPS) and stores all trainable weights directly as normalized MPS quantum states. Inference runs in a single interference pass with Born-rule readout, and checkpoints store only the quantum weights and config.
+`NativeQuantumStateAI` encodes text or continuous vectors into normalized `n`-qubit Matrix Product States (MPS) and stores all trainable weights directly as normalized MPS quantum states. Inference runs in a single interference pass with Born-rule readout, and checkpoints store only the quantum weights and config. The checkpoint tensors are known numerical descriptions, so a model can evaluate their contractions repeatedly. This is distinct from repeatedly using a single unknown physical quantum state as a weight resource; simulations do not imply that such a state can be copied or reused without disturbance.
 
 ```python
 import openqml as oq

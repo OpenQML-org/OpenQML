@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 import numpy as np
@@ -41,7 +41,9 @@ _U64_2 = np.uint64(2)
 # Exact GF(2) linear algebra primitives (bit-packed pure NumPy)
 
 
-def _validate_binary_matrix(matrix: object, name: str) -> np.ndarray:
+def _validate_binary_matrix(
+    matrix: object, name: str, *, allow_empty_rows: bool = False
+) -> np.ndarray:
     """Validate and convert an array-like object to a 2D binary uint8 array."""
     try:
         arr = np.asarray(matrix)
@@ -49,7 +51,7 @@ def _validate_binary_matrix(matrix: object, name: str) -> np.ndarray:
         raise ValidationError(f"{name} must be a 2D binary matrix.") from exc
     if arr.ndim != 2:
         raise ValidationError(f"{name} must be a 2D matrix; got ndim={arr.ndim}.")
-    if arr.shape[0] == 0 or arr.shape[1] == 0:
+    if (arr.shape[0] == 0 and not allow_empty_rows) or arr.shape[1] == 0:
         raise ValidationError(f"{name} must be non-empty; got shape={arr.shape}.")
     if arr.dtype == np.bool_:
         return arr.astype(np.uint8, copy=True)
@@ -897,6 +899,62 @@ class _NumpyTannerLayout:
     valid_edges: np.ndarray | None
 
 
+def _equivalent_fault_groups(checks: np.ndarray, observables: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Group independent faults only when both detector and logical effects agree."""
+    h_keys = np.packbits(checks.T, axis=1)
+    l_keys = np.packbits(observables.T, axis=1)
+    groups: dict[tuple[bytes, bytes], list[int]] = {}
+    for i, (h_key, l_key) in enumerate(zip(h_keys, l_keys, strict=True)):
+        groups.setdefault((h_key.tobytes(), l_key.tobytes()), []).append(i)
+    return tuple(np.asarray(group, dtype=np.intp) for group in groups.values())
+
+
+def _xor_log_probs(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Log probabilities of the XOR of two independent binary variables."""
+    return np.logaddexp(a[0] + b, a[1] + b[::-1])
+
+
+@dataclass(frozen=True)
+class _FaultParity:
+    indices: np.ndarray
+    log_prior: np.ndarray
+    log_parity: np.ndarray
+    log_rest: np.ndarray
+
+    @classmethod
+    def from_prior(cls, indices: np.ndarray, prior: np.ndarray) -> _FaultParity:
+        llr = prior[indices]
+        log_prior = np.stack((-np.logaddexp(0.0, -llr), -np.logaddexp(0.0, llr)), axis=1)
+        # Prefix/suffix convolutions avoid cancellation near p=0 or p=1 and
+        # compute every leave-one-out parity in linear time.
+        prefix = np.empty((indices.size + 1, 2))
+        prefix[0] = (0.0, -np.inf)
+        for i, term in enumerate(log_prior):
+            prefix[i + 1] = _xor_log_probs(prefix[i], term)
+        suffix = np.array([0.0, -np.inf])
+        rest = np.empty_like(log_prior)
+        for i in range(indices.size - 1, -1, -1):
+            rest[i] = _xor_log_probs(prefix[i], suffix)
+            suffix = _xor_log_probs(log_prior[i], suffix)
+        return cls(indices, log_prior, prefix[-1], rest)
+
+    def lift(self, parity: int, posterior: float) -> tuple[np.ndarray, np.ndarray]:
+        # Conditional MAP representative; changing this parity needs one
+        # flip of the least costly bit because the original priors factorize.
+        llrs = self.log_prior[:, 0] - self.log_prior[:, 1]
+        correction = (llrs < 0).astype(np.uint8)
+        if int(np.bitwise_xor.reduce(correction)) != parity:
+            correction[np.argmin(np.abs(llrs))] ^= 1
+        log_post = np.array([-np.logaddexp(0.0, -posterior), -np.logaddexp(0.0, posterior)])
+        log_ratio = log_post - self.log_parity
+        # The graph observes only the group parity. Lift its approximate
+        # posterior to individual fault marginals using the original priors.
+        marginal = self.log_prior + np.logaddexp(
+            self.log_rest + log_ratio[0], self.log_rest[:, ::-1] + log_ratio[1]
+        )
+        return correction, marginal[:, 0] - marginal[:, 1]
+
+
 class BPOSDDecoder:
     """Belief Propagation + Ordered Statistics Decoder (BP+OSD) over GF(2).
 
@@ -908,6 +966,12 @@ class BPOSDDecoder:
 
     The Rust backend streams the Tanner edges and parallelizes independent
     syndromes. ``workers`` limits the CPU workers used by that backend.
+
+    If ``logical_observables`` is supplied, identical columns in the combined
+    detector and observable matrices are collapsed into parity variables.
+    This preserves their joint distribution for independent binary faults.
+    The correction and posterior are lifted back to the original fault space.
+    Without logical information no degeneracy is assumed.
     """
 
     def __init__(
@@ -922,6 +986,7 @@ class BPOSDDecoder:
         osd_method: str = "osd_cs",
         backend: str = "auto",
         workers: int | None = None,
+        logical_observables: Sequence[Sequence[int]] | np.ndarray | None = None,
     ) -> None:
         h_arr = _validate_binary_matrix(h_matrix, "h_matrix")
         max_iter_i = _validate_positive_int(max_iter, "max_iter", minimum=1)
@@ -980,6 +1045,55 @@ class BPOSDDecoder:
 
         self._default_prior_llr: np.ndarray = np.full(
             self._n, math.log1p(-err_p) - math.log(err_p), dtype=np.float64
+        )
+
+        self._reduced_decoder: BPOSDDecoder | None = None
+        self._fault_groups: tuple[np.ndarray, ...] = ()
+        self._representatives = np.empty(0, dtype=np.intp)
+        if logical_observables is not None:
+            logical = _validate_binary_matrix(
+                logical_observables, "logical_observables", allow_empty_rows=True
+            )
+            if logical.shape[1] != self._n:
+                raise ValidationError("logical_observables must have one column per fault.")
+            groups = _equivalent_fault_groups(h_arr, logical)
+            if len(groups) < self._n:
+                representatives = np.array([group[0] for group in groups], dtype=np.intp)
+                self._fault_groups = groups
+                self._representatives = representatives
+                self._reduced_decoder = BPOSDDecoder(
+                    h_arr[:, representatives],
+                    max_iter=max_iter_i,
+                    osd_order=osd_order_i,
+                    bp_method=bp_method,
+                    ms_scaling_factor=ms_scale,
+                    error_rate=err_p,
+                    osd_method=osd_method,
+                    backend=backend,
+                    workers=workers,
+                )
+
+    def _reduce_prior(self, prior: np.ndarray) -> tuple[np.ndarray, dict[int, _FaultParity]]:
+        reduced = prior[self._representatives]
+        parities = {}
+        for i, group in enumerate(self._fault_groups):
+            if group.size > 1:
+                parity = _FaultParity.from_prior(group, prior)
+                parities[i] = parity
+                reduced[i] = parity.log_parity[0] - parity.log_parity[1]
+        return reduced, parities
+
+    def _lift_result(self, result: BPOSDResult, parities: dict[int, _FaultParity]) -> BPOSDResult:
+        correction = np.empty(self._n, dtype=np.uint8)
+        posterior = np.empty(self._n, dtype=np.float64)
+        correction[self._representatives] = result.correction
+        posterior[self._representatives] = result.llr_posterior
+        for i, parity in parities.items():
+            correction[parity.indices], posterior[parity.indices] = parity.lift(
+                int(result.correction[i]), float(result.llr_posterior[i])
+            )
+        return replace(
+            result, correction=correction, llr_posterior=posterior, weight=int(correction.sum())
         )
 
     @cached_property
@@ -1423,12 +1537,19 @@ class BPOSDDecoder:
         s_tilde = rref[:rank, n].copy()
         r_free = rref[:rank, free_idx] if free_idx.size > 0 else np.zeros((rank, 0), dtype=np.uint8)
 
-        # OSD-0 baseline: e_free = 0, e_pivot = s_tilde
+        # OSD-0 baseline: choose the prior MAP assignment on free columns.
+        # In particular, independent faults with p > 0.5 must not be set to zero.
         pivot_orig = order[pivot_idx]
         free_orig = order[free_idx]
         pivot_costs = prior_llr[pivot_orig]
         free_costs = prior_llr[free_orig]
 
+        free_base = (free_costs < 0.0).astype(np.uint8)
+        if np.any(free_base):
+            s_tilde ^= (r_free @ free_base) & 1
+        # The constant contribution of the baseline free assignment cancels
+        # when comparing candidates. Each flip costs the absolute prior LLR.
+        free_costs = np.abs(free_costs)
         best_e_pivot = s_tilde.copy()
         best_free_flips: tuple[int, ...] = ()
         best_cost = float(np.dot(best_e_pivot, pivot_costs))
@@ -1469,8 +1590,9 @@ class BPOSDDecoder:
 
         correction = np.zeros(n, dtype=np.uint8)
         correction[pivot_orig] = best_e_pivot
+        correction[free_orig] = free_base
         for f_pos in best_free_flips:
-            correction[free_orig[f_pos]] = 1
+            correction[free_orig[f_pos]] ^= 1
 
         satisfied = bool(consistent and np.array_equal(self._syndrome_fast(correction), syndrome))
         return correction, satisfied
@@ -1485,7 +1607,12 @@ class BPOSDDecoder:
         """Decode a binary syndrome vector into an estimated GF(2) error vector."""
         syn = _validate_binary_vector(syndrome, self._m, "syndrome")
         prior_llr = self._compute_channel_llrs(error_rate, channel_probs)
+        if self._reduced_decoder is not None:
+            reduced, parities = self._reduce_prior(prior_llr)
+            return self._lift_result(self._reduced_decoder._decode_prior(syn, reduced), parities)
+        return self._decode_prior(syn, prior_llr)
 
+    def _decode_prior(self, syn: np.ndarray, prior_llr: np.ndarray) -> BPOSDResult:
         if not np.any(syn) and np.all(prior_llr >= 0.0):
             return BPOSDResult(
                 correction=np.zeros(self._n, dtype=np.uint8),
@@ -1534,6 +1661,17 @@ class BPOSDDecoder:
         """Decode a batch of binary syndrome vectors ``(num_shots, m)``."""
         syn_batch = _validate_binary_batch(syndromes, self._m, "syndromes")
         prior_llr = self._compute_channel_llrs(error_rate, channel_probs)
+        if self._reduced_decoder is not None:
+            reduced, parities = self._reduce_prior(prior_llr)
+            return [
+                self._lift_result(result, parities)
+                for result in self._reduced_decoder._decode_batch_prior(syn_batch, reduced)
+            ]
+        return self._decode_batch_prior(syn_batch, prior_llr)
+
+    def _decode_batch_prior(
+        self, syn_batch: np.ndarray, prior_llr: np.ndarray
+    ) -> list[BPOSDResult]:
         num_shots = syn_batch.shape[0]
         if num_shots == 0:
             return []

@@ -501,3 +501,28 @@ def test_performance_speedup_sanity() -> None:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert abs(float(np.sum(exec_res.trade_schedule)) - 50000.0) < 1e-6
     assert elapsed_ms < 100.0, f"Execution planner too slow: {elapsed_ms:.2f} ms"
+
+
+def test_cardinality_one_auto_uses_exact_objective_without_quantum_search(monkeypatch):
+    from openqml.finance import quantum_portfolio as portfolio
+
+    # This case previously took recursive QAOA and selected asset 9 instead of 8.
+    rng = np.random.default_rng(0)
+    n = 15
+    factor = rng.normal(size=(n, n))
+    cov = factor @ factor.T / n
+    mu = rng.normal(size=n) * 0.2
+
+    def unnecessary_search(*args, **kwargs):
+        pytest.fail("A single-asset allocation does not require quantum search.")
+
+    monkeypatch.setattr(portfolio, "WarmStartCVaRQAOAPlan", unnecessary_search)
+    monkeypatch.setattr(portfolio, "RecursiveQAOAPlan", unnecessary_search)
+    for risk in (0.3, 1.0, 5.0):
+        result = optimize_cardinality_portfolio(
+            cov=cov, expected_returns=mu, cardinality=1, risk_aversion=risk
+        )
+        expected = int(np.argmin(0.5 * risk * np.diag(cov) - mu))
+        assert result.selected_assets == (expected,)
+        np.testing.assert_array_equal(np.flatnonzero(result.weights), [expected])
+        assert result.weights[expected] == 1.0

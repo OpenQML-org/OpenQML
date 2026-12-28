@@ -470,3 +470,91 @@ def test_syndrome_circuit_compilation() -> None:
     op_names = [op.name for op in circ.operations]
     assert op_names.count("reset") == bb72.m_x + bb72.m_z
     assert op_names.count("measure") == 2 * (bb72.m_x + bb72.m_z)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_degenerate_fault_group_changes_logical_decision(backend):
+    from openqml.sim import _rust
+
+    if backend == "rust" and _rust.tanner_kernel() is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    # Two equivalent faults together have parity probability .32. Individually
+    # each is less likely than the third fault, which flips a different logical bit.
+    h = np.array([[1, 1, 1]], dtype=np.uint8)
+    logical = np.array([[0, 0, 1]], dtype=np.uint8)
+    probs = [0.2, 0.2, 0.3]
+    original = BPOSDDecoder(h, backend=backend, max_iter=10)
+    reduced = BPOSDDecoder(h, logical_observables=logical, backend=backend, max_iter=10)
+    assert original.decode([1], channel_probs=probs).correction[2] == 1
+    r = reduced.decode([1], channel_probs=probs)
+    assert r.syndrome_satisfied
+    assert r.correction[2] == 0
+    assert r.weight == 1
+    np.testing.assert_array_equal((h @ r.correction) & 1, [1])
+    assert r.llr_posterior.shape == (3,)
+    # Equal detectors alone must not merge logical-distinct faults.
+    distinct = BPOSDDecoder(h, logical_observables=[[0, 1, 0], [1, 0, 0]], backend=backend)
+    assert distinct._reduced_decoder is None
+    with pytest.raises(ValidationError):
+        BPOSDDecoder(h, logical_observables=[[0, 1]], backend=backend)
+
+
+@pytest.mark.parametrize("method", ["min_sum", "sum_product"])
+def test_degenerate_fault_batch_keeps_original_coordinates(method):
+    h = np.array([[1, 1, 0, 0, 1, 0], [0, 0, 1, 1, 0, 0], [0] * 6], dtype=np.uint8)
+    logical = np.array([[0, 0, 1, 1, 1, 0]], dtype=np.uint8)
+    decoder = BPOSDDecoder(
+        h, logical_observables=logical, backend="python", bp_method=method, max_iter=3, osd_order=2
+    )
+    probs = np.array([0.1, 0.8, 0.3, 0.7, 0.15, 0.9])
+    syndromes = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 1]], dtype=np.uint8)
+    results = decoder.decode_batch(syndromes, channel_probs=probs)
+    assert decoder.num_bits == h.shape[1]
+    assert decoder._reduced_decoder.num_bits == 4
+    assert decoder.decode_batch(np.empty((0, 3), dtype=np.uint8)) == []
+    for i, (syn, result) in enumerate(zip(syndromes, results, strict=True)):
+        single = decoder.decode(syn, channel_probs=probs)
+        assert result.correction.shape == (6,)
+        assert result.weight == int(result.correction.sum())
+        assert result.syndrome_satisfied == (i < 3)
+        np.testing.assert_array_equal(result.correction, single.correction)
+        np.testing.assert_allclose(result.llr_posterior, single.llr_posterior, atol=1e-12)
+        if result.syndrome_satisfied:
+            np.testing.assert_array_equal((h @ result.correction) & 1, syn)
+
+
+def test_fault_parity_prior_and_lift_match_exhaustive_independent_distribution():
+    from itertools import product
+
+    from openqml.interop.qldpc import _FaultParity
+
+    p = np.array([0.12, 0.73, 0.44, 0.02])
+    prior = np.log1p(-p) - np.log(p)
+    parity = _FaultParity.from_prior(np.arange(p.size), prior)
+    faults = np.array(list(product([0, 1], repeat=p.size)), dtype=np.uint8)
+    weights = np.prod(np.where(faults, p, 1.0 - p), axis=1)
+    classes = faults.sum(axis=1) % 2
+    np.testing.assert_allclose(np.exp(parity.log_parity), np.bincount(classes.astype(int), weights))
+    q = np.array([0.27, 0.73])
+    adjusted = weights * q[classes] / np.exp(parity.log_parity[classes])
+    correction, posterior = parity.lift(1, np.log(q[0] / q[1]))
+    marginal = adjusted @ faults
+    np.testing.assert_allclose(posterior, np.log1p(-marginal) - np.log(marginal), atol=1e-12)
+    valid = faults[classes == 1]
+    assert np.any(
+        np.all(valid[weights[classes == 1] == max(weights[classes == 1])] == correction, axis=1)
+    )
+    tiny = _FaultParity.from_prior(np.arange(2), np.array([744.0, 743.0]))
+    assert np.all(np.isfinite(tiny.log_parity))
+    assert np.all(np.isfinite(tiny.lift(1, -700.0)[1]))
+
+
+def test_osd_zero_order_respects_negative_free_bit_priors():
+    decoder = BPOSDDecoder([[1, 1, 0]], backend="python")
+    prior = np.array([1.0, -4.0, -2.0])
+    # Force the first column to be a pivot, with bit 1 and 2 left free.
+    correction, satisfied = decoder._run_osd(np.array([0], dtype=np.uint8), prior, np.arange(3))
+    assert satisfied
+    np.testing.assert_array_equal(correction, [1, 1, 1])
+    # Naive OSD-0 fixes free bits at zero, which has higher prior energy.
+    assert correction @ prior < 0.0

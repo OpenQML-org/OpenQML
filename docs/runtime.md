@@ -158,6 +158,21 @@ check degrees. The decoder runs ordered statistics decoding upon BP failure.
 Set `workers=1` to cap the Rust sweeps at one worker, or select
 `backend="python"` to use the NumPy implementation.
 
+For independent binary faults with known logical effects, supply
+`logical_observables=L` alongside the detector matrix `H`. Both matrices
+must have one column per fault (for a CSS X-error decoder, use `code.hz`
+and `code.lz`, respectively). The decoder merges columns only when both
+their detector and logical effects are identical. The parity prior is
+computed from the original independent fault probabilities, and the
+reduced Tanner graph is passed to the same Rust or NumPy BP kernel.
+Results retain the original fault dimension; the correction is a
+conditional maximum-likelihood representative of the selected parities,
+and BP posterior LLRs are mapped back to individual fault marginals.
+Without the observable matrix, no such merging is performed. This is an
+exact reduction of the fault distribution, not an exact logical-class
+decoder, nor does it apply to correlated faults.
+
+
 ## Physical noise and error mitigation
 
 OpenQML IR supports built-in noise channels alongside resets and classical feedback:

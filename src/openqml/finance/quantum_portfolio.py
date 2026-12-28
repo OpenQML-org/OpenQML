@@ -893,8 +893,11 @@ def optimize_cardinality_portfolio(
     """Cardinality-constrained portfolio optimizer accepting standard financial inputs.
 
     Accepts historical ``returns``, ``prices``, or a direct ``cov`` matrix (with optional
-    ``expected_returns``), automatically selects the optimal subset of ``cardinality`` assets,
-    and solves for simplex-constrained weights respecting ``[min_weight, max_weight]``.
+    ``expected_returns``), selects a subset of ``cardinality`` assets, and solves
+    for simplex-constrained weights respecting ``[min_weight, max_weight]``.
+    The automatic method solves the single-asset case exactly; for general
+    cardinalities, quantum subset selection is heuristic and uses an equal-weight
+    objective before optimizing the continuous weights.
     """
     import math
 
@@ -1032,6 +1035,11 @@ def optimize_cardinality_portfolio(
 
     if k == n:
         support = np.arange(n, dtype=np.int64)
+    elif k == 1 and method == "auto":
+        # With one selected asset the simplex fixes its weight to one. There
+        # is no binary/continuous search to approximate: scan the exact objective.
+        objective = (0.5 * ra) * np.diag(cov_mat) - mu
+        support = np.array([np.argmin(objective)], dtype=np.int64)
     else:
         q_mat = (0.5 * ra / float(k * k)) * cov_mat
         q_mat = 0.5 * (q_mat + q_mat.T)
