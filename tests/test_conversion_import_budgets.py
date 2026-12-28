@@ -193,6 +193,7 @@ def test_qasm_global_operation_limits_apply_to_every_parser(parser):
 
 def test_cirq_predicate_depth_is_checked_before_constructing_decision_nodes(monkeypatch):
     cirq = pytest.importorskip("cirq")
+    sp = pytest.importorskip("sympy")
     import openqml.adapters._cirq_control as controls
     from openqml.adapters.cirq import from_cirq
 
@@ -201,7 +202,9 @@ def test_cirq_predicate_depth_is_checked_before_constructing_decision_nodes(monk
         cirq.H(q[0]),
         cirq.H(q[1]),
         cirq.measure(q[0], q[1], key="bits"),
-        cirq.X(q[2]).with_classical_controls("bits"),
+        cirq.X(q[2]).with_classical_controls(
+            sp.Or(sp.Eq(sp.Symbol("bits"), 1), sp.Eq(sp.Symbol("bits"), 2))
+        ),
     )
     options = {"measurement_map": {"bits": (0, 1)}}
     reference = from_cirq(native, max_depth=2, **options)

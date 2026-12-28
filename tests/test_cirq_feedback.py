@@ -327,8 +327,27 @@ def test_condition_limits_precede_dense_fallback_and_expansion_is_bounded():
     )
     with pytest.raises(ConversionError, match="EXPANSION_LIMIT"):
         convert(native, target="ir", source_options={"max_operations": 30})
+    assert convert(native, target="ir", source_options={"max_condition_bits": 17}).circuit
+
+
+@pytest.mark.parametrize("width", [17, 65, 129])
+def test_wide_cirq_word_equality_is_lowered_without_truth_table(width):
+    cirq = pytest.importorskip("cirq")
+    sp = pytest.importorskip("sympy")
+    q = cirq.LineQubit.range(width + 1)
+    value = (1 << (width - 1)) | 3
+    native = cirq.Circuit(
+        cirq.measure(*q[:-1], key="wide"),
+        cirq.X(q[-1]).with_classical_controls(sp.Eq(sp.Symbol("wide"), value)),
+    )
+    options = {"measurement_map": {"wide": tuple(range(width))}, "max_operations": width + 10}
+    circuit = convert(native, target="ir", source_options=options).circuit
+    op = circuit.operations[-1]
+    assert op.condition == ClassicalCondition(tuple(reversed(range(width))), value)
+    assert op.blocks[0].operations[0].name == "x"
+    assert not op.blocks[1].operations
     with pytest.raises(ConversionError, match="CONDITION_RESOURCE_LIMIT"):
-        convert(native, target="ir", source_options={"max_condition_bits": 17})
+        convert(native, target="ir", source_options={**options, "max_condition_bits": width - 1})
 
 
 def test_atomic_measurement_body_cannot_be_flattened_into_rechecked_conditions():

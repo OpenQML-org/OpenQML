@@ -517,13 +517,16 @@ class CardinalityQAOAPlan:
         bindings = dict(zip(self.spec.weight_parameters, values, strict=True))
         return self._rewind.value_and_vjp(bindings, [1.0])
 
-    def expectation(self, weights, *, backend=None, dense_qubit_limit=16, **options):
+    def expectation(self, weights, *, backend=None, dense_qubit_limit=None, **options):
+        """Evaluate batches using the input framework or the configured execution backend."""
         from ..sim.dense import expectations
 
         ops = Ops(weights)
         w = ops.real(weights)
         if w.shape[-1:] != (len(self.spec.weight_parameters),):
             raise ValidationError("QAOA weight width differs from the circuit.")
+        if dense_qubit_limit is not None:
+            dense_qubit_limit = integer(dense_qubit_limit, "dense_qubit_limit", 1)
         if options.get("max_qubits") is not None and self.problem.num_assets > integer(
             options["max_qubits"], "max_qubits", 1
         ):
@@ -536,10 +539,12 @@ class CardinalityQAOAPlan:
             )
             return ops.sum(w, axis=-1) * 0 + self.problem.cost(selection)
         options.setdefault("max_memory_mb", self.problem.max_memory_mb)
-        selected = ops.name if backend is None else backend
+        selected = ("auto" if ops.name == "numpy" else ops.name) if backend is None else backend
         if isinstance(selected, str) and selected == "pauli-rewind":
             values = _fixed(w)
             flat = values.reshape(-1, len(self.spec.weight_parameters))
+            if not len(flat):
+                return np.empty(values.shape[:-1], dtype=np.float64)
             plan = (
                 self._rewind
                 if options["max_memory_mb"] == self.problem.max_memory_mb
@@ -548,8 +553,11 @@ class CardinalityQAOAPlan:
             columns = {name: flat[:, j] for j, name in enumerate(self.spec.weight_parameters)}
             return plan.expectations(columns, batch_size=len(flat))[:, 0].reshape(values.shape[:-1])
         scalable_req = isinstance(selected, str) and selected in {"mps", "pauli_prop", "router"}
-        auto_scalable = selected in {"auto", "numpy"} and self.problem.num_assets > int(
-            dense_qubit_limit
+        auto_scalable = (
+            isinstance(selected, str)
+            and selected == "auto"
+            and dense_qubit_limit is not None
+            and self.problem.num_assets > dense_qubit_limit
         )
         if scalable_req or auto_scalable:
             values = _fixed(w)
@@ -579,9 +587,9 @@ class CardinalityQAOAPlan:
                     bind = dict(zip(self.spec.weight_parameters, row, strict=True))
                     out_vals[idx_r] = float(plan.run(bind).expectation)
             else:
-                from ..sim.router import UnifiedSimRouter
+                from ..sim.router import RouterConfig, UnifiedSimRouter
 
-                router = UnifiedSimRouter()
+                router = UnifiedSimRouter(RouterConfig(max_memory_mb=options["max_memory_mb"]))
                 for idx_r, row in enumerate(flat_rows):
                     out_vals[idx_r] = float(np.real(router.run(self.bound(row), obs).value))
             return out_vals.reshape(values.shape[:-1])

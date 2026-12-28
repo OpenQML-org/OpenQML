@@ -205,12 +205,25 @@ def test_qasm_statement_budget_predicts_compact_atomic_branches_before_emission(
         pytest.fail("Numerical results differ.")
 
 
-def test_guard_width_and_depth_are_diagnosed_at_the_original_operation():
-    circuit = Circuit(1).if_else(ClassicalCondition(tuple(range(65)), 0), Circuit(1).x(0))
-    plan = plan_conversion(circuit, target="openqasm3")
-    diagnostic = next(d for d in plan.diagnostics if d.code == "QASM_EXPORT_LIMIT")
-    if diagnostic.location != "operations[0]":
-        pytest.fail("Unexpected result.")
+@pytest.mark.parametrize("width", [65, 130, 257])
+def test_wide_classical_guards_preserve_order_and_atomic_control(width):
+    bits = tuple(reversed(range(width)))
+    condition = ClassicalCondition(bits, (1 << (width - 1)) | 1)
+    circuit = Circuit(1).classical_set(bits[0], 1).classical_set(bits[-1], 1)
+    circuit = circuit.if_else(condition, Circuit(1).x(0), Circuit(1).h(0))
+    circuit = circuit.while_loop(condition, Circuit(1).x(0).classical_set(bits[0], 0))
+    assert plan_conversion(circuit, target="openqasm3").compatible
+    text = to_openqasm(circuit)
+    assert "0x" in text
+    restored = from_openqasm(text)
+    assert restored.operations[-2].condition == condition
+    assert restored.operations[-1].condition == condition
+    np.testing.assert_allclose(density_matrix(restored), [[1, 0], [0, 0]], atol=1e-12)
+    with pytest.raises(ConversionError, match="QASM_EXPORT_LIMIT"):
+        to_openqasm(circuit, max_output_bytes=len(text.encode()) - 1)
+
+
+def test_control_depth_is_diagnosed_at_the_original_operation():
     deep = Circuit(1).if_else(ClassicalCondition((0,), 0), Circuit(1).x(0))
     if diagnose(deep, "cirq", max_depth=0)[0].code != "CONTROL_DEPTH_LIMIT":
         pytest.fail("Unexpected result.")
@@ -218,6 +231,26 @@ def test_guard_width_and_depth_are_diagnosed_at_the_original_operation():
         plan_conversion(deep, target="openqasm3", max_depth=0)
     with pytest.raises(ConversionError, match="CONTROL_DEPTH_LIMIT"):
         decompose(deep, max_depth=0)
+
+
+def test_wide_guard_uses_qiskit_compatible_single_equality():
+    qasm3 = pytest.importorskip("qiskit.qasm3")
+    bits = tuple(reversed(range(130)))
+    condition = ClassicalCondition(bits, (1 << 129) | 7)
+    circuit = Circuit(1).if_else(condition, Circuit(1).x(0))
+    restored = qasm3.loads(to_openqasm(circuit))
+    register, value = restored.data[0].operation.condition
+    assert value == condition.value
+    assert tuple(restored.find_bit(bit).index for bit in register) == bits
+
+
+def test_guard_larger_than_literal_budget_stays_atomic():
+    width = 16_400
+    condition = ClassicalCondition(tuple(range(width)), (1 << (width - 1)) | 1)
+    circuit = Circuit(1).if_else(condition, Circuit(1).x(0))
+    text = to_openqasm(circuit)
+    assert "&&" in text
+    assert from_openqasm(text).operations[0].condition == condition
 
 
 @pytest.mark.parametrize(

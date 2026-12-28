@@ -187,8 +187,6 @@ def optimize(
     integer(max_operations, "max_operations")
     integer(max_depth, "max_depth")
     integer(max_passes, "max_passes", 1)
-    if max_passes > 32:
-        raise ValidationError("max_passes cannot exceed 32.")
     if type(pauli_fusion) is not bool:
         raise ValidationError("pauli_fusion must be a boolean.")
     integer(max_pauli_work, "max_pauli_work", 1)

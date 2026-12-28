@@ -13,6 +13,17 @@ from openqml.finance import (
 )
 from openqml.finance.df_dro import DeadzoneProjectionResult
 
+
+def test_halton_sequence_supports_more_than_thirty_dimensions():
+    from openqml.finance.dropin import _halton_sequence
+
+    samples = _halton_sequence(8, 65)
+    assert samples.shape == (8, 65)
+    np.testing.assert_allclose(samples[:, 0], [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625])
+    np.testing.assert_allclose(samples[0, [30, 64]], [1 / 127, 1 / 313])
+    assert not samples.flags.writeable
+
+
 # ---------------------------------------------------------------------------
 # Issue 1 & 2: DeadzoneProjectionPlan VJP (NumPy, PyTorch, JAX) & JAX jit/vmap
 # ---------------------------------------------------------------------------

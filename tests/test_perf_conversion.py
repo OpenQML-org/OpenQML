@@ -130,14 +130,14 @@ def test_diagnose_all_targets_and_nested_locations():
     }.issubset(pl_codes)
 
 
-def test_diagnose_openqasm3_guard_width_limit():
+def test_diagnose_openqasm3_wide_guard():
     bits = tuple(range(65))
     cond = ClassicalCondition(bits, 0)
     body = Circuit(1, (Operation("x", (0,)),), num_clbits=65)
     empty = Circuit(1, (), num_clbits=65)
     circ = Circuit(1, (Operation("if_else", (), condition=cond, blocks=(body, empty)),), num_clbits=65)
     diags = diagnose(circ, "openqasm3")
-    assert any(d.code == "QASM_EXPORT_LIMIT" and d.location == "operations[0]" for d in diags)
+    assert not diags
 
 
 def test_openqasm3_reserved_parameter_renaming_and_sweep_roundtrip():

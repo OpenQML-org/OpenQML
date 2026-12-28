@@ -8,6 +8,7 @@ from dataclasses import replace
 from itertools import product
 from math import prod
 
+from ...compute.kernel import resolve_memory_budget_bytes
 from ...errors import conversion_error
 from ...ir.core import Circuit, ClassicalCondition, Operation
 from ._common import dependency
@@ -80,11 +81,95 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
             "CLASSICAL_KEY_UNDEFINED", f"Keys have not been measured: {missing}.", location
         )
     bits = tuple(sorted({bit for symbol in symbols for bit in keys[str(symbol)]}))
-    if len(bits) > max_bits:
+    if max_bits is not None and len(bits) > max_bits:
         raise conversion_error(
             "CONDITION_RESOURCE_LIMIT",
             f"Predicate uses {len(bits)} bits; max_condition_bits is {max_bits}.",
             location,
+        )
+
+    # Equality against a measured word (or a conjunction of equalities) is
+    # already an atomic IR predicate. Cirq's measurement order is MSB-first;
+    # the IR stores the same bits LSB-first. Avoid building 2**width rows.
+    terms = []
+    pending = list(expressions)
+    while pending:
+        expr = pending.pop()
+        if expr.func is sp.And:
+            pending.extend(expr.args)
+        else:
+            terms.append(expr)
+
+    def compact():
+        assignment = {}
+        inverted = False
+        for expr in terms:
+            if expr is sp.true:
+                continue
+            if expr is sp.false:
+                return False, False
+            if expr.func not in {sp.Eq, sp.Ne}:
+                return None
+            symbol, value = expr.args
+            if isinstance(symbol, sp.Integer):
+                symbol, value = value, symbol
+            if type(symbol) is not sp.Symbol or not isinstance(value, sp.Integer):
+                return None
+            wires = tuple(reversed(keys[str(symbol)]))
+            value = int(value)
+            if value < 0 or value.bit_length() > len(wires):
+                if expr.func is sp.Eq:
+                    return False, False
+                continue
+            if expr.func is sp.Ne:
+                if len(wires) == 1:
+                    value ^= 1
+                elif len(terms) == 1:
+                    inverted = True
+                else:
+                    return None
+            for i, wire in enumerate(wires):
+                digit = (value >> i) & 1
+                if wire in assignment and assignment[wire] != digit:
+                    return False, False
+                assignment[wire] = digit
+        if not assignment:
+            return True, False
+        return ClassicalCondition(
+            tuple(assignment), sum(digit << i for i, digit in enumerate(assignment.values()))
+        ), inverted
+
+    direct = compact()
+    if direct is not None:
+        condition, inverted = direct
+        depth = int(isinstance(condition, ClassicalCondition))
+        if depth > max_depth:
+            raise conversion_error(
+                "CONTROL_DEPTH_LIMIT", "Classical decision expansion exceeds max_depth.", location
+            )
+        child = body(max_depth - depth)
+        width = max(child.num_clbits, max(bits, default=-1) + 1)
+        empty = Circuit(child.num_qubits, num_clbits=width)
+        work = depth + (max(1, sum(1 for _ in child.walk_operations())) if condition else 0)
+        if work > max_operations:
+            raise conversion_error(
+                "EXPANSION_LIMIT", "Classical decision expansion exceeds max_operations.", location
+            )
+        if not depth:
+            return (child if condition else empty), work
+        high, low = (empty, child) if inverted else (child, empty)
+        return Circuit(
+            child.num_qubits,
+            (Operation("if_else", (), condition=condition, blocks=(high, low)),),
+            width,
+        ), work
+
+    # For general expressions the existing truth-table lowering remains exact,
+    # but its work must fit the caller's budget before allocating the table.
+    table_budget = min(max_operations, resolve_memory_budget_bytes() // 32)
+    if table_budget < 1 or len(bits) >= table_budget.bit_length():
+        raise conversion_error(
+            "EXPANSION_LIMIT", "Classical predicate truth table exceeds max_operations.", location
         )
 
     def evaluate(node, values):

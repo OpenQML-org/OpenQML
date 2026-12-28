@@ -120,6 +120,22 @@ def test_finance_rewind_energy_gradient_and_wide_mps_sampling():
     assert sample.selection.sum() == 3
 
 
+def test_qaoa_dispatch_and_user_selected_backend():
+    problem = CardinalityProblem(np.eye(4), np.arange(4.0), 2)
+    plan = CardinalityQAOAPlan(problem, depth=1, topology="line", counterdiabatic="none")
+    weights = plan.initial_parameters()
+    rows = np.stack([weights, weights + 0.1])
+    ref = plan.expectation(rows, backend="numpy")
+    np.testing.assert_allclose(plan.expectation(rows), ref, atol=1e-12)
+    np.testing.assert_allclose(plan.expectation(rows, backend=MPSBackend()), ref, atol=1e-12)
+    np.testing.assert_allclose(
+        plan.expectation(rows, backend="numpy", dense_qubit_limit=1), ref, atol=1e-12
+    )
+    assert plan.expectation(np.empty((0, len(weights))), backend="pauli-rewind").shape == (0,)
+    with pytest.raises(oq.ResourceError):
+        plan.expectation(weights, backend="router", max_memory_mb=1e-6)
+
+
 def test_torch_rewind_joint_input_and_weight_gradient():
     torch = pytest.importorskip("torch")
     from openqml.qml.interfaces.torch import QuantumLayer

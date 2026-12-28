@@ -125,7 +125,9 @@ Enable phase folding with `optimize=True` and `optimization_options={"phase_fold
 
 Switch statements lower to nested equality decision chains so a matched body runs once and writes to the selector never fall through to another case. Grouped labels share one imported body and the default arm runs only when every label fails. OpenQASM 3.1 grouped cases export to portable OpenQASM 3 conditionals.
 
-OpenQASM 3 emission writes compact register or ordered index-set equalities such as `if (c[{2, 0}] == 2)` with one copy of each branch body (compatible with Qiskit's OpenQASM 3 importer). The built-in parser accepts compound unsigned arithmetic and bitwise shifts plus short-circuit `&&` and `||`, combines repeated bits, and diagnoses contradictory guards. `max_output_statements` enforces a statement budget before emission. Sparse guards inspect only their referenced bits even on wide classical registers.
+OpenQASM 3 emission writes compact register or ordered index-set equalities such as `if (c[{2, 0}] == 2)` with one copy of each branch body (compatible with Qiskit's OpenQASM 3 importer). Wide classical words use hexadecimal literals when necessary. If a value exceeds the source parser's literal budget, the exporter emits a conjunction of smaller equalities without duplicating or reevaluating the branch body. The built-in parser supports this form; external SDKs may have additional expression restrictions. The built-in parser also accepts compound unsigned arithmetic and bitwise shifts plus short-circuit `&&` and `||`, combines repeated bits, and diagnoses contradictory guards. `max_output_statements` and `max_output_bytes` limit emission. Sparse guards inspect only their referenced bits even on wide classical registers.
+
+Cirq import lowers equality against a measured word, and conjunctions of compatible word equalities, directly into atomic IR conditions. Other supported predicates use a bounded decision expansion. Set `max_condition_bits` in `source_options` to impose an explicit width limit; the default is governed by the operation and memory budgets.
 
 ### Output and expression budgets
 

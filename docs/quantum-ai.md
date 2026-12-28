@@ -325,6 +325,9 @@ view within the configured budget. Use `state.expectations(...)` to read
 observables through the execution planner. QRAC also exposes a pure state.
 Amplitude gate export retains complex phases, and the reuploading map uses
 all token ID bits while preserving the mapping as new characters are added.
+`QuantumPositionalEncoder` accepts leading batch dimensions on statevectors
+and density matrices. Its optional `max_memory_mb` controls dense positional
+operations, including explicit unitary materialization.
 
 ## Backends and Memory Limits
 

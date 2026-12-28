@@ -223,7 +223,7 @@ def test_rewrite_limit_validation_precedes_recursive_statistics(monkeypatch):
     for options in ({"max_operations": 1}, {"max_depth": 0}):
         with pytest.raises(ConversionError, match="OPTIMIZATION_LIMIT"):
             optimize(c, **options)
-    for options in ({"max_passes": 0}, {"max_passes": 33}, {"max_depth": True}):
+    for options in ({"max_passes": 0}, {"max_passes": True}, {"max_depth": True}):
         with pytest.raises(ValidationError):
             optimize(c, **options)
     with pytest.raises(ValidationError):
@@ -242,6 +242,9 @@ def test_pass_limit_is_reported_and_later_pass_exposes_conditional_fusion():
     )
     partial = optimize(c, max_passes=1)
     final = optimize(c)
+    extended = optimize(c, max_passes=1000)
+    assert extended.circuit == final.circuit and extended.converged
+    assert extended.passes < 1000
     if partial.converged:
         pytest.fail("Unexpected result.")
     if "OPTIMIZATION_PASS_LIMIT" not in {d.code for d in partial.diagnostics}:

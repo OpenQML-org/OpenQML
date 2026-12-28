@@ -201,7 +201,6 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
     is_sdk = target in _SDK_TARGETS
     is_cirq = target == "cirq"
     is_pennylane = target == "pennylane"
-    is_openqasm3 = target == "openqasm3"
     blocks_loops = target in _LOOP_UNSUPPORTED_TARGETS
     blocks_if_else = target in _STATIC_FLATTEN_TARGETS
     channel_gates = CHANNEL_GATES
@@ -277,22 +276,6 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
                                 _loc(),
                             )
                         )
-                    if (
-                        is_openqasm3
-                        and name == "while_loop"
-                        and op.condition is not None
-                        and len(op.condition.bits) > 64
-                    ):
-                        append(
-                            Diagnostic(
-                                "QASM_EXPORT_LIMIT",
-                                "A conditional OpenQASM guard is limited to 64 bits.",
-                                _loc(),
-                                hint=(
-                                    "Split the classical condition into smaller nested conditions."
-                                ),
-                            )
-                        )
                 elif name == "if_else":
                     if blocks_if_else or (is_cirq and any(b.has_measurements for b in op.blocks)):
                         append(
@@ -301,17 +284,6 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
                                 f"{target} cannot preserve this atomic if/else block"
                                 + (" containing measurements." if is_cirq else "."),
                                 _loc(),
-                            )
-                        )
-                    if is_openqasm3 and op.condition is not None and len(op.condition.bits) > 64:
-                        append(
-                            Diagnostic(
-                                "QASM_EXPORT_LIMIT",
-                                "A conditional OpenQASM guard is limited to 64 bits.",
-                                _loc(),
-                                hint=(
-                                    "Split the classical condition into smaller nested conditions."
-                                ),
                             )
                         )
                 elif name == "barrier":

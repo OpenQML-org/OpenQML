@@ -16,7 +16,6 @@ from ..ir.parameters import real
 from .config import CharacterQuantumState, QuantumAIError, QuantumEncodingConfig
 from .primitives import (
     _append_ansatz,
-    apply_single_qubit_gate_to_state,
     build_hardware_efficient_unitary,
     kron_all,
     rz,
@@ -174,9 +173,19 @@ class QuantumPositionalEncoder:
     """Applies quantum-native positional encodings to character statevectors or density matrices."""
 
     def __init__(
-        self, num_qubits: int, mode: str = "qrope", rope_base: float | None = None
+        self,
+        num_qubits: int,
+        mode: str = "qrope",
+        rope_base: float | None = None,
+        *,
+        max_memory_mb: float | None = None,
     ) -> None:
-        self.num_qubits = num_qubits
+        self.num_qubits = num_qubits = integer(num_qubits, "num_qubits", 1)
+        self.max_memory_mb = max_memory_mb
+        if num_qubits * 32 > resolve_memory_budget_bytes(max_memory_mb):
+            raise ResourceError("Positional frequencies exceed max_memory_mb.")
+        if mode not in ("none", "qrope", "qft_shift"):
+            raise QuantumAIError(f"Unsupported positional mode: {mode}")
         self.mode = mode
         if rope_base is None:
             rope_base = float(num_qubits)
@@ -187,35 +196,58 @@ class QuantumPositionalEncoder:
 
     def rope_unitary(self, position: int) -> np.ndarray:
         """Abelian diagonal unitary U_RoPE(m) = (x)_k R_Z(m * omega_k)."""
-        return kron_all([rz(float(position * w)) for w in self.freqs])
+        position = _index(position, "position")
+        check_qubit_memory_budget(
+            self.num_qubits,
+            exponent_scale=2,
+            copies=3,
+            max_memory_mb=self.max_memory_mb,
+            label="Positional unitary",
+        )
+        return np.diag(self._phases(position))
+
+    def _phases(self, position):
+        return kron_all([rz(float(position * w)).diagonal() for w in self.freqs])
+
+    def _validate_array(self, array, *, density):
+        arr = np.asarray(array)
+        axes = 2 if density else 1
+        dim = 1 << self.num_qubits
+        if arr.ndim < axes or arr.shape[-axes:] != (dim,) * axes:
+            raise QuantumAIError("Positional input dimensions do not match num_qubits.")
+        if arr.dtype.kind not in "iufc":
+            raise QuantumAIError("Positional inputs must be numeric quantum states.")
+        # Include the phase vector and all dense output temporaries.
+        itemsize = np.result_type(arr.dtype, np.complex128).itemsize
+        if self.mode != "none" and 16 * dim + itemsize * (3 if density else 2) * arr.size > (
+            resolve_memory_budget_bytes(self.max_memory_mb)
+        ):
+            raise ResourceError("Positional encoding exceeds max_memory_mb.")
+        return arr
 
     def apply_to_state(self, psi: np.ndarray, position: int) -> np.ndarray:
-        """Apply positional unitary to a pure statevector |psi>."""
+        """Apply the positional unitary to states with arbitrary leading batch axes."""
+        psi = self._validate_array(psi, density=False)
+        position = _index(position, "position")
         if self.mode == "none":
             return psi
         if self.mode == "qrope":
-            state = psi
-            for q in range(self.num_qubits):
-                state = apply_single_qubit_gate_to_state(
-                    state,
-                    rz(float(position * self.freqs[q])),
-                    q,
-                    self.num_qubits,
-                )
-            return state
+            return psi * self._phases(position)
         if self.mode == "qft_shift":
-            return np.roll(psi, -_index(position, "position"), axis=-1)
+            return np.roll(psi, -(position % psi.shape[-1]), axis=-1)
         raise QuantumAIError(f"Unsupported positional mode: {self.mode}")
 
     def apply_to_density(self, rho: np.ndarray, position: int) -> np.ndarray:
-        """Apply positional unitary U_pos @ rho @ U_pos^dag to a density matrix."""
+        """Apply U_pos @ rho @ U_pos^dag to arbitrary batches of density matrices."""
+        rho = self._validate_array(rho, density=True)
+        position = _index(position, "position")
         if self.mode == "none":
             return rho
         if self.mode == "qrope":
-            phases = kron_all([rz(float(position * w)).diagonal() for w in self.freqs])
+            phases = self._phases(position)
             return phases[:, None] * rho * phases.conj()
         if self.mode == "qft_shift":
-            return np.roll(rho, -_index(position, "position"), axis=(-2, -1))
+            return np.roll(rho, -(position % rho.shape[-1]), axis=(-2, -1))
         raise QuantumAIError(f"Unsupported positional mode: {self.mode}")
 
     def _append_to(self, builder: CircuitBuilder, position: int) -> None:
@@ -254,6 +286,7 @@ class CharacterQuantumEncoder:
             num_qubits=config.num_qubits,
             mode=config.positional_mode,
             rope_base=config.rope_base,
+            max_memory_mb=config.max_memory_mb,
         )
         self.params = self._initialize(vocab.size)
 
@@ -271,6 +304,12 @@ class CharacterQuantumEncoder:
         """Append new rows without disturbing any existing trainable parameters."""
         extra = self.vocab.size - self.params.shape[0]
         if extra > 0:
+            elements = extra * math.prod(self.params.shape[1:])
+            output_bytes = (self.params.size + elements) * max(8, self.params.dtype.itemsize)
+            if self.params.nbytes + 8 * elements + output_bytes > resolve_memory_budget_bytes(
+                self.config.max_memory_mb
+            ):
+                raise ResourceError("Expanded character parameter table exceeds max_memory_mb.")
             self.params = np.concatenate((self.params, self._initialize(extra)), axis=0)
 
     def token_unitary(self, token_id: int) -> np.ndarray:
@@ -283,7 +322,9 @@ class CharacterQuantumEncoder:
             max_memory_mb=self.config.max_memory_mb,
             label="Character unitary",
         )
-        return build_hardware_efficient_unitary(self.params[safe_id], self.config.num_qubits)
+        return build_hardware_efficient_unitary(
+            self.params[safe_id], self.config.num_qubits, max_memory_mb=self.config.max_memory_mb
+        )
 
     def _safe_id(self, token_id: int) -> int:
         token_id = _index(token_id, "token_id")

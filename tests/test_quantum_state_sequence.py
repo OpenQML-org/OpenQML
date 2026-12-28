@@ -12,11 +12,51 @@ from openqml.quantumai.primitives import (
     apply_rzz_to_state,
     apply_single_qubit_gate_to_state,
     build_ring_cnot_unitary,
+    normalize_state,
     partial_trace,
     state_to_density,
     zero_state,
 )
 from openqml.sim._mps import mps_log_inner_product
+
+
+def test_normalization_of_large_finite_amplitudes():
+    values = np.array([0, 1e308, 1e308j, 0])
+    expected = np.array([0, 1, 1j, 0]) / np.sqrt(2)
+    np.testing.assert_allclose(normalize_state(values), expected, atol=1e-15)
+
+
+def test_positional_encoding_accepts_batch_axes_and_checks_budget():
+    from openqml.quantumai.encoding import QuantumPositionalEncoder
+
+    rng = np.random.default_rng(7)
+    psi = rng.normal(size=(2, 3, 8)) + 1j * rng.normal(size=(2, 3, 8))
+    rho = psi[..., :, None] * psi[..., None, :].conj()
+    encoder = QuantumPositionalEncoder(3)
+    u = encoder.rope_unitary(5)
+    np.testing.assert_allclose(encoder.apply_to_state(psi, 5), psi @ u.T, atol=1e-12)
+    np.testing.assert_allclose(encoder.apply_to_density(rho, 5), u @ rho @ u.conj().T, atol=1e-12)
+    shift = QuantumPositionalEncoder(3, mode="qft_shift")
+    np.testing.assert_allclose(shift.apply_to_state(psi, 10**100 + 3), np.roll(psi, -3, axis=-1))
+    with pytest.raises(ValidationError):
+        encoder.apply_to_state(psi[..., :7], 0)
+    with pytest.raises(ResourceError):
+        QuantumPositionalEncoder(100, max_memory_mb=1).rope_unitary(0)
+
+
+def test_character_vocabulary_growth_accounts_for_existing_parameters():
+    from openqml.quantumai.config import QuantumEncodingConfig
+    from openqml.quantumai.encoding import CharacterQuantumEncoder, CharacterQuantumVocabulary
+
+    vocab = CharacterQuantumVocabulary()
+    encoder = CharacterQuantumEncoder(
+        vocab, QuantumEncodingConfig(3, encoding_layers=2, max_memory_mb=0.001), seed=1
+    )
+    previous = encoder.params.copy()
+    vocab.add_char("字")
+    with pytest.raises(ResourceError):
+        encoder.ensure_vocab_capacity()
+    np.testing.assert_array_equal(encoder.params, previous)
 
 
 def test_full_sequence_training_and_pickle_free_checkpoint(tmp_path):

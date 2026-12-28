@@ -12,6 +12,7 @@ _UNSIGNED_LITERAL = (
     rf'0[oO][0-7](?:_?[0-7])*|"[01](?:_?[01])*"|{_DECIMAL})'
 )
 _STRING = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+_MAX_INTEGER_LITERAL_CHARS = 4096
 _QASM_KEYWORDS = frozenset(
     "OPENQASM include qreg creg opaque qubit bit input output float int uint angle bool "
     "complex const gate def extern defcalgrammar defcal cal if else for in while switch "
@@ -22,7 +23,7 @@ _QASM_KEYWORDS = frozenset(
 
 
 def decimal_integer(text, location=None):
-    if len(text) > 4096:
+    if len(text) > _MAX_INTEGER_LITERAL_CHARS:
         raise conversion_error("EXPRESSION_LIMIT", "Decimal literal is too long.", location)
     try:
         return int(text)
@@ -31,7 +32,7 @@ def decimal_integer(text, location=None):
 
 
 def unsigned_literal(text, location=None):
-    if len(text) > 4096:
+    if len(text) > _MAX_INTEGER_LITERAL_CHARS:
         raise conversion_error("EXPRESSION_LIMIT", "Integer literal is too long.", location)
     try:
         if text.startswith('"'):

@@ -209,7 +209,7 @@ def from_cirq(
     max_matrix_qubits=None,
     max_operations=100_000,
     max_depth=64,
-    max_condition_bits=10,
+    max_condition_bits=None,
     _incoming_keys=None,
 ) -> Circuit:
     from ...ir.core import integer
@@ -217,13 +217,10 @@ def from_cirq(
 
     if max_matrix_qubits is not None:
         max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)
-    integer(max_operations, "max_operations")
-    integer(max_depth, "max_depth")
-    integer(max_condition_bits, "max_condition_bits")
-    # Bound both truth-table width and recursive IR depth, even if a caller
-    # supplies an enormous operation budget.
-    if max_condition_bits > 16:
-        raise conversion_error("CONDITION_RESOURCE_LIMIT", "max_condition_bits cannot exceed 16.")
+    max_operations = integer(max_operations, "max_operations")
+    max_depth = integer(max_depth, "max_depth")
+    if max_condition_bits is not None:
+        max_condition_bits = integer(max_condition_bits, "max_condition_bits")
     if measurement_map is not None and not isinstance(measurement_map, Mapping):
         raise conversion_error("MEASUREMENT_MAP", "measurement_map must map keys to ordered bits.")
     key_map = {}

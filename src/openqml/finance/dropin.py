@@ -18,7 +18,7 @@ import numpy as np
 from .._random import resolve_seed
 from .._shape import CircuitShape, circuit_dimensions
 from ..errors import ValidationError
-from ..ir.core import Circuit, Parameter
+from ..ir.core import Circuit, Parameter, integer
 from ..ir.observables import PauliString
 from ..qml.unified_hybrid import UnifiedHybridLayer
 from ..sim.dense import statevector
@@ -29,39 +29,6 @@ from .quantum_portfolio import (
     RecursiveQAOAPlan,
     WarmStartCVaRQAOAPlan,
     warm_start_relaxation,
-)
-
-_PRIMES_QMC = (
-    2,
-    3,
-    5,
-    7,
-    11,
-    13,
-    17,
-    19,
-    23,
-    29,
-    31,
-    37,
-    41,
-    43,
-    47,
-    53,
-    59,
-    61,
-    67,
-    71,
-    73,
-    79,
-    83,
-    89,
-    97,
-    101,
-    103,
-    107,
-    109,
-    113,
 )
 
 _VALID_OPTIMIZER_MODES = ("auto", "cardinality", "born", "hybrid", "continuous")
@@ -129,22 +96,18 @@ def _norm_ppf_vec(p: np.ndarray) -> np.ndarray:
 @lru_cache(maxsize=64)
 def _halton_sequence(n_points: int, dim: int) -> np.ndarray:
     """Generate a deterministic Halton low-discrepancy sequence in (0, 1)^(n_points, dim)."""
-    if dim > len(_PRIMES_QMC):
-        raise ValidationError(
-            f"Low-discrepancy sampler supports up to {len(_PRIMES_QMC)} dimensions; got {dim}."
-        )
-    out = np.empty((n_points, dim), dtype=np.float64)
-    indices = np.arange(1, n_points + 1, dtype=np.int64)
-    for d in range(dim):
-        base = _PRIMES_QMC[d]
-        f = 1.0
-        r = np.zeros(n_points, dtype=np.float64)
-        idx = indices.copy()
-        while np.any(idx > 0):
-            f /= base
-            r += f * (idx % base)
-            idx //= base
-        out[:, d] = r
+    from scipy.stats import qmc
+
+    from ._array import admission
+
+    n_points = integer(n_points, "n_points", 1)
+    dim = integer(dim, "dim", 1)
+    admission(n_points * dim + 3 * n_points + dim)
+    # SciPy provides the prime bases for every requested dimension; keep the
+    # original unscrambled sequence starting at index one, excluding zero.
+    sampler = qmc.Halton(d=dim, scramble=False)
+    sampler.fast_forward(1)
+    out = sampler.random(n_points)
     out.setflags(write=False)
     return out
 

@@ -118,12 +118,17 @@ def normalize_state(psi: np.ndarray, eps: float = 1e-12) -> np.ndarray:
     arr = np.asarray(psi, dtype=np.complex128)
     if arr.size == 0 or not np.all(np.isfinite(arr)):
         raise ValueError("Quantum state must be non-empty and finite.")
-    norm = float(np.linalg.norm(arr))
-    if not np.isfinite(norm) or norm < eps:
+    scale = max(float(np.max(np.abs(arr.real))), float(np.max(np.abs(arr.imag))))
+    if scale:
+        # Scale before accumulating the norm: finite large amplitudes must not
+        # overflow and silently turn a valid quantum state into |0...0>.
+        scaled = arr.real / scale + 1j * (arr.imag / scale)
+        norm = float(np.linalg.norm(scaled))
+    if not scale or scale < eps / norm:
         out = np.zeros_like(arr, dtype=np.complex128)
         out.flat[0] = 1.0
         return out
-    return arr / norm
+    return scaled / norm
 
 
 def state_purity(rho: np.ndarray) -> float:

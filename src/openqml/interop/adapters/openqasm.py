@@ -15,6 +15,7 @@ from ...ir.core import GATES_V3, UNITARY_GATES, Circuit, ClassicalCondition, Ope
 from ...ir.parameters import Expression, _postorder, expression, parameter_name
 from .._qasm import (
     _DECIMAL,
+    _MAX_INTEGER_LITERAL_CHARS,
     _QASM_KEYWORDS,
     _UNSIGNED_LITERAL,
     decimal_integer,
@@ -1410,10 +1411,6 @@ def _emit_qasm(
                     raise conversion_error(
                         "CONTROL_FLOW_UNSUPPORTED", "Conditional control requires OpenQASM 3."
                     )
-                if op.condition is not None and len(op.condition.bits) > 64:
-                    raise conversion_error(
-                        "QASM_EXPORT_LIMIT", "A conditional QASM guard is limited to 64 bits."
-                    )
                 bits, value = (
                     ((), 0) if op.condition is None else (op.condition.bits, op.condition.value)
                 )
@@ -1421,11 +1418,45 @@ def _emit_qasm(
                     guard = "true"
                 elif len(bits) == 1:
                     guard = f"c[{bits[0]}] == {'true' if value else 'false'}"
-                elif len(bits) == nc and all(bit == idx for idx, bit in enumerate(bits)):
-                    guard = f"c == {value}"
                 else:
-                    selector = "c[{" + ", ".join(str(bit) for bit in bits) + "}]"
-                    guard = f"{selector} == {value}"
+                    # Prefer a single ordered equality, including wide words.
+                    # Hexadecimal literals bypass Python's decimal digit limit.
+                    # Split only when the source parser's literal budget requires
+                    # it, retaining one atomic branch/loop guard.
+                    literal_bits = 4 * (_MAX_INTEGER_LITERAL_CHARS - 2)
+                    group_width = len(bits) if value.bit_length() <= literal_bits else literal_bits
+                    parts = []
+                    guard_size = 0
+                    for start in range(0, len(bits), group_width):
+                        group = bits[start : start + group_width]
+                        expected = (
+                            value
+                            if group_width == len(bits)
+                            else ((value >> start) & ((1 << len(group)) - 1))
+                        )
+                        if len(group) == 1:
+                            part = f"c[{group[0]}] == {'true' if expected else 'false'}"
+                        else:
+                            if len(group) == nc and all(bit == i for i, bit in enumerate(group)):
+                                selector = "c"
+                            else:
+                                if size + guard_size + len(group) > max_output_bytes:
+                                    raise conversion_error(
+                                        "QASM_EXPORT_LIMIT",
+                                        "OpenQASM exceeds its output byte budget.",
+                                    )
+                                selector = "c[{" + ", ".join(str(bit) for bit in group) + "}]"
+                            literal = (
+                                str(expected) if expected.bit_length() <= 64 else hex(expected)
+                            )
+                            part = f"{selector} == {literal}"
+                        guard_size += len(part) + (4 if parts else 0)
+                        if size + guard_size > max_output_bytes:
+                            raise conversion_error(
+                                "QASM_EXPORT_LIMIT", "OpenQASM exceeds its output byte budget."
+                            )
+                        parts.append(part)
+                    guard = " && ".join(parts)
                 keyword_str = "while" if name == "while_loop" else "if"
                 write(f"{indent}{keyword_str} ({guard}) {{")
                 emit_body(op.blocks[0], indent + "  ")
