@@ -232,3 +232,124 @@ def test_qasm_roundtrip_fidelity_threshold_one_inclusive() -> None:
     )
     assert rep_cx.process_fidelity == 1.0
     assert rep_cx.is_equivalent is True
+
+
+def test_semantic_diff_wide_register_independent_components_and_phase():
+    # Arbitrary numerical gates trigger the component overlap path.
+    # Two nonadjacent local phases cancel; unused wires must not enter a dense matrix.
+    u = np.array([[0, 1], [1, 0]], dtype=complex)
+    angle = 0.37
+    left = Circuit(1200).unitary(np.exp(1j * angle) * u, 1199)
+    left = left.unitary(np.exp(-1j * angle) * u, 12)
+    right = Circuit(1200).x(12).x(1199)
+    report = semantic_diff(left, right)
+    assert report.status == "equivalent"
+    assert report.method == "dense"
+    assert report.max_error_bound < 1e-12
+
+    shifted = Circuit(1200, operations=right.operations, global_phase=0.2)
+    strict = semantic_diff(left, shifted)
+    assert strict.status == "non_equivalent"
+    assert strict.global_phase_diff == pytest.approx(0.2)
+    assert strict.max_error_bound == pytest.approx(2 * math.sin(0.1))
+
+
+def test_semantic_diff_components_signed_observable_product():
+    u = np.array([[0, 1], [1, 0]], dtype=complex)
+    left = Circuit(100).unitary(u, 2).unitary(u, 97)
+    right = Circuit(100)
+    double = PauliString("".join("Z" if q in {2, 97} else "I" for q in range(100)))
+    single = PauliString("".join("Y" if q == 97 else "I" for q in range(100)), -2.0)
+    report = semantic_diff(left, right, observables=[double])
+    assert report.status == "equivalent_up_to_global_phase"
+    assert report.method == "dense"
+    assert report.max_error_bound < 1e-12
+    report = semantic_diff(left, right, observables=[double, single])
+    assert report.status == "non_equivalent"
+    assert report.max_error_bound == pytest.approx(4)
+    assert report.witness["probe_pauli"] == single.paulis
+
+
+def test_semantic_diff_zero_and_scaled_observable_coefficients():
+    left, right = Circuit(1), Circuit(1).x(0)
+    report = semantic_diff(left, right, observables=[PauliString("Z", 0.0)])
+    assert report.status == "equivalent_up_to_global_phase"
+    assert report.max_error_bound == 0
+    report = semantic_diff(left, right, observables=[PauliString("Z", -0.125)])
+    assert report.status == "non_equivalent"
+    assert report.max_error_bound == pytest.approx(0.25)
+
+
+def test_semantic_diff_matches_full_dense_on_multiple_components():
+    rng = np.random.default_rng(258)
+
+    def matrix(dim):
+        entries = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))
+        return np.linalg.qr(entries)[0]
+
+    c1 = Circuit(4, global_phase=0.11).unitary(matrix(4), 3, 0).unitary(matrix(4), 1, 2)
+    c2 = Circuit(4, global_phase=-0.4).unitary(matrix(4), 0, 3).unitary(matrix(4), 2, 1)
+    a = gate_synthesis.circuit_to_unitary(c1)
+    b = gate_synthesis.circuit_to_unitary(c2)
+    expected = np.linalg.norm(a - b) / 4
+    report = semantic_diff(c1, c2)
+    assert report.method == "dense"
+    assert report.max_error_bound == pytest.approx(expected, abs=1e-12)
+    word = "YXZY"
+    pauli = _pauli_matrix(word)
+    expected = np.linalg.norm(a.conj().T @ pauli @ a - b.conj().T @ pauli @ b) / 4
+    report = semantic_diff(c1, c2, observables=[word])
+    assert report.method == "dense"
+    assert report.max_error_bound == pytest.approx(expected, abs=1e-12)
+
+
+def test_semantic_diff_connected_register_above_old_limit_and_budgets():
+    from openqml.compute.kernel import ComputePolicy, compute_context
+    from openqml.errors import ResourceError, ValidationError
+
+    u = np.eye(8)
+    u[[6, 7]] = u[[7, 6]]
+    left = Circuit(9).unitary(u, 0, 1, 2)
+    right = Circuit(9).ccx(0, 1, 2)
+    for q in range(2, 8):
+        left = left.cx(q, q + 1)
+        right = right.cx(q, q + 1)
+    report = semantic_diff(left, right, max_memory_mb=128)
+    assert report.status == "equivalent"
+    assert report.method == "dense"
+    assert report.max_error_bound < 1e-12
+    assert semantic_diff(left, right, max_memory_mb=0.01).status == "inconclusive"
+    assert semantic_diff(left, right, max_dense_work=100).status == "inconclusive"
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.001)):
+        with pytest.raises(ResourceError, match="Full unitary reconstruction"):
+            gate_synthesis.circuit_to_unitary(Circuit(5))
+    with pytest.raises(ValidationError, match="unitary circuit without effects"):
+        gate_synthesis.circuit_to_unitary(Circuit(2).depolarizing(0.1, 0))
+
+
+def test_semantic_diff_full_unitary_tolerance_is_not_per_generator():
+    # Each local Pauli probe differs by less than the requested tolerance,
+    # but the joint normalized unitary error is larger.
+    left = Circuit(25)
+    right = Circuit(25)
+    for q in range(25):
+        right = right.rz(0.009, q)
+    report = semantic_diff(left, right, ignore_global_phase=True, atol=0.01)
+    assert report.status == "non_equivalent"
+    expected = math.sqrt(2 - 2 * math.cos(0.009 / 2) ** 25)
+    assert report.max_error_bound == pytest.approx(expected, abs=1e-12)
+
+    # Conversely, a single generator can differ by almost twice the unitary error.
+    report = semantic_diff(Circuit(1), Circuit(1).rx(0.015, 0), ignore_global_phase=True, atol=0.01)
+    assert report.status in {"equivalent", "equivalent_up_to_global_phase"}
+    assert report.max_error_bound <= 0.01
+
+
+def test_semantic_diff_does_not_drop_tiny_nonclifford_rotation():
+    report = semantic_diff(
+        Circuit(1),
+        Circuit(1).rz(1e-15, 0),
+        ignore_global_phase=True,
+        atol=1e-16,
+    )
+    assert report.status == "non_equivalent"

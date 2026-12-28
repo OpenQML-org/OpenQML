@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 
+from ..compute.kernel import check_qubit_memory_budget
 from ..errors import ValidationError
 from ..ir.core import Circuit, Expression, Operation
 
@@ -230,8 +231,8 @@ def _apply_1q_inplace(
     state[idx1] = m10 * s0 + m11 * s1
 
 
-def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
-    """Reconstruct the full 2^n x 2^n unitary matrix of a unitary OpenQML Circuit (MSB-first)."""
+def circuit_to_unitary(circuit: Circuit, *, max_memory_mb: float | None = None) -> np.ndarray:
+    """Reconstruct the full unitary matrix (MSB-first), subject to a workspace budget."""
     if not isinstance(circuit, Circuit):
         raise ValidationError(f"Expected Circuit; got {type(circuit).__name__}.")
     if circuit.parameters:
@@ -239,7 +240,17 @@ def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
             f"circuit_to_unitary requires bound numeric parameters; got unbound "
             f"{sorted(circuit.parameters)}."
         )
+    if circuit.has_effects:
+        raise ValidationError("circuit_to_unitary requires a unitary circuit without effects.")
     n = circuit.num_qubits
+    check_qubit_memory_budget(
+        n,
+        exponent_scale=2,
+        itemsize=16,
+        copies=5,
+        max_memory_mb=max_memory_mb,
+        label="Full unitary reconstruction",
+    )
     dim = 1 << n
     state = np.eye(dim, dtype=np.complex128).reshape((2,) * n + (dim,))
 
@@ -257,10 +268,6 @@ def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
         name = op.name
         if name == "barrier":
             continue
-        if op.blocks or op.kraus is not None or name in {"measure", "reset", "classical_set"}:
-            raise ValidationError(
-                f"Non-unitary operation '{name}' is not supported in unitary reconstruction."
-            )
         qubits = op.qubits
         k = len(qubits)
         if k == 0:

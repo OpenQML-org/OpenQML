@@ -249,6 +249,16 @@ Bindings always use source parameter names; internal OpenQASM aliases are expose
 
 Parameter-free expression subgraphs fold automatically at conversion boundaries while preserving source parameter names and global phase. See [compute policies](compute.md) and [runtime dispatch](runtime.md) for verification limits.
 
+`semantic_diff` uses Pauli generator bounds for full-unitary equivalence,
+including a bound on the combined error rather than checking each generator
+against the unitary tolerance independently. Explicit Pauli observables retain
+their coefficients. If the Pauli propagation cannot resolve the result,
+the numerical comparison separates disconnected interaction components and
+compares their normalized overlaps, including relative and global phase.
+Idle wires require no dense operator storage. Set `max_memory_mb` and
+`max_dense_work` to control the numerical fallback; insufficient resources
+produce an inconclusive report rather than a fixed qubit-count rejection.
+
 Call `openqml.interop_capabilities(target)` to inspect target support for mid-circuit measurements and dynamic control flow. Static deferred-measurement conversion requires a program without runtime classical bit writes. Unsupported host callbacks or control constructs raise `ConversionError` or `ValidationError`.
 
 The gate-modifier and deferred-measurement lowerers support controlled
