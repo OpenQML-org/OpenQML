@@ -4021,7 +4021,8 @@ def _mps_contract_2q_gate_kernel(
     b10i = tl.zeros((BLOCK,), dtype=dtype)
     b11r = tl.zeros((BLOCK,), dtype=dtype)
     b11i = tl.zeros((BLOCK,), dtype=dtype)
-    for b in range(chi_m):
+    b = 0
+    while b < chi_m:
         l0 = lbase + b * lm
         l1 = l0 + lp
         r0 = rbase + b * rm
@@ -4042,6 +4043,7 @@ def _mps_contract_2q_gate_kernel(
         b10i += l1r * r0i + l1i * r0r
         b11r += l1r * r1r - l1i * r1i
         b11i += l1r * r1i + l1i * r1r
+        b += 1
     for uv in tl.static_range(4):
         base = row * mb + uv * mr
         m0r = tl.load(matrix_ptr + base, valid, 0.0)
