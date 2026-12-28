@@ -82,13 +82,30 @@ def load_json(text, max_bytes, *, label="IR"):
         raise ValidationError(f"Invalid {label} JSON.") from exc
 
 
-def check_expression_payload(value, location="expression"):
-    pending, nodes = [(value, 0)], 0
+def check_expression_payload(value, location="expression", *, max_nodes=None):
+    from .parameters import _expression_node_budget
+
+    if max_nodes is None:
+        max_nodes = _expression_node_budget()
+    pending, active, counts = [(value, False)], set(), {}
     while pending:
-        node, depth = pending.pop()
-        nodes += 1
-        if depth > 64 or nodes > 4096:
-            raise ValidationError(f"IR exceeds expression depth or node budget at {location}.")
+        node, ready = pending.pop()
+        identity = id(node)
+        if identity in counts:
+            continue
+        if ready:
+            count = (
+                1
+                + len(node.get("terms", {}))
+                + sum(counts[id(arg)] for arg in node.get("args", []))
+            )
+            if count > max_nodes:
+                raise ValidationError(f"IR exceeds expression node budget at {location}.")
+            counts[identity] = count
+            active.remove(identity)
+            continue
+        if identity in active:
+            raise ValidationError(f"IR contains an expression cycle at {location}.")
         if not isinstance(node, dict):
             raise ValidationError(f"Invalid expression at {location}.")
         args = node.get("args", [])
@@ -99,17 +116,20 @@ def check_expression_payload(value, location="expression"):
         terms = node.get("terms", {})
         if not isinstance(terms, dict):
             raise ValidationError(f"Expression terms must be a JSON object at {location}.")
-        nodes += len(terms)
-        if nodes > 4096:
+        if len(terms) + len(active) + len(counts) >= max_nodes:
             raise ValidationError(f"IR exceeds expression node budget at {location}.")
-        pending.extend((arg, depth + 1) for arg in args)
+        active.add(identity)
+        pending.append((node, True))
+        pending.extend((arg, False) for arg in reversed(args))
 
 
 def check_ir_payload(
     payload, *, max_operations, max_depth, max_matrix_qubits, max_matrix_entries, max_register_bits
 ):
     from .core import integer
+    from .parameters import _expression_node_budget
 
+    expression_limit = _expression_node_budget()
     max_operations = integer(max_operations, "max_operations")
     max_depth = integer(max_depth, "max_depth")
     if max_matrix_qubits is not None:
@@ -138,7 +158,9 @@ def check_ir_payload(
         )
         if effective_register_bits is not None and width > effective_register_bits:
             fail("max_register_bits", prefix or "circuit")
-        check_expression_payload(body.get("global_phase"), prefix + "global_phase")
+        check_expression_payload(
+            body.get("global_phase"), prefix + "global_phase", max_nodes=expression_limit
+        )
         for index, op in enumerate(body["operations"]):
             location = f"{prefix}operations[{index}]"
             count += 1
@@ -149,7 +171,9 @@ def check_ir_payload(
             if any(not isinstance(op.get(key), list) for key in ("qubits", "clbits", "params")):
                 raise ValidationError("Operation operands and parameters must be JSON arrays.")
             for i, value in enumerate(op["params"]):
-                check_expression_payload(value, f"{location}.params[{i}]")
+                check_expression_payload(
+                    value, f"{location}.params[{i}]", max_nodes=expression_limit
+                )
             matrices = []
             if op.get("matrix") is not None:
                 matrices.append(op["matrix"])
@@ -190,7 +214,7 @@ def check_ir_payload(
 def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
     """Admit expanded IR output before constructing nested dictionaries."""
     from .core import integer
-    from .parameters import _postorder, _tree_profile
+    from .parameters import _expression_node_budget, _postorder, _tree_profile
 
     maximum = integer(maximum, "max_bytes", 1)
     if indent is not None:
@@ -203,6 +227,7 @@ def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
                 raise ValidationError("IR JSON indent must be between 0 and 64.")
         elif len(indent.encode("utf-8")) > 64:
             raise ValidationError("IR JSON indent string exceeds 64 bytes.")
+    expression_limit = _expression_node_budget()
     pending, profile, checked_names, lower = [(circuit, 0)], {}, set(), 0
     while pending:
         body, depth = pending.pop()
@@ -223,7 +248,7 @@ def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
             if lower > maximum:
                 raise ValidationError("IR JSON exceeds max_bytes.")
         for root in roots:
-            lower += 6 * _tree_profile(root, profile)[0]
+            lower += 6 * _tree_profile(root, profile, max_nodes=expression_limit)[0]
             if lower > maximum:
                 raise ValidationError("IR JSON exceeds max_bytes.")
             for value in _postorder((root,), checked_names):

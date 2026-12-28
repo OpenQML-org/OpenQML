@@ -4,12 +4,9 @@ import csv
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from zipfile import BadZipFile, ZipFile
-
-import numpy as np
 
 from ..errors import ValidationError
-from ._state_workspace import require_bytes
+from ..qml._archive import checked_npz
 
 
 def records(source, features, target, budget):
@@ -40,18 +37,7 @@ def records(source, features, target, budget):
         path = Path(source)
         ext = path.suffix.lower()
         if ext == ".npz":
-            try:
-                with ZipFile(path) as archive:
-                    keys = {name + ".npy" for name in names}
-                    members = [item for item in archive.infolist() if item.filename in keys]
-                    if len(members) != len(keys) or {i.filename for i in members} != keys:
-                        raise ValidationError("Each selected NPZ field must appear exactly once.")
-                    require_bytes(
-                        sum(i.file_size for i in members), budget, "Selected training arrays"
-                    )
-            except BadZipFile as exc:
-                raise ValidationError("Invalid training archive.") from exc
-            with np.load(path, allow_pickle=False) as data:
+            with checked_npz(path, budget, selected=names) as (data, _):
                 if not set(names).issubset(data.files):
                     raise ValidationError("Training archive is missing a selected field.")
                 arrays = {key: data[key] for key in names}

@@ -84,7 +84,7 @@ def load_network(trainer, path, *, max_bytes=256 * 2**20):
         expected, definition, templates = _layout((trainer.parameters, trainer.optimizer_state))
         stream.seek(0)
         try:
-            with np.load(stream, allow_pickle=False) as data:
+            with np.load(stream, allow_pickle=False, max_header_size=maximum) as data:
                 if "metadata" not in data.files:
                     raise ValidationError("Network checkpoint is missing metadata.")
                 raw_meta = data["metadata"]

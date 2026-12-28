@@ -147,7 +147,7 @@ class _Comparison:
 
 
 def _expression_work(circuit, limit):
-    """Reject expanded expression trees before binding recursively evaluates them."""
+    """Bound expanded expression work before binding and verification."""
     memo, total, pending_bodies = {}, 0, [circuit]
     while pending_bodies:
         body = pending_bodies.pop()
@@ -172,10 +172,6 @@ def _expression_work(circuit, limit):
                 else:
                     cost = min(limit + 1, 1 + sum(memo[id(arg)][0] for arg in value.args))
                     depth = 1 + max(memo[id(arg)][1] for arg in value.args)
-                if depth > 128:
-                    raise ResourceError(
-                        "Conversion verification expressions exceed nesting limits."
-                    )
                 memo[id(value)] = cost, depth
             total += memo[id(root)][0]
             if total > limit:

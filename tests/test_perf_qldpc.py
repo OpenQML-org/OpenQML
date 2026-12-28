@@ -558,3 +558,22 @@ def test_osd_zero_order_respects_negative_free_bit_priors():
     np.testing.assert_array_equal(correction, [1, 1, 1])
     # Naive OSD-0 fixes free bits at zero, which has higher prior energy.
     assert correction @ prior < 0.0
+
+
+def test_osd_pair_candidates_stream_without_quadratic_index_arrays(monkeypatch):
+    from openqml.compute import kernel
+
+    # With both weak free columns flipped, two costly pivot faults disappear.
+    h = np.array([[1, 0, 1, 0], [0, 1, 0, 1]], dtype=np.uint8)
+    decoder = BPOSDDecoder(h, backend="python", osd_method="osd_cs", osd_order=2)
+    prior = np.array([10.0, 11.0, 1.0, 2.0])
+    monkeypatch.setattr(kernel, "resolve_memory_budget_bytes", lambda: 80)
+
+    def fail(*args, **kwargs):
+        pytest.fail("OSD allocated quadratic pair indices")
+
+    monkeypatch.setattr(np, "triu_indices", fail)
+    correction, satisfied = decoder._run_osd(np.ones(2, dtype=np.uint8), prior, np.arange(4))
+    if not satisfied:
+        pytest.fail("Syndrome was not satisfied")
+    np.testing.assert_array_equal(correction, [0, 0, 1, 1])

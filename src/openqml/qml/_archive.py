@@ -6,14 +6,12 @@ import stat
 import tempfile
 import zipfile
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 
 from ..errors import ResourceError, ValidationError
-
-_MAX_NPZ_MEMBERS = 65_536
-_MAX_NPZ_NDIM = 64
 
 
 def atomic_write(path, writer):
@@ -33,12 +31,16 @@ def atomic_write(path, writer):
     return path
 
 
-def check_npz_payload(payload, maximum):
+def check_npz_payload(payload, maximum, *, selected=None, trusted_legacy=False):
     from ..ir.core import integer
 
     maximum = integer(maximum, "max_bytes", 1)
+    if not isinstance(trusted_legacy, bool):
+        raise ValidationError("trusted_legacy must be a boolean.")
     try:
-        _check_npz_payload(payload, maximum)
+        return _check_npz_payload(
+            payload, maximum, selected=selected, trusted_legacy=trusted_legacy
+        )
     except (ValidationError, ResourceError):
         raise
     except (
@@ -94,15 +96,31 @@ def read_zip_member(archive, item, remaining):
     return value
 
 
-def _check_npz_payload(payload, maximum):
+@contextmanager
+def checked_npz(path, maximum, *, selected=None, trusted_legacy=False):
+    """Preflight and read the same open archive, with a caller-owned byte budget."""
+    with Path(path).open("rb") as stream:
+        size = check_npz_payload(stream, maximum, selected=selected, trusted_legacy=trusted_legacy)
+        stream.seek(0)
+        with np.load(stream, allow_pickle=trusted_legacy, max_header_size=maximum) as archive:
+            yield archive, size
+
+
+def _check_npz_payload(payload, maximum, *, selected=None, trusted_legacy=False):
     source = io.BytesIO(payload) if isinstance(payload, (bytes, bytearray)) else payload
     with zipfile.ZipFile(source) as archive:
         members = archive.infolist()
-        if len(members) > min(_MAX_NPZ_MEMBERS, max(1, maximum // 16)):
+        if len(members) > max(1, maximum // 256):
             raise ResourceError("Training tensor archive exceeds member count budget.")
         if len({item.filename for item in members}) != len(members):
             raise ValidationError("Training tensor archive contains duplicate members.")
-        if sum(item.file_size for item in members) > maximum:
+        if selected is not None:
+            selected = {key + ".npy" for key in selected}
+            members = [item for item in members if item.filename in selected]
+            if {item.filename for item in members} != selected:
+                raise ValidationError("Training archive is missing a selected field.")
+        total = sum(item.file_size for item in members)
+        if total > maximum:
             raise ResourceError("Expanded training tensors exceed max_bytes.")
         max_dim = int(np.iinfo(np.intp).max)
         for item in members:
@@ -111,28 +129,40 @@ def _check_npz_payload(payload, maximum):
                 raise ValidationError("Training tensor members must be top-level NPY files.")
             with archive.open(item) as stream:
                 version = np.lib.format.read_magic(stream)
-                if version not in {(1, 0), (2, 0)}:
+                if version not in {(1, 0), (2, 0), (3, 0)}:
                     raise ValidationError("Unsupported training tensor format version.")
                 length_size = 2 if version == (1, 0) else 4
                 encoded = stream.read(length_size)
                 if len(encoded) != length_size:
                     raise ValidationError("Truncated training tensor header.")
                 length = int.from_bytes(encoded, "little")
-                if length > min(16384, maximum):
+                if length > min(maximum, item.file_size - 8 - length_size):
                     raise ResourceError("Training tensor header exceeds its size budget.")
                 header = stream.read(length)
                 if len(header) != length:
                     raise ValidationError("Truncated training tensor header.")
-                reader = (
-                    np.lib.format.read_array_header_1_0
-                    if version == (1, 0)
-                    else np.lib.format.read_array_header_2_0
-                )
-                shape, _, dtype = reader(io.BytesIO(encoded + header), max_header_size=16384)
-                if dtype.hasobject:
+                # All supported NPY header encodings use the same parser; v3
+                # admits Unicode dtype field names.
+                header_stream = io.BytesIO(encoded + header)
+                if version == (1, 0):
+                    reader = np.lib.format.read_array_header_1_0
+                elif version == (2, 0):
+                    reader = np.lib.format.read_array_header_2_0
+                else:
+                    reader = getattr(np.lib.format, "_read_array_header", None)
+                    if reader is None:
+                        from numpy.lib import _format_impl
+
+                        reader = _format_impl._read_array_header
+                    shape, _, dtype = reader(header_stream, version, max_header_size=maximum)
+                if version != (3, 0):
+                    shape, _, dtype = reader(header_stream, max_header_size=maximum)
+                if dtype.hasobject and not trusted_legacy:
                     raise ValidationError("Training tensors must be pickle-free numeric arrays.")
-                if len(shape) > _MAX_NPZ_NDIM:
-                    raise ValidationError("Training tensor rank exceeds the supported limit.")
+                # NumPy versions have different dimensionality limits. Probe
+                # the installed runtime using a one-element array, not the
+                # declared (potentially enormous) shape.
+                np.empty((1,) * len(shape), dtype=np.uint8)
                 elements = 1
                 for dim in shape:
                     if dim < 0:
@@ -145,5 +175,6 @@ def _check_npz_payload(payload, maximum):
                 required = elements * dtype.itemsize
                 if required > maximum:
                     raise ResourceError("Declared tensor shape exceeds max_bytes.")
-                if required != item.file_size - (8 + length_size + length):
+                if not dtype.hasobject and required != item.file_size - (8 + length_size + length):
                     raise ValidationError("Tensor shape and stored payload size differ.")
+        return total

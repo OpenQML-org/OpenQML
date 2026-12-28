@@ -221,43 +221,60 @@ def build_stabilizer_isometry(
 
     Each orbit of basis states under the X masks contributes at most one
     vector. Propagating the phases avoids constructing square Pauli matrices.
+    Redundant commuting checks are reduced with their phases; inconsistent
+    constraints (including a generated -I) are rejected.
     """
     if (
         isinstance(generators, str)
         or not len(generators)
         or any(not isinstance(w, str) for w in generators)
     ):
-        raise ValueError("Supply independent, commuting Pauli words.")
+        raise ValueError("Supply commuting Pauli words.")
     words = [w[1:] if w.startswith(("-", "+")) else w for w in generators]
     width = len(words[0])
-    if (
-        not width
-        or len(words) > width
-        or any(len(w) != width or set(w) - set("IXYZ") for w in words)
-    ):
-        raise ValueError("Use equal-width IXYZ words, at most one generator per qubit.")
+    if not width or any(len(w) != width or set(w) - set("IXYZ") for w in words):
+        raise ValueError("Use equal-width IXYZ words.")
     budget = budget_bytes(max_memory_mb)
-    require_bytes(8 * width * len(words), budget, "Stabilizer checks")
-    scale = 2 * width - len(words)
+    # Incrementally reduce the signed symplectic rows over GF(2). Python integer
+    # masks have no fixed word width, and the independent basis has at most
+    # width rows even if the supplied check list is much larger.
+    basis = {}
+    for signed, word in zip(generators, words, strict=True):
+        flip = sign = 0
+        for ch in word:
+            flip = (flip << 1) | int(ch in "XY")
+            sign = (sign << 1) | int(ch in "YZ")
+        phase = (word.count("Y") + 2 * signed.startswith("-")) % 4
+        for other_x, other_z, _ in basis.values():
+            if ((flip & other_z).bit_count() + (sign & other_x).bit_count()) & 1:
+                raise ValueError("Stabilizer generators must commute.")
+        while flip or sign:
+            pivot = (flip | (sign << width)).bit_length() - 1
+            if pivot not in basis:
+                require_bytes(
+                    (len(basis) + 1) * (256 + 2 * ((width + 7) // 8)), budget, "Stabilizer checks"
+                )
+                basis[pivot] = (flip, sign, phase)
+                break
+            other_x, other_z, other_phase = basis[pivot]
+            phase = (phase + other_phase + 2 * (sign & other_x).bit_count()) % 4
+            flip ^= other_x
+            sign ^= other_z
+        else:
+            if phase:
+                raise ValueError(
+                    "Inconsistent stabilizer checks generate a nontrivial identity phase."
+                )
+    rank = len(basis)
+    scale = 2 * width - rank
     if scale >= budget.bit_length():
         from ..errors import ResourceError
 
         raise ResourceError("The stabilizer code matrix exceeds the memory budget.")
     size = 1 << width
-    logical = 1 << (width - len(words))
+    logical = 1 << (width - rank)
     require_bytes(size * (256 + 16 * logical), budget, "Stabilizer isometry")
-    x = np.array([[ch in "XY" for ch in w] for w in words], dtype=np.uint8)
-    z = np.array([[ch in "YZ" for ch in w] for w in words], dtype=np.uint8)
-    if np.any((x @ z.T + z @ x.T) % 2) or gf2_rank(np.hstack([x, z])) != len(words):
-        raise ValueError("Stabilizer generators must commute and be independent.")
-    masks = [
-        (
-            int("".join(map(str, a)), 2),
-            int("".join(map(str, b)), 2),
-            (-1 if g.startswith("-") else 1) * 1j ** g.count("Y"),
-        )
-        for g, a, b in zip(generators, x, z, strict=True)
-    ]
+    masks = [(flip, sign, 1j**phase) for flip, sign, phase in basis.values()]
     result = np.zeros((size, logical), dtype=np.complex128)
     seen = bytearray(size)
     col = 0

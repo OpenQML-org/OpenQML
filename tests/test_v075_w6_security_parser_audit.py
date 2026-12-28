@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from openqml.errors import ConversionError, ValidationError
+from openqml.errors import ConversionError, ResourceError, ValidationError
 from openqml.interop._qasm import expand_includes
 from openqml.interop.adapters.openqasm import from_openqasm
 from openqml.interop.dynamic_lowering import (
@@ -263,3 +263,43 @@ def test_no_unsafe_eval_exec_yaml_in_src():
         assert "pickle.loads(" not in content, f"Unsafe pickle.loads in {py_file}"
         assert "pickle.load(" not in content, f"Unsafe pickle.load in {py_file}"
         assert "allow_pickle=True" not in content, f"Unsafe allow_pickle=True in {py_file}"
+
+
+def test_quantum_checkpoint_preflights_forged_npy_shape_before_loading(tmp_path, monkeypatch):
+    import io
+    import zipfile
+
+    from openqml import quantumai
+
+    stream = io.BytesIO()
+    np.lib.format.write_array_header_2_0(
+        stream, {"descr": "<c16", "fortran_order": False, "shape": (1 << 40,)}
+    )
+    path = tmp_path / "forged.npz"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("states.npy", stream.getvalue())
+        archive.writestr("metadata.npy", stream.getvalue())
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("NumPy loading started before declared tensor size was validated")
+
+    monkeypatch.setattr(np, "load", forbidden)
+    for load in (
+        quantumai.NativeQuantumStateAI.load_quantum_weights,
+        quantumai.QuantumStateSequenceAI.load_quantum_weights,
+        quantumai.QuantumStateTransducer.load_quantum_weights,
+    ):
+        with pytest.raises((ValidationError, ResourceError)):
+            load(path, max_memory_mb=1)
+
+
+def test_npz_large_valid_header_uses_byte_budget_and_numpy_rank(tmp_path):
+    from openqml.qml._archive import checked_npz
+
+    # A structured numeric dtype with a header larger than the old 16 KiB cap.
+    dtype = np.dtype([(f"coordinate_{i:05d}", np.int8) for i in range(1100)])
+    expected = np.zeros(1, dtype=dtype)
+    path = tmp_path / "wide_schema.npz"
+    np.savez(path, data=expected)
+    with checked_npz(path, 1 << 20) as (archive, _):
+        np.testing.assert_array_equal(archive["data"], expected)

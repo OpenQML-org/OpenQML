@@ -92,6 +92,9 @@ def test_expression_depth_node_and_cycle_budgets_precede_construction(monkeypatc
     deep = expression
     for _ in range(65):
         deep = {"op": "sin", "args": [deep]}
+    from openqml.ir import parameters
+
+    monkeypatch.setattr(parameters, "_expression_node_budget", lambda: 64)
     no_construction(monkeypatch)
     for graph in (deep, {"constant": 0, "terms": {f"p_{i}": 1 for i in range(4096)}}):
         payload["operations"][0]["params"] = [graph]
@@ -100,7 +103,7 @@ def test_expression_depth_node_and_cycle_budgets_precede_construction(monkeypatc
     cycle = {"op": "sin", "args": []}
     cycle["args"].append(cycle)
     payload["operations"][0]["params"] = [cycle]
-    with pytest.raises(ValidationError, match="expression.*budget"):
+    with pytest.raises(ValidationError, match="expression.*cycle"):
         Circuit.from_dict(payload)
 
 

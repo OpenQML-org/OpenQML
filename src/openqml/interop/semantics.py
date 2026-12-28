@@ -339,7 +339,10 @@ def _fast_json_bytes(circuit, maximum=_JSON_MAX_BYTES):
                     prof = (1 + 2 * len(root.terms), 0)
                     profile[rid] = prof
                 else:
-                    prof = _tree_profile(root, profile)
+                    try:
+                        prof = _tree_profile(root, profile, max_nodes=maximum // 6)
+                    except ValidationError:
+                        return None
             lower += 6 * prof[0]
             if lower > maximum:
                 return None

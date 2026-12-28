@@ -488,7 +488,7 @@ def test_supplied_stabilizer_generators_and_isometry_shape():
     np.testing.assert_allclose(v.conj().T @ v, np.eye(2))
     code = HolographicIsometryCode(v, local_dim=2)
     assert (code.n_bdy, code.n_bulk) == (3, 1)
-    for invalid in (["XYZ", "XYZ"], ["XII", "ZII"], ["ZZ", "X"], ["III"], ["x0"]):
+    for invalid in (["XYZ", "-XYZ"], ["XII", "ZII"], ["ZZ", "X"], ["-III"], ["x0"]):
         with pytest.raises(ValueError):
             build_stabilizer_isometry(invalid)
     with pytest.raises(ResourceError):
@@ -536,3 +536,15 @@ def test_supplied_spectrum_and_polynomial_have_independent_lengths():
         signal.evaluate([])
     with pytest.raises(ValueError):
         QuantumSingularValueHolonomyEngine(**params, coefficients=[1, 1])
+
+
+def test_redundant_signed_commuting_stabilizers_preserve_code_space():
+    from openqml.quantumai import build_stabilizer_isometry
+
+    reference = build_stabilizer_isometry(["XX", "ZZ"])
+    # XX * ZZ = -YY. Repeated and identity checks do not reduce the code dimension.
+    redundant = build_stabilizer_isometry(["II", "XX", "ZZ", "-YY", "XX", "ZZ"])
+    np.testing.assert_allclose(redundant @ redundant.conj().T, reference @ reference.conj().T)
+    with pytest.raises(ValueError, match="Inconsistent"):
+        build_stabilizer_isometry(["XX", "ZZ", "YY"])
+    np.testing.assert_array_equal(build_stabilizer_isometry(["II"] * 5), np.eye(4))

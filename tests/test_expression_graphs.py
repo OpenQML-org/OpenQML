@@ -339,3 +339,23 @@ def test_bound_conversion_preserves_nonlinear_angles_phase_and_source_ownership(
         pytest.fail("Unexpected result.")
     if not (source.input_parameters == ("input",) and source.weight_parameters == ("weight",)):
         pytest.fail("Unexpected result.")
+
+
+def test_expression_tree_interchange_uses_memory_not_fixed_depth_or_node_count():
+    from openqml.ir.parameters import Expression
+
+    value = expression(oq.Parameter("x"))
+    for _ in range(1700):
+        value = value.sin()
+    restored = Expression.from_dict(value.to_dict())
+    if restored != value:
+        pytest.fail("Deep expression changed during dictionary interchange")
+    wide = Expression(tuple((f"p{i}", 1.0) for i in range(4097)), 0.0)
+    if Expression.from_dict(wide.to_dict()) != wide:
+        pytest.fail("Wide affine expression changed during dictionary interchange")
+    shallow = expression(oq.Parameter("x"))
+    for _ in range(140):
+        shallow = shallow.sin()
+    circuit = oq.Circuit(1).ry(shallow, 0)
+    if oq.Circuit.from_json(circuit.to_json(indent=None)) != circuit:
+        pytest.fail("Deep expression changed during JSON interchange")

@@ -219,17 +219,30 @@ def _postorder(roots, known=()):
             pending.extend((arg, False) for arg in reversed(value.args))
 
 
-def _tree_profile(value, profile=None):
+def _expression_node_budget():
+    from ..compute.kernel import resolve_memory_budget_bytes
+
+    # Expanded dictionaries, expressions and pending traversal records
+    # consume more than the scalar values they store.
+    return max(1, resolve_memory_budget_bytes() // 256)
+
+
+def _tree_profile(value, profile=None, *, max_nodes=None):
     """Bound expanded interchange trees while visiting each shared node once."""
     profile = {} if profile is None else profile
+    if max_nodes is None:
+        max_nodes = _expression_node_budget()
     for current in _postorder((value,), profile):
         children = [profile[id(arg)] for arg in current.args]
         count = 1 + len(current.terms) + sum(child[0] for child in children)
         depth = 1 + max((child[1] for child in children), default=-1)
-        if count > 4096 or depth > 64:
-            raise ValidationError("Serialized expression exceeds its 4096-node/64-level budget.")
+        if count > max_nodes:
+            raise ValidationError("Serialized expression exceeds its memory-derived node budget.")
         profile[id(current)] = (count, depth)
-    return profile[id(value)]
+    result = profile[id(value)]
+    if result[0] > max_nodes:
+        raise ValidationError("Serialized expression exceeds its memory-derived node budget.")
+    return result
 
 
 def _native_scalar(value, like):
@@ -1310,30 +1323,42 @@ class Expression:
 
     def to_dict(self):
         _tree_profile(self)
-
-        def encode(value):
+        result = {}
+        pending = [(self, result)]
+        while pending:
+            value, out = pending.pop()
             if value.op is None:
-                return {"constant": value.constant, "terms": dict(value.terms)}
-            return {"op": value.op, "args": [encode(arg) for arg in value.args]}
-
-        return encode(self)
+                out.update(constant=value.constant, terms=dict(value.terms))
+            else:
+                children = [{} for _ in value.args]
+                out.update(op=value.op, args=children)
+                pending.extend(zip(value.args, children, strict=True))
+        return result
 
     @classmethod
     def from_dict(cls, data):
         from ._serialization import check_expression_payload
 
         check_expression_payload(data)
-
-        def decode(value):
-            if not isinstance(value, dict):
-                raise ValidationError("Expression must be an object.")
-            if set(value) == {"constant", "terms"} and isinstance(value["terms"], dict):
-                return cls(tuple(value["terms"].items()), value["constant"])
-            if set(value) == {"op", "args"} and isinstance(value["args"], list):
-                return node(value["op"], *(decode(v) for v in value["args"]))
-            raise ValidationError("Invalid expression fields.")
-
-        return decode(data)
+        decoded, pending = {}, [(data, False)]
+        while pending:
+            value, ready = pending.pop()
+            identity = id(value)
+            if identity in decoded:
+                continue
+            if set(value) == {"constant", "terms"}:
+                decoded[identity] = cls(tuple(value["terms"].items()), value["constant"])
+            elif set(value) == {"op", "args"}:
+                if ready:
+                    decoded[identity] = node(
+                        value["op"], *(decoded[id(arg)] for arg in value["args"])
+                    )
+                else:
+                    pending.append((value, True))
+                    pending.extend((arg, False) for arg in reversed(value["args"]))
+            else:
+                raise ValidationError("Invalid expression fields.")
+        return decoded[id(data)]
 
     def __add__(self, other):
         other = expression(other)

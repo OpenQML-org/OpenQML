@@ -28,12 +28,12 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from zipfile import ZipFile
 
 import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, Operation, integer
+from ..qml._archive import atomic_write, checked_npz
 from ..sim._mps import (
     _apply_1q_site,
     _move_center,
@@ -769,8 +769,7 @@ class NativeQuantumStateAI:
             for si, site in enumerate(w.sites):
                 arrays[f"w{wi}_s{si}"] = np.asarray(site, dtype=np.complex128)
         target = target if target.suffix == ".npz" else Path(str(target) + ".npz")
-        np.savez(target, **arrays)
-        return target
+        return atomic_write(target, lambda stream: np.savez(stream, **arrays))
 
     @classmethod
     def load_quantum_weights(
@@ -783,10 +782,9 @@ class NativeQuantumStateAI:
     ) -> NativeQuantumStateAI:
         """Load state amplitudes, refusing pickled legacy metadata by default."""
         limit = budget_bytes(max_memory_mb)
-        with ZipFile(path) as archive:
-            archive_bytes = sum(item.file_size + 256 for item in archive.infolist())
+        with checked_npz(path, limit, trusted_legacy=trusted_legacy) as (data, stored):
+            archive_bytes = stored + 256 * len(data.files)
             require_bytes(archive_bytes, limit, "Quantum checkpoint")
-        with np.load(Path(path), allow_pickle=trusted_legacy) as data:
             try:
                 meta = json.loads(str(data["__meta__"].item()))
             except ValueError as exc:

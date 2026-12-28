@@ -13,13 +13,13 @@ import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from zipfile import ZipFile
 
 import numpy as np
 from scipy.optimize import minimize
 
 from ..errors import NumericalError, ValidationError
 from ..ir.core import integer
+from ..qml._archive import atomic_write, checked_npz
 from ..sim._mps import mps_inner_product
 from ._channel_backend import PathObjective, resolve_device
 from ._state_channel import basis_output, check_channel, coherent_output, polar_channel
@@ -661,8 +661,10 @@ class QuantumStateTransducer:
             "outputs": [ord(c) for c in self._outputs],
             "extra": self._extra,
         }
-        np.savez(target, amplitudes=w, metadata=np.array(json.dumps(meta)))
-        return target
+        return atomic_write(
+            target,
+            lambda stream: np.savez(stream, amplitudes=w, metadata=np.array(json.dumps(meta))),
+        )
 
     @classmethod
     def load_quantum_weights(
@@ -673,12 +675,11 @@ class QuantumStateTransducer:
         factorization_device: str | None = None,
     ) -> QuantumStateTransducer:
         """Load a pickle-free checkpoint, validating dimensions and state norm."""
-        with ZipFile(path) as archive:
-            if sorted(archive.namelist()) != ["amplitudes.npy", "metadata.npy"]:
+        limit = budget_bytes(max_memory_mb)
+        with checked_npz(path, max(1, limit // 3)) as (data, size):
+            if sorted(data.files) != ["amplitudes", "metadata"]:
                 raise ValidationError("Unexpected transfer checkpoint entries.")
-            size = sum(info.file_size for info in archive.infolist())
-            require_bytes(3 * size, budget_bytes(max_memory_mb), "Transfer checkpoint")
-        with np.load(path, allow_pickle=False) as data:
+            require_bytes(3 * size, limit, "Transfer checkpoint")
             try:
                 meta = json.loads(str(data["metadata"].item()))
                 if meta["format"] != "quantum-transfer":

@@ -14,12 +14,12 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
-from zipfile import ZipFile
 
 import numpy as np
 
 from ..errors import ValidationError, _as_tuple
 from ..ir.core import integer
+from ..qml._archive import atomic_write, checked_npz
 from ..sim._mps import _move_center, mps_inner_product, mps_log_inner_product
 from ..sim._mps_sampling import _CanonicalMPSSampler, _numpy_samples
 from ._state_workspace import (
@@ -481,8 +481,9 @@ class QuantumStateSequenceAI:
             "width": self._output_qubits,
         }
         arrays = {f"s{i}": s for i, s in enumerate(self._sites)}
-        np.savez(target, __meta__=np.array(json.dumps(meta)), **arrays)
-        return target
+        return atomic_write(
+            target, lambda stream: np.savez(stream, __meta__=np.array(json.dumps(meta)), **arrays)
+        )
 
     @classmethod
     def load_quantum_weights(
@@ -493,10 +494,10 @@ class QuantumStateSequenceAI:
         factorization_device: str | None = None,
     ) -> QuantumStateSequenceAI:
         """Load a pickle-free joint quantum-state checkpoint within the memory budget."""
-        with ZipFile(path) as archive:
-            archive_bytes = sum(i.file_size + 256 for i in archive.infolist())
-            require_bytes(archive_bytes, budget_bytes(max_memory_mb), "Joint checkpoint")
-        with np.load(path, allow_pickle=False) as data:
+        limit = budget_bytes(max_memory_mb)
+        with checked_npz(path, limit) as (data, stored):
+            archive_bytes = stored + 256 * len(data.files)
+            require_bytes(archive_bytes, limit, "Joint checkpoint")
             meta = json.loads(str(data["__meta__"].item()))
             if meta.get("format") != 1:
                 raise ValidationError("Unsupported joint quantum checkpoint format.")

@@ -1,6 +1,7 @@
 """Runtime dependency, hardware readiness, isolated import and footprint reports."""
 
 import importlib.metadata as metadata
+import math
 import os
 import platform
 import shlex
@@ -176,8 +177,8 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
     """
     if type(check_imports) is not bool or type(include_sizes) is not bool:
         raise ValidationError("Report flags must be booleans.")
-    if type(import_timeout) not in {int, float} or not 0 < import_timeout <= 600:
-        raise ValidationError("import_timeout must be positive and at most 600 seconds.")
+    if type(import_timeout) not in {int, float} or not (0 < import_timeout < math.inf):
+        raise ValidationError("import_timeout must be finite and positive.")
     if isinstance(extras, str) or not isinstance(extras, (tuple, list, set, frozenset)):
         raise ValidationError("extras must be a collection of installation extra names.")
     allowed = {

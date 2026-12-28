@@ -7,14 +7,14 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile
 
 import numpy as np
 from scipy.optimize import minimize
 
 from ..errors import NumericalError, ValidationError
 from ..ir.core import integer
-from ..qml._archive import atomic_write
+from ..qml._archive import atomic_write, checked_npz
 from ._channel_backend import PathObjective, resolve_device
 from ._channel_data import records
 from ._state_channel import _binary_sites, _memory_sites, check_channel, polar_channel
@@ -497,15 +497,11 @@ class QuantumChannelLearner:
     def load_quantum_weights(cls, path, *, backend="auto", max_memory_mb=None, seed=None):
         """Validate both complete instruments before installing any learned state."""
         try:
-            with ZipFile(path) as archive:
-                if sorted(archive.namelist()) != ["metadata.npy", "states.npy"]:
+            limit = budget_bytes(max_memory_mb)
+            with checked_npz(path, max(1, limit // 8)) as (data, size):
+                if sorted(data.files) != ["metadata", "states"]:
                     raise ValidationError("Unexpected channel checkpoint entries.")
-                require_bytes(
-                    8 * sum(item.file_size for item in archive.infolist()),
-                    budget_bytes(max_memory_mb),
-                    "Channel checkpoint",
-                )
-            with np.load(path, allow_pickle=False) as data:
+                require_bytes(8 * size, limit, "Channel checkpoint")
                 w = data["states"]
                 meta = json.loads(str(data["metadata"].item()))
             if (

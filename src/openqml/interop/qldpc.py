@@ -1558,35 +1558,39 @@ class BPOSDDecoder:
         if self._osd_method == "osd_cs" and self._osd_order >= 1 and free_idx.size > 0:
             num_free = int(free_idx.size)
 
-            cands_1 = s_tilde[:, None] ^ r_free
-            costs_1 = pivot_costs @ cands_1 + free_costs
-            if float(np.min(costs_1)) < best_cost - 1e-12:
-                for i in np.flatnonzero(costs_1 < best_cost - 1e-12).tolist():
-                    cost = float(costs_1[i])
+            # Stream candidates instead of constructing a second rank-by-width
+            # matrix and quadratic arrays of pair indices. The tile is a
+            # workspace preference, not a limit on the candidates examined.
+            from ..compute.kernel import resolve_memory_budget_bytes
+
+            budget = resolve_memory_budget_bytes()
+            tile = max(1, min(num_free, budget // (16 * max(1, rank) + 48)))
+
+            def consider(candidates, costs, first, second=None):
+                nonlocal best_e_pivot, best_free_flips, best_cost
+                for rel in np.flatnonzero(costs < best_cost - 1e-12):
+                    cost = float(costs[rel])
                     if cost < best_cost - 1e-12:
                         best_cost = cost
-                        best_e_pivot = cands_1[:, i].copy()
-                        best_free_flips = (i,)
+                        best_e_pivot = candidates[:, rel].copy()
+                        index = first + int(rel)
+                        best_free_flips = (index,) if second is None else (second, index)
+
+            for start in range(0, num_free, tile):
+                end = min(start + tile, num_free)
+                cands = s_tilde[:, None] ^ r_free[:, start:end]
+                costs = pivot_costs @ cands + free_costs[start:end]
+                consider(cands, costs, start)
 
             if self._osd_order >= 2:
                 limit = min(self._osd_order, num_free)
-                if limit >= 2:
-                    ii, jj = np.triu_indices(limit, k=1)
-                    num_pairs = ii.size
-                    chunk = 2048
-                    for start in range(0, num_pairs, chunk):
-                        end = min(start + chunk, num_pairs)
-                        ci = ii[start:end]
-                        cj = jj[start:end]
-                        cands_2 = cands_1[:, ci] ^ r_free[:, cj]
-                        costs_2 = pivot_costs @ cands_2 + free_costs[ci] + free_costs[cj]
-                        if float(np.min(costs_2)) < best_cost - 1e-12:
-                            for rel_k in np.flatnonzero(costs_2 < best_cost - 1e-12).tolist():
-                                cost = float(costs_2[rel_k])
-                                if cost < best_cost - 1e-12:
-                                    best_cost = cost
-                                    best_e_pivot = cands_2[:, rel_k].copy()
-                                    best_free_flips = (int(ci[rel_k]), int(cj[rel_k]))
+                for i in range(limit - 1):
+                    first_candidate = s_tilde ^ r_free[:, i]
+                    for start in range(i + 1, limit, tile):
+                        end = min(start + tile, limit)
+                        cands = first_candidate[:, None] ^ r_free[:, start:end]
+                        costs = pivot_costs @ cands + free_costs[i] + free_costs[start:end]
+                        consider(cands, costs, start, i)
 
         correction = np.zeros(n, dtype=np.uint8)
         correction[pivot_orig] = best_e_pivot
