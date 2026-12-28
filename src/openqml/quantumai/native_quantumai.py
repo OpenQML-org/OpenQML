@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zipfile import ZipFile
 
 import numpy as np
@@ -50,6 +50,9 @@ from ._state_workspace import (
     state_bytes,
     state_factorization,
 )
+
+if TYPE_CHECKING:
+    from ..sim.tensor_train import TensorTrainState
 
 _TOKEN_RE = re.compile(
     r"[\u3400-\u9fff\u3040-\u30ff]|(?:(?![\u3400-\u9fff\u3040-\u30ff])\w)+|[^\w\s]"
@@ -216,6 +219,13 @@ class QuantumWeightState:
     def norm_squared(self) -> float:
         return float(np.real(mps_inner_product(self.sites, self.sites)))
 
+    def to_mps(self, *, max_memory_mb=None) -> TensorTrainState:
+        """Copy the learned weight into the simulator's tensor-train representation."""
+        from ..sim.tensor_train import TensorTrainState
+
+        require_bytes(2 * state_bytes(self.sites), budget_bytes(max_memory_mb), "Tensor train")
+        return TensorTrainState([site.copy() for site in self.sites])
+
 
 @dataclass(frozen=True, slots=True)
 class NativeQuantumPrediction:
@@ -334,9 +344,12 @@ class NativeQuantumStateAI:
                 angle = float(a[q] * b[q] / (ell + 1))
                 yield q, angle, None
 
-    @state_factorization
     def encode_input(self, user_input: str | Sequence[float] | np.ndarray) -> list[np.ndarray]:
         """Encode raw text or a vector into a normalized MPS under the memory budget."""
+        return self._encode_sites(user_input)[0]
+
+    @state_factorization
+    def _encode_sites(self, user_input):
         n = self.num_qubits
         resident = self._resident_bytes()
         # Reserve initial sites, Python overhead and vector angle workspace.
@@ -349,6 +362,7 @@ class NativeQuantumStateAI:
         parent: dict[int, int] = {}
         centers: dict[int, int] = {}
         sizes: dict[int, int] = {}
+        angle_bound = 0.0
 
         def root(q):
             r = q
@@ -381,7 +395,10 @@ class NativeQuantumStateAI:
                 "Input entangling gate",
             )
             before = left.nbytes + right.nbytes
-            _two_site(sites, (wire, wire + 1), _rzz_mat(angle), chi, self.config.svd_tolerance)
+            discarded, _ = _two_site(
+                sites, (wire, wire + 1), _rzz_mat(angle), chi, self.config.svd_tolerance
+            )
+            angle_bound += math.asin(math.sqrt(discarded))
             allocated += sites[wire].nbytes + sites[wire + 1].nbytes - before
             if a != b:
                 if sizes.get(a, 1) < sizes.get(b, 1):
@@ -390,7 +407,7 @@ class NativeQuantumStateAI:
                 sizes[a] = sizes.get(a, 1) + sizes.pop(b, 1)
                 centers.pop(b, None)
             centers[a] = wire + 1
-        return normalize_state(sites)
+        return normalize_state(sites), math.sin(min(angle_bound, math.pi / 2))
 
     def to_circuit(self, user_input: str | Sequence[float] | np.ndarray) -> Circuit:
         """Export the untruncated unitary encoding circuit in OpenQML wire order."""
@@ -403,6 +420,14 @@ class NativeQuantumStateAI:
                 ops.append(Operation("rz", (wire,), (phase,)))
             require_bytes(len(ops) * 512, self._budget, "Encoding circuit")
         return Circuit(self.num_qubits, tuple(ops))
+
+    def encode_mps(self, user_input: str | Sequence[float] | np.ndarray) -> TensorTrainState:
+        """Prepare a simulator tensor train with the encoding trace-distance bound."""
+        from ..sim.tensor_train import TensorTrainState
+
+        sites, bound = self._encode_sites(user_input)
+        require_bytes(self._resident_bytes() + 2 * state_bytes(sites), self._budget, "Tensor train")
+        return TensorTrainState(sites, truncation_error=bound)
 
     # ------------------------------------------------------------------
     # 2. One-Shot Parallel Quantum Interference & Born-Rule Collapse
@@ -486,13 +511,16 @@ class NativeQuantumStateAI:
 
     @state_factorization
     def _mps_geodesic_attract(
-        self, weight_sites: list[np.ndarray], target_psi: list[np.ndarray], step: float
+        self,
+        weight_sites: list[np.ndarray],
+        target_psi: list[np.ndarray],
+        step: float,
+        overlap: complex,
     ) -> list[np.ndarray]:
         """Move normalized MPS |omega> toward |psi> along phase-aligned Fubini-Study direction."""
         eta = max(0.0, min(1.0, float(step)))
         if eta <= 1e-12:
             return weight_sites
-        overlap = complex(mps_inner_product(weight_sites, target_psi))
         phase_align = np.conj(overlap) / abs(overlap) if abs(overlap) > 1e-12 else 1.0 + 0.0j
         # A retraction of the phase-aligned tangent direction (not a
         # classical dense parameter update).
@@ -509,13 +537,16 @@ class NativeQuantumStateAI:
 
     @state_factorization
     def _mps_geodesic_repel(
-        self, weight_sites: list[np.ndarray], away_psi: list[np.ndarray], step: float
+        self,
+        weight_sites: list[np.ndarray],
+        away_psi: list[np.ndarray],
+        step: float,
+        overlap: complex,
     ) -> list[np.ndarray]:
         """Push normalized MPS |omega> orthogonally away from |psi> to reduce interference."""
         eta = max(0.0, min(1.0, float(step)))
         if eta <= 1e-12:
             return weight_sites
-        overlap = complex(mps_inner_product(away_psi, weight_sites))
         if abs(overlap) <= 1e-10 or (eta == 1 and abs(overlap) >= 1 - 1e-12):
             return weight_sites
         # For normalized states the norm of w - eta <psi|w> psi is
@@ -541,7 +572,7 @@ class NativeQuantumStateAI:
             raise ValidationError("lr_decay must be in (0, 1].")
 
     def _update_encoded(self, psi, tgt_idx, learning_rate, repulsion_scale):
-        _, fids, probs = self._interference_from_mps(psi)
+        overlaps, fids, probs = self._interference_from_mps(psi)
         p_tgt = probs[tgt_idx]
         loss = -math.log(max(p_tgt, 1e-300))
         correct = int(np.argmax(probs)) == tgt_idx
@@ -549,11 +580,15 @@ class NativeQuantumStateAI:
             self._weights[tgt_idx].sites,
             psi,
             learning_rate * (1.0 - p_tgt * fids[tgt_idx]),
+            overlaps[tgt_idx],
         )
         for k, w_state in enumerate(self._weights):
             if k != tgt_idx and probs[k] > 0 and repulsion_scale > 0:
                 w_state.sites = self._mps_geodesic_repel(
-                    w_state.sites, psi, learning_rate * repulsion_scale * probs[k]
+                    w_state.sites,
+                    psi,
+                    learning_rate * repulsion_scale * probs[k],
+                    overlaps[k].conjugate(),
                 )
         return loss, correct, fids[tgt_idx]
 

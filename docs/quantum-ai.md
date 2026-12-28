@@ -155,6 +155,27 @@ def train_prototypes(
     return model, report, model.ask(query)
 ```
 
+### Using simulator states
+
+`model.encode_mps(item)` prepares a `sim.TensorTrainState` directly from an input, including the encoding's cumulative trace-distance bound from bond truncation. A learned `QuantumWeightState` or a conditional `QuantumSequenceOutput` can be copied into the same representation using `.to_mps()`. For a conditional channel this contains the full purification, including any retained memory and controls.
+
+The same state can be measured or passed to sparse open-system evolution:
+
+```python
+from openqml.sim import PauliLindbladPlan
+
+
+def noisy_readout(model, item, hamiltonian, observable, rates, time, shots, seed=None):
+    state = model.encode_mps(item)
+    bits = state.sample(shots=shots, seed=seed)
+    plan = PauliLindbladPlan(hamiltonian, rates)
+    estimate = plan.estimate(observable, time, initial_mps=state, samples=shots, seed=seed)
+    sensitivity = plan.value_and_jvp(observable, time, initial_mps=state, time_tangent=1.0)
+    return bits, estimate, sensitivity
+```
+
+The Lindblad plan contracts the initial Pauli moments over the MPS and reuses shared identity environments. Compiled trajectories and sparse sensitivities use the Rust orbit engine when available, without constructing a dense statevector or density matrix. The sensitivity above is with respect to evolution time, not the AI encoder parameters.
+
 ### Whole-register sequence readout (`QuantumStateSequenceAI`)
 
 `QuantumStateSequenceAI` learns a single joint MPS across an input register and an output register. Conditioning on an encoded query projects onto the output register, and a single measurement produces a complete framed UTF-8 string with no autoregressive token loop.
@@ -168,6 +189,8 @@ def train_sequence(inputs, targets, query, *, encoder, epochs, lr, seed=None):
     report = model.fit(inputs, targets, epochs=epochs, learning_rate=lr, seed=seed)
     return model, report, model.generate(query, seed=seed)
 ```
+
+The sequence model, transducer and sequence-mode channel learner support `.sample(query, shots=shots, seed=seed)` for independent measurements of one conditional state. Their shared simulator sampler uses a zero-dependency Rust CPU kernel by default when available and groups matching measurement prefixes. Set `backend="numpy"` to use the reference path, or `backend="rust"` to require the native kernel. The default `workers=0` selects threads from available CPUs and the admitted workload; `workers=1` selects one worker. Sampling stays within the memory budget and preserves the measurement order and random stream for a fixed seed (up to floating-point rounding).
 
 Pass a `NativeQuantumAIConfig` as `encoder`. Leaving `output_qubits` unset lets the output register grow automatically to fit the longest training target. Checkpoints store only the complex site tensors and configuration.
 

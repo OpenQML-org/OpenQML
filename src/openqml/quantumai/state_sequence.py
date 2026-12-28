@@ -13,6 +13,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from zipfile import ZipFile
 
 import numpy as np
@@ -20,6 +21,7 @@ import numpy as np
 from ..errors import ValidationError, _as_tuple
 from ..ir.core import integer
 from ..sim._mps import _move_center, mps_inner_product, mps_log_inner_product
+from ..sim._mps_sampling import _CanonicalMPSSampler, _numpy_samples
 from ._state_workspace import (
     budget_bytes,
     coherent_sum,
@@ -28,6 +30,9 @@ from ._state_workspace import (
     state_factorization,
 )
 from .native_quantumai import NativeQuantumAIConfig, NativeQuantumStateAI, QuantumWeightState
+
+if TYPE_CHECKING:
+    from ..sim.tensor_train import TensorTrainState
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +138,27 @@ class QuantumSequenceOutput:
     def success_probability(self) -> float:
         return math.exp(self.log_success_probability)
 
+    def to_mps(self, *, max_memory_mb=None) -> TensorTrainState:
+        """Copy the full conditional purification, including retained memory and controls."""
+        from ..sim.tensor_train import TensorTrainState
+
+        budget = budget_bytes(max_memory_mb)
+        if self._budget is not None:
+            budget = min(budget, self._budget)
+        require_bytes(2 * state_bytes(self.sites), budget, "Tensor train")
+        return TensorTrainState([site.copy() for site in self.sites])
+
+    def _measure(self, shots, seed, *, backend="auto", workers=0, decoded_bytes=0):
+        count = len(self.sites) - self.memory_qubits
+        budget = budget_bytes(None) if self._budget is None else self._budget
+        sampler = _CanonicalMPSSampler(
+            self.sites[:count],
+            budget - state_bytes(self.sites) - decoded_bytes,
+            backend=backend,
+            workers=workers,
+        )
+        return sampler.batches(shots, np.random.default_rng(seed))
+
 
 @dataclass(frozen=True, slots=True)
 class QuantumSequenceTrainReport:
@@ -222,18 +248,7 @@ def _project_input(
 
 def _sample_register(sites: list[np.ndarray], rng: np.random.Generator) -> list[int]:
     """Sample the joint Born distribution of an already right-canonical MPS."""
-    prefix = np.ones(1, dtype=np.complex128)
-    bits: list[int] = []
-    for site in sites:
-        candidates = (prefix @ site.reshape(site.shape[0], -1)).reshape(2, site.shape[2])
-        probs = np.sum(np.abs(candidates) ** 2, axis=1)
-        total = float(probs.sum())
-        if not math.isfinite(total) or total <= 0:
-            raise ValidationError("Invalid conditional measurement probability.")
-        b = int(rng.random() >= probs[0] / total)
-        bits.append(b)
-        prefix = candidates[b] / math.sqrt(float(probs[b]))
-    return bits
+    return _numpy_samples(sites, rng.random((1, len(sites))))[0].tolist()
 
 
 class QuantumStateSequenceAI:
@@ -295,7 +310,20 @@ class QuantumStateSequenceAI:
 
     def generate(self, query, *, seed: int | None = None) -> str:
         """Measure the fixed conditional state and decode one whole UTF-8 sequence."""
-        return _decode_bits(_sample_register(self.output_state(query), np.random.default_rng(seed)))
+        return self.sample(query, shots=1, seed=seed)[0]
+
+    def sample(self, query, *, shots, seed=None, backend="auto", workers=0) -> list[str]:
+        """Measure independent whole-register answers from one conditional state."""
+        shots = integer(shots, "shots", 1)
+        decoded = shots * (128 + 4 * (self.output_qubits // 9))
+        output = self.condition(query)
+        return [
+            _decode_bits(row.tolist())
+            for batch in output._measure(
+                shots, seed, backend=backend, workers=workers, decoded_bytes=decoded
+            )
+            for row in batch
+        ]
 
     @state_factorization
     def train_step(self, query, target: str, *, learning_rate: float) -> float:

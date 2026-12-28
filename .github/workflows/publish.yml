@@ -91,6 +91,9 @@ jobs:
         circuit = oq.Circuit(10).h(0).cx(0, 9);
         model = NativeQuantumStateAI(NativeQuantumAIConfig(num_qubits=128, born_order=2, encoding_layers=2));
         sites = model.encode_input('quantum state');
+        encoded = model.encode_mps('quantum state');
+        measured = encoded.sample(shots=128, seed=12, backend='rust');
+        reference = encoded.sample(shots=128, seed=12, backend='numpy');
         from openqml.sim._mps import mps_inner_product;
         w = np.eye(2, dtype=np.complex128).reshape(1, 1, 2, 2) / np.sqrt(2);
         indices = np.zeros(2, dtype=np.int64);
@@ -105,6 +108,7 @@ jobs:
         valid = (np.isclose(loss, 0) and all(callable(f) for f in (_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _cpu_kernels.state_transfer_loss, _cpu_kernels.born_readout))
         and np.allclose(oq.statevector(circuit, backend='numpy')[[0, 513]], 2 ** -.5)
         and np.isclose(mps_inner_product(sites, sites), 1) and path.backend == 'rust'
+        and measured.shape == (128, 128) and np.array_equal(measured, reference)
         and path.workers == 2 and path.jumps > 0 and abs(path.value - np.exp(-.24)) <= 5 * path.standard_error
         and rewind.backend == 'rust' and np.allclose(gradient, [-np.sin(.3)])
         and np.allclose(batch_grad[:, 0], -np.sin(angles)));

@@ -19,7 +19,7 @@ from ._channel_backend import PathObjective, resolve_device
 from ._channel_data import records
 from ._state_channel import _binary_sites, _memory_sites, check_channel, polar_channel
 from ._state_workspace import budget_bytes, require_bytes
-from .state_sequence import QuantumSequenceOutput, _sample_register
+from .state_sequence import QuantumSequenceOutput
 from .state_transducer import _check_text
 
 
@@ -443,9 +443,23 @@ class QuantumChannelLearner:
 
     def generate(self, value, *, output_steps=None, seed=None):
         """Perform one joint measurement with no output feedback."""
+        return self.sample(value, shots=1, output_steps=output_steps, seed=seed)[0]
+
+    def sample(self, value, *, shots, output_steps=None, seed=None, backend="auto", workers=0):
+        """Draw whole output strings with one shared channel evolution."""
+        shots = integer(shots, "shots", 1)
         joint = self.condition(value, output_steps=output_steps)
-        bits = _sample_register(joint.sites[: -joint.memory_qubits], np.random.default_rng(seed))
         width = len(self._symbols).bit_length()
+        decoded = shots * (128 + 4 * ((len(joint.sites) - joint.memory_qubits) // width))
+        return [
+            self._decode_output(row.tolist(), width)
+            for batch in joint._measure(
+                shots, seed, backend=backend, workers=workers, decoded_bytes=decoded
+            )
+            for row in batch
+        ]
+
+    def _decode_output(self, bits, width):
         result = []
         for start in range(0, len(bits), width):
             code = 0

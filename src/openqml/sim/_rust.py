@@ -176,6 +176,11 @@ class _KrylovInput(Structure):
     ]
 
 
+class _MPSSamplingInput(Structure):
+    _fields_ = [(name, c_void_p) for name in ("bonds", "tensors", "draws")]
+    _fields_ += [(name, c_size_t) for name in ("sites", "amplitudes", "shots", "workers")]
+
+
 class _KrylovOutput(Structure):
     _fields_ = [
         (name, c_void_p) for name in ("basis", "diagonal", "offsets", "targets", "couplings")
@@ -619,6 +624,38 @@ def sample_pauli(tables, shots, seed, workers):
 
 
 @lru_cache(maxsize=1)
+def mps_sampling_kernel():
+    return _entrypoint("openqml_sample_mps", [POINTER(_MPSSamplingInput), c_void_p])
+
+
+def sample_mps(bonds, tensors, draws, workers):
+    bonds = _native_array(bonds, np.uintp)
+    tensors = _native_array(tensors, np.complex128)
+    draws = _native_array(draws, np.float64)
+    if draws.ndim != 2 or bonds.shape != (draws.shape[1] + 1,) or tensors.ndim != 1:
+        raise ValidationError("Invalid packed MPS measurement dimensions.")
+    output = np.zeros(draws.shape, dtype=np.uint8)
+    shots, width = draws.shape
+    request = _MPSSamplingInput(
+        bonds.ctypes.data,
+        tensors.ctypes.data,
+        draws.ctypes.data,
+        width,
+        tensors.size,
+        shots,
+        workers,
+    )
+    status = mps_sampling_kernel()(byref(request), output.ctypes.data)
+    if status == -1:
+        raise ValidationError("Rust received an invalid MPS measurement layout.")
+    if status == -3:
+        raise NumericalError("Invalid conditional MPS measurement probability.")
+    if status <= 0:
+        raise ResourceError("Could not run the Rust MPS measurement workers.")
+    return output, status
+
+
+@lru_cache(maxsize=1)
 def krylov_kernel():
     return _entrypoint("openqml_bitstring_krylov", [POINTER(_KrylovInput), POINTER(_KrylovOutput)])
 
@@ -832,12 +869,15 @@ class _NativeOrbit:
         self._word_pointer = word_pointer
         finalize(self, drop, self._handle)
 
-    def moments(self, expectation):
+    def labels(self):
         words = self._word_pointer(self._handle)
         width = 2 * self._blocks
         view = np.ctypeslib.as_array(words, shape=(self.rows * width,)).reshape(self.rows, width)
 
-        moments = (expectation(x, z) for x, z in _physical_pauli_words(view, self._wires))
+        return _physical_pauli_words(view, self._wires)
+
+    def moments(self, expectation):
+        moments = (expectation(x, z) for x, z in self.labels())
         return np.fromiter(moments, dtype=np.float64, count=self.rows)
 
 

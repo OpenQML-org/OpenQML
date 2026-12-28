@@ -139,6 +139,7 @@ def value_and_jvp(
     rate_tangents,
     time_tangent,
     state,
+    mps,
     row_limit,
     work_limit,
     backend,
@@ -150,6 +151,8 @@ def value_and_jvp(
         raise ValidationError("Observable and Hamiltonian widths must match.")
     if state is not None and not callable(state):
         raise ValidationError("initial_expectation must be callable.")
+    if mps is not None and state is not None:
+        raise ValidationError("Supply only one initial expectation source.")
     if h_tangent is not None and (
         not isinstance(h_tangent, (Hamiltonian, SparseHamiltonian)) or h_tangent.num_qubits != width
     ):
@@ -164,8 +167,6 @@ def value_and_jvp(
     tangent_decay = {} if rate_tangents is None else _pauli_decay(rate_tangents, width, signed=True)
     initial = _site_masks(_pauli_sites(observable))
     scale = observable.coefficient
-    if initial == (0, 0) or scale == 0.0:
-        return PauliLindbladSensitivity(scale, 0.0, 1, 1, "analytic")
 
     def moment(x, z):
         if state is None:
@@ -181,6 +182,14 @@ def value_and_jvp(
     stride = 2 * ((active.bit_count() + 63) // 64)
     available = budget - plan._model_bytes
     available -= (len(tangent_terms) + len(tangent_decay)) * (576 + 2 * plan._word_bytes)
+    readout = None
+    if mps is not None:
+        from ._lindblad_mps import InitialMPS
+
+        readout = InitialMPS(mps, width, available, rows)
+        available = readout.available
+    if initial == (0, 0) or scale == 0.0:
+        return PauliLindbladSensitivity(scale, 0.0, 1, 1, "analytic")
     # Each stored label has a physical mask as well as its compact native row.
     rows = min(
         rows, available // (2 * (384 + 16 * stride + 2 * plan._word_bytes)), np.iinfo(np.int32).max
@@ -191,7 +200,32 @@ def value_and_jvp(
 
     base = plan._hamiltonian, plan._decay
     tangent = tangent_terms, tangent_decay
+
+    def initial_moments(labels, remaining):
+        if readout is not None:
+            return readout.read(labels, remaining)
+        return np.fromiter(
+            (moment(*label) for label in labels), dtype=np.float64, count=len(labels)
+        ), 0
+
     if time == 0:
+        if mps is not None:
+            row_work = (len(base[0]) + 1) * stride if time_tangent else 0
+            if row_work > work:
+                raise ResourceError(_BUDGET_ERROR)
+            transitions = tuple(_row(initial, *base)) if time_tangent else ()
+            labels = (initial, *(label for label, _ in transitions))
+            values, _ = initial_moments(labels, work - row_work)
+            derivative = (
+                scale
+                * time_tangent
+                * math.fsum(
+                    coeff * value for (_, coeff), value in zip(transitions, values[1:], strict=True)
+                )
+            )
+            if not math.isfinite(derivative):
+                raise NumericalError("Pauli Lindblad sensitivity exceeds finite precision.")
+            return PauliLindbladSensitivity(scale * float(values[0]), derivative, 1, 1, "analytic")
         value = moment(*initial)
         if not time_tangent:
             return PauliLindbladSensitivity(scale * value, 0.0, 1, 1, "analytic")
@@ -220,15 +254,16 @@ def value_and_jvp(
     n = len(labels)
     p = len(direction[2]) - 1
     generator = csr_matrix(primal, shape=(n, n))
-    moments = np.fromiter((moment(*label) for label in labels), dtype=np.float64, count=n)
+    moments, read_work = initial_moments(labels, work - used)
+    remaining = work - used - read_work
     if len(direction[0]):
         dgenerator = csr_matrix(direction, shape=(p, n))
         augmented = bmat(((generator[:p, :p], dgenerator), (None, generator)), format="csr")
-        solved = _action(augmented, np.concatenate((np.zeros(p), moments)), time, work - used)
+        solved = _action(augmented, np.concatenate((np.zeros(p), moments)), time, remaining)
         values = solved[p:]
         jvp = float(solved[0])
     else:
-        values = _action(generator, moments, time, work - used)
+        values = _action(generator, moments, time, remaining)
         jvp = 0.0
     if time_tangent:
         a, b = generator.indptr[:2]

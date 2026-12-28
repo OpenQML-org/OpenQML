@@ -26,7 +26,7 @@ from ._state_channel import basis_output, check_channel, coherent_output, polar_
 from ._state_transfer import frame_block, sequence_loss, split_register
 from ._state_workspace import budget_bytes, require_bytes, state_bytes, state_factorization
 from .native_quantumai import QuantumWeightState
-from .state_sequence import QuantumSequenceOutput, _basis_state, _sample_register
+from .state_sequence import QuantumSequenceOutput, _basis_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,24 +214,6 @@ def _optimize(state, pairs, iterations, tolerance, orbits, joint, channel, cuda_
         trained, _ = polar_channel(trained)
     trained = trained / np.linalg.norm(trained)
     return trained, tuple(history), result.nit, result.success
-
-
-def _sample_batch(sites, rng, size):
-    """Contract independent measurement prefixes with the same canonical MPS."""
-    draws = rng.random((size, len(sites)))
-    bits = np.empty(draws.shape, dtype=np.uint8)
-    rows = np.arange(size)
-    prefix = np.ones((size, 1), dtype=np.complex128)
-    for i, site in enumerate(sites):
-        candidates = (prefix @ site.reshape(site.shape[0], -1)).reshape(size, 2, site.shape[2])
-        probs = np.sum(np.abs(candidates) ** 2, axis=2)
-        total = probs[:, 0] + probs[:, 1]
-        if not np.all(np.isfinite(total) & (total > 0)):
-            raise NumericalError("Invalid conditional measurement probability.")
-        b = (draws[:, i] >= probs[:, 0] / total).astype(np.intp)
-        bits[:, i] = b
-        prefix = candidates[rows, b] / np.sqrt(probs[rows, b, None])
-    return bits
 
 
 class QuantumStateTransducer:
@@ -649,30 +631,21 @@ class QuantumStateTransducer:
         """Measure one complete register without feeding back any predicted symbol."""
         return self.sample(query, shots=1, seed=seed)[0]
 
-    def sample(self, query: str, *, shots: int, seed: int | None = None) -> list[str]:
+    def sample(
+        self, query: str, *, shots: int, seed: int | None = None, backend="auto", workers=0
+    ) -> list[str]:
         """Draw independent Born samples from a single conditional state."""
         shots = integer(shots, "shots", 1)
         output = self.condition(query)
-        sites = output.sites[: len(output.sites) - output.memory_qubits]
-        fixed = (
-            self._resident()
-            + state_bytes(output.sites)
-            + 64 * len(sites)
-            + shots * (128 + 4 * len(sites) // _width(self._outputs))
-        )
-        # Reserve draws, bit strings and temporary row contractions per shot.
-        per_shot = 10 * len(sites) + 192 * max(site.shape[2] for site in sites) + 128
-        require_bytes(fixed + per_shot, self._budget, "Transfer measurements")
-        chunk = min(shots, (self._budget - fixed) // per_shot)
-        rng = np.random.default_rng(seed)
-        if chunk < 4:
-            return [self._decode(_sample_register(sites, rng)) for _ in range(shots)]
-        answers = []
-        for start in range(0, shots, chunk):
-            batch = _sample_batch(sites, rng, min(chunk, shots - start))
-            answers.extend(self._decode(row.tolist()) for row in batch)
-            del batch
-        return answers
+        width = len(output.sites) - output.memory_qubits
+        decoded = shots * (128 + 4 * (width // _width(self._outputs)))
+        return [
+            self._decode(row.tolist())
+            for batch in output._measure(
+                shots, seed, backend=backend, workers=workers, decoded_bytes=decoded
+            )
+            for row in batch
+        ]
 
     def save_quantum_weights(self, path: str | Path) -> Path:
         """Store the complex state and symbol encodings, without any example pairs."""

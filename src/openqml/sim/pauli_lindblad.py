@@ -255,6 +255,7 @@ class PauliLindbladPlan:
         rate_tangents: Mapping[tuple[int, str], float] | None = None,
         time_tangent: float = 0.0,
         initial_expectation: Callable[[SparsePauliString], float] | None = None,
+        initial_mps=None,
         max_orbit_states: int = 4096,
         max_work: int = 50_000_000,
         backend: Literal["auto", "rust", "python"] = "auto",
@@ -265,6 +266,8 @@ class PauliLindbladPlan:
         after one tangent insertion. A sparse Fréchet action differentiates the
         evolution without sampling trajectories or building a density matrix.
         Rate tangents are signed derivatives of the local jump coefficients.
+        Supply a qubit TensorTrainState to contract the required initial Pauli
+        moments in one batch.
         Budgets apply to construction and the sparse exponential action.
         """
         from ._lindblad_sensitivity import value_and_jvp
@@ -277,6 +280,7 @@ class PauliLindbladPlan:
             rate_tangents,
             time_tangent,
             initial_expectation,
+            initial_mps,
             max_orbit_states,
             max_work,
             backend,
@@ -289,6 +293,7 @@ class PauliLindbladPlan:
         *,
         samples: int,
         initial_expectation: Callable[[SparsePauliString], float] | None = None,
+        initial_mps=None,
         seed: int | None = None,
         max_weight: float = 100.0,
         max_jumps: int = 5_000_000,
@@ -300,7 +305,8 @@ class PauliLindbladPlan:
         """Estimate a Pauli expectation with Gillespie waiting times.
 
         The default initial state is all-zero. For other states, pass a
-        callable giving exact expectations of unit-coefficient Pauli words.
+        callable giving exact expectations of unit-coefficient Pauli words or
+        a qubit TensorTrainState whose moments are evaluated without a dense state.
         Below the positivity threshold, weighted paths remain unbiased in
         exact arithmetic. If the observable's reachable orbit fits
         max_orbit_states, it supplies a tighter weight bound. Set this budget
@@ -340,6 +346,16 @@ class PauliLindbladPlan:
         if duration < 0 or weight_limit < 1:
             raise ValidationError("Require nonnegative time and a weight budget of at least one.")
         observable_sites = _pauli_sites(observable)
+        readout = None
+        budget = get_compute_kernel()._prepare_budget(self._memory).max_bytes
+        available = budget - self._model_bytes
+        if initial_mps is not None:
+            from ._lindblad_mps import InitialMPS
+
+            if initial_expectation is not None:
+                raise ValidationError("Supply only one initial expectation source.")
+            readout = InitialMPS(initial_mps, width, available, orbit_limit)
+            available = readout.available
         if not observable_sites or not observable.coefficient:
             return PauliLindbladEstimate(observable.coefficient, 0.0, count, 0, 1.0)
 
@@ -360,7 +376,22 @@ class PauliLindbladPlan:
             if native is None and backend == "rust":
                 raise MissingDependencyError("This OpenQML build has no Rust trajectory kernel.")
 
+        moments_cache = {}
+        entry_bytes = 256 + 2 * self._word_bytes
+        cache_limit = min(orbit_limit, max(0, available) // (8 * entry_bytes)) if readout else 0
+        available -= cache_limit * entry_bytes
+
         def terminal(x, z):
+            if readout is not None:
+                key = x, z
+                if key not in moments_cache:
+                    value = float(readout.read((key,))[0][0])
+                    if cache_limit:
+                        if len(moments_cache) >= cache_limit:
+                            moments_cache.clear()
+                        moments_cache[key] = value
+                    return value
+                return moments_cache[key]
             if initial_expectation is None:
                 return float(x == 0)
             word = SparsePauliString(self.num_qubits, tuple(_sites(x, z)))
@@ -371,8 +402,9 @@ class PauliLindbladPlan:
 
         x0, z0 = _site_masks(observable_sites)
         row_bytes = (len(self._hamiltonian) + 1) * (196 + 2 * self._word_bytes)
-        budget = get_compute_kernel()._prepare_budget(self._memory).max_bytes
-        available = budget - self._model_bytes
+        if readout is not None and duration == 0:
+            value = observable.coefficient * terminal(x0, z0)
+            return PauliLindbladEstimate(value, 0.0, count, 0, 1.0)
         if duration and available < row_bytes:
             raise ResourceError("Lindblad trajectory workspace exceeds max_memory_mb.")
         orbit_limit = min(
@@ -408,13 +440,19 @@ class PauliLindbladPlan:
         rng = np.random.default_rng(seed)
         scale = observable.coefficient * bound
         if orbit is not None:
+            moments = None
+            if readout is not None:
+                labels = orbit.labels if isinstance(orbit, PauliOrbit) else tuple(orbit.labels())
+                moments = readout.read(labels)[0]
+            elif initial_expectation is not None or gpu is not None:
+                moments = orbit.moments(terminal)
             raw_seed = int(rng.bit_generator.random_raw())
             if gpu is not None:
                 from ._lindblad_triton import sample_orbit
 
                 mean, error, jumps = sample_orbit(
                     orbit,
-                    orbit.moments(terminal),
+                    moments,
                     time=duration,
                     log_bound=log_bound,
                     samples=count,
@@ -431,7 +469,7 @@ class PauliLindbladPlan:
             mean, error, jumps, active_workers = lindblad_estimate(
                 native,
                 orbit,
-                None if initial_expectation is None else orbit.moments(terminal),
+                moments,
                 duration=duration,
                 log_bound=log_bound,
                 count=count,

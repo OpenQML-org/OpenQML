@@ -429,6 +429,19 @@ class TensorTrainState:
         """Return a mixed-canonical MPS with orthogonality center at `center`."""
         return tt_canonicalize(self, center=center)
 
+    def sample(self, *, shots, seed=None, backend="auto", workers=0, max_memory_mb=None):
+        """Draw normalized joint qubit measurements as ``(shots, n_sites)`` bits."""
+        from ._mps_sampling import _sample_tensor_train
+
+        return _sample_tensor_train(
+            self,
+            shots=shots,
+            seed=seed,
+            backend=backend,
+            workers=workers,
+            max_memory_mb=max_memory_mb,
+        )
+
     def apply_two_qubit_gate(
         self,
         site: int,
