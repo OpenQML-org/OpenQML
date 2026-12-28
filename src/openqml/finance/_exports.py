@@ -11,6 +11,7 @@ MODULES = {
     "quantum_greeks": ".quantum_greeks",
     "quantum_portfolio": ".quantum_portfolio",
     "quantum_risk": ".quantum_risk",
+    "cvar": ".cvar",
     "rough_vol_iqae": ".rough_vol_iqae",
 }
 
@@ -78,6 +79,8 @@ EXPORTS = {
     "QuantumGreeksEstimator": (".quantum_greeks", "QuantumGreeksEstimator"),
     "QuantumGreeksResult": (".quantum_greeks", "QuantumGreeksResult"),
     "QuantumOptionSpec": (".quantum_greeks", "QuantumOptionSpec"),
+    "CVaREstimate": (".cvar", "CVaREstimate"),
+    "CVaREstimationPlan": (".cvar", "CVaREstimationPlan"),
     "QuantumTailRiskEstimator": (".quantum_risk", "QuantumTailRiskEstimator"),
     "QuantumPortfolioCVaRDecomposer": (".quantum_risk", "QuantumPortfolioCVaRDecomposer"),
     "QuantumPortfolioCVaRResult": (".quantum_risk", "QuantumPortfolioCVaRResult"),

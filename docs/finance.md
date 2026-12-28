@@ -70,6 +70,37 @@ Supply the rebalance interval, lookback, transaction costs, slippage, risk-free 
 - **`QuantumTailRiskEstimator`**: operates on an explicit finite loss distribution and reuses state preparation across cumulative-probability and excess-loss estimates. When the cumulative probability interval straddles the VaR cutoff, it resolves the threshold using the supplied probability weights.
 - **`PayoffOraclePlan`**: encodes a payoff table across basis states of a unitary preparation circuit. Call `.estimate()` for the discounted quantum estimate or `.classical_value(probabilities)` for the exact discounted weighted sum.
 
+### CVaR from a coherent payoff oracle
+
+`CVaREstimationPlan` estimates upper-tail CVaR from losses scaled to `[0, 1]`.
+For 95% loss confidence, request `tail_probability=0.05`. Each threshold oracle
+marks the expected excess loss above that threshold. The result includes a
+simultaneous confidence interval over the search and the consumed oracle-query
+count. `converged` indicates whether the interval meets the requested tolerance.
+
+```python
+import numpy as np
+from openqml import AmplitudeOracle
+from openqml.finance import CVaREstimationPlan, build_payoff_circuit
+
+losses = np.array([0.1, 0.4, 0.65, 1.0])
+probabilities = [0.25, 0.45, 0.25, 0.05]
+
+
+def payoff(threshold):
+    preparation = build_payoff_circuit(probabilities, np.maximum(losses - threshold, 0))
+    return AmplitudeOracle(preparation, preparation.num_qubits - 1)
+
+
+plan = CVaREstimationPlan(tail_probability=0.2, tolerance=0.1, max_queries=10_000)
+result = plan.run(payoff, backend="numpy", seed=104)
+print(result.cvar, result.interval, result.oracle_queries, result.converged)
+```
+
+The outer search uses an interval-based adaptation of [CVaREst](https://arxiv.org/abs/2612.30689).
+Its query cost depends on the Grover powers, calibrated visibility, and payoff
+circuits available to the adaptive amplitude estimator.
+
 ## Finance submodules
 
 | Module | Purpose |
@@ -77,6 +108,7 @@ Supply the rebalance interval, lookback, transaction costs, slippage, risk-free 
 | `openqml.finance.quantum` | Fixed-cardinality objectives and QAOA circuits via `CardinalityProblem` and `CardinalityQAOAPlan` |
 | `openqml.finance.quantum_portfolio` | Warm-start CVaR-QAOA and recursive QAOA portfolio solvers |
 | `openqml.finance.quantum_risk` | Tail-risk estimation on explicit loss distributions via `QuantumTailRiskEstimator` |
+| `openqml.finance.cvar` | Upper-tail CVaR with coherent payoff oracles and a total query budget |
 | `openqml.finance.pricing` | Finite payoff oracle encoding via `PayoffOraclePlan` |
 | `openqml.finance.rough_vol_iqae` | Option pricing under rough Bergomi volatility via `RoughBergomiQuantumPricer` |
 | `openqml.finance.quantum_greeks` | Option sensitivity estimation and derivative pricing |

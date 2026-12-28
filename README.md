@@ -237,6 +237,7 @@ See [docs/interoperability.md](https://github.com/OpenQML-org/OpenQML/blob/main/
 | Engine | Best Fit |
 | --- | --- |
 | Dense statevector (`StatevectorBackend`) | Exact small-to-medium pure states (`O(2^n)`) |
+| IQP phase polynomial (`EngineKind.IQP_FWHT`) | Exact parity-phase circuit readouts via Walsh–Hadamard transforms |
 | Dense density matrix (`DensityMatrixBackend`) | Exact noisy mixed states and Kraus channels (`O(4^n)`) |
 | Tensor networks & MPS (`TensorNetworkSimulator`) | Hundreds of qubits at low-to-moderate entanglement |
 | Clifford & stabilizer (`StimBackend`) | Thousands of qubits for Clifford and QEC workloads |

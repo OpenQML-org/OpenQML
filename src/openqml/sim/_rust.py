@@ -268,6 +268,23 @@ def _entrypoint(name, argtypes, restype=c_int32):
 
 
 @lru_cache(maxsize=1)
+def iqp_phase_kernel():
+    return _entrypoint("openqml_iqp_phases", [c_void_p, c_void_p, c_size_t], c_size_t)
+
+
+def iqp_phases(angles):
+    kernel = iqp_phase_kernel()
+    if kernel is None:
+        return None, 0
+    angles = _native_array(angles, np.float64)
+    if angles.ndim != 1:
+        raise ValidationError("IQP phases require a one-dimensional angle array.")
+    output = np.empty(angles.size, dtype=np.complex128)
+    workers = kernel(angles.ctypes.data, output.ctypes.data, angles.size)
+    return (output if workers else None), workers
+
+
+@lru_cache(maxsize=1)
 def tanner_kernel():
     return _entrypoint("openqml_qldpc_bp", [POINTER(_TannerInput), POINTER(_TannerOutput)])
 

@@ -3,6 +3,7 @@
 mod bitstring_krylov;
 mod ffi;
 mod fusion;
+mod iqp;
 mod lindblad;
 mod measurement;
 mod pauli_propagate;

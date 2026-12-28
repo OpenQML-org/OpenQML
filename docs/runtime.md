@@ -271,6 +271,20 @@ On Intel macOS, `openqml[torch]` pins available PyTorch 2.2 wheels with NumPy 1.
 python -m openqml doctor --extra torch --check-imports
 ```
 
+## Exact IQP expectations
+
+`auto_simulate` recognizes bound Hadamard and parity-phase circuits and can
+evaluate them with `EngineKind.IQP_FWHT`. CNOT ladders reduce to parity masks.
+Equal masks share one phase coefficient, including masks spanning several
+wires. A final linear CNOT frame is absorbed into the Pauli readouts.
+
+The two in-place Walsh–Hadamard transforms scale as `O(k 2**k)` in the width
+`k` of the active phase register. The router compares costs and checks this
+width and workspace against the configured statevector and memory budgets.
+The native Rust library builds complex phases in parallel on large registers.
+The transform is exact up to floating-point roundoff and has no MPS truncation
+error. See the [IQP contraction study](https://arxiv.org/abs/2612.32103).
+
 ## Shape-only route admission
 
 When a workload is described by gate names and multiplicities rather than

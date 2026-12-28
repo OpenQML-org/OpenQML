@@ -2,6 +2,7 @@
 
 from . import copula as copula
 from . import credit_risk as credit_risk
+from . import cvar as cvar
 from . import df_dro as df_dro
 from . import dropin as dropin
 from . import pricing as pricing
@@ -18,6 +19,8 @@ from .credit_risk import Obligor as Obligor
 from .credit_risk import QuantumCreditRiskEstimator as QuantumCreditRiskEstimator
 from .credit_risk import QuantumCreditRiskResult as QuantumCreditRiskResult
 from .credit_risk import build_vasicek_credit_circuit as build_vasicek_credit_circuit
+from .cvar import CVaREstimate as CVaREstimate
+from .cvar import CVaREstimationPlan as CVaREstimationPlan
 from .df_dro import BoundedSpectrumPolicy as BoundedSpectrumPolicy
 from .df_dro import DeadzoneProjectionPlan as DeadzoneProjectionPlan
 from .df_dro import DeadzoneProjectionResult as DeadzoneProjectionResult

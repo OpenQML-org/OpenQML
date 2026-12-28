@@ -1,13 +1,14 @@
 """Unified Auto-Routing Multi-Engine Quantum Simulator (UnifiedSimRouter / auto_simulate).
 
 Automatically inspects any OpenQML Circuit (or Qiskit/PennyLane/Cirq/OpenQASM 3 program)
-and routes expectation queries across OpenQML's 6 self-developed simulator engines:
+and routes expectation queries across OpenQML's simulator engines:
 1. Pure Clifford Stabilizer Tableau (`clifford_tableau`)
 2. Fused Statevector + Native C/OpenMP Kernel (`fused_statevector_c`)
 3. Extended-Stabilizer Branching (`extended_stabilizer`)
 4. MPS Tensor-Train (`mps_tensor_train`)
 5. Heisenberg Pauli Propagation (`heisenberg_pauli_prop`)
 6. Quantum Trajectory MCWF (`quantum_trajectory`, for noisy circuits with n > 10)
+7. Exact IQP Phase Polynomial (`iqp_fwht`)
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import time
 import weakref
 from collections import defaultdict
 from collections.abc import Mapping, Sequence, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -63,6 +64,7 @@ class EngineKind(str, Enum):
     MPS_TENSOR_TRAIN = "mps_tensor_train"
     HEISENBERG_PAULI_PROP = "heisenberg_pauli_prop"
     QUANTUM_TRAJECTORY = "quantum_trajectory"
+    IQP_FWHT = "iqp_fwht"
 
 
 class MemoryBudgetExceededError(ResourceError, MemoryError):
@@ -164,6 +166,7 @@ class CircuitProfile:
     observable_op_norm: float
     source_framework: str
     pauli_prop_compatible: bool = True
+    iqp_active_qubits: int | None = None
 
 
 @dataclass(frozen=True)
@@ -457,7 +460,19 @@ def inspect_circuit(
     source_fw = _detect_source_framework(program)
     circuit = program if isinstance(program, Circuit) else as_ir_circuit(program)
     feats = _extract_circuit_features(circuit)
-    return circuit, _build_profile(feats, observable, noise_model, source_fw)
+    profile = _build_profile(feats, observable, noise_model, source_fw)
+    polynomial = _iqp_candidate(circuit, profile)
+    if polynomial is not None:
+        profile = replace(profile, iqp_active_qubits=polynomial.width)
+    return circuit, profile
+
+
+def _iqp_candidate(circuit, profile):
+    if profile.has_runtime_control or profile.has_effects or profile.has_noise_model:
+        return None
+    from ._iqp import _phase_polynomial
+
+    return _phase_polynomial(circuit)
 
 
 class UnifiedSimRouter:
@@ -658,6 +673,26 @@ class UnifiedSimRouter:
             reason="" if traj_ok else "requires noise_model within RAM budget",
         )
 
+        from ._iqp import _workspace_bytes
+
+        iqp_n = profile.iqp_active_qubits
+        iqp_mb = math.inf if iqp_n is None else _workspace_bytes(iqp_n) / mb
+        iqp_ok = (
+            iqp_n is not None
+            and (cfg.sv_max_qubits is None or iqp_n <= cfg.sv_max_qubits)
+            and iqp_mb <= cfg.max_memory_mb
+            and noiseless
+            and pure_unitary
+            and profile.observable_is_pauli
+        )
+        out[EngineKind.IQP_FWHT] = ResourceEstimate(
+            engine=EngineKind.IQP_FWHT,
+            peak_memory_mb=iqp_mb if iqp_n is not None else 0.0,
+            estimated_flops=math.inf if iqp_n is None else float((3 * iqp_n + 16) << iqp_n),
+            feasible=iqp_ok,
+            reason="" if iqp_ok else "requires a bound IQP phase layer within statevector budgets",
+        )
+
         return out
 
     def select_engine(
@@ -713,6 +748,17 @@ class UnifiedSimRouter:
                 EngineKind.EXTENDED_STABILIZER,
                 *large_n_approx,
             ]
+
+        iq = estimates.get(EngineKind.IQP_FWHT)
+        if iq is not None and iq.feasible:
+            if EngineKind.FUSED_STATEVECTOR_C in order:
+                index = order.index(EngineKind.FUSED_STATEVECTOR_C)
+                sv = estimates[EngineKind.FUSED_STATEVECTOR_C]
+                if sv.feasible and sv.estimated_flops < iq.estimated_flops:
+                    index += 1
+                order.insert(index, iq.engine)
+            else:
+                order.insert(1, iq.engine)
 
         chain = [eng for eng in order if estimates[eng].feasible]
         if not chain:
@@ -772,6 +818,11 @@ class UnifiedSimRouter:
                 circuit, obs_tuple = plan.circuit, plan.observables
                 feats = _extract_circuit_features(circuit)
                 profile = _build_profile(feats, obs_tuple, noise_model, source_fw)
+        polynomial = None
+        if self.config.force_engine in (None, EngineKind.IQP_FWHT):
+            polynomial = _iqp_candidate(circuit, profile)
+            if polynomial is not None:
+                profile = replace(profile, iqp_active_qubits=polynomial.width)
         estimates = self.estimate_all(profile)
         chain = self.select_engine(profile, estimates)
 
@@ -784,6 +835,7 @@ class UnifiedSimRouter:
             if sparse and engine not in (
                 EngineKind.MPS_TENSOR_TRAIN,
                 EngineKind.HEISENBERG_PAULI_PROP,
+                EngineKind.IQP_FWHT,
             ):
                 from .adaptive import _dense_readouts
 
@@ -800,16 +852,19 @@ class UnifiedSimRouter:
                     continue
             attempted.append(engine.value)
             try:
-                report = self._execute_engine(
-                    engine,
-                    circuit,
-                    engine_obs,
-                    single,
-                    profile,
-                    estimates[engine],
-                    noise_model,
-                    needs_clifford_lowering=feats.needs_clifford_lowering,
-                )
+                if engine is EngineKind.IQP_FWHT:
+                    report = self._execute_iqp(circuit, polynomial, engine_obs, single, budget)
+                else:
+                    report = self._execute_engine(
+                        engine,
+                        circuit,
+                        engine_obs,
+                        single,
+                        profile,
+                        estimates[engine],
+                        noise_model,
+                        needs_clifford_lowering=feats.needs_clifford_lowering,
+                    )
             except (ValidationError, ResourceError) as exc:
                 errors.append(f"{engine.value}: {exc}")
                 continue
@@ -856,6 +911,29 @@ class UnifiedSimRouter:
         if not attempted:
             raise MemoryBudgetExceededError(f"No memory for readouts: {'; '.join(errors)}")
         raise ResourceError(f"All candidate simulator engines failed: {'; '.join(errors)}")
+
+    def _execute_iqp(self, circuit, polynomial, observables, single, budget):
+        from ..ir.parameters import real
+        from ._iqp import _workspace_bytes
+
+        real(circuit.global_phase.evaluate({}))
+        width = polynomial.width
+        term_count = sum(len(_pauli_terms(o)) for o in observables)
+        if _workspace_bytes(width) + term_count * (128 + width) > budget.max_bytes:
+            raise ResourceError("IQP phase evaluation and readouts exceed the memory budget.")
+        values, workers = polynomial.readouts(observables)
+        return SimulationReport(
+            value=values[0] if single else values,
+            engine_used=EngineKind.IQP_FWHT,
+            certified_error_bound=0.0,
+            gate_fusion_ratio=len(circuit.operations) / max(1, len(polynomial.terms)),
+            wall_time_ms=0.0,
+            diagnostics={
+                "iqp_active_qubits": width,
+                "iqp_phase_terms": len(polynomial.terms),
+                "iqp_phase_workers": workers,
+            },
+        )
 
     def _execute_engine(
         self,

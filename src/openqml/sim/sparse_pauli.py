@@ -967,6 +967,21 @@ def _fwht_numpy_inplace(arr: np.ndarray, normalize: int) -> np.ndarray:
     return arr
 
 
+def _fwht_inplace(data: np.ndarray, normalize: int) -> np.ndarray:
+    """Transform an owned, contiguous float64 or complex128 work buffer."""
+    try:
+        from . import _cpu_kernels
+
+        name = "fwht_complex_batch" if np.iscomplexobj(data) else "fwht_real_batch"
+        kernel = getattr(_cpu_kernels, name, None)
+        if kernel is not None:
+            kernel(data, normalize)
+            return data
+    except Exception:
+        pass
+    return _fwht_numpy_inplace(data, normalize)
+
+
 def fast_hadamard_transform(
     data: np.ndarray,
     *,
@@ -993,16 +1008,7 @@ def fast_hadamard_transform(
         raise ValueError("Last dimension of data must be a positive power of 2.")
     is_cplx = np.iscomplexobj(arr)
     out = np.ascontiguousarray(arr, dtype=np.complex128 if is_cplx else np.float64).copy()
-    try:
-        from . import _cpu_kernels  # type: ignore[attr-defined]
-
-        fn = getattr(_cpu_kernels, "fwht_complex_batch" if is_cplx else "fwht_real_batch", None)
-        if fn is not None:
-            fn(out, norm_code)
-            return out
-    except Exception:
-        pass
-    return _fwht_numpy_inplace(out, norm_code)
+    return _fwht_inplace(out, norm_code)
 
 
 def walsh_pauli_z_decompose(
