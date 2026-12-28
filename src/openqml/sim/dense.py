@@ -2414,7 +2414,8 @@ def _execute(
         raise ValidationError("Set shots when selecting classical count bits.")
     if circuit.has_measurements and shots is None:
         raise ValidationError("Set shots for a measured circuit.")
-    if circuit.has_runtime_control and isinstance(backend, str) and backend in {"torch", "jax"}:
+    if circuit.has_effects and isinstance(backend, str) and backend in {"torch", "jax"}:
+        integer(max_loop_steps, "max_loop_steps", 1)
         from ._absorption import execute_tensor_control
 
         return execute_tensor_control(
@@ -2429,7 +2430,7 @@ def _execute(
             counts_only,
         )
     if like is not None:
-        raise ValidationError("like selects the device for Torch or JAX runtime control.")
+        raise ValidationError("like selects the device for Torch or JAX effectful execution.")
     device = get_backend(backend)
     bound = circuit.bind({} if bindings is None else bindings)
     from ..runtime.scheduler import resolve_backend

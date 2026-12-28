@@ -186,6 +186,17 @@ Dynamic quantum and classical addresses lower to conditional operations over con
 - **Density execution**: for probability-one loops with unbounded iteration counts, `density_matrix` evaluates the limit of the quantum instrument on the finite control graph. `plan.verify()` checks termination and compares the instrument on a complete operator basis; nonzero nontermination probability raises a diagnostic.
 - **Tensor backends**: set `backend="torch"` or `backend="jax"` for runtime density evaluation and sampling (keep parameters as native tensors to differentiate density outputs).
 
+For numeric parameter sweeps, `execute_batch(template, rows, backend="torch", shots=..., like=device_tensor)` or the JAX equivalent evaluates one shared exact instrument with batched parameter values. If a group exceeds the workspace budget, it is split into smaller groups. Results remain individual `ExecutionResult` objects with row-specific seeds (`seed + row_index`). The tensor path also accepts effectful circuits without loops, including channels, resets and mid-circuit measurement. It is an exact density/instrument method, not a sparse GPU trajectory simulator; GPU availability and memory still determine feasible widths. For differentiable tensor output use `density_matrix` or `expectations`, not the numeric result objects. NumPy expectation batches also share compatible dynamic density evolution.
+
+Aer caches symbolic topology separately for expectations, pure statevector batches and terminal-measurement sampling batches when `parameter_batching=True`. Numeric rows can be supplied through `execute_batch` or `expectations_batch`. Statevector output restores each binding's global phase; samples remain independent even for repeated parameter rows. Dynamic or otherwise incompatible circuits keep the existing per-circuit path.
+
+### Compiler fusion and graph lowering
+
+`JITCompileConfig(max_fused_qubits=...)` accepts any positive integer. Blocks up to four wires use specialized index tables; larger blocks use general memory-checked fusion. The limit is optional fusion width, not a circuit width limit. `QuantumJITCompiler` still requires a unitary circuit.
+
+`ZXGraph.from_circuit` accepts bound unitary circuits in the general built-in gate set, including one- and two-qubit custom unitary matrices (the latter via KAK synthesis). It lowers to the numeric ZX basis using the shared decomposition rules. Set `max_operations` to bound expansion. The graph represents unitary action up to global phase; unresolved symbolic angles, non-unitary effects and larger opaque matrices are not silently approximated.
+
+
 ## Import Python circuit builders
 
 Pass `source="python"` to statically compile a bounded circuit-building Python function without executing arbitrary imports or host statements. Supply `source_options={"entrypoint": "build", "arguments": {"n": 2}}` to choose the function and concrete arguments. Supported constructs include explicit circuit constructors and scalar arithmetic plus finite `range` loops and Qiskit control contexts.

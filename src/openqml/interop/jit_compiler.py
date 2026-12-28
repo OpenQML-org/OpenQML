@@ -145,9 +145,9 @@ class JITCompileConfig:
         if (
             isinstance(self.max_fused_qubits, bool)
             or not isinstance(self.max_fused_qubits, int)
-            or self.max_fused_qubits not in {2, 3, 4}
+            or self.max_fused_qubits < 1
         ):
-            raise ValidationError("max_fused_qubits must be 2, 3, or 4.")
+            raise ValidationError("max_fused_qubits must be a positive integer.")
         if (
             isinstance(self.max_cache_size, bool)
             or not isinstance(self.max_cache_size, int)
@@ -1824,7 +1824,10 @@ def _fast_fuse_and_compile(
     max_block_ops: int = 64,
 ) -> tuple[tuple[FusedGateBlock, ...], tuple[_CompiledBlock, ...]]:
     """Fast JIT gate fusion producing both FusedGateBlock and _CompiledBlock tuples in one pass."""
-    if get_compute_kernel().policy.max_memory_mb is not None:
+    max_fused_qubits = min(max_fused_qubits, num_qubits)
+    # The small-block fast path has precomputed index tables up to four wires.
+    # Larger requested blocks use the general, memory-checked fusion engine.
+    if max_fused_qubits > 4 or get_compute_kernel().policy.max_memory_mb is not None:
         blocks = fuse_circuit_gates(
             operations,
             num_qubits,

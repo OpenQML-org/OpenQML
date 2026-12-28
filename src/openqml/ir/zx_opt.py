@@ -13,8 +13,8 @@ from typing import Literal
 
 import numpy as np
 
-from ..errors import ValidationError
-from ..ir.compiler import CircuitStats, circuit_stats
+from ..errors import ResourceError, ValidationError
+from ..ir.compiler import CircuitStats, circuit_stats, decompose
 from ..ir.core import UNITARY_GATES, Circuit, Operation, integer
 from ..ir.parameters import Expression, real
 
@@ -762,10 +762,36 @@ class ZXGraph:
         return self.alive_mask.bit_count()
 
     @classmethod
-    def from_circuit(cls, circuit: Circuit) -> ZXGraph:
-        """Build a graph-like ZX-diagram from a unitary circuit over {H, Z, S, T, RZ, P, X, RX, CZ,
-        CX}.
+    def from_circuit(cls, circuit: Circuit, *, max_operations: int = 100_000) -> ZXGraph:
+        """Build a projective numeric ZX diagram, lowering other supported unitary gates.
+
+        Global scalar phase is not represented by the graph. Bind symbolic angles first;
+        measurements and control flow require a different graph model.
         """
+        if not isinstance(circuit, Circuit) or circuit.has_effects:
+            raise ValidationError("ZXGraph requires a unitary Circuit.")
+        if circuit.parameters:
+            raise ValidationError("ZXGraph requires bound numeric parameters.")
+        basis = _PHASE_GATE_NAMES | {"h", "rz", "p", "x", "rx", "cz", "cx"}
+        integer(max_operations, "max_operations", 1)
+        if len(circuit.operations) > max_operations:
+            raise ResourceError("ZXGraph input exceeds max_operations.")
+        if any(op.name == "unitary" and len(op.qubits) == 2 for op in circuit.operations):
+            from ..interop.gate_synthesis import kak_decompose
+
+            # Lower exact 4x4 matrices with the existing native KAK synthesizer.
+            # Preserve the original wire order; a ZX graph ignores global phase.
+            lowered = []
+            for op in circuit.operations:
+                if op.name == "unitary" and len(op.qubits) == 2:
+                    fragment = kak_decompose(op.matrix, qubits=op.qubits)
+                    lowered.extend(fragment.operations)
+                else:
+                    lowered.append(op)
+                if len(lowered) > max_operations:
+                    raise ResourceError("ZXGraph synthesis exceeds max_operations.")
+            circuit = Circuit(circuit.num_qubits, operations=tuple(lowered))
+        circuit = decompose(circuit, basis=basis, max_operations=max_operations)
         n = circuit.num_qubits
         g = cls(n)
         g.inputs = [g.add_vertex(_SPIDER_BOUNDARY) for _ in range(n)]
@@ -796,6 +822,8 @@ class ZXGraph:
 
         for op in circuit.operations:
             name = op.name
+            if name == "barrier":
+                continue
             if name == "h":
                 q = op.qubits[0]
                 wire_had[q] = not wire_had[q]

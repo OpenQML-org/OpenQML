@@ -200,12 +200,21 @@ def _dense_densities(circuits, device, options):
     chunk = max(
         1, min(128, int(memory_budget(options.max_memory_mb) * 2**20 / (64 * 4**width * peak)))
     )
-    if any(c.has_runtime_control for c in circuits):
-        chunk = 1
-    for start in range(0, len(circuits), chunk):
-        group = circuits[start : start + chunk]
-        if device is get_backend("numpy") and not group[0].has_runtime_control:
-            states = _vectorized_densities(group, options)
+
+    def evolve_group(group):
+        if device is get_backend("numpy"):
+            try:
+                states = _vectorized_densities(group, options)
+            except ResourceError:
+                if len(group) == 1:
+                    raise
+                states = None
+            if states is None:
+                # Runtime branch workspaces can exceed the static peak estimate.
+                middle = len(group) // 2
+                yield from evolve_group(group[:middle])
+                yield from evolve_group(group[middle:])
+                return
         else:
             states = [
                 density_matrix(
@@ -218,6 +227,9 @@ def _dense_densities(circuits, device, options):
                 for c in group
             ]
         yield group, states
+
+    for start in range(0, len(circuits), chunk):
+        yield from evolve_group(circuits[start : start + chunk])
 
 
 def _lower(circuits, device):
@@ -407,7 +419,9 @@ def execute_batch(
     max_branches=256,
     max_loop_steps=100_000,
     classical_bits=None,
+    like=None,
 ):
+    """Execute numeric parameter rows; Torch/JAX also batch effectful circuits."""
     from ..runtime._validation import (
         invoke,
         project_counts,
@@ -424,7 +438,45 @@ def execute_batch(
     classical_bits = validate_classical_bits(None, classical_bits)
     if classical_bits is not None and shots is None:
         raise ValidationError("Set shots when selecting classical count bits.")
+    tensor = isinstance(backend, str) and backend in {"torch", "jax"}
+    if tensor and bindings is not None:
+        bindings = _as_tuple(bindings, "batch bindings")
     values = _bound(circuits, bindings)
+    if tensor:
+        sources = (circuits,) if not values and isinstance(circuits, Circuit) else values
+        for c in sources:
+            validate_classical_bits(c, classical_bits)
+            if not c.has_effects:
+                raise ValidationError("Tensor execute_batch requires effectful circuits.")
+            if c.has_measurements and shots is None:
+                raise ValidationError("Set shots for a measured circuit.")
+            if max_qubits is not None and c.num_qubits > max_qubits:
+                raise ResourceError("Circuit exceeds the requested qubit limit.")
+        if isinstance(circuits, Circuit):
+            from ._absorption import execute_tensor_control_batch
+
+            # _bound already validates every numeric row, including finite values.
+            rows = ({},) if bindings is None else bindings
+            return execute_tensor_control_batch(
+                circuits, rows, backend, options, shots, classical_bits, max_loop_steps, like
+            )
+        return [
+            execute(
+                c,
+                backend=backend,
+                shots=shots,
+                seed=None if seed is None else seed + i,
+                max_qubits=max_qubits,
+                max_memory_mb=max_memory_mb,
+                max_branches=max_branches,
+                max_loop_steps=max_loop_steps,
+                classical_bits=classical_bits,
+                like=like,
+            )
+            for i, c in enumerate(values)
+        ]
+    if like is not None:
+        raise ValidationError("like selects the device for Torch or JAX effectful execution.")
     device = get_backend(backend)
     if not values:
         if isinstance(circuits, Circuit):

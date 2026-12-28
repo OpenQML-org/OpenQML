@@ -14,7 +14,7 @@ import numpy as np
 
 from .._math import as_ir_circuit as _to_ir
 from ..compute.kernel import get_compute_kernel
-from ..errors import NumericalError, ResourceError, ValidationError
+from ..errors import NumericalError, ResourceError, ValidationError, _as_tuple
 from ..ir.core import CHANNEL_GATES, UNITARY_GATES, Circuit, Operation, integer
 from ..ir.observables import Hamiltonian, PauliString, SparsePauliString, _pauli_terms
 from ..ir.parameters import Expression, real
@@ -421,8 +421,9 @@ def _validate_mitigation_inputs(
     shots: int | None,
     *,
     label: str,
+    allow_parameters: bool = False,
 ) -> None:
-    if circuit.parameters:
+    if circuit.parameters and not allow_parameters:
         raise ValidationError(f"{label} requires a bound circuit (no free parameters).")
     if shots is not None:
         if isinstance(shots, bool) or not isinstance(shots, (int, np.integer)) or int(shots) < 1:
@@ -640,13 +641,91 @@ def mitigate_zne(
     """Zero-Noise Extrapolation (ZNE) with continuous folding and barycentric
     Richardson/exponential fit.
     """
+    circuit = _to_ir(program)
+    _validate_mitigation_inputs(circuit, observable, shots, label="mitigate_zne")
+    _validate_circuit_ops(circuit, label="mitigate_zne", observable=observable)
+    templates, eff_scales, reference_index = _prepare_zne(
+        circuit, scale_factors, folding, extrapolator, seed
+    )
+    count = len(eff_scales)
+    raw_vals, raw_ses = executor.run_expectation(templates[:count], observable, shots=shots)
+    vals, ses = _validate_executor_output(raw_vals, raw_ses, count, label="mitigate_zne")
+    if reference_index == count:
+        raw_u, raw_u_se = executor.run_expectation(templates[count:], observable, shots=shots)
+        u_vals, _ = _validate_executor_output(raw_u, raw_u_se, 1, label="mitigate_zne")
+        unmit = float(u_vals[0])
+    else:
+        unmit = float(vals[reference_index])
+    return _finish_zne(observable, extrapolator, eff_scales, vals, ses, unmit)
+
+
+def mitigate_zne_batch(
+    program: Any,
+    observable: PauliString | Hamiltonian,
+    executor: MitigationExecutor,
+    bindings: Sequence[Mapping[str, float]],
+    *,
+    scale_factors: Sequence[float] = (1.0, 2.0, 3.0),
+    folding: Literal["global", "local_left", "local_random"] = "local_left",
+    extrapolator: Literal["richardson", "exponential", "linear"] = "richardson",
+    shots: int | None = None,
+    seed: int | None = None,
+    batch_size: int = 32,
+) -> tuple[MitigationResult, ...]:
+    """Fold a symbolic circuit once and evaluate bounded batches of parameter rows.
+
+    The executor receives bound circuits in row-major order. Random local folding
+    uses the same selected gate positions for every row, so parameter comparisons
+    are not confounded by changes to the folding topology. Each row is fitted
+    independently, including its own shot uncertainty.
+    """
+    circuit = _to_ir(program)
+    _validate_mitigation_inputs(
+        circuit, observable, shots, label="mitigate_zne_batch", allow_parameters=True
+    )
+    _validate_circuit_ops(circuit, label="mitigate_zne_batch", observable=observable)
+    integer(batch_size, "batch_size", 1)
+    rows = _as_tuple(bindings, "bindings")
+    templates, eff_scales, reference_index = _prepare_zne(
+        circuit, scale_factors, folding, extrapolator, seed
+    )
+    count = len(eff_scales)
+    width = len(templates)
+    names = [template.parameters for template in templates]
+    results = []
+    for start in range(0, len(rows), batch_size):
+        group = rows[start : start + batch_size]
+        jobs = []
+        for row in group:
+            # Validate against the source, even if a transformation eliminated a parameter.
+            circuit.bind(row)
+            jobs.extend(
+                template.bind({name: row[name] for name in params})
+                for template, params in zip(templates, names, strict=True)
+            )
+        raw_vals, raw_ses = executor.run_expectation(jobs, observable, shots=shots)
+        vals, ses = _validate_executor_output(
+            raw_vals, raw_ses, len(jobs), label="mitigate_zne_batch"
+        )
+        for v, se in zip(vals.reshape(-1, width), ses.reshape(-1, width), strict=True):
+            results.append(
+                _finish_zne(
+                    observable,
+                    extrapolator,
+                    eff_scales,
+                    v[:count],
+                    se[:count],
+                    float(v[reference_index]),
+                )
+            )
+    return tuple(results)
+
+
+def _prepare_zne(circuit, scale_factors, folding, extrapolator, seed):
     if extrapolator not in ("richardson", "exponential", "linear"):
         raise ValidationError("extrapolator must be 'richardson', 'exponential', or 'linear'.")
     if folding not in ("global", "local_left", "local_random"):
         raise ValidationError("folding must be 'global', 'local_left', or 'local_random'.")
-    circuit = _to_ir(program)
-    _validate_mitigation_inputs(circuit, observable, shots, label="mitigate_zne")
-    _validate_circuit_ops(circuit, label="mitigate_zne", observable=observable)
     scales_raw = list(scale_factors)
     if len(scales_raw) < 2:
         raise ValidationError("scale_factors must have at least 2 distinct values >= 1.0.")
@@ -672,21 +751,7 @@ def mitigate_zne(
             num_clbits=circuit.num_clbits,
             global_phase=circuit.global_phase,
         )
-        raw_vals, raw_ses = executor.run_expectation([cleaned], observable, shots=shots)
-        vals, ses = _validate_executor_output(raw_vals, raw_ses, 1, label="mitigate_zne")
-        unmit = float(vals[0])
-        return MitigationResult(
-            value=unmit,
-            std_error=float(ses[0]),
-            unmitigated_value=unmit,
-            sampling_overhead=1.0,
-            method=f"zne_{extrapolator}",
-            diagnostics={
-                "effective_scales": (1.0,),
-                "raw_values": vals.tolist(),
-                "unclamped_value": unmit,
-            },
-        )
+        return [cleaned], (1.0,), 0
 
     inv_cache: list[tuple[Operation, ...] | None] = [None] * d_unitary
     folded_circuits: list[Circuit] = []
@@ -718,19 +783,28 @@ def mitigate_zne(
         folded_circuits.append(fc)
         eff_scales.append(es)
 
-    lam = np.asarray(eff_scales, dtype=np.float64)
-    raw_vals, raw_ses = executor.run_expectation(folded_circuits, observable, shots=shots)
-    vals, ses = _validate_executor_output(
-        raw_vals, raw_ses, len(folded_circuits), label="mitigate_zne"
-    )
-    idx_unit = int(np.argmin(np.abs(lam - 1.0)))
-    if abs(float(lam[idx_unit]) - 1.0) <= 1e-6:
-        unmit = float(vals[idx_unit])
-    else:
-        raw_u, raw_u_se = executor.run_expectation([circuit], observable, shots=shots)
-        u_vals, _ = _validate_executor_output(raw_u, raw_u_se, 1, label="mitigate_zne")
-        unmit = float(u_vals[0])
+    idx_unit = int(np.argmin(np.abs(np.asarray(eff_scales) - 1.0)))
+    if abs(eff_scales[idx_unit] - 1.0) > 1e-6:
+        idx_unit = len(folded_circuits)
+        folded_circuits.append(circuit)
+    return folded_circuits, tuple(eff_scales), idx_unit
 
+
+def _finish_zne(observable, extrapolator, eff_scales, vals, ses, unmit):
+    if len(eff_scales) == 1:
+        return MitigationResult(
+            value=unmit,
+            std_error=float(ses[0]),
+            unmitigated_value=unmit,
+            sampling_overhead=1.0,
+            method=f"zne_{extrapolator}",
+            diagnostics={
+                "effective_scales": (1.0,),
+                "raw_values": vals.tolist(),
+                "unclamped_value": unmit,
+            },
+        )
+    lam = np.asarray(eff_scales, dtype=np.float64)
     if extrapolator == "linear":
         if np.ptp(lam) < 1e-12:
             raise ValidationError(

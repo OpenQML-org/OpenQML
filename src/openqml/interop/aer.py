@@ -255,23 +255,55 @@ class AerBackend:
 
     @staticmethod
     def _signature(circuit):
-        return circuit.num_qubits, tuple(
-            (op.name, op.qubits, op.matrix, len(op.params)) for op in circuit.operations
+        return (
+            circuit.num_qubits,
+            circuit.num_clbits,
+            tuple(
+                (op.name, op.qubits, op.clbits, op.matrix, len(op.params))
+                for op in circuit.operations
+            ),
         )
 
     def _parameter_batch(self, circuits, observables, options):
+        batch = self._parameter_jobs(circuits, observables, options, "expectations", 1)
+        if batch is None:
+            return None
+        result, repetitions = batch
+        values = self._read_values(result, repetitions, len(observables))
+        return np.repeat(values, len(circuits), axis=0) if repetitions == 1 else values
+
+    def _parameter_jobs(self, circuits, observables, options, task, shots):
+        from ..ir.core import UNITARY_GATES
+
+        if self.method == "extended_stabilizer":
+            return None
+        # This cache deliberately excludes dynamic effects; do not equate circuits
+        # whose conditional operation, channel, or classical writes may differ.
+        allowed = UNITARY_GATES | {"barrier"}
+        if task == "sampling":
+            allowed |= {"measure"}
+        for circuit in circuits:
+            seen_measure = False
+            for op in circuit.operations:
+                if op.name not in allowed or op.condition is not None or op.blocks:
+                    return None
+                if op.name == "measure":
+                    seen_measure = True
+                elif seen_measure and op.name != "barrier":
+                    return None
         signature = self._signature(circuits[0])
         if any(self._signature(c) != signature for c in circuits[1:]):
             return None
         engine = self._engine(options)
         if circuits[0].num_qubits > engine.num_qubits:
             engine.set_max_qubits(circuits[0].num_qubits)
-        # Readouts do not depend on global phase. Cache a symbolic gate-angle
-        # prototype rather than bound circuits, retaining a bounded LRU per engine.
+        # Global phase is restored separately for statevectors. Readouts and
+        # samples do not depend on it. Cache only a symbolic gate-angle topology.
         key = (
             self.method,
             self.device,
             self.precision,
+            task,
             signature,
             tuple(observables),
         )
@@ -296,10 +328,24 @@ class AerBackend:
                     )
                     for i, op in enumerate(circuits[0].operations)
                 )
-                prototype = Circuit(circuits[0].num_qubits, operations)
+                prototype = Circuit(
+                    circuits[0].num_qubits, operations, num_clbits=circuits[0].num_clbits
+                )
+                if task == "sampling" and not prototype.has_classical_outputs:
+                    prototype = prototype.measure_all()
                 native = to_qiskit(prototype)
-                self._add_readouts(native, observables)
-                compiled = transpile(native, engine, optimization_level=0, num_processes=1)
+                if task == "statevector":
+                    native.save_statevector()
+                elif task == "expectations":
+                    self._add_readouts(native, observables)
+                from qiskit.transpiler.exceptions import TranspilerError
+
+                try:
+                    compiled = transpile(native, engine, optimization_level=0, num_processes=1)
+                except TranspilerError as exc:
+                    raise ValidationError(
+                        f"Aer {self.method} could not lower the circuit: {exc}"
+                    ) from exc
                 self._compiled[key] = compiled
                 while len(self._compiled) > self.compile_cache_size:
                     self._compiled.popitem(last=False)
@@ -319,19 +365,24 @@ class AerBackend:
                     compiled.assign_parameters({p: values[i] for p, values in bindings.items()})
                     for i in range(len(circuits))
                 ]
-                result = engine.run(jobs, shots=1, seed_simulator=options.seed).result()
+                result = engine.run(jobs, shots=shots, seed_simulator=options.seed).result()
             else:
                 result = engine.run(
-                    compiled, parameter_binds=[bindings], shots=1, seed_simulator=options.seed
+                    compiled, parameter_binds=[bindings], shots=shots, seed_simulator=options.seed
                 ).result()
             repetitions = len(circuits)
+        elif task == "sampling":
+            # Equal parameters do not imply equal stochastic samples.
+            result = engine.run(
+                [compiled] * len(circuits), shots=shots, seed_simulator=options.seed
+            ).result()
+            repetitions = len(circuits)
         else:
-            result = engine.run(compiled, shots=1, seed_simulator=options.seed).result()
+            result = engine.run(compiled, shots=shots, seed_simulator=options.seed).result()
             repetitions = 1
         if not result.success:
             raise BackendError(f"Aer parameter batch failed: {result.status}")
-        values = self._read_values(result, repetitions, len(observables))
-        return np.repeat(values, len(circuits), axis=0) if repetitions == 1 else values
+        return result, repetitions
 
     @staticmethod
     def _add_readouts(native, observables):
@@ -416,15 +467,27 @@ class AerBackend:
             )
         self.admit("statevector", circuits, (), options=options)
 
-        jobs = []
-        for circuit in circuits:
-            native = self._native(circuit)
-            native.save_statevector()
-            jobs.append(native)
-        result = self._run(jobs, options)
+        cached = (
+            self._parameter_jobs(circuits, (), options, "statevector", 1)
+            if self.parameter_batching
+            else None
+        )
+        if cached is None:
+            jobs = []
+            for circuit in circuits:
+                native = self._native(circuit)
+                native.save_statevector()
+                jobs.append(native)
+            result = self._run(jobs, options)
+            repetitions = len(circuits)
+        else:
+            result, repetitions = cached
         states = []
         for i, circuit in enumerate(circuits):
-            state = np.asarray(result.data(i)["statevector"])
+            state = np.asarray(result.data(0 if repetitions == 1 else i)["statevector"])
+            if cached is not None:
+                phase = float(circuit.global_phase.evaluate({}))
+                state = state * np.exp(1j * phase)
             states.append(
                 state.reshape((2,) * circuit.num_qubits)
                 .transpose(tuple(reversed(range(circuit.num_qubits))))
@@ -546,25 +609,30 @@ class AerBackend:
             raise ValidationError("Aer sampling requires fully bound circuits.")
         self.admit("sampling", circuits, (), options=options)
 
-        jobs = []
-        widths = []
-        for circuit in circuits:
-            widths.append(
-                circuit.num_clbits if circuit.has_classical_outputs else circuit.num_qubits
-            )
-            if not circuit.has_classical_outputs:
-                circuit = circuit.measure_all()
-            native = self._native(circuit)
-            if not circuit.has_measurements:
-                from qiskit.circuit import ClassicalRegister
+        cached = (
+            self._parameter_jobs(circuits, (), options, "sampling", shots)
+            if self.parameter_batching
+            else None
+        )
+        widths = [c.num_clbits if c.has_classical_outputs else c.num_qubits for c in circuits]
+        if cached is None:
+            jobs = []
+            for circuit in circuits:
+                if not circuit.has_classical_outputs:
+                    circuit = circuit.measure_all()
+                native = self._native(circuit)
+                if not circuit.has_measurements:
+                    from qiskit.circuit import ClassicalRegister
 
-                # Aer omits its counts field for stores alone. A terminal
-                # read on a fresh bit makes it materialize classical memory.
-                probe = ClassicalRegister(1, "openqml_readout")
-                native.add_register(probe)
-                native.measure(native.qubits[0], probe[0])
-            jobs.append(native)
-        result = self._run(jobs, options, shots=shots)
+                    # Aer omits its counts field for stores alone. A terminal
+                    # read on a fresh bit makes it materialize classical memory.
+                    probe = ClassicalRegister(1, "openqml_readout")
+                    native.add_register(probe)
+                    native.measure(native.qubits[0], probe[0])
+                jobs.append(native)
+            result = self._run(jobs, options, shots=shots)
+        else:
+            result, _ = cached
         counts = []
         for i, width in enumerate(widths):
             row = {}

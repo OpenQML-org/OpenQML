@@ -43,6 +43,7 @@ _EXPORTS = {
     "SparsePauliLindbladModel": (".error_mitigation", "SparsePauliLindbladModel"),
     "fold_circuit_unitary": (".error_mitigation", "fold_circuit_unitary"),
     "mitigate_zne": (".error_mitigation", "mitigate_zne"),
+    "mitigate_zne_batch": (".error_mitigation", "mitigate_zne_batch"),
     "mitigate_zne_grouped": (".error_mitigation", "mitigate_zne_grouped"),
     "mitigate_pec": (".error_mitigation", "mitigate_pec"),
     "mitigate_cdr": (".error_mitigation", "mitigate_cdr"),

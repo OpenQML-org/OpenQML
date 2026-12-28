@@ -174,6 +174,8 @@ Density execution propagates these channels directly. Aer and Cirq integrations 
 - **`ReadoutMitigation(assignment)`**: accepts `(n, 2, 2)` assignment matrices in `A[wire, measured, prepared]` order (or build via `ReadoutMitigation.from_counts(prepared_zero, prepared_one)`). `.estimate(counts, observables)` corrects I/Z Pauli strings and Hamiltonians directly without forming a `2**n` inverse matrix. Calibration assumes independent readout and trusted state preparation.
 - **`zero_noise_extrapolate(scales, values, order=1, standard_errors=None, covariance=None)`**: fits a scaled Chebyshev polynomial to caller-supplied observations and extrapolates to zero noise following [Temme, Bravyi and Gambetta](https://arxiv.org/abs/1612.02058). It neither folds gates nor submits extra jobs and reports `sampling_overhead` as the squared L1 weight norm.
 
+For a variational template, `mitigate_zne_batch(template, observable, executor, rows, batch_size=32)` folds symbolic unitary operations once. Each group sends bound circuits to the executor and extrapolates each row independently, retaining effective scales, uncertainty and unmitigated values. A shared local-random folding seed keeps the selected gate positions fixed across parameter rows. Reset and mid-circuit measurement remain excluded from unitary folding because their inverse is not a unitary operation.
+
 Grouped measurement samples only the support of each basis by default.
 Use `trim_measurements=False` for a full-register measurement. Pass
 `measured_qubits=(129, 3)` to `ReadoutMitigation.estimate` when the two

@@ -245,7 +245,6 @@ def absorbing_instrument(
 def execute_tensor_control(
     circuit, bindings, backend, options, shots, classical_bits, max_loop_steps, like, counts_only
 ):
-    from .dense import ExecutionResult
     from .density import _simulate
 
     recorded = shots is not None and circuit.has_classical_outputs
@@ -263,6 +262,78 @@ def execute_tensor_control(
     )
     if shape:
         raise ValidationError("execute requires a single scalar binding for runtime control.")
+    return _tensor_control_result(
+        circuit, states, ops, options, shots, classical_bits, recorded, counts_only
+    )
+
+
+def execute_tensor_control_batch(
+    circuit, rows, backend, options, shots, classical_bits, max_loop_steps, like
+):
+    """Reuse a single absorbing instrument across a bounded parameter batch."""
+    from dataclasses import replace
+
+    from .density import _simulate
+
+    recorded = shots is not None and circuit.has_classical_outputs
+    result = []
+
+    def group(start, stop):
+        bindings = {
+            name: np.asarray([rows[i][name] for i in range(start, stop)], dtype=float)
+            for name in circuit.parameters
+        }
+        try:
+            states, ops, _ = _simulate(
+                circuit,
+                bindings,
+                backend=backend,
+                like=like,
+                batch_shape=(stop - start,),
+                max_qubits=options.max_qubits,
+                max_memory_mb=options.max_memory_mb,
+                max_branches=options.max_branches,
+                max_loop_steps=max_loop_steps,
+                retain_classical=recorded,
+                classical_bits=classical_bits,
+            )
+        except ResourceError:
+            if stop - start == 1:
+                raise
+            # A batch may not fit even though each individual instrument does.
+            # Retry smaller groups without changing the seed assigned to a row.
+            states = None
+        if states is None:
+            middle = (start + stop) // 2
+            group(start, middle)
+            group(middle, stop)
+            return
+        for i in range(start, stop):
+            row_options = replace(options, seed=None if options.seed is None else options.seed + i)
+            result.append(
+                _tensor_control_result(
+                    circuit,
+                    {key: value[i - start] for key, value in states.items()},
+                    ops,
+                    row_options,
+                    shots,
+                    classical_bits,
+                    recorded,
+                    False,
+                )
+            )
+
+    if rows:
+        group(0, len(rows))
+    return result
+
+
+def _tensor_control_result(
+    circuit, states, ops, options, shots, classical_bits, recorded, counts_only
+):
+    from .dense import ExecutionResult
+
+    backend = ops.backend
     size = 1 << circuit.num_qubits
     rho = sum(states.values()).reshape((size, size))
     xp = ops.xp
