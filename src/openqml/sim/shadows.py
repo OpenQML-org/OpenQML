@@ -8,6 +8,7 @@ This implementation uses bounded blocks and greedy pair matching, not the
 paper's full graph-partitioning pipeline.
 """
 
+import math
 from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from itertools import product
@@ -15,7 +16,7 @@ from itertools import product
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel, memory_budget
-from ..errors import BackendError, ResourceError, ValidationError
+from ..errors import BackendError, NumericalError, ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 from ..ir.observables import _dense_word, _pauli_terms
 from ..ir.parameters import real
@@ -341,6 +342,29 @@ def shadow_estimate(
     )
 
 
+def _scale_pauli_statistic(value: float, coefficient: float, weight: int) -> float:
+    """Apply the coefficient and 3**weight without an overflowing intermediate."""
+    if value == 0.0 or coefficient == 0.0:
+        return 0.0
+    mantissa, exponent = math.frexp(value)
+    c_mantissa, c_exponent = math.frexp(coefficient)
+    mantissa *= c_mantissa
+    exponent += c_exponent
+    # Apply bounded factors and retain an unbounded integer binary exponent.
+    # This also avoids premature underflow when a small coefficient is supplied.
+    remaining = weight
+    while remaining:
+        step = min(remaining, 512)
+        scale, shift = math.frexp(3.0**step)
+        mantissa, extra = math.frexp(mantissa * scale)
+        exponent += shift + extra
+        remaining -= step
+    try:
+        return math.ldexp(mantissa, exponent)
+    except OverflowError as exc:
+        raise NumericalError("Shadow estimate or standard error exceeds finite precision.") from exc
+
+
 def shadow_pauli_expectation_fast(
     bases: np.ndarray,
     outcomes: np.ndarray,
@@ -425,10 +449,8 @@ def shadow_pauli_expectation_fast(
             items = [(q, ch) for q, ch in enumerate(obs.upper()) if ch != "I"]
         else:
             raise ValidationError(f"Unsupported observable type {type(obs).__name__}.")
-        if len(items) > 646:
-            raise ValidationError(
-                f"Pauli weight {len(items)} exceeds maximum representable 3^w (w <= 646)."
-            )
+        if not math.isfinite(coeff):
+            raise ValidationError("Pauli coefficients must be finite.")
         for q, ch in items:
             if q < 0 or q >= N or ch not in axis_map:
                 raise ValidationError(f"Invalid Pauli entry ({q}, {ch!r}) for {N} qubits.")
@@ -441,8 +463,10 @@ def shadow_pauli_expectation_fast(
     if M == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 
-    off_arr = np.array(p_off, dtype=np.int32)
-    q_arr = np.array(p_q, dtype=np.int32)
+    native_indices = max(N - 1, len(p_q)) <= np.iinfo(np.int32).max
+    index_dtype = np.int32 if native_indices else np.intp
+    off_arr = np.array(p_off, dtype=index_dtype)
+    q_arr = np.array(p_q, dtype=index_dtype)
     ax_arr = np.array(p_ax, dtype=np.int8)
     c_arr = np.array(coeffs, dtype=np.float64)
     out_val = np.empty(M, dtype=np.float64)
@@ -455,33 +479,38 @@ def shadow_pauli_expectation_fast(
     except ImportError:
         c_fn = None
 
-    if c_fn is not None:
-        c_fn(b_arr, o_arr, off_arr, q_arr, ax_arr, int(K), out_val, out_err)
-        return c_arr * out_val, np.abs(c_arr) * out_err
+    K_eff = min(int(K), S)
+    if c_fn is not None and native_indices:
+        try:
+            c_fn(b_arr, o_arr, off_arr, q_arr, ax_arr, K_eff, out_val, out_err, True)
+        except TypeError:
+            # Editable installations can contain an older optional extension.
+            c_fn = None
+    else:
+        c_fn = None
 
     # Vectorized NumPy fallback
-    K_eff = min(int(K), S)
     for m in range(M):
         st, en = int(off_arr[m]), int(off_arr[m + 1])
         w = en - st
-        if w == 0:
-            out_val[m] = 1.0
-            out_err[m] = 0.0
-            continue
-        if w > 646:
-            raise ValidationError(f"Pauli weight {w} exceeds maximum representable 3^w (w <= 646).")
-        qs = q_arr[st:en]
-        axs = ax_arr[st:en]
-        matched = np.all(b_arr[:, qs] == axs[None, :], axis=1)
-        parity = np.sum(o_arr[:, qs] & 1, axis=1) & 1
-        raw = np.where(matched, np.where(parity == 0, 1.0, -1.0), 0.0)
-        scale = 3.0**w
-        if K_eff == 1:
-            out_val[m] = float(np.mean(raw)) * scale
-        else:
-            splits = [
-                float(np.mean(raw[(g * S) // K_eff : ((g + 1) * S) // K_eff])) for g in range(K_eff)
-            ]
-            out_val[m] = float(np.median(splits)) * scale
-        out_err[m] = (float(np.std(raw, ddof=1) / np.sqrt(S)) * scale) if S > 1 else 0.0
-    return c_arr * out_val, np.abs(c_arr) * out_err
+        if c_fn is None:
+            if w == 0:
+                out_val[m], out_err[m] = 1.0, 0.0
+            else:
+                qs = q_arr[st:en]
+                axs = ax_arr[st:en]
+                matched = np.all(b_arr[:, qs] == axs[None, :], axis=1)
+                parity = np.sum(o_arr[:, qs] & 1, axis=1) & 1
+                raw = np.where(matched, np.where(parity == 0, 1.0, -1.0), 0.0)
+                if K_eff == 1:
+                    out_val[m] = float(np.mean(raw))
+                else:
+                    splits = [
+                        float(np.mean(raw[(g * S) // K_eff : ((g + 1) * S) // K_eff]))
+                        for g in range(K_eff)
+                    ]
+                    out_val[m] = float(np.median(splits))
+                out_err[m] = float(np.std(raw, ddof=1) / np.sqrt(S)) if S > 1 else 0.0
+        out_val[m] = _scale_pauli_statistic(float(out_val[m]), float(c_arr[m]), w)
+        out_err[m] = _scale_pauli_statistic(float(out_err[m]), abs(float(c_arr[m])), w)
+    return out_val, out_err

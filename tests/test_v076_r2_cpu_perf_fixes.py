@@ -281,7 +281,7 @@ def test_shadow_pauli_expectation_batch_weight_overflow_guard():
         outcomes = np.zeros((4, w_bad), dtype=np.int8)
         ov = np.zeros(1, dtype=np.float64)
         oe = np.zeros(1, dtype=np.float64)
-        with pytest.raises(ValueError, match="646"):
+        with pytest.raises(ValueError, match="finite precision"):
             ck.shadow_pauli_expectation_batch(
                 bases,
                 outcomes,

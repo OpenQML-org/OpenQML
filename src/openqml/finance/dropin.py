@@ -26,8 +26,8 @@ from .copula import QuantumCopulaConfig, QuantumCopulaPlan
 from .df_dro import solve_deadzone_projection
 from .quantum import CardinalityProblem
 from .quantum_portfolio import (
-    RecursiveQAOAPlan,
-    WarmStartCVaRQAOAPlan,
+    _auto_cardinality_selection,
+    _exact_search_budget,
     warm_start_relaxation,
 )
 
@@ -412,6 +412,8 @@ class QuantPortfolioOptimizer:
         cardinality: int | None = None,
         mode: str = "auto",
         seed: int | None = None,
+        *,
+        max_exact_states: int | None = 100_000,
     ) -> None:
         if isinstance(risk_aversion, (bool, np.bool_)) or not isinstance(
             risk_aversion, (int, float, np.floating, np.integer)
@@ -451,6 +453,7 @@ class QuantPortfolioOptimizer:
         self.cardinality = cardinality
         self.mode = mode
         self.seed = _validate_seed(seed)
+        self.max_exact_states = _exact_search_budget(max_exact_states)
 
     def __repr__(self) -> str:
         return (
@@ -634,7 +637,7 @@ class QuantPortfolioOptimizer:
         k: int,
         w_prev: np.ndarray | None = None,
     ) -> tuple[np.ndarray, str, np.ndarray | None]:
-        """Select optimal K-asset support via OpenQML QAOA / RQAOA with classical dominance guard.
+        """Select K-asset support via exact search or RQAOA with a classical dominance guard.
 
         Returns ``(support, mode_used, precomputed_w_sub)`` so callers do not re-solve the
         continuous subspace QP that was already evaluated during dominance comparison.
@@ -655,22 +658,9 @@ class QuantPortfolioOptimizer:
             # versus dropping it (w_i = 0, paying |wp_i| liquidation cost)
             b_vec = b_vec + self.turnover_penalty * (np.abs((1.0 / float(k)) - wp) - np.abs(wp))
         problem = CardinalityProblem(q_mat, b_vec, k)
-        ws = None
-        if n <= 12:
-            plan = WarmStartCVaRQAOAPlan(problem, depth=2, cvar_alpha=0.2, mixer="warm_start")
-            res = plan.solve(max_evals=60)
-            bits = np.asarray(res.best_bitstring, dtype=np.int64)
-            mode_used = "cardinality_qaoa"
-            ws = plan.warm_start
-        else:
-            plan = RecursiveQAOAPlan(problem, cutoff_size=6)
-            res = plan.solve()
-            bits = np.asarray(res.bitstring, dtype=np.int64)
-            mode_used = "cardinality_rqaoa"
-
+        bits, mode_used = _auto_cardinality_selection(problem, self.max_exact_states)
         support = np.flatnonzero(bits == 1)
-        if ws is None:
-            ws = warm_start_relaxation(problem)
+        ws = warm_start_relaxation(problem)
         classical_support = np.sort(np.argsort(-ws.relaxed_weights)[:k])
 
         candidates: list[tuple[np.ndarray, str]] = []
@@ -824,7 +814,7 @@ class QuantPortfolioOptimizer:
                 )
             w = np.zeros(n, dtype=np.float64)
             w[support] = w_sub
-            is_quantum_path = mode_used in {"cardinality_qaoa", "cardinality_rqaoa"}
+            is_quantum_path = mode_used == "cardinality_rqaoa"
         elif self.mode == "hybrid":
             prior = self._born_prior(r, mu, cov_mat)
             mu_scale = max(float(np.std(mu)), 1e-6)

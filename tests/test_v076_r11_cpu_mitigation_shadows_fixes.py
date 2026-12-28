@@ -8,7 +8,7 @@ import warnings
 import numpy as np
 import pytest
 
-from openqml.errors import ValidationError
+from openqml.errors import NumericalError, ValidationError
 from openqml.ir.core import Circuit, ClassicalCondition, Operation
 from openqml.ir.observables import Hamiltonian, PauliString
 from openqml.runtime.backends import BackendCapabilities, ExecutionOptions
@@ -300,10 +300,10 @@ def test_shadow_pauli_expectation_fast_numpy_fallback_high_weight_no_overflow(
         assert errs1[0] == pytest.approx(expected_err, rel=1e-12)
         assert errs3[0] == pytest.approx(expected_err, rel=1e-12)
 
-    # w > 646 must raise ValidationError (both fallback and default paths)
+    # A matched, unscaled weight-647 term with all positive outcomes really overflows.
     b_over = np.full((2, 647), 2, dtype=np.int8)
     o_over = np.zeros((2, 647), dtype=np.int8)
-    with pytest.raises(ValidationError, match="646"):
+    with pytest.raises(NumericalError, match="finite precision"):
         shadow_pauli_expectation_fast(b_over, o_over, ["Z" * 647])
 
 
@@ -384,3 +384,39 @@ def test_mitigate_pec_max_overhead_bounds_gamma_squared() -> None:
         c, PauliString("ZZ"), executor, model, num_samples=8, max_overhead=200.0, seed=0
     )
     assert res.sampling_overhead <= 200.0
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_shadow_wide_observable_scales_only_final_finite_statistic(monkeypatch, native):
+    from decimal import Decimal
+
+    if native and _cpu_kernels is None:
+        pytest.skip("Native CPU extension unavailable.")
+    if not native and _cpu_kernels is not None:
+        monkeypatch.setattr(_cpu_kernels, "shadow_pauli_expectation_batch", None)
+
+    # 3**647 is outside float64, but both actual statistics are 3**647 / 4.
+    bases = np.full((4, 647), 2, dtype=np.int8)
+    bases[1:, 0] = 0
+    outcomes = np.zeros_like(bases)
+    vals, errs = shadow_pauli_expectation_fast(bases, outcomes, ["Z" * 647])
+    expected = float(Decimal(3) ** 647 / 4)
+    np.testing.assert_allclose(vals, [expected], rtol=1e-12)
+    np.testing.assert_allclose(errs, [expected], rtol=1e-12)
+
+    # A positive-width observable with no matches or zero coefficient has
+    # exactly zero statistics, regardless of the size of its unscaled factor.
+    wide = np.full((4, 1600), 2, dtype=np.int8)
+    zeros = np.zeros_like(wide)
+    values, errors = shadow_pauli_expectation_fast(
+        wide, zeros, ["X" * 1600, PauliString("Z" * 1600, 0.0)]
+    )
+    np.testing.assert_array_equal(values, [0.0, 0.0])
+    np.testing.assert_array_equal(errors, [0.0, 0.0])
+    # The coefficient must be included before deciding representability.
+    b = np.full((4, 800), 2, dtype=np.int8)
+    val, err = shadow_pauli_expectation_fast(
+        b, np.zeros_like(b), [PauliString("Z" * 800, 1e-300)], num_groups=3
+    )
+    np.testing.assert_allclose(val, [float(Decimal(3) ** 800 * Decimal("1e-300"))], rtol=1e-12)
+    np.testing.assert_array_equal(err, [0.0])

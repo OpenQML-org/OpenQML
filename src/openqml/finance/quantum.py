@@ -154,12 +154,14 @@ class CardinalityProblem:
         self.cost(result)
         return result
 
-    def exact(self, *, max_states=100_000):
-        limit = integer(max_states, "max_states", 1)
-        if math.comb(self.num_assets, self.cardinality) > limit:
-            raise ResourceError(
-                "Exact cardinality search exceeds max_states; condition a smaller block."
-            )
+    def exact(self, *, max_states=None):
+        """Stream all feasible selections unless an explicit work limit is supplied."""
+        if max_states is not None:
+            limit = integer(max_states, "max_states", 1)
+            if math.comb(self.num_assets, self.cardinality) > limit:
+                raise ResourceError(
+                    "Exact cardinality search exceeds max_states; condition a smaller block."
+                )
         n, k = self.num_assets, self.cardinality
         complement = k > n // 2
         width = min(k, n - k)

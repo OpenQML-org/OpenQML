@@ -12,7 +12,7 @@ from typing import Any, Literal
 import numpy as np
 
 from .._random import resolve_seed
-from ..errors import ValidationError
+from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit
 from .quantum import CardinalityProblem
 
@@ -710,8 +710,191 @@ class WarmStartCVaRQAOAPlan:
         )
 
 
+def _qaoa_layer_correlations(
+    h: np.ndarray, j: np.ndarray, gamma: float, beta: float, *, max_memory_mb: float
+) -> np.ndarray:
+    """Exact one-layer ZZ correlations on an arbitrary Ising graph."""
+    from ..compute.kernel import resolve_memory_budget_bytes
+
+    n = h.size
+    budget = resolve_memory_budget_bytes(max_memory_mb)
+    available = budget - 3 * n * n * 8
+    if available < 8 * n * 4:
+        raise ResourceError("Exact QAOA correlations exceed the current memory budget.")
+    chunk = max(1, available // (8 * n * 4))
+    phase = (2.0 * gamma) * j
+    np.fill_diagonal(phase, 0.0)
+    field = (2.0 * gamma) * h
+    cs = math.cos(2.0 * beta) * math.sin(2.0 * beta)
+    ss = math.sin(2.0 * beta) ** 2
+    # Mixed ZY/YZ terms use products excluding a single coupling.
+    # Prefix/suffix products are valid even when cos(angle) is zero.
+    excluded = np.empty_like(phase)
+    for i, row in enumerate(phase):
+        c = np.cos(row)
+        excluded[i, 0] = 1.0
+        np.cumprod(c[:-1], out=excluded[i, 1:])
+        if n > 1:
+            excluded[i, :-1] *= np.cumprod(c[:0:-1])[::-1]
+    corr = np.eye(n)
+    field_cos = np.cos(field)
+    for i in range(n - 1):
+        for first in range(i + 1, n, chunk):
+            peers = np.arange(first, min(first + chunk, n))
+            mixed = np.sin(phase[i, peers]) * (
+                field_cos[i] * excluded[i, peers] + field_cos[peers] * excluded[peers, i]
+            )
+            # YY terms depend on the summed/differenced coupling rows,
+            # omitting both measured spins. Process pairs in budgeted tiles.
+            plus = phase[peers] + phase[i]
+            plus[:, i] = 0.0
+            plus[np.arange(peers.size), peers] = 0.0
+            np.cos(plus, out=plus)
+            product_plus = plus.prod(axis=1)
+            del plus
+            minus = phase[i] - phase[peers]
+            minus[:, i] = 0.0
+            minus[np.arange(peers.size), peers] = 0.0
+            np.cos(minus, out=minus)
+            yy = 0.5 * (
+                np.cos(field[i] - field[peers]) * minus.prod(axis=1)
+                - np.cos(field[i] + field[peers]) * product_plus
+            )
+            values = cs * mixed + ss * yy
+            corr[i, peers] = values
+            corr[peers, i] = values
+    return np.clip(corr, -1.0, 1.0, out=corr)
+
+
+def _qaoa_circuit_correlations(
+    h: np.ndarray, j: np.ndarray, gammas: np.ndarray, betas: np.ndarray, *, max_memory_mb: float
+) -> np.ndarray:
+    if gammas.size == 1:
+        return _qaoa_layer_correlations(
+            h, j, float(gammas[0]), float(betas[0]), max_memory_mb=max_memory_mb
+        )
+    from ..compute.kernel import check_qubit_memory_budget
+
+    n = int(h.size)
+    check_qubit_memory_budget(
+        n, itemsize=16, copies=5, max_memory_mb=max_memory_mb, label="Multi-layer QAOA correlations"
+    )
+    energies = _ising_cost_diagonal_vec(h, j, lsb=False)
+    psi = np.full(1 << n, 1.0 / math.sqrt(1 << n), dtype=np.complex128)
+    for gamma, beta in zip(gammas, betas, strict=True):
+        psi *= np.exp(-1j * gamma * energies)
+        _apply_rx_layer(psi, n, float(beta))
+    # Walsh transform computes spin-product expectations without a 2^n by n bit table.
+    probs = psi.real**2 + psi.imag**2
+    del psi, energies
+    for bit in range(n):
+        rows = probs.reshape(-1, 2, 1 << bit)
+        a, b = rows[:, 0].copy(), rows[:, 1].copy()
+        rows[:, 0] = a + b
+        rows[:, 1] = a - b
+    corr = np.eye(n)
+    for i in range(n - 1):
+        for j_idx in range(i + 1, n):
+            mask = (1 << (n - 1 - i)) | (1 << (n - 1 - j_idx))
+            corr[i, j_idx] = corr[j_idx, i] = probs[mask]
+    return np.clip(corr, -1.0, 1.0, out=corr)
+
+
+def _qaoa_angles(values: Sequence[float] | None, depth: int, default: float) -> np.ndarray:
+    if values is None:
+        return np.full(depth, default, dtype=np.float64)
+    raw = np.asarray(values)
+    if raw.shape != (depth,) or raw.dtype.kind not in "fiu" or not np.isfinite(raw).all():
+        raise ValidationError("QAOA angles must be a finite real vector of length depth.")
+    return raw.astype(np.float64)
+
+
+def _exact_search_budget(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 1:
+        raise ValidationError("max_exact_states must be a positive integer or None.")
+    return int(value)
+
+
+def _auto_cardinality_selection(
+    problem: CardinalityProblem, max_exact_states: int | None
+) -> tuple[np.ndarray, str]:
+    """Route by the feasible search space rather than the number of assets."""
+    if (
+        max_exact_states is None
+        or math.comb(problem.num_assets, problem.cardinality) <= max_exact_states
+    ):
+        return problem.exact(max_states=max_exact_states).selection, "cardinality_exact"
+    result = RecursiveQAOAPlan(problem).solve()
+    return np.asarray(result.bitstring, dtype=np.int64), "cardinality_rqaoa"
+
+
+def _reduced_cardinality_mask(
+    h: np.ndarray,
+    j: np.ndarray,
+    weights: Sequence[int],
+    offset: int,
+    target: int,
+    max_memory_mb: float,
+) -> int:
+    """Find the exact feasible reduced optimum, streaming if dense tables do not fit."""
+    from ..compute.kernel import check_qubit_memory_budget
+
+    n = len(weights)
+    try:
+        check_qubit_memory_budget(
+            n, itemsize=8, copies=6, max_memory_mb=max_memory_mb, label="Reduced cardinality search"
+        )
+    except ResourceError:
+        # A suffix subset-sum bitset describes attainable signed weights.
+        # Traverse only feasible prefixes; no exponential state table is needed.
+        minimum = [0] * (n + 1)
+        reachable = [1] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            w = int(weights[i])
+            minimum[i] = minimum[i + 1] + min(w, 0)
+            tail = reachable[i + 1]
+            reachable[i] = tail | (tail << abs(w))
+        stack = [(0, target - offset, 0)]
+        best_mask, best_value = None, math.inf
+        spins = np.empty(n, dtype=np.float64)
+        while stack:
+            i, remaining, mask = stack.pop()
+            pos = remaining - minimum[i]
+            if pos < 0 or pos >= reachable[i].bit_length() or not (reachable[i] >> pos) & 1:
+                continue
+            if i == n:
+                for q in range(n):
+                    spins[q] = 1 - 2 * ((mask >> (n - 1 - q)) & 1)
+                cost = float(h @ spins + 0.5 * (spins @ j @ spins))
+                if best_mask is None or cost < best_value:
+                    best_mask, best_value = mask, cost
+                continue
+            stack.append((i + 1, remaining - int(weights[i]), (mask << 1) | 1))
+            stack.append((i + 1, remaining, mask << 1))
+        if best_mask is None:
+            raise ValidationError(
+                "Reduced cardinality constraint has no feasible selection."
+            ) from None
+        return best_mask
+    # Do not include an irrelevant constant that could erase small differences.
+    energies = _ising_cost_diagonal_vec(h, j, lsb=False)
+    card_vals = _linear_bit_sums_msb(weights, offset)
+    feasible = np.flatnonzero(card_vals == target)
+    if not feasible.size:
+        raise ValidationError("Reduced cardinality constraint has no feasible selection.")
+    return int(feasible[int(np.argmin(energies[feasible]))])
+
+
 class RecursiveQAOAPlan:
-    """Recursive QAOA (RQAOA) eliminating spin variables via exact correlation M_ij = <Z_i Z_j>."""
+    """Recursive QAOA with exact circuit correlations at every admitted width.
+
+    A single layer uses polynomial Ising contractions; deeper circuits use
+    budget-checked statevectors. Supply gamma/beta schedules to solve.
+    The legacy CVaR parameter is retained for API compatibility; correlations
+    are ordinary quantum expectations rather than tail-conditioned scores.
+    """
 
     def __init__(
         self,
@@ -745,7 +928,11 @@ class RecursiveQAOAPlan:
         self.depth = int(depth)
         self.cvar_alpha = float(cvar_alpha)
 
-    def solve(self) -> RQAOAResult:
+    def solve(
+        self, *, gammas: Sequence[float] | None = None, betas: Sequence[float] | None = None
+    ) -> RQAOAResult:
+        gamma_schedule = _qaoa_angles(gammas, self.depth, 0.45)
+        beta_schedule = _qaoa_angles(betas, self.depth, 0.35)
         Q = np.asarray(self.problem.matrix, dtype=np.float64)
         b = np.asarray(self.problem.linear, dtype=np.float64).reshape(-1)
         n = b.shape[0]
@@ -763,8 +950,17 @@ class RecursiveQAOAPlan:
         if not (0 <= k_target <= n):
             raise ValidationError("problem.cardinality must lie in [0, N].")
 
+        if n <= self.cutoff_size or k_target in (0, n):
+            selection = self.problem.exact()
+            return RQAOAResult(
+                bitstring=tuple(int(v) for v in selection.selection),
+                objective=selection.cost,
+                eliminations=(),
+                feasible=True,
+            )
+
         # Track Ising model on active variables + linear cardinality constraint sum w_i x_i = k_rem
-        h, J, const = _qubo_to_ising(Q, b, self.problem.offset)
+        h, J, _ = _qubo_to_ising(Q, b, self.problem.offset)
         active_vars = list(range(n))
         # Each active variable i represents a set of original variables with parity:
         # original x_u = x_rep if parity == +1 else (1 - x_rep).
@@ -775,25 +971,14 @@ class RecursiveQAOAPlan:
 
         while len(active_vars) > self.cutoff_size:
             m = len(active_vars)
-            # Compute depth-1 QAOA / Ising correlation proxy M_ij = <Z_i Z_j>
-            # On small active m <= 12 use exact WS-QAOA statevector; for larger m use
-            # analytic depth-1 QAOA correlation proxy from normalized Ising couplings.
             norm = max(float(np.max(np.abs(h))), float(np.max(np.abs(J))), 1e-12)
-            J_norm = J / norm
-            h_norm = h / norm
-            if m <= 12:
-                gamma = 0.45
-                beta = 0.35
-                c_diag = _ising_cost_diagonal_vec(h_norm, J_norm, 0.0, lsb=False)
-                psi = np.exp(-1j * gamma * c_diag) * (1.0 / math.sqrt(float(1 << m)))
-                _apply_rx_layer(psi, m, beta)
-                probs = psi.real * psi.real + psi.imag * psi.imag
-                bits = (np.arange(1 << m)[:, None] >> np.arange(m - 1, -1, -1)) & 1
-                spins = 1.0 - 2.0 * bits  # +1 for |0>, -1 for |1>
-                corr = (spins.T * probs) @ spins
-            else:
-                # Analytic first-order QAOA correlation: -sin(2 beta) * sin(2 gamma J_ij)
-                corr = -np.sin(0.7) * np.sin(0.9 * J_norm)
+            corr = _qaoa_circuit_correlations(
+                h / norm,
+                J / norm,
+                gamma_schedule,
+                beta_schedule,
+                max_memory_mb=self.problem.max_memory_mb,
+            )
 
             def _card_feasible(weights_list: list[int], offset_val: int) -> bool:
                 shift = sum(abs(w) for w in weights_list) + abs(offset_val) + abs(k_target) + 1
@@ -832,7 +1017,6 @@ class RecursiveQAOAPlan:
             # Eliminate j_pos: Z_j = sign * Z_i
             eliminations.append((active_vars[i_pos], active_vars[j_pos], sign))
             h[i_pos] += sign * h[j_pos]
-            const += sign * J[i_pos, j_pos]
             for r in range(m):
                 if r != i_pos and r != j_pos:
                     J[i_pos, r] += sign * J[j_pos, r]
@@ -852,15 +1036,11 @@ class RecursiveQAOAPlan:
             active_vars = [active_vars[idx] for idx in keep]
             card_weights = [card_weights[idx] for idx in keep]
 
-        # Exact brute-force solve on the reduced instance (size <= cutoff_size)
+        # Exact feasible solve on the reduced instance.
         m = len(active_vars)
-        energies = _ising_cost_diagonal_vec(h, J, const, lsb=False)
-        card_vals = _linear_bit_sums_msb(card_weights, card_offset)
-        feas_idx = np.flatnonzero(card_vals == k_target)
-        if feas_idx.size > 0:
-            best_mask = int(feas_idx[int(np.argmin(energies[feas_idx]))])
-        else:
-            best_mask = int(np.argmin(energies))
+        best_mask = _reduced_cardinality_mask(
+            h, J, card_weights, card_offset, k_target, self.problem.max_memory_mb
+        )
         chosen = np.array([(best_mask >> (m - 1 - q)) & 1 for q in range(m)], dtype=np.int64)
         vals: dict[int, int] = {var: int(chosen[idx]) for idx, var in enumerate(active_vars)}
         for kept_var, elim_var, sign in reversed(eliminations):
@@ -887,17 +1067,19 @@ def optimize_cardinality_portfolio(
     risk_aversion: float,
     max_weight: float = 1.0,
     min_weight: float = 0.0,
-    method: Literal["auto", "warm_start_cvar", "rqaoa"] = "auto",
+    method: Literal["auto", "exact", "warm_start_cvar", "rqaoa"] = "auto",
     seed: int | None = None,
+    max_exact_states: int | None = 100_000,
 ) -> CardinalityPortfolioResult:
     """Cardinality-constrained portfolio optimizer accepting standard financial inputs.
 
     Accepts historical ``returns``, ``prices``, or a direct ``cov`` matrix (with optional
     ``expected_returns``), selects a subset of ``cardinality`` assets, and solves
     for simplex-constrained weights respecting ``[min_weight, max_weight]``.
-    The automatic method solves the single-asset case exactly; for general
-    cardinalities, quantum subset selection is heuristic and uses an equal-weight
-    objective before optimizing the continuous weights.
+    The automatic method uses exact equal-weight subset selection when the
+    number of feasible combinations fits max_exact_states; otherwise it uses
+    recursive QAOA. None removes the exact-search work limit. Continuous
+    weights are then optimized on the selected support.
     """
     import math
 
@@ -921,10 +1103,11 @@ def optimize_cardinality_portfolio(
     ):
         raise ValidationError("Require 0.0 <= min_weight <= max_weight <= 1.0.")
 
-    if not isinstance(method, str) or method not in ("auto", "warm_start_cvar", "rqaoa"):
+    if not isinstance(method, str) or method not in ("auto", "exact", "warm_start_cvar", "rqaoa"):
         raise ValidationError(
-            f"method must be 'auto', 'warm_start_cvar', or 'rqaoa'; got {method!r}."
+            f"method must be 'auto', 'exact', 'warm_start_cvar', or 'rqaoa'; got {method!r}."
         )
+    exact_budget = _exact_search_budget(max_exact_states)
 
     if seed is not None:
         if (
@@ -1035,7 +1218,7 @@ def optimize_cardinality_portfolio(
 
     if k == n:
         support = np.arange(n, dtype=np.int64)
-    elif k == 1 and method == "auto":
+    elif k == 1 and method in ("auto", "exact"):
         # With one selected asset the simplex fixes its weight to one. There
         # is no binary/continuous search to approximate: scan the exact objective.
         objective = (0.5 * ra) * np.diag(cov_mat) - mu
@@ -1046,8 +1229,11 @@ def optimize_cardinality_portfolio(
         b_vec = -mu / float(k)
         problem = CardinalityProblem(q_mat, b_vec, k)
         ws = None
-        use_warm_start = (method == "warm_start_cvar") or (method == "auto" and n <= 12)
-        if use_warm_start:
+        if method == "auto":
+            bits, _ = _auto_cardinality_selection(problem, exact_budget)
+        elif method == "exact":
+            bits = problem.exact(max_states=exact_budget).selection
+        elif method == "warm_start_cvar":
             plan = WarmStartCVaRQAOAPlan(problem, depth=2, cvar_alpha=0.2, mixer="warm_start")
             res = plan.solve(max_evals=25)
             bits = np.asarray(res.best_bitstring, dtype=np.int64)

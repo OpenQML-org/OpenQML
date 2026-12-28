@@ -10583,14 +10583,15 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
     (void)self;
     PyObject *bases_obj, *outcomes_obj, *p_off_obj, *p_q_obj, *p_ax_obj, *out_val_obj, *out_err_obj;
     Py_ssize_t num_groups = 1;
+    int raw = 0;
     PyObject *result = NULL;
     Py_buffer bases = {0}, outcomes = {0}, p_off = {0}, p_q = {0}, p_ax = {0}, out_val = {0}, out_err = {0};
     const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
 
     if (!PyArg_ParseTuple(
-            args, "OOOOOnOO",
+            args, "OOOOOnOO|p",
             &bases_obj, &outcomes_obj, &p_off_obj, &p_q_obj, &p_ax_obj,
-            &num_groups, &out_val_obj, &out_err_obj)) {
+            &num_groups, &out_val_obj, &out_err_obj, &raw)) {
         return NULL;
     }
     if (num_groups < 1) {
@@ -10648,12 +10649,6 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
             PyErr_SetString(PyExc_ValueError, "Invalid CSR offsets in shadow_pauli_expectation_batch.");
             goto cleanup;
         }
-        int32_t w = off_ptr[m + 1] - off_ptr[m];
-        if (w > 646) {
-            PyErr_SetString(PyExc_ValueError,
-                            "Pauli weight exceeds maximum representable 3^w (w <= 646) in shadow_pauli_expectation_batch.");
-            goto cleanup;
-        }
     }
     for (Py_ssize_t k = 0; k < nnz; k++) {
         if (q_ptr[k] < 0 || q_ptr[k] >= N) {
@@ -10691,6 +10686,7 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
 
     Py_ssize_t K = (num_groups > S) ? S : num_groups;
     int shadow_oom = 0;
+    int shadow_overflow = 0;
 
     Py_BEGIN_ALLOW_THREADS
     Py_ssize_t m;
@@ -10706,11 +10702,6 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
             e_out[m] = 0.0;
             continue;
         }
-        double scale = 1.0;
-        for (int32_t k = 0; k < w; k++) {
-            scale *= 3.0;
-        }
-
         if (K == 1) {
             double u_sum = 0.0;
             double u_sum2 = 0.0;
@@ -10735,8 +10726,8 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
             double u_mean = u_sum / (double)S;
             double u_var = (S > 1) ? ((u_sum2 - (double)S * u_mean * u_mean) / (double)(S - 1)) : 0.0;
             if (u_var < 0.0) u_var = 0.0;
-            v_out[m] = scale * u_mean;
-            e_out[m] = scale * sqrt(u_var / (double)S);
+            v_out[m] = u_mean;
+            e_out[m] = sqrt(u_var / (double)S);
         } else {
             double g_means_stack[64];
             double *g_means = (K <= 64) ? g_means_stack : (double *)malloc((size_t)K * sizeof(double));
@@ -10772,11 +10763,11 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
                 }
                 qsort(g_means, (size_t)K, sizeof(double), cmp_double_asc);
                 double u_med = (K & 1) ? g_means[K / 2] : 0.5 * (g_means[K / 2 - 1] + g_means[K / 2]);
-                v_out[m] = scale * u_med;
+                v_out[m] = u_med;
                 double u_mean = tot_u_sum / (double)S;
                 double u_var = (S > 1) ? ((tot_u_sum2 - (double)S * u_mean * u_mean) / (double)(S - 1)) : 0.0;
                 if (u_var < 0.0) u_var = 0.0;
-                e_out[m] = scale * sqrt(u_var / (double)S);
+                e_out[m] = sqrt(u_var / (double)S);
                 if (g_means != g_means_stack) free(g_means);
             } else {
 #ifdef _OPENMP
@@ -10787,10 +10778,29 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
                 e_out[m] = 0.0;
             }
         }
+        /* Scale the actual statistics, not an independently overflowing 3^w.
+           Raw mode lets the Python caller also incorporate observable coefficients. */
+        if (!raw && (v_out[m] != 0.0 || e_out[m] != 0.0)) {
+            for (int32_t k = 0; k < w; k++) {
+                v_out[m] *= 3.0;
+                e_out[m] *= 3.0;
+                if (!isfinite(v_out[m]) || !isfinite(e_out[m])) {
+#ifdef _OPENMP
+                    #pragma omp atomic write
+#endif
+                    shadow_overflow = 1;
+                    break;
+                }
+            }
+        }
     }
     Py_END_ALLOW_THREADS
     if (shadow_oom) {
         PyErr_NoMemory();
+        goto cleanup;
+    }
+    if (shadow_overflow) {
+        PyErr_SetString(PyExc_ValueError, "Shadow estimate or standard error exceeds finite precision.");
         goto cleanup;
     }
 

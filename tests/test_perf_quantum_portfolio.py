@@ -526,3 +526,126 @@ def test_cardinality_one_auto_uses_exact_objective_without_quantum_search(monkey
         assert result.selected_assets == (expected,)
         np.testing.assert_array_equal(np.flatnonzero(result.weights), [expected])
         assert result.weights[expected] == 1.0
+
+
+@pytest.mark.parametrize("n,depth", [(2, 1), (7, 1), (13, 1), (5, 3)])
+def test_recursive_qaoa_exact_correlations_match_statevector(n, depth):
+    from openqml.finance.quantum_portfolio import _apply_rx_layer, _qaoa_circuit_correlations
+
+    rng = np.random.default_rng(n * depth)
+    h = rng.normal(size=n)
+    j = rng.normal(size=(n, n))
+    j = (j + j.T) / 2
+    np.fill_diagonal(j, 0.0)
+    # Include a zero cosine in the leave-one-out product.
+    j[0, 1] = j[1, 0] = np.pi / 2
+    gammas = np.linspace(0.5, 0.31, depth)
+    betas = np.linspace(0.35, 0.12, depth)
+    psi = np.full(1 << n, 1 / np.sqrt(1 << n), dtype=complex)
+    costs = _ising_cost_diagonal_vec(h, j, lsb=False)
+    for gamma, beta in zip(gammas, betas, strict=True):
+        psi *= np.exp(-1j * gamma * costs)
+        _apply_rx_layer(psi, n, float(beta))
+    spins = 1 - 2 * ((np.arange(1 << n)[:, None] >> np.arange(n - 1, -1, -1)) & 1)
+    expected = (spins.T * np.abs(psi) ** 2) @ spins
+    result = _qaoa_circuit_correlations(h, j, gammas, betas, max_memory_mb=64)
+    np.testing.assert_allclose(result, expected, atol=1e-12)
+
+
+def test_recursive_qaoa_wide_disconnected_graph_no_statevector():
+    from openqml.finance.quantum_portfolio import _qaoa_circuit_correlations
+
+    n = 80
+    h = np.linspace(-0.4, 0.9, n)
+    gamma, beta = 0.3, 0.5
+    expect = np.sin(2 * beta) * np.sin(2 * gamma * h)
+    expected = np.outer(expect, expect)
+    np.fill_diagonal(expected, 1.0)
+    result = _qaoa_circuit_correlations(
+        h, np.zeros((n, n)), np.array([gamma]), np.array([beta]), max_memory_mb=4
+    )
+    np.testing.assert_allclose(result, expected, atol=1e-12)
+
+
+def test_cardinality_auto_routes_by_feasible_combinations_not_width(monkeypatch):
+    from openqml.finance import quantum_portfolio as qp
+
+    n = 40
+    mu = np.linspace(0.0, 1.0, n)
+    cov = np.eye(n)
+
+    def unnecessary_quantum(*args, **kwargs):
+        pytest.fail("The feasible search fits the exact work budget.")
+
+    monkeypatch.setattr(qp, "RecursiveQAOAPlan", unnecessary_quantum)
+    r = qp.optimize_cardinality_portfolio(
+        cov=cov,
+        expected_returns=mu,
+        risk_aversion=1,
+        cardinality=2,
+        max_exact_states=math.comb(n, 2),
+    )
+    assert r.selected_assets == (38, 39)
+    r = qp.optimize_cardinality_portfolio(
+        cov=cov,
+        expected_returns=mu,
+        risk_aversion=1,
+        cardinality=2,
+        method="exact",
+        max_exact_states=None,
+    )
+    assert r.selected_assets == (38, 39)
+
+
+def test_reduced_cardinality_streaming_exact_under_small_workspace():
+    from openqml.finance.quantum_portfolio import _reduced_cardinality_mask
+
+    rng = np.random.default_rng(3)
+    n = 9
+    h = rng.normal(size=n)
+    j = rng.normal(size=(n, n))
+    j = (j + j.T) / 2
+    np.fill_diagonal(j, 0)
+    weights = [3, -4, 0, 2, -1, 1, 2, -1, 3]
+    dense = _reduced_cardinality_mask(h, j, weights, 3, 4, 1)
+    streaming = _reduced_cardinality_mask(h, j, weights, 3, 4, 0.002)
+    assert dense == streaming
+
+
+def test_recursive_explicit_large_cutoff_avoids_unnecessary_dense_cube():
+    n = 80
+    problem = CardinalityProblem(np.eye(n), -np.arange(n, dtype=float), 1)
+    result = RecursiveQAOAPlan(problem, cutoff_size=n).solve()
+    assert result.selected_indices == (n - 1,)
+    assert result.feasible and not result.eliminations
+
+
+def test_dropin_cardinality_uses_same_work_budget_and_reports_exact():
+    from openqml.finance.dropin import QuantPortfolioOptimizer
+
+    n = 20
+    plan = QuantPortfolioOptimizer(
+        risk_aversion=1,
+        max_weight=1,
+        min_weight=0,
+        turnover_penalty=0,
+        cardinality=1,
+        mode="cardinality",
+        max_exact_states=n,
+    )
+    result = plan.optimize(cov=np.eye(n), expected_returns=np.arange(n, dtype=float))
+    assert np.flatnonzero(result.weights).tolist() == [19]
+    assert result.mode_used == "cardinality_exact"
+    assert not result.is_quantum_path
+
+
+def test_direct_exact_cardinality_has_no_implicit_state_count_limit():
+    from openqml.errors import ResourceError
+
+    n = 20
+    problem = CardinalityProblem(np.eye(n), -np.arange(n, dtype=float), n // 2)
+    assert math.comb(n, n // 2) > 100_000
+    with pytest.raises(ResourceError, match="max_states"):
+        problem.exact(max_states=100_000)
+    selected = problem.exact()
+    np.testing.assert_array_equal(np.flatnonzero(selected.selection), np.arange(10, 20))
