@@ -125,7 +125,7 @@ def absorbing_instrument(
     count, edges, terminals = _graph(
         circuit,
         max_nodes,
-        min(100_000, budget // 256),
+        budget // 256,
         max_branches,
         retain_classical and circuit.has_classical_outputs,
         None if classical_bits is None else frozenset(classical_bits),

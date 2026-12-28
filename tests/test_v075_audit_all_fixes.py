@@ -131,7 +131,11 @@ def test_removed_finance_modules_and_quantum_portfolio() -> None:
         turnover_penalty=0.01,
     )
     alloc = opt.optimize(returns)
-    assert alloc.is_quantum_path is True
+    assert alloc.mode_used == "cardinality_exact"
+    assert alloc.is_quantum_path is False
+    assert np.count_nonzero(alloc.weights > 1e-8) == 2
+    assert np.isclose(alloc.weights.sum(), 1.0)
+    assert np.all(alloc.weights <= 0.6 + 1e-9)
     bt = opt.backtest(
         returns,
         lookback=40,

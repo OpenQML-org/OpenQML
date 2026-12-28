@@ -430,7 +430,9 @@ def test_distinct_nonlinear_angles_roundtrip_without_optional_qasm_sdk():
 @pytest.mark.parametrize("limit", ["characters", "nodes", "depth"])
 def test_angle_budgets_do_not_fall_back_to_sdk(limit, monkeypatch):
     import openqml.program as module
+    from openqml.interop import _arithmetic
 
+    monkeypatch.setattr(_arithmetic, "expression_budget", lambda: 1024)
     if limit == "characters":
         angle = " " * 16_385 + "weight"
     elif limit == "depth":
@@ -544,3 +546,23 @@ def test_native_phase_folding_conversion_with_scoped_phase(native):
         statevector(restored, {"a": 0.28}), statevector(c, {"a": 0.28}), atol=2e-13
     ):
         pytest.fail("Numerical results differ.")
+
+
+def test_deep_qasm_angles_and_large_affine_terms_preserve_semantics():
+    from openqml.interop.adapters._common import parse_angle_expression
+
+    angle = "sin(" * 1200 + "weight" + ")" * 1200
+    expression = parse_angle_expression(angle, {"weight"}, "angle")
+    expected = 0.27
+    for _ in range(1200):
+        expected = np.sin(expected)
+    if expression.evaluate({"weight": 0.27}) != pytest.approx(expected):
+        pytest.fail("Deep angle has the wrong value")
+    circuit = Circuit(1).ry(expression, 0)
+    converted = convert(circuit, source="ir", target="openqasm3")
+    restored = convert(converted.value, source="openqasm3", target="ir").value
+    if restored != circuit:
+        pytest.fail("Deep QASM angle roundtrip changed the circuit")
+    wide = parse_angle_expression("+".join(["weight"] * 5000), {"weight"}, "angle")
+    if wide.evaluate({"weight": 0.5}) != 2500.0:
+        pytest.fail("Wide angle has the wrong value")

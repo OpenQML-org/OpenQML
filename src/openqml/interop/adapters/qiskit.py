@@ -1052,9 +1052,16 @@ def _check_no_index_error(circuit: Circuit):
 
 
 def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
+    from ...ir._traversal import run_frames
+
+    return run_frames(_to_qiskit_body, circuit, bindings, _symbols)
+
+
+def _to_qiskit_body(circuit, bindings, _symbols):
     if _symbols is None:
         circuit = bound_for_export(circuit, bindings)
-        circuit._check_control_depth()
+        for _ in circuit._postorder_blocks():
+            pass
         _check_no_index_error(circuit)
     elif bindings is not None:
         circuit = bound_for_export(circuit, bindings)
@@ -1237,10 +1244,11 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
                 condition = tests[0]
                 for test in tests[1:]:
                     condition = expr.logic_and(condition, test)
-            bodies = [
-                to_qiskit(replace(block, num_clbits=circuit.num_clbits), _symbols=symbols)
-                for block in op.blocks
-            ]
+            bodies = []
+            for block in op.blocks:
+                bodies.append(
+                    (yield (replace(block, num_clbits=circuit.num_clbits), None, symbols))
+                )
             if op_name == "while_loop":
                 native.while_loop(condition, bodies[0], native.qubits, native.clbits)
             else:

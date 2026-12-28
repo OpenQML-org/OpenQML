@@ -99,6 +99,27 @@ class ExpressibilityReport:
         }
 
 
+def _safe_purity_states(states: np.ndarray) -> np.ndarray:
+    """Rescale extreme rows before squaring norms and reduced-state entries."""
+    peaks = np.maximum(np.max(np.abs(states.real), axis=-1), np.max(np.abs(states.imag), axis=-1))
+    if np.any(~np.isfinite(peaks)) or np.any(peaks == 0):
+        raise ValidationError("All states must have finite nonzero norm.")
+    info = np.finfo(np.float64)
+    dim = states.shape[-1]
+    n_qubits = dim.bit_length() - 1
+    lower = info.eps**0.25
+    upper = (1.0 / (4.0 * dim * dim * n_qubits * info.eps)) ** 0.25
+    extreme = (peaks < lower) | (peaks > upper)
+    if not np.any(extreme):
+        return states
+    scale = np.where(extreme, peaks, 1.0)[..., None]
+    normalized = np.empty_like(states)
+    # Separate real/imaginary division also handles subnormal scales safely.
+    np.divide(states.real, scale, out=normalized.real)
+    np.divide(states.imag, scale, out=normalized.imag)
+    return normalized
+
+
 def meyer_wallach_entanglement(state: np.ndarray) -> float:
     """Compute the exact Meyer-Wallach global entanglement measure Q(|psi>) in [0, 1].
 
@@ -111,10 +132,7 @@ def meyer_wallach_entanglement(state: np.ndarray) -> float:
     dim = psi.size
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValidationError(f"state must have length 2^n with n >= 1, got {dim}.")
-    abs2 = psi.real * psi.real + psi.imag * psi.imag
-    norm_sq = float(abs2.sum())
-    if not math.isfinite(norm_sq) or norm_sq <= 1e-30:
-        raise ValidationError("state must have finite nonzero norm.")
+    psi = _safe_purity_states(psi)
     n_qubits = dim.bit_length() - 1
     if n_qubits == 1:
         return 0.0
@@ -125,10 +143,8 @@ def meyer_wallach_entanglement(state: np.ndarray) -> float:
         c_fn(psi, out, True)
         return float(out[0])
 
-    if norm_sq > 1e100 or norm_sq < 1e-100:
-        psi = psi / math.sqrt(norm_sq)
-        abs2 = psi.real * psi.real + psi.imag * psi.imag
-        norm_sq = float(abs2.sum())
+    abs2 = psi.real * psi.real + psi.imag * psi.imag
+    norm_sq = float(abs2.sum())
 
     psi_c = psi.conj()
     purity_sum = 0.0
@@ -163,25 +179,15 @@ def meyer_wallach_entanglement_batch(states: np.ndarray) -> np.ndarray:
     if batch_size == 0:
         return np.empty(0, dtype=np.float64)
 
+    arr = _safe_purity_states(arr)
     n_qubits = dim.bit_length() - 1
+    if n_qubits == 1:
+        return np.zeros(batch_size, dtype=np.float64)
     c_fn = _get_c99_meyer_wallach()
-    if c_fn is not None and n_qubits >= 2:
-        norm_sq_check = np.einsum("ij,ij->i", arr.real, arr.real) + np.einsum(
-            "ij,ij->i", arr.imag, arr.imag
-        )
-        if not np.all(np.isfinite(norm_sq_check)) or np.any(norm_sq_check <= 1e-30):
-            raise ValidationError("all states must have finite nonzero norm.")
+    if c_fn is not None:
         out = np.empty(batch_size, dtype=np.float64)
         c_fn(arr, out, True)
         return out
-
-    if n_qubits == 1:
-        norm_sq_check = np.einsum("ij,ij->i", arr.real, arr.real) + np.einsum(
-            "ij,ij->i", arr.imag, arr.imag
-        )
-        if not np.all(np.isfinite(norm_sq_check)) or np.any(norm_sq_check <= 1e-30):
-            raise ValidationError("all states must have finite nonzero norm.")
-        return np.zeros(batch_size, dtype=np.float64)
 
     out = np.empty(batch_size, dtype=np.float64)
     tile = max(1, min(batch_size, 65536 // max(dim, 1)))
@@ -195,15 +201,6 @@ def meyer_wallach_entanglement_batch(states: np.ndarray) -> np.ndarray:
         bt = end - start
         abs2 = st.real * st.real + st.imag * st.imag
         norm_sq = abs2.sum(axis=1)
-        if not np.all(np.isfinite(norm_sq)) or np.any(norm_sq <= 1e-30):
-            raise ValidationError("all states must have finite nonzero norm.")
-
-        extreme = (norm_sq > 1e100) | (norm_sq < 1e-100)
-        if np.any(extreme):
-            st = st / np.sqrt(norm_sq)[:, None]
-            abs2 = st.real * st.real + st.imag * st.imag
-            norm_sq = abs2.sum(axis=1)
-
         sct = st.conj()
         purity_sum = np.zeros(bt, dtype=np.float64)
         for k in range(n_qubits):
@@ -351,15 +348,17 @@ def haar_fidelity_bin_probs(num_qubits: int, num_bins: int = 75) -> np.ndarray:
         raise ValidationError("num_bins must be an integer >= 2.")
     n_q = int(num_qubits)
     edges = np.linspace(0.0, 1.0, int(num_bins) + 1, dtype=np.float64)
-    # Exact survival function S(F) = (1 - F)^(d - 1) in log-space to avoid float overflow
-    if n_q > 1000:
-        surv = np.zeros_like(edges)
-        surv[0] = 1.0
-    else:
+    # All nonzero-bin survival probabilities vanish numerically once the
+    # smallest positive edge underflows. Derive that threshold from the
+    # requested bins and floating-point support, without constructing 2**n.
+    interior = edges[1:-1]
+    log_first = -math.log1p(-float(interior[0]))
+    log_min = -math.log(float(np.nextafter(0.0, 1.0)))
+    cutoff = math.ceil(math.log2(1.0 + (log_min + math.log(2.0)) / log_first))
+    surv = np.zeros_like(edges)
+    surv[0] = 1.0
+    if n_q <= cutoff:
         d_minus_1 = float((1 << n_q) - 1)
-        surv = np.zeros_like(edges)
-        surv[0] = 1.0
-        interior = edges[1:-1]
         surv[1:-1] = np.exp(d_minus_1 * np.log1p(-interior))
     probs = surv[:-1] - surv[1:]
     probs = np.maximum(probs, 0.0)

@@ -203,7 +203,7 @@ c = c.ry(openqml.Parameter("a"), 0).ry(openqml.Parameter("b"), 1).ry(openqml.Par
 c = c.cx(0, 1).cx(1, 2)
 rep = expr.expressibility_kl(c, num_pairs=16, num_bins=20, seed=0)
 assert rep.num_pairs == 16
-qed = expr.quantum_effective_dimension(c, num_samples=4, seed=0)
+qed = expr.quantum_effective_dimension(c, dataset_sizes=(50, 500), num_samples=4, seed=0)
 assert qed.num_samples == 4
 
 loaded_after = [m for m in forbidden if m in sys.modules]
@@ -362,7 +362,8 @@ def test_quantum_effective_dimension_exact_equivalence() -> None:
     assert rep.num_params == ref.num_params
     assert rep.num_samples == ref.num_samples
     assert abs(rep.mean_qfi_rank - ref.mean_qfi_rank) < 1e-12
-    assert abs(rep.mean_qfi_trace - ref.mean_qfi_trace) < 1e-12
+    # Independent finite differences amplify floating-point rounding by 1 / fd_eps.
+    np.testing.assert_allclose(rep.mean_qfi_trace, ref.mean_qfi_trace, rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(rep.effective_dimensions, ref.effective_dimensions, atol=1e-12)
     np.testing.assert_allclose(
         rep.normalized_effective_dimensions, ref.normalized_effective_dimensions, atol=1e-12

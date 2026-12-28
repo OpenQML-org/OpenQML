@@ -2,10 +2,12 @@
 
 import json
 import math
+import re
 
 from ..errors import ValidationError
 
-DEFAULT_CIRCUIT_DEPTH = 128
+DEFAULT_CIRCUIT_DEPTH = None
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
 
 
 def matrix_entry_budget(limit=None):
@@ -36,6 +38,177 @@ def register_bit_budget(max_register_bits=None):
     if max_register_bits is not None:
         capacity = min(capacity, integer(max_register_bits, "max_register_bits", 1))
     return capacity
+
+
+def circuit_operation_budget(limit=None):
+    """Budget expanded circuit metadata rather than imposing a fixed topology."""
+    from ..compute.kernel import resolve_memory_budget_bytes
+    from .core import integer
+
+    capacity = max(1, resolve_memory_budget_bytes() // 256)
+    return capacity if limit is None else min(capacity, integer(limit, "max_operations"))
+
+
+def _deep_json_load(text, decoder):
+    """Fallback for JSON nesting beyond the interpreter's recursive decoder."""
+    stack = []
+    pos = 0
+
+    def space():
+        nonlocal pos
+        pos = _JSON_SPACE.match(text, pos).end()
+
+    def value():
+        nonlocal pos
+        space()
+        if pos == len(text):
+            raise ValueError("Missing JSON value")
+        char = text[pos]
+        if char in "[{":
+            result = [] if char == "[" else {}
+            stack.append([result, "first"])
+            pos += 1
+            return result
+        result, pos = decoder.raw_decode(text, pos)
+        return result
+
+    result = value()
+    while stack:
+        frame = stack[-1]
+        container, state = frame
+        space()
+        if pos == len(text):
+            raise ValueError("Unterminated JSON container")
+        char = text[pos]
+        close = "]" if isinstance(container, list) else "}"
+        if state == "after":
+            if char == close:
+                stack.pop()
+                pos += 1
+            elif char == ",":
+                frame[1] = "next"
+                pos += 1
+            else:
+                raise ValueError("Expected JSON delimiter")
+            continue
+        if state == "first" and char == close:
+            stack.pop()
+            pos += 1
+            continue
+        frame[1] = "after"
+        if isinstance(container, list):
+            container.append(value())
+        else:
+            if char != '"':
+                raise ValueError("Expected JSON object key")
+            key, pos = decoder.raw_decode(text, pos)
+            if key in container:
+                raise ValidationError(f"Duplicate JSON field {key!r}.")
+            space()
+            if pos == len(text) or text[pos] != ":":
+                raise ValueError("Expected JSON colon")
+            pos += 1
+            container[key] = value()
+    space()
+    if pos != len(text):
+        raise ValueError("Extra JSON data")
+    return result
+
+
+def _iter_deep_json(value, indent, maximum):
+    """Serialize ordinary JSON containers without recursive Python frames."""
+    padding = None if indent is None else (" " * indent if isinstance(indent, int) else indent)
+    scalar = json.JSONEncoder(allow_nan=False).encode
+    stack, active = [], set()
+
+    def pad(depth):
+        if padding is None:
+            return ""
+        if len(padding.encode("utf-8")) * depth > maximum:
+            raise ValidationError("IR JSON exceeds max_bytes.")
+        return "\n" + padding * depth
+
+    def emit(current, depth):
+        if isinstance(current, (list, dict)):
+            mapping = isinstance(current, dict)
+            if not current:
+                return "{}" if mapping else "[]"
+            key = id(current)
+            if key in active:
+                raise ValidationError("JSON contains a cycle.")
+            active.add(key)
+            stack.append((iter(current.items() if mapping else current), mapping, depth, key))
+            return "{" if mapping else "["
+        return scalar(current)
+
+    yield emit(value, 0)
+    first = {1}
+    while stack:
+        items, mapping, depth, key = stack[-1]
+        level = len(stack)
+        item = next(items, _JSON_END)
+        if item is _JSON_END:
+            stack.pop()
+            active.remove(key)
+            first.discard(level)
+            yield (pad(depth) if padding is not None else "") + ("}" if mapping else "]")
+            continue
+        if level in first:
+            first.remove(level)
+        else:
+            yield "," if padding is not None else ", "
+        if padding is not None:
+            yield pad(depth + 1)
+        if mapping:
+            key, item = item
+            yield scalar(key) + ": "
+        old_level = len(stack)
+        piece = emit(item, depth + 1)
+        if len(stack) > old_level:
+            first.add(len(stack))
+        yield piece
+
+
+_JSON_END = object()
+
+
+def bounded_json(value, maximum, *, indent=None, collect=True):
+    """Use the standard fast encoder, with a stack-based deep-tree fallback."""
+    from .core import integer
+
+    maximum = integer(maximum, "max_bytes", 1)
+    if indent is not None:
+        if isinstance(indent, bool) or not isinstance(indent, (int, str)):
+            raise ValidationError("JSON indent must be None, a non-negative integer, or a string.")
+        length = indent if isinstance(indent, int) else len(indent.encode("utf-8"))
+        if length < 0 or length > maximum:
+            raise ValidationError("JSON indent exceeds max_bytes.")
+        # A fallback encoder also checks padded output before allocation.
+        use_iterative = length > 64
+    else:
+        use_iterative = False
+
+    def write(pieces):
+        output, size = [], 0
+        for piece in pieces:
+            size += len(piece.encode("utf-8"))
+            if size > maximum:
+                raise ValidationError("IR JSON exceeds max_bytes.")
+            if collect:
+                output.append(piece)
+        return "".join(output) if collect else None
+
+    try:
+        if not use_iterative:
+            try:
+                return write(json.JSONEncoder(indent=indent, allow_nan=False).iterencode(value))
+            except RecursionError:
+                pass
+        return write(_iter_deep_json(value, indent, maximum))
+    except ValidationError:
+        raise
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValidationError("Invalid JSON serialization.") from exc
 
 
 def load_json(text, max_bytes, *, label="IR"):
@@ -69,13 +242,16 @@ def load_json(text, max_bytes, *, label="IR"):
                 raise ValidationError(f"{label} JSON numbers must be finite.")
             return number
 
-        return json.loads(
-            text,
+        decoder = json.JSONDecoder(
             object_pairs_hook=unique_object,
             parse_int=bounded_integer,
             parse_float=finite_float,
             parse_constant=finite_float,
         )
+        try:
+            return decoder.decode(text)
+        except RecursionError:
+            return _deep_json_load(text, decoder)
     except ValidationError:
         raise
     except (ValueError, RecursionError) as exc:
@@ -130,8 +306,9 @@ def check_ir_payload(
     from .parameters import _expression_node_budget
 
     expression_limit = _expression_node_budget()
-    max_operations = integer(max_operations, "max_operations")
-    max_depth = integer(max_depth, "max_depth")
+    max_operations = circuit_operation_budget(max_operations)
+    if max_depth is not None:
+        max_depth = integer(max_depth, "max_depth")
     if max_matrix_qubits is not None:
         max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits")
     if max_matrix_entries is not None:
@@ -146,13 +323,21 @@ def check_ir_payload(
     def fail(limit, location):
         raise ValidationError(f"IR exceeds {limit} at {location}.")
 
-    pending, count, matrix_entries = [(payload, 0, "")], 0, 0
+    pending, count, matrix_entries = [(payload, 0, "", False)], 0, 0
+    active = set()
     while pending:
-        body, depth, prefix = pending.pop()
-        if depth > min(max_depth, 128):
+        body, depth, prefix, ready = pending.pop()
+        if ready:
+            active.remove(id(body))
+            continue
+        if max_depth is not None and depth > max_depth:
             fail("max_depth", prefix or "circuit")
         if not isinstance(body, dict) or not isinstance(body.get("operations"), list):
             raise ValidationError("Operations must be a JSON array.")
+        if id(body) in active:
+            raise ValidationError(f"IR contains a control block cycle at {prefix or 'circuit'}.")
+        active.add(id(body))
+        pending.append((body, depth, prefix, True))
         width = integer(body.get("num_qubits"), "num_qubits", 1) + integer(
             body.get("num_clbits"), "num_clbits"
         )
@@ -207,7 +392,8 @@ def check_ir_payload(
             if len(blocks) > 2:
                 raise ValidationError(f"Invalid branch count at {location}.")
             pending.extend(
-                (block, depth + 1, f"{location}.blocks[{i}].") for i, block in enumerate(blocks)
+                (block, depth + 1, f"{location}.blocks[{i}].", False)
+                for i, block in enumerate(blocks)
             )
 
 
@@ -217,22 +403,13 @@ def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
     from .parameters import _expression_node_budget, _postorder, _tree_profile
 
     maximum = integer(maximum, "max_bytes", 1)
-    if indent is not None:
-        if isinstance(indent, bool) or not isinstance(indent, (int, str)):
-            raise ValidationError(
-                "IR JSON indent must be None, a non-negative integer, or a short string."
-            )
-        if isinstance(indent, int):
-            if indent < 0 or indent > 64:
-                raise ValidationError("IR JSON indent must be between 0 and 64.")
-        elif len(indent.encode("utf-8")) > 64:
-            raise ValidationError("IR JSON indent string exceeds 64 bytes.")
     expression_limit = _expression_node_budget()
-    pending, profile, checked_names, lower = [(circuit, 0)], {}, set(), 0
+    pending, profile, checked_names, lower = [circuit], {}, set(), 0
+    # Validate cycles without relying on recursive serialization.
+    for _ in circuit._postorder_blocks():
+        pass
     while pending:
-        body, depth = pending.pop()
-        if depth > 128:
-            raise ValidationError("Serialized IR exceeds its control-depth budget.")
+        body = pending.pop()
         lower += 64
         roots = [body.global_phase]
         for operation in body.operations:
@@ -244,7 +421,7 @@ def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
             if operation.kraus is not None:
                 lower += 9 * sum(len(matrix) ** 2 for matrix in operation.kraus)
             roots.extend(operation.params)
-            pending.extend((block, depth + 1) for block in operation.blocks)
+            pending.extend(operation.blocks)
             if lower > maximum:
                 raise ValidationError("IR JSON exceeds max_bytes.")
         for root in roots:
@@ -255,17 +432,4 @@ def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
                 checked_names.add(id(value))
                 if any(len(name) > maximum for name, _ in value.terms):
                     raise ValidationError("IR JSON exceeds max_bytes.")
-    pieces, size = [], 0
-    try:
-        encoder = json.JSONEncoder(indent=indent, allow_nan=False)
-        for piece in encoder.iterencode(circuit.to_dict()):
-            size += len(piece.encode("utf-8"))
-            if size > maximum:
-                raise ValidationError("IR JSON exceeds max_bytes.")
-            if collect:
-                pieces.append(piece)
-    except (ValueError, RecursionError) as exc:
-        if isinstance(exc, ValidationError):
-            raise
-        raise ValidationError("IR JSON exceeds its serialization limits.") from exc
-    return "".join(pieces) if collect else None
+    return bounded_json(circuit.to_dict(), maximum, indent=indent, collect=collect)

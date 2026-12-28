@@ -762,8 +762,16 @@ class Circuit(_CircuitGates):
     def __hash__(self):
         cached = getattr(self, "_hash_value", None)
         if cached is None:
-            cached = hash((self.num_qubits, self.operations, self.num_clbits, self.global_phase))
-            _cache_attr(self, "_hash_value", cached)
+            for body in self._postorder_blocks():
+                if getattr(body, "_hash_value", None) is None:
+                    _cache_attr(
+                        body,
+                        "_hash_value",
+                        hash(
+                            (body.num_qubits, body.operations, body.num_clbits, body.global_phase)
+                        ),
+                    )
+            cached = self._hash_value
         return cached
 
     def __eq__(self, other):
@@ -1343,32 +1351,26 @@ class Circuit(_CircuitGates):
                     for i in reversed(range(len(op.blocks)))
                 )
 
-    def _check_control_depth(self):
-        if getattr(self, "_control_depth_ok", False):
-            return
-        pending = None
-        for op in self.operations:
-            if op.blocks:
-                if pending is None:
-                    pending = [(b, 1) for b in op.blocks]
-                else:
-                    for b in op.blocks:
-                        pending.append((b, 1))
-        if pending is not None:
-            depths = {id(self): 0}
-            while pending:
-                circuit, depth = pending.pop()
-                if depth > 128:
-                    raise ValidationError("Circuit exceeds the 128-level control-depth limit.")
-                key = id(circuit)
-                if depth > depths.get(key, -1):
-                    depths[key] = depth
-                    for op in circuit.operations:
-                        if op.blocks:
-                            nd = depth + 1
-                            for block in op.blocks:
-                                pending.append((block, nd))
-        _cache_attr(self, "_control_depth_ok", True)
+    def _postorder_blocks(self):
+        """Visit shared immutable block graphs once, detecting actual cycles."""
+        pending, active, seen = [(self, False)], set(), set()
+        while pending:
+            body, ready = pending.pop()
+            key = id(body)
+            if key in seen:
+                continue
+            if ready:
+                active.remove(key)
+                seen.add(key)
+                yield body
+                continue
+            if key in active:
+                raise ValidationError("Circuit contains a cyclic control block.")
+            active.add(key)
+            pending.append((body, True))
+            pending.extend(
+                (block, False) for op in reversed(body.operations) for block in reversed(op.blocks)
+            )
 
     def _validate_path(self, path):
         if isinstance(path, (str, bytes, bytearray, Mapping, Set)):
@@ -1472,7 +1474,6 @@ class Circuit(_CircuitGates):
         """
         if not isinstance(other, Circuit):
             raise ValidationError("compose expects a Circuit.")
-        other._check_control_depth()
 
         def _normalize_map(raw, label, width):
             if raw is None:
@@ -1520,18 +1521,6 @@ class Circuit(_CircuitGates):
         cache = {}
         dest_nq = self.num_qubits
 
-        def remap_body(body):
-            key = id(body)
-            cached = cache.get(key)
-            if cached is not None:
-                return cached
-            mapped_ops = _remap_ops(body.operations)
-            res = _spawn_circuit(
-                dest_nq, OperationBuffer.from_tuple(mapped_ops), width, body.global_phase
-            )
-            cache[key] = res
-            return res
-
         def _remap_ops(ops):
             out = []
             append_out = out.append
@@ -1568,7 +1557,7 @@ class Circuit(_CircuitGates):
 
                 ob = op.blocks
                 if ob:
-                    nb = tuple(remap_body(b) for b in ob)
+                    nb = tuple(cache[id(b)] for b in ob)
                 else:
                     nb = ()
 
@@ -1578,6 +1567,12 @@ class Circuit(_CircuitGates):
                     append_out(_fast_op(op.name, nq, op.params, nc, op.matrix, op.kraus, ncond, nb))
             return tuple(out)
 
+        for body in other._postorder_blocks():
+            if body is not other:
+                mapped_ops = _remap_ops(body.operations)
+                cache[id(body)] = _spawn_circuit(
+                    dest_nq, OperationBuffer.from_tuple(mapped_ops), width, body.global_phase
+                )
         mapped = _remap_ops(other_ops)
         if _validate_operation is not _DEFAULT_VALIDATE_OP:
             for operation in mapped:
@@ -1683,16 +1678,12 @@ class Circuit(_CircuitGates):
 
     def _map_parameters(self, transform):
         """Rewrite expressions while sharing every unchanged immutable operation."""
-        self._check_control_depth()
         cache = {}
         simple_unitary = _SIMPLE_UNITARY_GATES
         expr_type = Expression
 
-        def rewrite(body):
+        for body in self._postorder_blocks():
             key = id(body)
-            cached = cache.get(key)
-            if cached is not None:
-                return cached
             body_ops = body.operations
             operations = []
             append_op = operations.append
@@ -1723,7 +1714,7 @@ class Circuit(_CircuitGates):
                     blocks = old_blocks
                     b_changed = False
                 else:
-                    blocks = tuple(rewrite(block) for block in old_blocks)
+                    blocks = tuple(cache[id(block)] for block in old_blocks)
                     b_changed = any(
                         new is not old for new, old in zip(blocks, old_blocks, strict=True)
                     )
@@ -1763,9 +1754,8 @@ class Circuit(_CircuitGates):
             else:
                 result = replace(body, operations=tuple(operations), global_phase=phase)
             cache[key] = result
-            return result
 
-        return rewrite(self)
+        return cache[id(self)]
 
     def bind(self, bindings: Mapping[str, float], *, partial: bool = False) -> Circuit:
         from .parameters import _rewrite_expression, parameter_name
@@ -1805,76 +1795,66 @@ class Circuit(_CircuitGates):
             return self
         return self._spawn(OperationBuffer.from_tuple(tuple(kept)), num_clbits=0)
 
-    def to_dict(self, *, max_operations=100_000, max_depth=DEFAULT_CIRCUIT_DEPTH) -> dict:
+    def to_dict(self, *, max_operations=None, max_depth=DEFAULT_CIRCUIT_DEPTH) -> dict:
+        from ._serialization import circuit_operation_budget
         from .compiler import _check_circuit_limits
 
-        _check_circuit_limits(self, max_operations=max_operations, max_depth=max_depth)
+        _check_circuit_limits(
+            self, max_operations=circuit_operation_budget(max_operations), max_depth=max_depth
+        )
         return self._to_dict()
 
     def _to_dict(self) -> dict:
-        version = 5
-        ops = self.operations
-        pending = None
-        for op in ops:
-            name = op.name
-            if name == "index_error":
-                version = IR_VERSION
-                pending = None
-                break
-            if name in LOOP_OPERATIONS:
-                version = 6
-            if op.blocks:
-                if pending is None:
-                    pending = list(op.blocks)
-                else:
-                    pending.extend(op.blocks)
-        if pending is not None:
-            seen = {id(self)}
-            while pending:
-                body = pending.pop()
-                key = id(body)
-                if key in seen:
-                    continue
-                seen.add(key)
-                for op in body.operations:
-                    name = op.name
-                    if name == "index_error":
-                        version = IR_VERSION
-                        pending.clear()
-                        break
-                    if name in LOOP_OPERATIONS:
-                        version = 6
-                    if op.blocks:
-                        pending.extend(op.blocks)
-        return {
-            "schema": "openqml.ir",
-            "version": version,
-            "bit_order": "q0-msb",
-            "num_qubits": self.num_qubits,
-            "num_clbits": self.num_clbits,
-            "global_phase": self.global_phase.to_dict(),
-            "operations": [
-                {
-                    "name": op.name,
-                    "qubits": list(op.qubits),
-                    "clbits": list(op.clbits),
-                    "params": [p.to_dict() for p in op.params] if op.params else [],
-                    "matrix": None
-                    if op.matrix is None
-                    else [[[z.real, z.imag] for z in row] for row in op.matrix],
-                    "kraus": None
-                    if op.kraus is None
-                    else [
-                        [[[z.real, z.imag] for z in row] for row in matrix] for matrix in op.kraus
-                    ],
-                    "condition": None
-                    if op.condition is None
-                    else {"bits": list(op.condition.bits), "value": op.condition.value},
-                    "blocks": [block._to_dict() for block in op.blocks] if op.blocks else [],
-                }
-                for op in ops
-            ],
-        }
+        versions = {}
+        for body in self._postorder_blocks():
+            version = 5
+            for op in body.operations:
+                if op.name == "index_error":
+                    version = IR_VERSION
+                elif op.name in LOOP_OPERATIONS:
+                    version = max(version, 6)
+                for block in op.blocks:
+                    version = max(version, versions[id(block)])
+            versions[id(body)] = version
+        result = {}
+        pending = [(self, result)]
+        while pending:
+            body, target = pending.pop()
+            operations = []
+            target.update(
+                schema="openqml.ir",
+                version=versions[id(body)],
+                bit_order="q0-msb",
+                num_qubits=body.num_qubits,
+                num_clbits=body.num_clbits,
+                global_phase=body.global_phase.to_dict(),
+                operations=operations,
+            )
+            for op in body.operations:
+                blocks = [{} for _ in op.blocks]
+                operations.append(
+                    {
+                        "name": op.name,
+                        "qubits": list(op.qubits),
+                        "clbits": list(op.clbits),
+                        "params": [p.to_dict() for p in op.params] if op.params else [],
+                        "matrix": None
+                        if op.matrix is None
+                        else [[[z.real, z.imag] for z in row] for row in op.matrix],
+                        "kraus": None
+                        if op.kraus is None
+                        else [
+                            [[[z.real, z.imag] for z in row] for row in matrix]
+                            for matrix in op.kraus
+                        ],
+                        "condition": None
+                        if op.condition is None
+                        else {"bits": list(op.condition.bits), "value": op.condition.value},
+                        "blocks": blocks,
+                    }
+                )
+                pending.extend(zip(op.blocks, blocks, strict=True))
+        return result
 
     def to_json(self, *, indent: int | None = 2, max_bytes: int = 2_000_000) -> str:
         from ._serialization import bounded_circuit_json
@@ -1886,7 +1866,7 @@ class Circuit(_CircuitGates):
         cls,
         payload: dict,
         *,
-        max_operations=100_000,
+        max_operations=None,
         max_depth=DEFAULT_CIRCUIT_DEPTH,
         max_matrix_qubits=None,
         max_matrix_entries=None,
@@ -1906,6 +1886,25 @@ class Circuit(_CircuitGates):
 
     @classmethod
     def _from_dict(cls, payload):
+        decoded, pending = {}, [(payload, False)]
+        while pending:
+            body, ready = pending.pop()
+            key = id(body)
+            if key in decoded:
+                continue
+            if ready:
+                decoded[key] = cls._decode_body(body, decoded)
+            else:
+                pending.append((body, True))
+                pending.extend(
+                    (block, False)
+                    for op in reversed(body["operations"])
+                    for block in reversed(op.get("blocks", []))
+                )
+        return decoded[id(payload)]
+
+    @classmethod
+    def _decode_body(cls, payload, decoded):
         try:
             if not isinstance(payload, dict) or payload.keys() != _CIRCUIT_FIELDS:
                 raise ValidationError("Invalid IR fields.")
@@ -1993,7 +1992,7 @@ class Circuit(_CircuitGates):
                                 raise ValidationError(
                                     "An IR block version cannot exceed its parent version."
                                 )
-                        decoded_blocks = tuple(cls._from_dict(block) for block in blocks)
+                        decoded_blocks = tuple(decoded[id(block)] for block in blocks)
                     else:
                         decoded_blocks = ()
                 raw_mat = op.get("matrix")
@@ -2036,7 +2035,7 @@ class Circuit(_CircuitGates):
         text: str,
         *,
         max_bytes=8_000_000,
-        max_operations=100_000,
+        max_operations=None,
         max_depth=DEFAULT_CIRCUIT_DEPTH,
         max_matrix_qubits=None,
         max_matrix_entries=None,

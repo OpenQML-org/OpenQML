@@ -1,13 +1,13 @@
-import ast
 import math
+import operator
 import re
-import threading
 from numbers import Real
 
 from ...errors import ConversionError, ValidationError, conversion_error
 from ...ir.core import _require_circuit
 from ...ir.parameters import Expression, Parameter, _postorder, expression, node, real
 from ...runtime._dependencies import load_dependency as dependency
+from .._arithmetic import ExpressionLimit, check_expression_source, parse_arithmetic
 
 
 def is_autodiff_value(value):
@@ -179,7 +179,6 @@ def check_matrix_width(width, limit, location):
         )
 
 
-_ANGLE_AST_LOCK = threading.Lock()
 _ANGLE_EXPR_ZERO = expression(0)
 _ANGLE_CONST_FLOAT = {"pi": math.pi, "tau": math.tau, "euler": math.e}
 _ANGLE_CONSTS = {
@@ -209,13 +208,15 @@ _ANGLE_PI_EXPR_RE = re.compile(
     r"(?:\s*/\s*((?:0|[1-9]\d*)(?:\.\d*)?|\.\d+))?\Z",
     re.ASCII,
 )
-_ANGLE_UNARY_OPS = (ast.UAdd, ast.USub)
 _ANGLE_SUPPORTED_FUNCS = frozenset({"sin", "cos", "tan", "exp", "log", "sqrt"})
 
 
 def parse_angle_expression(text, symbols, location):
-    if len(text) > 16_384:
-        raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.", location)
+    if len(text) > 256:
+        try:
+            check_expression_source(text)
+        except ExpressionLimit as exc:
+            raise conversion_error("EXPRESSION_LIMIT", str(exc), location) from exc
     stripped = text.strip()
     const_expr = _ANGLE_CONSTS.get(stripped)
     if const_expr is not None:
@@ -269,62 +270,35 @@ def parse_angle_expression(text, symbols, location):
             location,
             "Use supported real arithmetic/functions within expression budgets.",
         )
+
+    def identifier(name):
+        if name in _ANGLE_CONST_FLOAT:
+            return expression(_ANGLE_CONST_FLOAT[name])
+        if name in symbols:
+            return expression(Parameter(name))
+        raise ValidationError(f"Unknown angle parameter {name!r}.")
+
+    functions = {name: getattr(Expression, name) for name in _ANGLE_SUPPORTED_FUNCS}
+    functions["ln"] = Expression.log
     try:
-        with _ANGLE_AST_LOCK:
-            tree = ast.parse(stripped, mode="eval")
-        pending, nodes = [(tree, 0)], 0
-        while pending:
-            part, depth = pending.pop()
-            nodes += 1
-            if nodes > 4096 or depth > 64:
-                raise conversion_error(
-                    "EXPRESSION_LIMIT", "Angle exceeds the 4096-node/64-level budget.", location
-                )
-            pending.extend((child, depth + 1) for child in ast.iter_child_nodes(part))
-
-        def visit(part):
-            if isinstance(part, ast.Constant) and type(part.value) in {int, float}:
-                return expression(part.value)
-            if isinstance(part, ast.Name):
-                if part.id in _ANGLE_CONST_FLOAT:
-                    return expression(_ANGLE_CONST_FLOAT[part.id])
-                if part.id in symbols:
-                    return expression(Parameter(part.id))
-            if isinstance(part, ast.UnaryOp) and isinstance(part.op, _ANGLE_UNARY_OPS):
-                value = visit(part.operand)
-                return value if isinstance(part.op, ast.UAdd) else -value
-            if isinstance(part, ast.BinOp):
-                left, right = visit(part.left), visit(part.right)
-                op = part.op
-                if isinstance(op, ast.Add):
-                    return left + right
-                if isinstance(op, ast.Sub):
-                    return left - right
-                if isinstance(op, ast.Mult):
-                    return left * right
-                if isinstance(op, ast.Pow):
-                    return left**right
-                if isinstance(op, ast.Div):
-                    return left / right
-            if (
-                isinstance(part, ast.Call)
-                and isinstance(part.func, ast.Name)
-                and len(part.args) == 1
-                and not part.keywords
-            ):
-                func_id = part.func.id
-                name = "log" if func_id == "ln" else func_id
-                if name in _ANGLE_SUPPORTED_FUNCS:
-                    return getattr(visit(part.args[0]), name)()
-            raise ValueError("unsupported expression")
-
-        return visit(tree.body)
+        return parse_arithmetic(
+            stripped,
+            literal=expression,
+            identifier=identifier,
+            unary={"u+": lambda value: value, "u-": operator.neg},
+            binary={
+                "+": operator.add,
+                "-": operator.sub,
+                "*": operator.mul,
+                "/": operator.truediv,
+                "**": operator.pow,
+            },
+            functions=functions,
+        )
+    except ExpressionLimit as exc:
+        raise conversion_error("EXPRESSION_LIMIT", str(exc), location) from exc
     except ConversionError:
         raise
-    except RecursionError as exc:
-        raise conversion_error(
-            "EXPRESSION_LIMIT", "Angle exceeds parser recursion limits.", location
-        ) from exc
     except (
         SyntaxError,
         ValueError,

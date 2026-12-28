@@ -111,7 +111,7 @@ def test_control_cycle_is_bounded_without_recursion_errors(monkeypatch):
     payload = Circuit(1).if_else(ClassicalCondition((0,), 0), Circuit(1).x(0)).to_dict()
     payload["operations"][0]["blocks"][0] = payload
     no_construction(monkeypatch)
-    with pytest.raises(ValidationError, match="max_depth"):
+    with pytest.raises(ValidationError, match="cycle"):
         Circuit.from_dict(payload, max_depth=3)
 
 
@@ -230,3 +230,65 @@ def test_dense_width_tracks_memory_and_keeps_explicit_limits(monkeypatch):
     budget -= 1
     with pytest.raises(ValidationError, match="max_matrix_entries"):
         Circuit.from_dict(matrix.to_dict(), max_matrix_entries=10**7)
+
+
+def test_deep_control_graph_roundtrip_bind_compose_hash_and_compile():
+    from openqml.ir._control import control_program
+    from openqml.ir.compiler import circuit_stats, decompose, fuse_1q_gates, simplify
+
+    leaf = Circuit(1).ry(Parameter("angle"), 0).h(0).h(0)
+    circuit = leaf
+    for _ in range(1200):
+        circuit = Circuit(1).if_else(ClassicalCondition((0,), 0), circuit)
+    restored = Circuit.from_json(circuit.to_json(indent=None))
+    if restored != circuit or hash(restored) != hash(circuit):
+        pytest.fail("Deep control graph changed during JSON interchange")
+    if restored.bind({"angle": 0.3}).parameters:
+        pytest.fail("Deep block binding lost a parameter")
+    mapped = Circuit(2).compose(restored, qubits=(1,), clbits=(2,))
+    if mapped.active_wires != (1,) or mapped.num_clbits != 3:
+        pytest.fail("Deep block remapping failed")
+    if circuit_stats(restored).conditionals != 1200:
+        pytest.fail("Deep control statistics are wrong")
+    reduced = simplify(restored)
+    if circuit_stats(reduced).gates != 1:
+        pytest.fail("Deep simplification failed")
+    fused = fuse_1q_gates(restored)
+    if not fused.parameters:
+        pytest.fail("Deep gate fusion lost parameters")
+    lowered = decompose(restored, basis={"ry", "rz", "cx"})
+    if "h" in {op.name for _, op in lowered.walk_operations()}:
+        pytest.fail("Deep decomposition left an unsupported gate")
+    entry, code = control_program(restored, 10_000)
+    if entry < 0 or len(code) < 1200:
+        pytest.fail("Deep control compilation failed")
+    with pytest.raises(ValidationError, match="max_depth"):
+        Circuit.from_dict(restored.to_dict(), max_depth=100)
+
+
+def test_deep_json_fallback_preserves_format_and_rejects_invalid_input():
+    from openqml.ir._serialization import _iter_deep_json, load_json
+
+    value = {"a": [1, {}, {"b": [True, None, "量子"]}], "c": []}
+    for indent in (None, 0, 2, "\t", 80):
+        expected = json.dumps(value, indent=indent, allow_nan=False)
+        if "".join(_iter_deep_json(value, indent, 100_000)) != expected:
+            pytest.fail("Iterative JSON output differs from the standard encoder")
+    prefix, suffix = "[" * 1600, "]" * 1600
+    for invalid in ('{"a": 1, "a": 2}', "[1,]", "1 2", "NaN"):
+        with pytest.raises(ValidationError):
+            load_json(prefix + invalid + suffix, 100_000)
+    result = load_json(prefix + "5" + suffix, 100_000)
+    for _ in range(1600):
+        result = result[0]
+    if result != 5:
+        pytest.fail("Deep JSON fallback returned wrong data")
+
+
+def test_deep_expression_json_roundtrip():
+    value = Parameter("x").sin()
+    for _ in range(1600):
+        value = value.sin()
+    circuit = Circuit(1).rx(value, 0)
+    if Circuit.from_json(circuit.to_json(indent=None)) != circuit:
+        pytest.fail("Deep expression JSON roundtrip changed semantics")

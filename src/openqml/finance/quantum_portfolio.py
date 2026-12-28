@@ -5,7 +5,7 @@ optimization.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -13,7 +13,7 @@ import numpy as np
 
 from .._random import resolve_seed
 from ..errors import ResourceError, ValidationError
-from ..ir.core import Circuit
+from ..ir.core import Circuit, integer
 from .quantum import CardinalityProblem
 
 
@@ -818,7 +818,11 @@ def _exact_search_budget(value: int | None) -> int | None:
 
 
 def _auto_cardinality_selection(
-    problem: CardinalityProblem, max_exact_states: int | None
+    problem: CardinalityProblem,
+    max_exact_states: int | None,
+    *,
+    rqaoa_options=None,
+    rqaoa_solve_options=None,
 ) -> tuple[np.ndarray, str]:
     """Route by the feasible search space rather than the number of assets."""
     if (
@@ -826,7 +830,9 @@ def _auto_cardinality_selection(
         or math.comb(problem.num_assets, problem.cardinality) <= max_exact_states
     ):
         return problem.exact(max_states=max_exact_states).selection, "cardinality_exact"
-    result = RecursiveQAOAPlan(problem).solve()
+    result = RecursiveQAOAPlan(problem, **(rqaoa_options or {})).solve(
+        **(rqaoa_solve_options or {})
+    )
     return np.asarray(result.bitstring, dtype=np.int64), "cardinality_rqaoa"
 
 
@@ -1070,6 +1076,13 @@ def optimize_cardinality_portfolio(
     method: Literal["auto", "exact", "warm_start_cvar", "rqaoa"] = "auto",
     seed: int | None = None,
     max_exact_states: int | None = 100_000,
+    warm_start_options: Mapping[str, Any] | None = None,
+    warm_start_solve_options: Mapping[str, Any] | None = None,
+    rqaoa_options: Mapping[str, Any] | None = None,
+    rqaoa_solve_options: Mapping[str, Any] | None = None,
+    max_weight_iterations: int = 200,
+    weight_tolerance: float = 1e-10,
+    periods_per_year: float = 252.0,
 ) -> CardinalityPortfolioResult:
     """Cardinality-constrained portfolio optimizer accepting standard financial inputs.
 
@@ -1079,7 +1092,9 @@ def optimize_cardinality_portfolio(
     The automatic method uses exact equal-weight subset selection when the
     number of feasible combinations fits max_exact_states; otherwise it uses
     recursive QAOA. None removes the exact-search work limit. Continuous
-    weights are then optimized on the selected support.
+    weights are then optimized on the selected support. The plan and solve
+    option mappings configure the underlying quantum search methods. Weight
+    iterations, convergence tolerance and annualization are independent.
     """
     import math
 
@@ -1108,6 +1123,26 @@ def optimize_cardinality_portfolio(
             f"method must be 'auto', 'exact', 'warm_start_cvar', or 'rqaoa'; got {method!r}."
         )
     exact_budget = _exact_search_budget(max_exact_states)
+    max_weight_iterations = integer(max_weight_iterations, "max_weight_iterations", 1)
+    for label, value in (
+        ("weight_tolerance", weight_tolerance),
+        ("periods_per_year", periods_per_year),
+    ):
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, float, np.integer, np.floating))
+            or not np.isfinite(value)
+            or value <= 0
+        ):
+            raise ValidationError(f"{label} must be finite and positive.")
+    for options in (
+        warm_start_options,
+        warm_start_solve_options,
+        rqaoa_options,
+        rqaoa_solve_options,
+    ):
+        if options is not None and not isinstance(options, Mapping):
+            raise ValidationError("Portfolio solver options must be mappings.")
 
     if seed is not None:
         if (
@@ -1230,16 +1265,31 @@ def optimize_cardinality_portfolio(
         problem = CardinalityProblem(q_mat, b_vec, k)
         ws = None
         if method == "auto":
-            bits, _ = _auto_cardinality_selection(problem, exact_budget)
+            bits, _ = _auto_cardinality_selection(
+                problem,
+                exact_budget,
+                rqaoa_options=rqaoa_options,
+                rqaoa_solve_options=rqaoa_solve_options,
+            )
         elif method == "exact":
             bits = problem.exact(max_states=exact_budget).selection
         elif method == "warm_start_cvar":
-            plan = WarmStartCVaRQAOAPlan(problem, depth=2, cvar_alpha=0.2, mixer="warm_start")
-            res = plan.solve(max_evals=25)
+            plan = WarmStartCVaRQAOAPlan(
+                problem,
+                **{
+                    "depth": 2,
+                    "cvar_alpha": 0.2,
+                    "mixer": "warm_start",
+                    **dict(warm_start_options or {}),
+                },
+            )
+            res = plan.solve(**{"max_evals": 25, **dict(warm_start_solve_options or {})})
             bits = np.asarray(res.best_bitstring, dtype=np.int64)
             ws = plan.warm_start
         else:
-            res = RecursiveQAOAPlan(problem, cutoff_size=6).solve()
+            res = RecursiveQAOAPlan(problem, **dict(rqaoa_options or {})).solve(
+                **dict(rqaoa_solve_options or {})
+            )
             bits = np.asarray(res.bitstring, dtype=np.int64)
         support = np.flatnonzero(bits == 1)
         if support.shape[0] != k:
@@ -1272,12 +1322,12 @@ def optimize_cardinality_portfolio(
             w_sub = np.full(k, 1.0 / k, dtype=np.float64)
             y = w_sub.copy()
             t_f = 1.0
-            for _ in range(200):
+            for _ in range(max_weight_iterations):
                 grad = ra * (cov_sub @ y) - mu_sub
                 cand = y - step * grad
                 u = _project_capped_simplex((cand - min_w) / span, rem_total / span)
                 w_next = min_w + span * u
-                if float(np.linalg.norm(w_next - w_sub)) < 1e-10:
+                if float(np.linalg.norm(w_next - w_sub)) < weight_tolerance:
                     w_sub = w_next
                     break
                 t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_f * t_f))
@@ -1295,7 +1345,7 @@ def optimize_cardinality_portfolio(
         cvar_95 = float(var_95 + np.mean(np.maximum(losses - var_95, 0.0)) / 0.05)
     else:
         cvar_95 = -exp_ret + vol * 2.0627128075074274
-    sharpe = (exp_ret / vol) * math.sqrt(252.0) if vol > 1e-12 else 0.0
+    sharpe = (exp_ret / vol) * math.sqrt(periods_per_year) if vol > 1e-12 else 0.0
     eff_n = 1.0 / max(float(np.dot(w, w)), 1e-12)
 
     return CardinalityPortfolioResult(

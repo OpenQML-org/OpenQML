@@ -1106,18 +1106,15 @@ def _reference_work(circuit, outputs, limit):
             if len(memo) + len(pending) > limit:
                 raise ResourceError("Source verification exceeds max_reference_work.")
             if current.op is None:
-                value, depth = 1 + 2 * len(current.terms), 0
+                value = 1 + 2 * len(current.terms)
             elif not ready:
                 pending.append((current, True))
                 pending.extend((arg, False) for arg in reversed(current.args))
                 continue
             else:
-                value = min(limit + 1, 1 + sum(memo[id(arg)][0] for arg in current.args))
-                depth = 1 + max(memo[id(arg)][1] for arg in current.args)
-            if depth > 128:
-                raise ResourceError("Source verification expressions exceed the nesting ceiling.")
-            memo[id(current)] = value, depth
-        work += memo[id(root)][0]
+                value = min(limit + 1, 1 + sum(memo[id(arg)] for arg in current.args))
+            memo[id(current)] = value
+        work += memo[id(root)]
         if work > limit:
             raise ResourceError("Source verification exceeds max_reference_work.")
 

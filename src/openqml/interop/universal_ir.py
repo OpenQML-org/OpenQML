@@ -873,81 +873,9 @@ def _lower_circuit_to_dialect(
 
 
 def _eval_numeric_expr(expr: str, env: Mapping[str, float] | None = None) -> float:
-    import ast
-    import operator
+    from ._arithmetic import numeric_expression
 
-    cleaned = expr.strip()
-    if len(cleaned) > 16_384:
-        raise ValidationError("Numeric expression in modifier/angle exceeds 16384 characters.")
-    try:
-        fv = float(cleaned)
-        if math.isfinite(fv):
-            return fv
-    except ValueError:
-        pass
-    try:
-        tree = ast.parse(cleaned, mode="eval")
-    except (SyntaxError, RecursionError) as exc:
-        raise ValidationError(f"Invalid numeric expression in modifier/angle: {expr!r}.") from exc
-
-    binops = {
-        ast.Add: operator.add,
-        ast.Sub: operator.sub,
-        ast.Mult: operator.mul,
-        ast.Div: operator.truediv,
-        ast.Pow: operator.pow,
-    }
-    unops = {ast.UAdd: operator.pos, ast.USub: operator.neg}
-
-    def _visit(node: ast.AST, depth: int = 0) -> float:
-        if depth > 64:
-            raise ValidationError(
-                "Numeric expression in modifier/angle exceeds maximum nesting depth (64)."
-            )
-        if isinstance(node, ast.Expression):
-            return _visit(node.body, depth + 1)
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
-                raise ValidationError(f"Invalid constant in modifier/angle: {expr!r}.")
-            fv = float(node.value)
-            if not math.isfinite(fv):
-                raise ValidationError(f"Non-finite constant in modifier/angle: {expr!r}.")
-            return fv
-        if isinstance(node, ast.Name):
-            if env is not None and node.id in env:
-                return float(env[node.id])
-            if node.id in _NUMERIC_CONSTS:
-                return _NUMERIC_CONSTS[node.id]
-        if isinstance(node, ast.UnaryOp) and type(node.op) in unops:
-            return float(unops[type(node.op)](_visit(node.operand, depth + 1)))
-        if isinstance(node, ast.BinOp) and type(node.op) in binops:
-            left = float(_visit(node.left, depth + 1))
-            right = float(_visit(node.right, depth + 1))
-            res = binops[type(node.op)](left, right)
-            if isinstance(res, complex):
-                raise ValidationError(f"Complex result in modifier/angle: {expr!r}.")
-            return float(res)
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in _NUMERIC_FUNCS
-            and len(node.args) == 1
-            and not node.keywords
-        ):
-            return float(_NUMERIC_FUNCS[node.func.id](_visit(node.args[0], depth + 1)))
-        raise ValidationError(f"Unsupported syntax in modifier/angle: {expr!r}.")
-
-    try:
-        val = _visit(tree)
-    except ValidationError:
-        raise
-    except (ZeroDivisionError, OverflowError, ValueError, TypeError, RecursionError) as exc:
-        raise ValidationError(f"Invalid numeric expression in modifier/angle: {expr!r}.") from exc
-    if not math.isfinite(val):
-        raise ValidationError(
-            f"Modifier expression must evaluate to a finite real number: {expr!r}."
-        )
-    return val
+    return numeric_expression(expr.strip(), env or {}, _NUMERIC_CONSTS, _NUMERIC_FUNCS)
 
 
 def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:

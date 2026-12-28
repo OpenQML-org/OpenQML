@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import ast
 import keyword
 import math
 import re
-import threading
 from collections import Counter, deque
 from dataclasses import replace
 
 from ...errors import ConversionError, ValidationError, conversion_error
 from ...ir.core import GATES_V3, UNITARY_GATES, Circuit, ClassicalCondition, Operation, integer
-from ...ir.parameters import Expression, _postorder, expression, parameter_name
+from ...ir.parameters import Expression, expression, parameter_name
 from .._qasm import (
     _DECIMAL,
     _MAX_INTEGER_LITERAL_CHARS,
@@ -121,10 +119,20 @@ _PI_EXPR_RE = re.compile(
     r"(?:\s*/\s*((?:0|[1-9]\d*)(?:\.\d*)?|\.\d+))?\Z",
     re.ASCII,
 )
-_UNARY_OPS = (ast.UAdd, ast.USub)
 _SUPPORTED_FUNCS = frozenset({"sin", "cos", "tan", "exp", "log", "sqrt"})
 _FORMAT_BINOPS = {"add": "+", "mul": "*", "div": "/", "pow": "**"}
-_IS_KEYWORD = keyword.iskeyword
+
+
+def _check_angle_name(name):
+    if (
+        not name.isascii()
+        or not name.isidentifier()
+        or keyword.iskeyword(name)
+        or name in _QASM_KEYWORDS
+    ):
+        raise conversion_error(
+            "INVALID_PARAMETER", "Parameter name is not a portable OpenQASM identifier."
+        )
 
 
 def _clean_source_fast(text, max_source_bytes=2_000_000):
@@ -243,9 +251,6 @@ def _phase_sum(values):
             values[-1:] if len(values) % 2 else []
         )
     return values[0] if values else Expression()
-
-
-_AST_PARSE_LOCK = threading.Lock()
 
 
 def _balanced_parens(text):
@@ -1297,72 +1302,50 @@ def from_openqasm(
     return circuit
 
 
-def _format_angle(angle, cache=None):
-    if angle.op is None:
-        terms = angle.terms
-        if not terms:
-            text = repr(angle.constant)
-            return "(" + text + ")" if text.startswith("-") else text
-        if cache is not None:
-            cached = cache.get(id(angle))
-            if cached is not None:
-                return cached[0]
-        if len(terms) <= 50 and all(
-            name.isidentifier() and not _IS_KEYWORD(name) for name, _ in terms
-        ):
-            parts = [repr(angle.constant)] if angle.constant else []
-            parts.extend(f"({coefficient!r}*{name})" for name, coefficient in terms)
-            text = " + ".join(parts)
-            if len(parts) > 1 or text.startswith("-"):
-                text = "(" + text + ")"
-            if len(text) > 16_384:
-                raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.")
-            if cache is not None:
-                cache[id(angle)] = (text, 1 + len(terms), 1)
-            return text
-    cache = {} if cache is None else cache
-    angle_id = id(angle)
-    if angle_id in cache:
-        return cache[angle_id][0]
-    for value in _postorder((angle,), cache):
-        children = [cache[id(arg)] for arg in value.args]
-        count = 1 + len(value.terms) + sum(child[1] for child in children)
-        depth = 1 + max((child[2] for child in children), default=-1)
-        if count > 4096 or depth > 64:
-            raise conversion_error(
-                "EXPRESSION_LIMIT", "Angle exceeds the 4096-node/64-level budget."
-            )
-        if value.op is None:
+def _format_angle(angle, cache=None, maximum=None):
+    if cache is None:
+        cache = {}
+    if maximum is None:
+        from ...compute.kernel import resolve_memory_budget_bytes
+
+        maximum = resolve_memory_budget_bytes()
+    key = id(angle)
+    cached = cache.get(key)
+    if cached is not None:
+        if len(cached.encode("utf-8")) > maximum:
+            raise conversion_error("EXPRESSION_LIMIT", "Angle exceeds the output byte budget.")
+        return cached
+    pending, pieces, size = [angle], [], 0
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            size += len(value.encode("utf-8"))
+            if size > maximum:
+                raise conversion_error("EXPRESSION_LIMIT", "Angle exceeds the output byte budget.")
+            pieces.append(value)
+        elif value.op is None:
             parts = [repr(value.constant)] if value.constant or not value.terms else []
-            parts.extend(f"({coefficient!r}*{name})" for name, coefficient in value.terms)
-            text = " + ".join(parts)
-            if len(parts) > 1 or text.startswith("-"):
-                text = "(" + text + ")"
+            for name, coefficient in value.terms:
+                _check_angle_name(name)
+                parts.append(f"({coefficient!r}*{name})")
+            # Preserve the portable spelling and precedence of affine expressions.
+            if len(parts) > 1 or parts[0].startswith("-"):
+                pending.append(")")
+                for i, part in reversed(list(enumerate(parts))):
+                    pending.append(part)
+                    if i:
+                        pending.append(" + ")
+                pending.append("(")
+            else:
+                pending.append(parts[0])
         elif value.op in _FORMAT_BINOPS:
-            operator = _FORMAT_BINOPS[value.op]
-            text = f"({children[0][0]} {operator} {children[1][0]})"
+            pending.extend(
+                (")", value.args[1], f" {_FORMAT_BINOPS[value.op]} ", value.args[0], "(")
+            )
         else:
-            text = f"{value.op}({children[0][0]})"
-        if len(text) > 16_384:
-            raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.")
-        cache[id(value)] = (text, count, depth)
-    result = cache[angle_id][0]
-    try:
-        with _AST_PARSE_LOCK:
-            parsed = ast.parse(result, mode="eval")
-        pending, nodes = [(parsed, 0)], 0
-        while pending:
-            part, depth = pending.pop()
-            nodes += 1
-            if nodes > 4096 or depth > 64:
-                raise conversion_error(
-                    "EXPRESSION_LIMIT", "Angle exceeds the 4096-node/64-level budget."
-                )
-            pending.extend((child, depth + 1) for child in ast.iter_child_nodes(part))
-    except (SyntaxError, RecursionError) as exc:
-        raise conversion_error(
-            "EXPRESSION_LIMIT", "Angle exceeds parser serialization limits."
-        ) from exc
+            pending.extend((")", value.args[0], f"{value.op}("))
+    result = "".join(pieces)
+    cache[key] = result
     return result
 
 
@@ -1395,6 +1378,7 @@ def _emit_qasm(
     write('include "qelib1.inc";' if is_v2 else 'include "stdgates.inc";')
     if not is_v2:
         for name in circuit.parameters:
+            _check_angle_name(name)
             write(f"input float[64] {name};")
     write(f"qreg q[{nq}];" if is_v2 else f"qubit[{nq}] q;")
     if nc:
@@ -1403,7 +1387,10 @@ def _emit_qasm(
     def emit_body(body, indent=""):
         nonlocal count, size
         if not is_v2 and (body.global_phase.parameters or body.global_phase.constant):
-            write(indent + f"gphase({_format_angle(body.global_phase, cache)});")
+            write(
+                indent
+                + f"gphase({_format_angle(body.global_phase, cache, max_output_bytes - size)});"
+            )
         for op in body.operations:
             name = op.name
             if name in {"while_loop", "if_else"}:
@@ -1511,7 +1498,7 @@ def _emit_qasm(
                         if a0.startswith("-"):
                             a0 = "(" + a0 + ")"
                     else:
-                        a0 = _format_angle(p0, cache)
+                        a0 = _format_angle(p0, cache, max_output_bytes - size)
                     if n_q == 1:
                         q0 = q_strs[qubits[0]] if q_strs is not None else f"q[{qubits[0]}]"
                         line = f"{indent}{name}({a0}) {q0};"
@@ -1528,7 +1515,13 @@ def _emit_qasm(
                         )
                         line = f"{indent}{name}({a0}) {qargs};"
                 else:
-                    args = "(" + ", ".join(_format_angle(p, cache) for p in params) + ")"
+                    args = (
+                        "("
+                        + ", ".join(
+                            _format_angle(p, cache, max_output_bytes - size) for p in params
+                        )
+                        + ")"
+                    )
                     if n_q == 1:
                         q0 = q_strs[qubits[0]] if q_strs is not None else f"q[{qubits[0]}]"
                         line = f"{indent}{name}{args} {q0};"

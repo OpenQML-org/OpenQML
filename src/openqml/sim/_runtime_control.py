@@ -69,7 +69,7 @@ def run_control(
     power = n if pure else 2 * n
     if max(1, math.prod(shape)) > budget >> (power + 6):
         raise ResourceError("Runtime quantum state exceeds max_memory_mb.")
-    entry, code = control_program(circuit, min(100_000, budget // 160))
+    entry, code = control_program(circuit, budget // 160)
     if not sampled and math.prod(shape) == 0:
         return {}
     record = retain_classical and circuit.has_classical_outputs

@@ -14,9 +14,7 @@ Pure NumPy + OpenQML native IR implementation supporting:
 
 from __future__ import annotations
 
-import ast
 import math
-import operator
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -29,6 +27,7 @@ from ..errors import ValidationError
 from ..ir._serialization import register_bit_budget
 from ..ir.core import CHANNEL_GATES, GATES, LOOP_OPERATIONS, Circuit, Operation
 from ..sim.dense import _FIXED
+from ._arithmetic import numeric_expression
 from .qasm31 import (
     _emit_controlled_matrix,
     _emit_ctrl_1q_unitary,
@@ -49,23 +48,7 @@ _UNSUPPORTED_DYNAMIC_OPS = (
 _MAX_UNROLL_OPS = 100_000
 _MAX_SOURCE_BYTES = 2_000_000
 _MAX_CONTROL_DEPTH = 64
-_MAX_EXPR_LENGTH = 16_384
-_MAX_EXPR_DEPTH = 64
-
-_ALLOWED_BINOPS: dict[type[ast.operator], Any] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-
-_ALLOWED_UNARYOPS: dict[type[ast.unaryop], Any] = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
+_DYNAMIC_OPERATORS = frozenset({"+", "-", "*", "/", "//", "%", "**"})
 
 _MATH_CONSTS: dict[str, float] = {
     "pi": math.pi,
@@ -147,70 +130,6 @@ def _validate_param(value: Any, label: str) -> float | str:
     return fv
 
 
-def _eval_ast_node(node: ast.AST, env: Mapping[str, int | float], depth: int = 0) -> float:
-    if depth > _MAX_EXPR_DEPTH:
-        raise ValidationError(f"Expression exceeds maximum nesting depth ({_MAX_EXPR_DEPTH}).")
-    if isinstance(node, ast.Expression):
-        return _eval_ast_node(node.body, env, depth + 1)
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
-            raise ValidationError(f"Unsupported constant {node.value!r} in expression.")
-        fv = float(node.value)
-        if not math.isfinite(fv):
-            raise ValidationError(f"Non-finite constant {node.value!r} in expression.")
-        return fv
-    if isinstance(node, ast.Name):
-        if node.id in env:
-            return float(env[node.id])
-        if node.id in _MATH_CONSTS:
-            return _MATH_CONSTS[node.id]
-        raise ValidationError(f"Unknown identifier {node.id!r} in expression.")
-    if isinstance(node, ast.UnaryOp):
-        op_fn = _ALLOWED_UNARYOPS.get(type(node.op))
-        if op_fn is None:
-            raise ValidationError(f"Unsupported unary operator {type(node.op).__name__}.")
-        val = float(op_fn(_eval_ast_node(node.operand, env, depth + 1)))
-        if not math.isfinite(val):
-            raise ValidationError(f"Expression evaluated to non-finite value {val!r}.")
-        return val
-    if isinstance(node, ast.BinOp):
-        op_fn = _ALLOWED_BINOPS.get(type(node.op))
-        if op_fn is None:
-            raise ValidationError(f"Unsupported binary operator {type(node.op).__name__}.")
-        left = _eval_ast_node(node.left, env, depth + 1)
-        right = _eval_ast_node(node.right, env, depth + 1)
-        try:
-            res = op_fn(left, right)
-            if isinstance(res, complex):
-                raise ValidationError("Complex value is not supported in real numeric expression.")
-            val = float(res)
-        except ZeroDivisionError as exc:
-            raise ValidationError("Division by zero in expression.") from exc
-        except (OverflowError, ValueError, TypeError) as exc:
-            raise ValidationError(f"Invalid numeric operation in expression: {exc}") from exc
-        if not math.isfinite(val):
-            raise ValidationError(f"Expression evaluated to non-finite value {val!r}.")
-        return val
-    if isinstance(node, ast.Call):
-        if not isinstance(node.func, ast.Name) or node.func.id not in _MATH_FUNCS or node.keywords:
-            raise ValidationError("Unsupported function call in expression.")
-        if len(node.args) != 1:
-            raise ValidationError("Math functions in expressions take exactly 1 argument.")
-        arg = _eval_ast_node(node.args[0], env, depth + 1)
-        try:
-            val = float(_MATH_FUNCS[node.func.id](arg))
-        except (OverflowError, ValueError, TypeError) as exc:
-            raise ValidationError(
-                f"Math function {node.func.id!r} failed on {arg!r}: {exc}"
-            ) from exc
-        if not math.isfinite(val):
-            raise ValidationError(
-                f"Math function {node.func.id!r} produced non-finite value {val!r}."
-            )
-        return val
-    raise ValidationError("Unsupported expression syntax.")
-
-
 def _eval_numeric_expr(expr: int | float | str, env: Mapping[str, int | float]) -> float:
     if isinstance(expr, (int, float, np.integer, np.floating)) and not isinstance(expr, bool):
         fv = float(expr)
@@ -219,19 +138,23 @@ def _eval_numeric_expr(expr: int | float | str, env: Mapping[str, int | float]) 
         return fv
     if not isinstance(expr, str):
         raise ValidationError(f"Expected numeric or string expression; got {expr!r}.")
-    stripped = expr.strip()
-    if len(stripped) > _MAX_EXPR_LENGTH:
-        raise ValidationError(f"Expression exceeds {_MAX_EXPR_LENGTH} characters.")
-    try:
-        tree = ast.parse(stripped, mode="eval")
-        val = _eval_ast_node(tree, env)
-    except ValidationError:
-        raise
-    except (SyntaxError, RecursionError) as exc:
-        raise ValidationError(f"Invalid expression {expr!r}.") from exc
-    if not math.isfinite(val):
-        raise ValidationError(f"Expression {expr!r} evaluated to non-finite value {val!r}.")
-    return val
+    return numeric_expression(
+        expr.strip(), env, _MATH_CONSTS, _MATH_FUNCS, operators=_DYNAMIC_OPERATORS
+    )
+
+
+def _has_unbound_numeric_names(text):
+    return (
+        numeric_expression(
+            text,
+            {},
+            _MATH_CONSTS,
+            _MATH_FUNCS,
+            operators=_DYNAMIC_OPERATORS,
+            allow_unknown=True,
+        )
+        is None
+    )
 
 
 def _eval_int_expr(expr: int | str, env: Mapping[str, int | float], label: str) -> int:
@@ -688,19 +611,7 @@ class _Qasm3Parser:
             try:
                 idx = _eval_int_expr(idx_expr, {}, kind)
             except ValidationError:
-                if len(idx_expr) > _MAX_EXPR_LENGTH:
-                    raise ValidationError(
-                        f"Index expression exceeds {_MAX_EXPR_LENGTH} characters."
-                    ) from None
-                try:
-                    tree = ast.parse(idx_expr, mode="eval")
-                except (SyntaxError, RecursionError) as exc:
-                    raise ValidationError(f"Invalid {kind} index expression {idx_expr!r}.") from exc
-                has_free_var = any(
-                    isinstance(n, ast.Name) and n.id not in _MATH_CONSTS and n.id not in _MATH_FUNCS
-                    for n in ast.walk(tree)
-                )
-                if not has_free_var:
+                if not _has_unbound_numeric_names(idx_expr):
                     raise
                 return _BoundedRegIndex(idx_expr, offset, size, reg_name)
             if idx >= size:
@@ -1067,21 +978,7 @@ class _Qasm3Parser:
                 try:
                     params.append(_eval_numeric_expr(p_raw, {}))
                 except ValidationError:
-                    if len(p_raw) > _MAX_EXPR_LENGTH:
-                        raise
-                    try:
-                        tree = ast.parse(p_raw.strip(), mode="eval")
-                    except (SyntaxError, RecursionError) as exc:
-                        raise ValidationError(
-                            f"Invalid gate parameter expression {p_raw!r}."
-                        ) from exc
-                    has_free_var = any(
-                        isinstance(n, ast.Name)
-                        and n.id not in _MATH_CONSTS
-                        and n.id not in _MATH_FUNCS
-                        for n in ast.walk(tree)
-                    )
-                    if not has_free_var:
+                    if not _has_unbound_numeric_names(p_raw):
                         raise
                     params.append(p_raw)
 

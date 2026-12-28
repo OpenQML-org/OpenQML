@@ -461,3 +461,23 @@ def test_fix8_bond_risk_validates_maturity_and_freq() -> None:
             key_tenors=(1.0, 2.0, 5.0, 10.0, 30.0),
             bump_bp=1.0,
         )
+
+
+@pytest.mark.parametrize("n_paths, batches", [(4, 2), (17, 3), (65, 8), (127, 6)])
+def test_risk_qmc_uses_exact_requested_number_of_paths(n_paths, batches, monkeypatch):
+    from openqml.finance import dropin
+
+    original = dropin.np.interp
+    observed = []
+
+    def counted(values, *args, **kwargs):
+        observed.append(values.size)
+        return original(values, *args, **kwargs)
+
+    monkeypatch.setattr(dropin.np, "interp", counted)
+    estimator = QuantRiskEstimator(confidence=0.95, n_paths=n_paths, seed=7, qmc_batches=batches)
+    result = estimator.estimate(np.linspace(-0.02, 0.03, 50))
+    assert result.num_paths == n_paths
+    assert observed == [n_paths]
+    assert np.isfinite(result.qmc_std_error)
+    assert result.cvar >= result.var

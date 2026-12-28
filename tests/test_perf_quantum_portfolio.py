@@ -649,3 +649,37 @@ def test_direct_exact_cardinality_has_no_implicit_state_count_limit():
         problem.exact(max_states=100_000)
     selected = problem.exact()
     np.testing.assert_array_equal(np.flatnonzero(selected.selection), np.arange(10, 20))
+
+
+def test_cardinality_wrapper_forwards_solver_configuration(monkeypatch):
+    import openqml.finance.quantum_portfolio as qp
+
+    seen = {}
+
+    class Plan:
+        def __init__(self, problem, **options):
+            seen.update(options)
+
+        def solve(self, **options):
+            seen.update(options)
+            return SimpleNamespace(bitstring=(1, 0, 1))
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(qp, "RecursiveQAOAPlan", Plan)
+    result = qp.optimize_cardinality_portfolio(
+        cov=np.eye(3),
+        expected_returns=np.array([0.03, 0.01, 0.02]),
+        risk_aversion=1.0,
+        cardinality=2,
+        method="auto",
+        max_exact_states=1,
+        rqaoa_options={"depth": 3, "cutoff_size": 2},
+        rqaoa_solve_options={"gammas": [0.1, 0.2, 0.3]},
+        max_weight_iterations=20,
+        weight_tolerance=1e-7,
+        periods_per_year=12,
+    )
+    assert seen == {"depth": 3, "cutoff_size": 2, "gammas": [0.1, 0.2, 0.3]}
+    assert result.selected_assets == (0, 2)
+    assert result.sharpe == pytest.approx(result.expected_return / result.volatility * np.sqrt(12))

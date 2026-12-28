@@ -4,6 +4,7 @@ from dataclasses import replace
 from numbers import Integral
 
 from ..errors import ResourceError, ValidationError, conversion_error
+from ._traversal import run_frames
 from .compiler import _check_circuit_limits, simplify
 from .core import integer
 from .parameters import Expression
@@ -36,7 +37,7 @@ def control_program(circuit, limit):
         raise ValidationError("limit must be an integer.")
     if limit < 1:
         raise ResourceError("Runtime control metadata exceeds max_memory_mb.")
-    _check_circuit_limits(circuit, max_operations=limit, max_depth=128)
+    _check_circuit_limits(circuit, max_operations=limit)
     validate_loop_scope(circuit)
     if any(op.name == "index_error" for op in circuit._unique_operations()):
         circuit = simplify(circuit)
@@ -54,11 +55,12 @@ def control_program(circuit, limit):
             elif op.name == "while_loop":
                 head = len(code)
                 code.append(None)
-                loop = block(op.blocks[0], head, (entry, head))
+                loop = yield (op.blocks[0], head, (entry, head))
                 code[head] = op, loop, entry
                 entry = head
             elif op.name == "if_else":
-                high, low = (block(child, entry, exits) for child in op.blocks)
+                high = yield (op.blocks[0], entry, exits)
+                low = yield (op.blocks[1], entry, exits)
                 entry = len(code)
                 code.append((op, high, low))
             else:
@@ -67,7 +69,7 @@ def control_program(circuit, limit):
         compiled[key] = entry
         return entry
 
-    entry = block(circuit, -1)
+    entry = run_frames(block, circuit, -1)
     return entry, tuple(code)
 
 
@@ -76,7 +78,8 @@ def flatten_static_control(circuit, max_work=100_000):
     max_work = integer(max_work, "max_work", 0)
     if not circuit.has_runtime_control:
         return circuit
-    circuit._check_control_depth()
+    for _ in circuit._postorder_blocks():
+        pass
     validate_loop_scope(circuit)
     unknown, ones, operations = set(), set(), []
     phase, work = Expression(), 0
@@ -100,13 +103,13 @@ def flatten_static_control(circuit, max_work=100_000):
                 raise Unresolved
             match op.name:
                 case "if_else":
-                    exit_kind = block(op.blocks[0 if guard(op.condition) else 1])
+                    exit_kind = yield (op.blocks[0 if guard(op.condition) else 1],)
                     if exit_kind:
                         return exit_kind
                 case "while_loop":
                     while guard(op.condition):
                         before = frozenset(ones), frozenset(unknown)
-                        exit_kind = block(op.blocks[0])
+                        exit_kind = yield (op.blocks[0],)
                         work += 1
                         if exit_kind == "break_loop":
                             break
@@ -131,7 +134,7 @@ def flatten_static_control(circuit, max_work=100_000):
         return None
 
     try:
-        block(circuit)
+        run_frames(block, circuit)
     except Unresolved:
         return circuit
     return replace(circuit, operations=tuple(operations), global_phase=phase)

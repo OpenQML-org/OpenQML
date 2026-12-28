@@ -226,10 +226,8 @@ def test_archive_zip_slip_and_object_dtype_rejected():
 
 def test_expression_ast_depth_pow_dos_and_nonfinite():
     deep_add = "1" + "+1" * 1000
-    with pytest.raises(ValidationError):
-        dyn_eval_expr(deep_add, {})
-    with pytest.raises(ValidationError):
-        univ_eval_expr(deep_add)
+    assert dyn_eval_expr(deep_add, {}) == 1001.0
+    assert univ_eval_expr(deep_add) == 1001.0
 
     # Huge exponent must fail fast without hanging
     with pytest.raises(ValidationError):
@@ -240,10 +238,11 @@ def test_expression_ast_depth_pow_dos_and_nonfinite():
     # Non-finite subexpression (1e500) must be rejected, not silently turned into inf/0.0
     with pytest.raises(ValidationError):
         DynamicProgramIR.from_openqasm3("OPENQASM 3.0;\nqubit[1] q;\nrx(1.0 / (1e500)) q[0];\n")
-    with pytest.raises(ValidationError):
-        DynamicProgramIR.from_openqasm3(
-            "OPENQASM 3.0;\nqubit[1] q;\nrx(" + ("(" * 500) + "1" + (")" * 500) + ") q[0];\n"
-        )
+    nested = DynamicProgramIR.from_openqasm3(
+        "OPENQASM 3.0;\nqubit[1] q;\nrx(" + ("(" * 500) + "1" + (")" * 500) + ") q[0];\n"
+    )
+    if nested.num_qubits != 1:
+        pytest.fail("Deep numeric expression was not parsed.")
     with pytest.raises(ConversionError):
         from_openqasm("OPENQASM 3.0;\nqubit[1] q;\nrx(1e500) q[0];\n")
 
@@ -303,3 +302,27 @@ def test_npz_large_valid_header_uses_byte_budget_and_numpy_rank(tmp_path):
     np.savez(path, data=expected)
     with checked_npz(path, 1 << 20) as (archive, _):
         np.testing.assert_array_equal(archive["data"], expected)
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("2 ** -2 ** 2", 0.0625),
+        ("-2 ** 2", -4.0),
+        ("(-2) ** 2", 4.0),
+        ("(" * 1600 + "1.5" + ")" * 1600, 1.5),
+    ],
+)
+def test_shared_numeric_parser_precedence_and_deep_grouping(source, expected):
+    assert dyn_eval_expr(source, {}) == expected
+    assert univ_eval_expr(source) == expected
+
+
+@pytest.mark.parametrize(
+    "source", ["1 2", "01", "sin(1,2)", "sin()", "1+", "(1", "1)", "x.__class__", "1e999"]
+)
+def test_shared_numeric_parser_rejects_invalid_syntax(source):
+    with pytest.raises(ValidationError):
+        dyn_eval_expr(source, {})
+    with pytest.raises(ValidationError):
+        univ_eval_expr(source)

@@ -348,13 +348,14 @@ def test_common_parameter_nodes_are_shared_across_different_execution_methods():
         pytest.fail("Numerical results differ.")
 
 
-def test_full_reference_depth_is_bounded_before_recursive_source_execution():
+def test_full_reference_depth_uses_work_budget_instead_of_nesting_ceiling():
     angle = Expression(terms=(("x", 1),))
-    for _ in range(140):
+    for _ in range(1200):
         angle = Expression(op="sin", args=(angle,))
     plan = ExpectationPlan(Circuit(1).ry(angle, 0), [PauliString("Z")])
-    with pytest.raises(ResourceError, match="nesting ceiling"):
-        plan.verify(dict(x=0.2))
+    assert plan.verify(dict(x=0.2)).matched
+    with pytest.raises(ResourceError, match="max_reference_work"):
+        plan.verify(dict(x=0.2), max_reference_work=100)
 
 
 def test_large_opaque_components_allocate_only_local_states(monkeypatch):

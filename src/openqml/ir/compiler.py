@@ -6,6 +6,7 @@ from math import atan2, cos, isfinite, pi, sin
 
 from ..errors import ConversionError, ValidationError, _require_mapping, conversion_error
 from ._buffer import OperationBuffer
+from ._traversal import run_frames
 from .core import (
     CHANNEL_GATES,
     GATES_V1,
@@ -457,11 +458,12 @@ def _operation_location(path):
     )
 
 
-def _check_circuit_limits(circuit, *, max_operations=100_000, max_depth=64):
+def _check_circuit_limits(circuit, *, max_operations=100_000, max_depth=None):
     """Bound work before recursive transforms or parameter traversal start."""
     _require_circuit(circuit)
-    integer(max_operations, "max_operations", 1)
-    integer(max_depth, "max_depth")
+    integer(max_operations, "max_operations")
+    if max_depth is not None:
+        integer(max_depth, "max_depth")
     ops = circuit.operations
     n_ops = len(ops)
     if n_ops > max_operations:
@@ -479,14 +481,17 @@ def _check_circuit_limits(circuit, *, max_operations=100_000, max_depth=64):
                 pending.append((block, (index, i), 1))
     if pending is None:
         return
-    depth_ceiling = min(max_depth, 128)
+    if max_depth is None:
+        for _ in circuit._postorder_blocks():
+            pass
+    depth_ceiling = max_depth
     count = n_ops
     while pending:
         body, prefix, depth = pending.pop()
-        if depth > depth_ceiling:
+        if depth_ceiling is not None and depth > depth_ceiling:
             raise conversion_error(
                 "CONTROL_DEPTH_LIMIT",
-                "Circuit exceeds max_depth or the 128-level ceiling.",
+                "Circuit exceeds max_depth.",
                 _operation_location(prefix[:-1]),
             )
         b_ops = body.operations
@@ -525,7 +530,7 @@ def _fold_phase(
 
 
 def decompose(
-    circuit: Circuit, *, basis=PORTABLE_BASIS, max_operations=100_000, max_depth=64
+    circuit: Circuit, *, basis=PORTABLE_BASIS, max_operations=100_000, max_depth=None
 ) -> Circuit:
     """Lower to a requested gate set, preserving symbolic angles and full phase.
 
@@ -582,9 +587,10 @@ def decompose(
                     )
                 if op.blocks:
                     path = (index,) if not prefix else prefix + (index,)
-                    new_blocks = tuple(
-                        lower(block, path + (i,)) for i, block in enumerate(op.blocks)
-                    )
+                    blocks = []
+                    for i, block in enumerate(op.blocks):
+                        blocks.append((yield (block, path + (i,))))
+                    new_blocks = tuple(blocks)
                     if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks, strict=False)):
                         op = replace(op, blocks=new_blocks)
                         changed = True
@@ -610,7 +616,7 @@ def decompose(
                 add_delta(delta)
             next_ancestors = ancestors | {name}
             for child in children:
-                emit_general(child, next_ancestors, index)
+                yield from emit_general(child, next_ancestors, index)
 
         for index, op in enumerate(body.operations):
             name = op.name
@@ -625,9 +631,10 @@ def decompose(
                     )
                 if op.blocks:
                     path = (index,) if not prefix else prefix + (index,)
-                    new_blocks = tuple(
-                        lower(block, path + (i,)) for i, block in enumerate(op.blocks)
-                    )
+                    blocks = []
+                    for i, block in enumerate(op.blocks):
+                        blocks.append((yield (block, path + (i,))))
+                    new_blocks = tuple(blocks)
                     if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks, strict=False)):
                         op = replace(op, blocks=new_blocks)
                         changed = True
@@ -763,14 +770,14 @@ def decompose(
                     out_append(_fast_op("p", qs, (phi,)))
                     continue
 
-            emit_general(op, empty_ancestors, index)
+            yield from emit_general(op, empty_ancestors, index)
 
         if not changed:
             return body
         phase = _fold_phase(body.global_phase, const_phase, sym_deltas)
         return body._spawn(OperationBuffer.from_tuple(tuple(output)), global_phase=phase)
 
-    return lower(circuit, ())
+    return run_frames(lower, circuit, ())
 
 
 def inverse(circuit: Circuit) -> Circuit:
@@ -867,11 +874,13 @@ def simplify(circuit: Circuit) -> Circuit:
     There are no tolerance-based removals and no cancellation across barriers.
     """
     _require_circuit(circuit)
-    circuit._check_control_depth()
-    return _simplify(circuit)
+    transformed = {}
+    for body in circuit._postorder_blocks():
+        transformed[id(body)] = _simplify(body, transformed)
+    return transformed[id(circuit)]
 
 
-def _simplify(circuit: Circuit) -> Circuit:
+def _simplify(circuit: Circuit, transformed) -> Circuit:
     ops = circuit.operations
     if not ops:
         return circuit
@@ -921,7 +930,7 @@ def _simplify(circuit: Circuit) -> Circuit:
 
     for op in ops:
         if op.blocks:
-            new_blocks = tuple(_simplify(b) for b in op.blocks)
+            new_blocks = tuple(transformed[id(b)] for b in op.blocks)
             if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks, strict=False)):
                 op = replace(op, blocks=new_blocks)
                 changed = True
@@ -1301,11 +1310,13 @@ def _1q_op_matrix(op: Operation) -> tuple[complex, complex, complex, complex] | 
 def fuse_1q_gates(circuit: Circuit) -> Circuit:
     """Fuse consecutive constant 1-qubit runs per wire into single U gates with exact phase."""
     _require_circuit(circuit)
-    circuit._check_control_depth()
-    return _fuse_1q_gates(circuit)
+    transformed = {}
+    for body in circuit._postorder_blocks():
+        transformed[id(body)] = _fuse_1q_gates(body, transformed)
+    return transformed[id(circuit)]
 
 
-def _fuse_1q_gates(circuit: Circuit) -> Circuit:
+def _fuse_1q_gates(circuit: Circuit, transformed) -> Circuit:
     ops = circuit.operations
     if not ops:
         return circuit
@@ -1359,7 +1370,7 @@ def _fuse_1q_gates(circuit: Circuit) -> Circuit:
     for op in ops:
         if op.blocks:
             flush_all()
-            new_blocks = tuple(_fuse_1q_gates(b) for b in op.blocks)
+            new_blocks = tuple(transformed[id(b)] for b in op.blocks)
             if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks, strict=False)):
                 op = replace(op, blocks=new_blocks)
                 changed = True
@@ -1466,7 +1477,9 @@ def circuit_stats(circuit: Circuit) -> CircuitStats:
     layer. Sparse index maps avoid allocating storage for unused wire/register bits.
     """
     _require_circuit(circuit)
-    circuit._check_control_depth()
+    from ._serialization import circuit_operation_budget
+
+    _check_circuit_limits(circuit, max_operations=circuit_operation_budget())
     gates = 0
     multi = 0
     measurements = 0
@@ -1534,7 +1547,7 @@ def circuit_stats(circuit: Circuit) -> CircuitStats:
                                     param_names.add(k)  # type: ignore[union-attr]
                         else:
                             param_names.update(bgp.parameters)  # type: ignore[union-attr]
-                    branches.append(walk_dense(b, list(q_lv), list(c_lv), entry))
+                    branches.append((yield (b, list(q_lv), list(c_lv), entry)))
                 for bq, bc, bend in branches:
                     for i, v in enumerate(bq):
                         if v > q_lv[i]:
@@ -1650,7 +1663,7 @@ def circuit_stats(circuit: Circuit) -> CircuitStats:
                                     param_names.add(k)  # type: ignore[union-attr]
                         else:
                             param_names.update(bgp.parameters)  # type: ignore[union-attr]
-                    branches.append(walk_sparse(b, dict(quantum), dict(classical), entry))
+                    branches.append((yield (b, dict(quantum), dict(classical), entry)))
                 for mapping, position in ((quantum, 0), (classical, 1)):
                     for branch in branches:
                         for k, v in branch[position].items():
@@ -1697,9 +1710,9 @@ def circuit_stats(circuit: Circuit) -> CircuitStats:
         return quantum, classical, end
 
     if dense:
-        _, _, depth = walk_dense(circuit, [0] * num_qubits, [0] * num_clbits)
+        _, _, depth = run_frames(walk_dense, circuit, [0] * num_qubits, [0] * num_clbits)
     else:
-        _, _, depth = walk_sparse(circuit, {}, {})
+        _, _, depth = run_frames(walk_sparse, circuit, {}, {})
 
     num_params = len(cached_params) if cached_params is not None else len(param_names)  # type: ignore[arg-type]
     return CircuitStats(

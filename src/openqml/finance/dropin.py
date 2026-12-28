@@ -8,7 +8,7 @@ Heavy optional frameworks (such as PyTorch) are imported strictly lazily.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -17,7 +17,7 @@ import numpy as np
 
 from .._random import resolve_seed
 from .._shape import CircuitShape, circuit_dimensions
-from ..errors import ValidationError
+from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, Parameter, integer
 from ..ir.observables import PauliString
 from ..qml.unified_hybrid import UnifiedHybridLayer
@@ -374,6 +374,7 @@ class RiskSnapshot:
     execution_path: str = "classical_qmc"
     iqae_cvar: float | None = None
     quantum_oracle_queries: int = 0
+    num_paths: int | None = None
 
     @property
     def confidence_level(self) -> float:
@@ -1414,6 +1415,8 @@ class QuantRiskEstimator:
         *,
         confidence_level: float | None = None,
         method: str = "classical",
+        qmc_batches: int | None = None,
+        iqae_options: Mapping[str, Any] | None = None,
     ) -> None:
         if (confidence is None) == (confidence_level is None):
             raise ValidationError("Supply exactly one of confidence or confidence_level.")
@@ -1424,15 +1427,33 @@ class QuantRiskEstimator:
         if (
             isinstance(n_paths, (bool, np.bool_))
             or not isinstance(n_paths, (int, np.integer))
-            or int(n_paths) < 64
+            or int(n_paths) < 4
         ):
-            raise ValidationError("n_paths must be an integer >= 64.")
+            raise ValidationError(
+                "n_paths must be at least four for two independent variance estimates."
+            )
         if not isinstance(method, str) or method not in {"classical", "iqae_simulation"}:
             raise ValidationError("method must be 'classical' or 'iqae_simulation'.")
         self.confidence = conf
         self.n_paths = int(n_paths)
         self.seed = _validate_seed(seed)
         self.method = method
+        self.qmc_batches = (
+            min(8, self.n_paths // 2)
+            if qmc_batches is None
+            else integer(qmc_batches, "qmc_batches", 2)
+        )
+        if self.qmc_batches > self.n_paths // 2:
+            raise ValidationError("Every QMC batch must contain at least two paths.")
+        if iqae_options is not None and not isinstance(iqae_options, Mapping):
+            raise ValidationError("iqae_options must be a mapping.")
+        self.iqae_options = {
+            "epsilon": 0.015,
+            "alpha": 0.05,
+            "shots_per_round": 64,
+            "max_iterations": 40,
+            **dict(iqae_options or {}),
+        }
 
     def __repr__(self) -> str:
         return (
@@ -1503,36 +1524,47 @@ class QuantRiskEstimator:
         mean_emp = float(np.mean(port_returns))
         vol_emp = float(np.std(port_returns, ddof=1))
 
-        # Vectorized Cranley-Patterson shifted Halton QMC across all batches
-        n_batches = 8
-        batch_size = max(16, self.n_paths // n_batches)
+        # Allocate every requested path, including the remainder for unequal
+        # batch sizes. At least two paths per batch support sample dispersion.
+        from ..compute.kernel import resolve_memory_budget_bytes
+
+        n_batches = self.qmc_batches
+        quotient, remainder = divmod(self.n_paths, n_batches)
+        batch_size = quotient + bool(remainder)
+        if 8 * (8 * self.n_paths + 6 * t_len) > resolve_memory_budget_bytes():
+            raise ResourceError("QMC risk workspace exceeds the memory budget.")
+        lengths = np.full(n_batches, quotient, dtype=np.intp)
+        lengths[:remainder] += 1
         rng = np.random.default_rng(self.seed)
         base_u = _halton_sequence(batch_size, 1)[:, 0]
         shifts = rng.uniform(0.0, 1.0, size=n_batches)
 
-        u_all = np.mod(base_u[None, :] + shifts[:, None], 1.0)
+        u_all = np.concatenate(
+            [
+                np.mod(base_u[:length] + shift, 1.0)
+                for length, shift in zip(lengths, shifts, strict=True)
+            ]
+        )
         u_all = np.minimum(np.maximum(u_all, 1e-6), 1.0 - 1e-6)
         sim_all = np.interp(u_all, grid_p, sorted_r)
-
-        # Apply vectorized Gaussian tail smoothing ONLY on extreme quantiles (~4% of points)
         tail_mask = (u_all < 0.02) | (u_all > 0.98)
         if np.any(tail_mask):
             z_tail = _norm_ppf_vec(u_all[tail_mask])
             gauss_r = mean_emp + vol_emp * z_tail
             sim_all[tail_mask] = 0.7 * sim_all[tail_mask] + 0.3 * gauss_r
 
-        # Single sort per batch computes VaR, CVaR, upper_q, and lower_q simultaneously
-        sim_sorted = np.sort(sim_all, axis=1)
-        batch_vols = np.std(sim_all, axis=1, ddof=1)
         conf = self.confidence
         one_minus_conf = 1.0 - conf
-
         batch_vars = np.empty(n_batches, dtype=np.float64)
         batch_cvars = np.empty(n_batches, dtype=np.float64)
         batch_tails = np.empty(n_batches, dtype=np.float64)
-
-        for b in range(n_batches):
-            sr = sim_sorted[b]
+        batch_vols = np.empty(n_batches, dtype=np.float64)
+        start = 0
+        for b, length in enumerate(lengths):
+            row = sim_all[start : start + length]
+            start += length
+            sr = np.sort(row)
+            batch_vols[b] = np.std(row, ddof=1)
             losses_sorted = -sr[::-1]
             var_b = _quantile_sorted(losses_sorted, conf)
             cvar_b = max(_empirical_cvar_sorted(losses_sorted, confidence=conf), var_b)
@@ -1542,6 +1574,9 @@ class QuantRiskEstimator:
             lower_q = _quantile_sorted(sr, one_minus_conf)
             batch_tails[b] = max(upper_q, 0.0) / max(abs(lower_q), 1e-12)
 
+        # Each randomized replicate is an independent risk estimate. Use the
+        # replicate mean and its sample-based uncertainty, as before, without
+        # discarding paths or treating artificial padding as observations.
         var_est = float(np.mean(batch_vars))
         cvar_qmc = max(float(np.mean(batch_cvars)), var_est)
         vol_est = float(np.mean(batch_vols))
@@ -1554,7 +1589,7 @@ class QuantRiskEstimator:
 
         if self.method == "iqae_simulation":
             execution_path = "iqae_simulation"
-            losses_flat = np.sort(-sim_all.reshape(-1))
+            losses_flat = np.sort(-sim_all)
             n_total = losses_flat.size
             tail_mass = (1.0 - self.confidence) * float(n_total)
             if n_total > 0:
@@ -1619,9 +1654,8 @@ class QuantRiskEstimator:
                             qc = qc.x(1)
                         if (idx_b & 2) == 0:
                             qc = qc.x(0)
-                iqae = IterativeQuantumAmplitudeEstimator(
-                    epsilon=0.015, alpha=0.05, shots_per_round=64, max_iterations=40, seed=self.seed
-                )
+                iqae_config = {"seed": self.seed, **self.iqae_options}
+                iqae = IterativeQuantumAmplitudeEstimator(**iqae_config)
                 iqae_res = iqae.estimate(qc, objective_qubit=2)
                 oracle_queries = int(iqae_res.oracle_queries)
                 iqae_cvar = float(
@@ -1644,6 +1678,7 @@ class QuantRiskEstimator:
             execution_path=execution_path,
             iqae_cvar=iqae_cvar,
             quantum_oracle_queries=oracle_queries,
+            num_paths=self.n_paths,
         )
 
 

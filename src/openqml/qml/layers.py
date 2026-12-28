@@ -1,6 +1,5 @@
 """Portable quantum layer definitions."""
 
-import json
 from collections.abc import Mapping, Set
 from dataclasses import dataclass
 
@@ -57,8 +56,12 @@ def validate_layer(circuit, inputs, weights, observables):
 
 
 class _LayerJSON:
-    def to_json(self, *, indent=2):
-        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+    def to_json(self, *, indent=2, max_bytes=None):
+        from ..compute.kernel import resolve_memory_budget_bytes
+        from ..ir._serialization import bounded_json
+
+        limit = resolve_memory_budget_bytes() if max_bytes is None else max_bytes
+        return bounded_json(self.to_dict(), limit, indent=indent)
 
     @classmethod
     def from_json(
@@ -66,8 +69,8 @@ class _LayerJSON:
         text,
         *,
         max_bytes=2_000_000,
-        max_operations=100_000,
-        max_depth=64,
+        max_operations=None,
+        max_depth=None,
         max_matrix_qubits=None,
         max_matrix_entries=None,
         max_register_bits=None,
@@ -237,14 +240,12 @@ class LayerSpec(_LayerJSON):
         cls,
         payload,
         *,
-        max_operations=100_000,
-        max_depth=64,
+        max_operations=None,
+        max_depth=None,
         max_matrix_qubits=None,
         max_matrix_entries=None,
         max_register_bits=None,
     ):
-        integer(max_operations, "max_operations")
-        integer(max_depth, "max_depth")
         fields = {
             "schema",
             "version",
@@ -266,20 +267,14 @@ class LayerSpec(_LayerJSON):
             for k in ("input_parameters", "weight_parameters", "observables")
         ):
             raise ValidationError("Layer parameters and observables must be JSON arrays.")
-        pending, count = [(payload["circuit"], 0)], 0
-        while pending:
-            body, depth = pending.pop()
-            if depth > min(max_depth, 128):
-                raise ValidationError("Layer circuit exceeds max_depth.")
-            if not isinstance(body, dict) or not isinstance(body.get("operations"), list):
-                raise ValidationError("Invalid layer circuit.")
-            for op in body["operations"]:
-                count += 1
-                if count > max_operations:
-                    raise ValidationError("Layer circuit exceeds max_operations.")
-                if not isinstance(op, dict) or not isinstance(op.get("blocks", []), list):
-                    raise ValidationError("Invalid layer operation.")
-                pending.extend((block, depth + 1) for block in op.get("blocks", []))
+        circuit = Circuit.from_dict(
+            payload["circuit"],
+            max_operations=max_operations,
+            max_depth=max_depth,
+            max_matrix_qubits=max_matrix_qubits,
+            max_matrix_entries=max_matrix_entries,
+            max_register_bits=max_register_bits,
+        )
 
         def term(value, sparse):
             if sparse:
@@ -315,14 +310,7 @@ class LayerSpec(_LayerJSON):
             else:
                 raise ValidationError("Unsupported observable specification.")
         return cls(
-            Circuit.from_dict(
-                payload["circuit"],
-                max_operations=max_operations,
-                max_depth=max_depth,
-                max_matrix_qubits=max_matrix_qubits,
-                max_matrix_entries=max_matrix_entries,
-                max_register_bits=max_register_bits,
-            ),
+            circuit,
             payload["input_parameters"],
             payload["weight_parameters"],
             tuple(observables),
@@ -461,8 +449,8 @@ class LayerCheckpoint(_LayerJSON):
         cls,
         payload,
         *,
-        max_operations=100_000,
-        max_depth=64,
+        max_operations=None,
+        max_depth=None,
         max_matrix_qubits=None,
         max_matrix_entries=None,
         max_register_bits=None,

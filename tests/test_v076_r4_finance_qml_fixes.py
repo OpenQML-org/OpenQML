@@ -23,6 +23,8 @@ from openqml.qml.ebm import PauliTerm, QuantumBoltzmannMachine
 from openqml.qml.expressibility import (
     expressibility_kl,
     haar_fidelity_bin_probs,
+    meyer_wallach_entanglement,
+    meyer_wallach_entanglement_batch,
     quantum_effective_dimension,
 )
 from openqml.qml.fourier import (
@@ -307,6 +309,18 @@ class TestCopulaFixes:
 
 # 9. expressibility.py: strict scalar validation & large-n haar_fidelity_bin_probs
 class TestExpressibilityFixes:
+    @pytest.mark.parametrize("scale", [1e-310, 1e-200, 1.0, 1e120, 1e308])
+    @pytest.mark.parametrize("use_native", [True, False])
+    def test_meyer_wallach_scale_invariance(self, scale, use_native, monkeypatch):
+        if not use_native:
+            monkeypatch.setattr("openqml.qml.expressibility._get_c99_meyer_wallach", lambda: None)
+        bell = np.array([scale, 0.0, 0.0, 1j * scale], dtype=np.complex128)
+        product = np.array([scale, 0.0, 0.0, 0.0], dtype=np.complex128)
+        assert math.isclose(meyer_wallach_entanglement(bell), 1.0, abs_tol=1e-12)
+        np.testing.assert_allclose(
+            meyer_wallach_entanglement_batch(np.stack((bell, product))), [1.0, 0.0], atol=1e-12
+        )
+
     @pytest.mark.parametrize("n_qubits", [64, 512, 1024, 2048])
     def test_haar_fidelity_bin_probs_large_qubits_no_overflow(self, n_qubits: int) -> None:
         probs = haar_fidelity_bin_probs(n_qubits, num_bins=50)
