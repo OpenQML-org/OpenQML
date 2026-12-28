@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import math
 import os
-import statistics
 import subprocess
 import sys
-import time
 
 import numpy as np
 import pytest
@@ -23,12 +21,11 @@ from openqml.ir.observables import (
     _pauli_terms,
 )
 from openqml.sim.subspace_sim import (
-    _SECTOR_CACHE,
     CheckpointStatevectorSimulator,
     SubspaceSimConfig,
     SymmetrySubspaceSimulator,
+    _build_subspace_basis,
     _combinadic_rank,
-    _generate_subspace_basis,
     _get_sector,
     _pascal_table,
 )
@@ -210,7 +207,7 @@ def _build_jw_hamiltonian(n: int, sparse: bool = False):
     ],
 )
 def test_basis_and_combinadic_rank_exact(n: int, k: int) -> None:
-    basis = _generate_subspace_basis(n, k)
+    basis = _build_subspace_basis(n, k)
     ref = _reference_gosper_basis(n, k)
     assert basis.dtype == np.uint64
     np.testing.assert_array_equal(basis, ref)
@@ -222,7 +219,7 @@ def test_basis_and_combinadic_rank_exact(n: int, k: int) -> None:
 
 def test_combinadic_rank_64bit_msb() -> None:
     n, k = 64, 2
-    basis = _generate_subspace_basis(n, k)
+    basis = _build_subspace_basis(n, k)
     assert basis.size == math.comb(64, 2)
     assert int(basis[-1]) == ((1 << 63) | (1 << 62))
     pascal = _pascal_table(n, k)
@@ -245,10 +242,15 @@ def test_sector_pair_hop_correspondence() -> None:
         assert np.all((basis[idx_01] & bit1) != 0)
 
 
-@pytest.mark.parametrize("n,occ", [(6, (0, 2)), (6, (0, 1, 3, 4, 5)), (6, ()), (6, (0, 1, 2, 3, 4, 5)), (10, (0, 2, 5, 8))])
-def test_subspace_matches_full_hilbert_space_machine_precision(n: int, occ: tuple[int, ...]) -> None:
+@pytest.mark.parametrize(
+    "n,occ",
+    [(6, (0, 2)), (6, (0, 1, 3, 4, 5)), (6, ()), (6, (0, 1, 2, 3, 4, 5)), (10, (0, 2, 5, 8))],
+)
+def test_subspace_matches_full_hilbert_space_machine_precision(
+    n: int, occ: tuple[int, ...]
+) -> None:
     rng = np.random.default_rng(100 + n * 10 + len(occ))
-    # Build a rich U(1)-conserving circuit covering all native gates, reversed pairs, and global phase.
+    # Cover native U(1)-conserving gates, reversed pairs, and global phase.
     u1_1q = np.diag([np.exp(0.31j), np.exp(-0.77j)])
     c = Circuit(n, global_phase=0.42)
     for q in range(n):
@@ -303,7 +305,7 @@ def test_subspace_matches_full_hilbert_space_machine_precision(n: int, occ: tupl
     psi_expanded = sub_sim.expand_statevector(report)
 
     assert np.max(np.abs(psi_expanded - psi_full)) < 1e-13
-    for ob, sub_val in zip((h_dense, h_sparse, h_complex), report.expectations):
+    for ob, sub_val in zip((h_dense, h_sparse, h_complex), report.expectations, strict=True):
         ref_val = _full_expectation(psi_full, ob)
         assert abs(sub_val - ref_val) < 1e-13
 
@@ -385,3 +387,132 @@ def test_strict_lazy_imports_subprocess() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("occ", [(), (2,), (1, 4), (0, 1, 2, 4, 5), tuple(range(6))])
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_general_number_conserving_gates(occ, dtype):
+    rng = np.random.default_rng(430)
+    matrix = np.zeros((16, 16), dtype=np.complex128)
+    for weight in range(5):
+        block = [i for i in range(16) if i.bit_count() == weight]
+        random = rng.normal(size=(len(block), len(block)))
+        random = random + 1j * rng.normal(size=random.shape)
+        matrix[np.ix_(block, block)] = np.linalg.qr(random)[0]
+    theta = Parameter("theta")
+    c = Circuit(6, global_phase=0.14).rz(0.2, 4).cswap(4, 0, 2).crz(theta, 5, 0)
+    c = c.unitary(matrix, 4, 1, 0, 5).u(0.0, 0.3, -0.6, 2).rx(0.0, 3)
+    c = c.cswap(2, 1, 5).unitary(matrix.conj().T, 1, 5, 2, 0)
+    word = PauliString("XYIXXI")
+    sim = SymmetrySubspaceSimulator(SubspaceSimConfig(dtype=dtype))
+    report = sim.simulate(c, occ, word, {"theta": 0.31})
+    prep = Circuit(6, global_phase=0.14)
+    for q in occ:
+        prep = prep.x(q)
+    for op in c.operations:
+        prep = prep.append(op)
+    dense = CheckpointStatevectorSimulator().statevector(prep, {"theta": 0.31})
+    tol = 2e-6 if dtype == "complex64" else 1e-12
+    np.testing.assert_allclose(sim.expand_statevector(report), dense, atol=tol)
+    np.testing.assert_allclose(report.expectations, [_full_expectation(dense, word)], atol=tol)
+
+
+def test_wide_particle_and_hole_sectors():
+    sim = SymmetrySubspaceSimulator(SubspaceSimConfig(max_memory_mb=4))
+    report = sim.simulate(Circuit(1100).swap(0, 1099), (0,), PauliString("I" * 1099 + "Z"))
+    assert report.full_dim == 1 << 1100
+    assert report.compression_ratio == math.inf
+    assert report.subspace_dim == 1100
+    assert report.expectations == (-1.0,)
+    assert report.statevector_subspace[0] == 1
+
+    # Two holes and a four-wire transition that spans the 64-bit word boundary.
+    wires = (69, 0, 30, 4)
+    matrix = np.eye(16, dtype=complex)
+    matrix[np.ix_([3, 12], [3, 12])] = np.array([[1, -1], [1, 1]]) / np.sqrt(2)
+    occ = tuple(q for q in range(70) if q not in wires[:2])
+    pauli = PauliString("".join("X" if q in wires else "I" for q in range(70)))
+    report = sim.simulate(Circuit(70).unitary(matrix, *wires), occ, pauli)
+    assert report.subspace_dim == math.comb(70, 2)
+    np.testing.assert_allclose(report.expectations, [1.0], atol=1e-12)
+    sector = _get_sector(70, 68)
+    assert sector.pascal.shape == (71, 4)
+    np.testing.assert_array_equal(sector.rank(sector.basis), np.arange(sector.dim))
+
+
+def test_general_gate_validation_checks_bound_values():
+    theta = Parameter("theta")
+    sim = SymmetrySubspaceSimulator()
+    sim.simulate(Circuit(4).rx(theta, 0), (0,), bindings={"theta": 0.0})
+    with pytest.raises(ValidationError, match="particle number"):
+        sim.simulate(Circuit(4).rx(theta, 0), (0,), bindings={"theta": 0.2})
+    matrix = np.eye(8)
+    matrix[[0, 7]] = matrix[[7, 0]]
+    with pytest.raises(ValidationError, match="particle number"):
+        sim.simulate(Circuit(4).unitary(matrix, 2, 0, 3), (0,))
+
+
+def test_subspace_budget_and_streamed_hamiltonian():
+    from openqml.errors import ResourceError
+
+    assert SubspaceSimConfig().max_subspace_dim is None
+    with pytest.raises(ResourceError, match="memory budget"):
+        SymmetrySubspaceSimulator(SubspaceSimConfig(max_memory_mb=0.001)).simulate(
+            Circuit(20), (0, 1)
+        )
+    with pytest.raises(ValidationError, match="max_subspace_dim"):
+        SymmetrySubspaceSimulator(SubspaceSimConfig(max_subspace_dim=10)).simulate(
+            Circuit(6), (0, 1, 2)
+        )
+    c = Circuit(6).unitary(_givens_matrix(0.51), 0, 2).swap(1, 3)
+    h = Hamiltonian(
+        tuple(
+            PauliString(word)
+            for word in (
+                "XIXIII",
+                "YIYIII",
+                "IIXIXI",
+                "ZZIIII",
+                "IZIZII",
+                "IIZZII",
+                "IIIIII",
+                "XXYYII",
+            )
+        )
+    )
+    low = SymmetrySubspaceSimulator(SubspaceSimConfig(max_memory_mb=0.008))
+    expected = SymmetrySubspaceSimulator().simulate(c, (0, 1, 4), h)
+    actual = low.simulate(c, (0, 1, 4), h)
+    np.testing.assert_allclose(actual.expectations, expected.expectations, atol=1e-12)
+    sector = _get_sector(8, 3, 128)
+    sector.get_idx1(0)
+    assert sector.cache_bytes <= sector.cache_limit
+
+
+def test_checkpoint_batch_is_chunked_within_memory_budget(monkeypatch):
+    from openqml.errors import ResourceError
+
+    theta = Parameter("theta")
+    c = Circuit(4).ry(theta, 0).cx(0, 3).ry(theta * 0.4, 1)
+    bindings = {"theta": np.linspace(-1.0, 1.0, 24)}
+    obs = (PauliString("ZIII"), PauliString("IZII"))
+    cot = np.column_stack((np.ones(24), np.linspace(-0.1, 0.3, 24)))
+    expected = CheckpointStatevectorSimulator().adjoint_vjp_checkpointed(
+        c, obs, bindings, cotangents=cot
+    )
+    seen = []
+    original = CheckpointStatevectorSimulator._adjoint_chunk
+
+    def tracked(*args):
+        seen.append(args[4].shape[0])
+        return original(*args)
+
+    monkeypatch.setattr(CheckpointStatevectorSimulator, "_adjoint_chunk", staticmethod(tracked))
+    low = CheckpointStatevectorSimulator(SubspaceSimConfig(max_memory_mb=0.02))
+    actual = low.adjoint_vjp_checkpointed(c, obs, bindings, cotangents=cot)
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
+    assert sum(seen) == 24 and len(seen) > 1
+    with pytest.raises(ResourceError, match="memory budget"):
+        CheckpointStatevectorSimulator(
+            SubspaceSimConfig(max_memory_mb=0.001)
+        ).adjoint_vjp_checkpointed(c, obs, {"theta": 0.5})

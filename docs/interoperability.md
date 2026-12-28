@@ -251,6 +251,15 @@ Parameter-free expression subgraphs fold automatically at conversion boundaries 
 
 Call `openqml.interop_capabilities(target)` to inspect target support for mid-circuit measurements and dynamic control flow. Static deferred-measurement conversion requires a program without runtime classical bit writes. Unsupported host callbacks or control constructs raise `ConversionError` or `ValidationError`.
 
+The gate-modifier and deferred-measurement lowerers support controlled
+multi-qubit unitary operations, including custom matrices. Specialized
+gate decompositions remain available; the generic path stores the exact
+controlled local matrix in the IR, subject to the active memory budget.
+A target without arbitrary-unitary support still requires decomposition into
+its supported gate set. Dynamic matrix operands are validated and stored as
+immutable unitary matrices. In the dynamic interpreter and deferred lowering,
+classical bits begin at zero until measured or assigned.
+
 ## Hardware targets and canonicalization
 
 Specify native gate sets explicitly when targeting hardware topologies:

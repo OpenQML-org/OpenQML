@@ -319,3 +319,114 @@ def test_export_qir_required_num_results_includes_unmeasured_if_else_reads() -> 
     )
     ir_text = export_qir(c, profile="adaptive")
     assert '"required_num_results"="2"' in ir_text
+
+
+@pytest.mark.parametrize("exponent", [1.0, -0.5])
+def test_control_modifiers_arbitrary_local_unitary(exponent):
+    from openqml.interop.gate_synthesis import circuit_to_unitary
+    from openqml.ir.core import Operation
+
+    rng = np.random.default_rng(517)
+    z = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
+    basis = np.linalg.qr(z)[0]
+    phases = np.array([-0.7, 1.2, -0.3, 0.5])
+    matrix = (basis * np.exp(1j * phases)) @ basis.conj().T
+    powered = (basis * np.exp(1j * exponent * phases)) @ basis.conj().T
+    op = Operation("unitary", (3, 0), matrix=matrix)
+    mods = [GateModifier("ctrl"), GateModifier("negctrl"), GateModifier("pow", exponent)]
+    lowerer = GateModifierLowerer()
+    lowered_ops = lowerer.lower_operation(op, mods, control_wires=(2, 1))
+    lowered = lowerer.lower_circuit(
+        Circuit(4, operations=(op,), global_phase=0.2), mods, control_wires=(2, 1)
+    )
+    idx = [2 + (a << 0) + (b << 3) for a in (0, 1) for b in (0, 1)]
+    expected = np.eye(16, dtype=complex)
+    expected[np.ix_(idx, idx)] = powered
+    np.testing.assert_allclose(
+        circuit_to_unitary(Circuit(4, operations=tuple(lowered_ops))), expected, atol=1e-11
+    )
+    expected[np.ix_(idx, idx)] *= np.exp(0.2j * exponent)
+    np.testing.assert_allclose(circuit_to_unitary(lowered), expected, atol=1e-11)
+
+
+def test_uncontrolled_single_gate_modifier_keeps_unitary_phase():
+    from openqml.interop.gate_synthesis import circuit_to_unitary
+    from openqml.ir.core import Operation
+
+    lowerer = GateModifierLowerer()
+    ops = lowerer.lower_operation(Operation("p", (0,), (0.82,)), [GateModifier("inv")])
+    np.testing.assert_allclose(
+        circuit_to_unitary(Circuit(1, operations=tuple(ops))),
+        np.diag([1.0, np.exp(-0.82j)]),
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize("gate", ["ccx", "unitary"])
+def test_deferred_measurement_general_nested_unitary(gate):
+    target = (
+        DynamicOp("ccx", (2, 3, 4))
+        if gate == "ccx"
+        else DynamicOp("unitary", (4, 2), matrix=np.kron([[0, 1], [1, 0]], np.eye(2)))
+    )
+    program = DynamicProgramIR(
+        5,
+        3,
+        operations=(
+            # The unmeasured classical bit begins at zero.
+            IfElseBlock(2, 0, (DynamicOp("x", (2,)), DynamicOp("x", (3,)))),
+            DynamicOp("h", (0,)),
+            DynamicOp("h", (1,)),
+            DynamicOp("measure", (0,), clbits=(0,)),
+            DynamicOp("measure", (1,), clbits=(1,)),
+            IfElseBlock(0, 1, (IfElseBlock(1, 0, (target,)),)),
+            DynamicOp("measure", (4,), clbits=(2,)),
+        ),
+    )
+    lowerer = DynamicControlFlowLowerer()
+    c, report = lowerer.lower_by_deferred_measurement_with_report(program)
+    psi = np.asarray(statevector(c))
+    wires = report.metadata["clbit_wires"]
+    probs = {}
+    for index, probability in enumerate(np.abs(psi) ** 2):
+        bits = "".join(str((index >> (c.num_qubits - 1 - wires[j])) & 1) for j in range(3))
+        probs[bits] = probs.get(bits, 0.0) + probability
+    expected = {"000": 0.25, "010": 0.25, "101": 0.25, "110": 0.25}
+    np.testing.assert_allclose(
+        [probs[bits] for bits in expected], list(expected.values()), atol=1e-12
+    )
+    assert sum(prob for bits, prob in probs.items() if bits not in expected) < 1e-12
+    counts, _ = lowerer.simulate_dynamic(program, shots=600, seed=125)
+    assert set(counts) == set(expected)
+    np.testing.assert_allclose(
+        [counts[bits] / 600 for bits in expected], list(expected.values()), atol=0.08
+    )
+
+
+def test_dynamic_matrix_payload_is_validated_and_owned():
+    with pytest.raises(ValidationError, match="not unitary"):
+        DynamicOp("unitary", (0,), matrix=2 * np.eye(2))
+    with pytest.raises(ValidationError, match="matrix"):
+        DynamicOp("unitary", (0,))
+    with pytest.raises(ValidationError, match="matrix payload"):
+        DynamicOp("h", (0,), matrix=np.eye(2))
+    matrix = np.array([[0, 1], [1, 0]], dtype=complex)
+    op = DynamicOp("unitary", (0,), matrix=matrix)
+    matrix[:] = 0
+    np.testing.assert_array_equal(op.matrix, [[0, 1], [1, 0]])
+
+
+def test_controlled_matrix_and_dynamic_statevector_memory_guard():
+    from openqml.compute.kernel import ComputePolicy, compute_context
+    from openqml.errors import ResourceError
+    from openqml.ir.core import Operation
+
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.01)):
+        with pytest.raises(ResourceError, match="Controlled local gate matrix"):
+            GateModifierLowerer().lower_operation(
+                Operation("swap", (0, 1)),
+                [GateModifier("ctrl", num_controls=4)],
+                control_wires=(2, 3, 4, 5),
+            )
+        with pytest.raises(ResourceError, match="Dynamic statevector"):
+            DynamicControlFlowLowerer().simulate_dynamic(DynamicProgramIR(30, 0), shots=1)

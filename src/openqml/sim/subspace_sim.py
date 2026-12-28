@@ -16,7 +16,8 @@ import numpy as np
 from .._math import _popcount_uint
 from ..autodiff._common import _binding_columns, _names, _observables, _real_array
 from ..autodiff.adjoint import _costate, _derivative_matrix
-from ..errors import ValidationError
+from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
+from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, _require_circuit, integer
 from ..ir.observables import (
     Hamiltonian,
@@ -26,12 +27,12 @@ from ..ir.observables import (
     _pauli_terms,
 )
 from ._device_ops import matrix_cotangent
-from .dense import _apply_matrix, _gate_matrix, _TensorOps
+from .dense import _apply_matrix, _gate_matrix, _numpy_gate_matrix, _TensorOps
 
 _DIAG_1Q_GATES = frozenset({"id", "i", "z", "s", "sdg", "t", "tdg", "rz", "p"})
 _DIAG_2Q_GATES = frozenset({"cz", "cp", "rzz"})
-_HOP_2Q_GATES = frozenset({"swap", "iswap", "xx_plus_yy", "givens"})
-_SUPPORTED_SUBSPACE_GATES = _DIAG_1Q_GATES | _DIAG_2Q_GATES | _HOP_2Q_GATES | {"unitary", "barrier"}
+_HOP_2Q_GATES = frozenset({"swap", "iswap"})
+_FAST_SUBSPACE_GATES = _DIAG_1Q_GATES | _DIAG_2Q_GATES | _HOP_2Q_GATES | {"barrier"}
 _UNSET = object()
 
 _U1_FORBIDDEN_2Q_R = np.array([0, 0, 0, 1, 1, 2, 2, 3, 3, 3], dtype=np.intp)
@@ -41,6 +42,8 @@ _BYTE_VALS = np.arange(256, dtype=np.uint16)
 _IS_LITTLE_ENDIAN = sys.byteorder == "little"
 
 _MAX_SECTOR_CACHE_ENTRIES = 32
+_MAX_SECTOR_CACHE_BYTES = 128 * 2**20
+_MAX_SECTOR_AUX_BYTES = 32 * 2**20
 _MAX_OBS_CACHE_PER_SECTOR = 64
 _MAX_CACHED_OBS_NNZ = 4_000_000
 _CSR_MIN_NNZ = 512
@@ -188,11 +191,6 @@ def _build_subspace_basis(n: int, k: int) -> np.ndarray:
     return dp[k]
 
 
-def _generate_subspace_basis(n: int, k: int) -> np.ndarray:
-    """Generate sorted uint64 basis integers of length C(n, k) with Hamming weight k."""
-    return _build_subspace_basis(n, k)
-
-
 def _combinadic_rank(states: np.ndarray, pascal: np.ndarray, k: int) -> np.ndarray:
     """Map 1D/2D uint64 states of Hamming weight k to lexicographical rank in [0, C(n, k))."""
     if states.ndim == 2:
@@ -290,6 +288,25 @@ class _CompiledObservable:
         self._eval_count = 0
 
 
+def _sector_storage(n: int, k: int, dim: int) -> tuple[int, int]:
+    """Estimate basis and particle/hole ranking table storage in bytes."""
+    basis_bytes = dim * 8 * max(1, (n + 63) // 64)
+    rank_weight = min(k, n - k)
+    if not rank_weight:
+        return basis_bytes, 8
+    max_c = math.comb(n, min(rank_weight + 1, n // 2))
+    entry_bytes = 8 if max_c < (1 << 62) else 8 + sys.getsizeof(max_c)
+    return basis_bytes, (n + 1) * (rank_weight + 2) * entry_bytes
+
+
+def _require_workspace(required: int, budget: int, label: str) -> None:
+    if required > budget:
+        raise ResourceError(
+            f"{label} requires at least {required} bytes of modeled workspace; "
+            f"memory budget is {budget} bytes."
+        )
+
+
 class _SubspaceSector:
     """Cached basis, Pascal table, byte slices, and index maps for a fixed (n, k) sector."""
 
@@ -300,6 +317,10 @@ class _SubspaceSector:
         "idx_dtype",
         "basis",
         "pascal",
+        "rank_weight",
+        "resident_bytes",
+        "cache_limit",
+        "cache_bytes",
         "_idx1_cache",
         "_idx0_cache",
         "_byte_cache",
@@ -310,14 +331,22 @@ class _SubspaceSector:
         "_lock",
     )
 
-    def __init__(self, n: int, k: int) -> None:
+    def __init__(self, n: int, k: int, cache_limit: int = _MAX_SECTOR_AUX_BYTES) -> None:
         self.n = n
         self.k = k
         self.basis = _build_subspace_basis(n, k)
         self.basis.setflags(write=False)
         self.dim = int(self.basis.shape[0])
         self.idx_dtype = np.int32 if self.dim < (1 << 31) else np.int64
-        self.pascal = _pascal_table(n, k)
+        self.rank_weight = min(k, n - k)
+        self.pascal = (
+            _pascal_table(n, self.rank_weight)
+            if self.rank_weight
+            else np.zeros((1, 1), dtype=np.int64)
+        )
+        self.resident_bytes = sum(_sector_storage(n, k, self.dim))
+        self.cache_limit = cache_limit
+        self.cache_bytes = 0
         self.pascal.setflags(write=False)
         self._idx1_cache: dict[int, np.ndarray] = {}
         self._idx0_cache: dict[int, np.ndarray] = {}
@@ -325,8 +354,31 @@ class _SubspaceSector:
         self._pair_hop_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._pair_11_cache: dict[tuple[int, int], np.ndarray] = {}
         self._pair_00_cache: dict[tuple[int, int], np.ndarray] = {}
-        self._obs_cache: OrderedDict[object, _CompiledObservable] = OrderedDict()
+        self._obs_cache: dict[object, _CompiledObservable] = {}
         self._lock = threading.RLock()
+
+    def rank(self, states: np.ndarray) -> np.ndarray:
+        if not self.rank_weight:
+            return np.zeros(states.shape[0], dtype=np.int64)
+        if self.k == self.rank_weight:
+            return _combinadic_rank(states, self.pascal, self.rank_weight)
+        full_mask = (1 << self.n) - 1
+        if states.ndim == 1:
+            holes = states ^ np.uint64(full_mask)
+        else:
+            holes = states ^ _int_to_words(full_mask, states.shape[1])
+        return self.dim - 1 - _combinadic_rank(holes, self.pascal, self.rank_weight)
+
+    def _remember(self, cache, key, value, size: int):
+        with self._lock:
+            if key in cache:
+                return cache[key]
+            # Include a conservative allowance for Python objects and dictionary entries.
+            size += 256
+            if size <= self.cache_limit - self.cache_bytes:
+                cache[key] = value
+                self.cache_bytes += size
+        return value
 
     def get_byte(self, byte_idx: int) -> np.ndarray:
         arr = self._byte_cache.get(byte_idx)
@@ -351,7 +403,7 @@ class _SubspaceSector:
                     b = (byte_idx & 7) << 3
                     arr = ((self.basis[:, w] >> np.uint64(b)) & np.uint64(0xFF)).astype(np.uint8)
             arr.setflags(write=False)
-            self._byte_cache[byte_idx] = arr
+            arr = self._remember(self._byte_cache, byte_idx, arr, arr.nbytes)
         return arr
 
     def get_idx1(self, q: int) -> np.ndarray:
@@ -361,7 +413,7 @@ class _SubspaceSector:
                 self.idx_dtype, copy=False
             )
             arr.setflags(write=False)
-            self._idx1_cache[q] = arr
+            arr = self._remember(self._idx1_cache, q, arr, arr.nbytes)
         return arr
 
     def get_idx0(self, q: int) -> np.ndarray:
@@ -371,7 +423,7 @@ class _SubspaceSector:
                 self.idx_dtype, copy=False
             )
             arr.setflags(write=False)
-            self._idx0_cache[q] = arr
+            arr = self._remember(self._idx0_cache, q, arr, arr.nbytes)
         return arr
 
     def get_pair_hop(self, q0: int, q1: int) -> tuple[np.ndarray, np.ndarray]:
@@ -390,7 +442,7 @@ class _SubspaceSector:
             idx_01.setflags(write=False)
             idx_10.setflags(write=False)
             pair = (idx_01, idx_10)
-            self._pair_hop_cache[(a, b)] = pair
+            pair = self._remember(self._pair_hop_cache, (a, b), pair, idx_01.nbytes + idx_10.nbytes)
         return (pair[1], pair[0]) if swapped else pair
 
     def get_pair_11(self, q0: int, q1: int) -> np.ndarray:
@@ -403,7 +455,7 @@ class _SubspaceSector:
             m_b = _bit_is_set(self.basis, self.n, key[1])
             arr = np.flatnonzero(m_a & m_b).astype(self.idx_dtype, copy=False)
             arr.setflags(write=False)
-            self._pair_11_cache[key] = arr
+            arr = self._remember(self._pair_11_cache, key, arr, arr.nbytes)
         return arr
 
     def get_pair_00(self, q0: int, q1: int) -> np.ndarray:
@@ -416,45 +468,56 @@ class _SubspaceSector:
             m_b = _bit_is_set(self.basis, self.n, key[1])
             arr = np.flatnonzero((~m_a) & (~m_b)).astype(self.idx_dtype, copy=False)
             arr.setflags(write=False)
-            self._pair_00_cache[key] = arr
+            arr = self._remember(self._pair_00_cache, key, arr, arr.nbytes)
         return arr
 
     def get_compiled_observable(self, observable) -> _CompiledObservable:
         with self._lock:
             cached = self._obs_cache.get(observable)
             if cached is not None:
-                self._obs_cache.move_to_end(observable)
                 return cached
         compiled = _compile_observable(self, observable)
         nnz = 0 if compiled.all_src is None else int(compiled.all_src.size)
         if nnz <= _MAX_CACHED_OBS_NNZ:
+            # Reserve storage for the lazy CSR representation as well.
+            size = sum(
+                arr.nbytes
+                for arr in (compiled.diag_vec, compiled.all_src, compiled.all_dst, compiled.all_w)
+                if arr is not None
+            )
+            if nnz >= _CSR_MIN_NNZ:
+                size += nnz * 24 + (self.dim + 1) * 8
             with self._lock:
-                self._obs_cache[observable] = compiled
-                self._obs_cache.move_to_end(observable)
-                while len(self._obs_cache) > _MAX_OBS_CACHE_PER_SECTOR:
-                    self._obs_cache.popitem(last=False)
+                if len(self._obs_cache) < _MAX_OBS_CACHE_PER_SECTOR:
+                    return self._remember(self._obs_cache, observable, compiled, size)
         return compiled
 
 
-_SECTOR_CACHE: OrderedDict[tuple[int, int], _SubspaceSector] = OrderedDict()
+_SECTOR_CACHE: OrderedDict[tuple[int, int, int], _SubspaceSector] = OrderedDict()
 _SECTOR_CACHE_LOCK = threading.RLock()
 
 
-def _get_sector(n: int, k: int) -> _SubspaceSector:
-    key = (n, k)
+def _get_sector(n: int, k: int, cache_limit: int = _MAX_SECTOR_AUX_BYTES) -> _SubspaceSector:
+    key = (n, k, cache_limit)
     with _SECTOR_CACHE_LOCK:
         sector = _SECTOR_CACHE.get(key)
         if sector is not None:
             _SECTOR_CACHE.move_to_end(key)
             return sector
-    sector = _SubspaceSector(n, k)
+    sector = _SubspaceSector(n, k, cache_limit)
+    if sector.resident_bytes + cache_limit > _MAX_SECTOR_CACHE_BYTES or not cache_limit:
+        return sector
     with _SECTOR_CACHE_LOCK:
         existing = _SECTOR_CACHE.get(key)
         if existing is not None:
             _SECTOR_CACHE.move_to_end(key)
             return existing
         _SECTOR_CACHE[key] = sector
-        while len(_SECTOR_CACHE) > _MAX_SECTOR_CACHE_ENTRIES:
+        while (
+            len(_SECTOR_CACHE) > _MAX_SECTOR_CACHE_ENTRIES
+            or sum(v.resident_bytes + v.cache_limit for v in _SECTOR_CACHE.values())
+            > _MAX_SECTOR_CACHE_BYTES
+        ):
             _SECTOR_CACHE.popitem(last=False)
     return sector
 
@@ -496,7 +559,6 @@ def _compile_observable(sector: _SubspaceSector, observable) -> _CompiledObserva
     n = sector.n
     k = sector.k
     basis = sector.basis
-    pascal = sector.pascal
     idx_dtype = sector.idx_dtype
 
     const_offset = 0.0
@@ -581,7 +643,7 @@ def _compile_observable(sector: _SubspaceSector, observable) -> _CompiledObserva
                     continue
                 src_idx = cand_idx[valid]
                 dst_states = basis[src_idx] ^ flip_words[None, :]
-            dst_idx = _combinadic_rank(dst_states, pascal, k).astype(idx_dtype, copy=False)
+            dst_idx = sector.rank(dst_states).astype(idx_dtype, copy=False)
 
         src_states = basis[src_idx]
         w = np.zeros(src_idx.size, dtype=np.complex128)
@@ -642,6 +704,8 @@ def _eval_compiled_observable(
     state: np.ndarray,
     compiled: _CompiledObservable,
     probs: np.ndarray | None,
+    *,
+    allow_csr: bool = True,
 ) -> tuple[float, np.ndarray | None]:
     total = 0.0
     if compiled.diag_vec is not None:
@@ -658,6 +722,7 @@ def _eval_compiled_observable(
         csr = compiled._csr
         if (
             csr is None
+            and allow_csr
             and nnz >= _CSR_MIN_NNZ
             and (nnz <= _CSR_EAGER_MAX_NNZ or compiled._eval_count >= 1)
         ):
@@ -756,7 +821,7 @@ class SubspaceSimConfig:
     """Configuration for symmetry-subspace and checkpointed statevector simulators."""
 
     max_qubits: int | None = None
-    max_subspace_dim: int = 1 << 20
+    max_subspace_dim: int | None = None
     max_memory_mb: float | None = None
     tolerance: float = 1e-12
     dtype: str = "complex128"
@@ -765,7 +830,8 @@ class SubspaceSimConfig:
     def __post_init__(self) -> None:
         if self.max_qubits is not None:
             integer(self.max_qubits, "max_qubits", 1)
-        integer(self.max_subspace_dim, "max_subspace_dim", 1)
+        if self.max_subspace_dim is not None:
+            integer(self.max_subspace_dim, "max_subspace_dim", 1)
         if (
             not isinstance(self.tolerance, (int, float))
             or isinstance(self.tolerance, bool)
@@ -874,16 +940,42 @@ class SymmetrySubspaceSimulator:
                     "2-qubit unitary gate does not conserve U(1) particle number."
                 )
         else:
-            raise ValidationError(
-                f"Subspace simulator supports 1- or 2-qubit unitary gates; got "
-                f"{num_gate_qubits} qubits."
+            weights = np.fromiter(
+                (i.bit_count() for i in range(matrix.shape[0])),
+                dtype=np.intp,
+                count=matrix.shape[0],
             )
+            for row, weight in enumerate(weights):
+                if np.any(np.abs(matrix[row, weights != weight]) > tol):
+                    raise ValidationError(
+                        f"{num_gate_qubits}-qubit unitary gate does not conserve "
+                        "U(1) particle number."
+                    )
+
+    @staticmethod
+    def _apply_conserving_matrix(state, sector, matrix, qubits) -> None:
+        """Apply each local particle-number block, keeping spectator bits fixed."""
+        local_dim = matrix.shape[0]
+        patterns = np.zeros(sector.dim, dtype=np.intp)
+        for q in qubits:
+            patterns <<= 1
+            patterns |= _bit_is_set(sector.basis, sector.n, q)
+        order = np.argsort(patterns, kind="stable")
+        counts = np.bincount(patterns, minlength=local_dim)
+        offsets = np.empty(local_dim + 1, dtype=np.intp)
+        offsets[0] = 0
+        np.cumsum(counts, out=offsets[1:])
+        blocks: dict[int, list[int]] = {}
+        for pattern in np.flatnonzero(counts):
+            blocks.setdefault(int(pattern).bit_count(), []).append(int(pattern))
+        for block in blocks.values():
+            # Sorting by local bits preserves ascending spectator order within each pattern.
+            indices = np.stack([order[offsets[p] : offsets[p + 1]] for p in block])
+            state[indices] = matrix[np.ix_(block, block)] @ state[indices]
 
     def expand_statevector(self, report: SubspaceSimReport) -> np.ndarray:
         """Expand a subspace statevector into the full 2^n Hilbert space."""
-        from ..compute.kernel import check_qubit_memory_budget
-
-        check_qubit_memory_budget(
+        budget = check_qubit_memory_budget(
             report.num_qubits,
             exponent_scale=1,
             itemsize=report.statevector_subspace.dtype.itemsize,
@@ -891,9 +983,26 @@ class SymmetrySubspaceSimulator:
             max_memory_mb=self.config.max_memory_mb,
             label="Expanded dense statevector",
         )
-        sector = _get_sector(report.num_qubits, report.particle_number)
+        if report.num_qubits >= sys.maxsize.bit_length():
+            raise ResourceError("Expanded dense statevector exceeds NumPy index capacity.")
+        if (
+            not 0 <= report.particle_number <= report.num_qubits
+            or report.full_dim != 1 << report.num_qubits
+            or report.subspace_dim != math.comb(report.num_qubits, report.particle_number)
+            or report.statevector_subspace.shape != (report.subspace_dim,)
+        ):
+            raise ValidationError("Inconsistent subspace report dimensions.")
+        basis_bytes = report.subspace_dim * 8
+        _require_workspace(
+            report.full_dim * report.statevector_subspace.dtype.itemsize
+            + report.statevector_subspace.nbytes
+            + 4 * basis_bytes,
+            budget,
+            "Expanded dense statevector",
+        )
+        basis = _build_subspace_basis(report.num_qubits, report.particle_number)
         full = np.zeros(report.full_dim, dtype=report.statevector_subspace.dtype)
-        full[sector.basis] = report.statevector_subspace
+        full[basis] = report.statevector_subspace
         return full
 
     def simulate(
@@ -919,28 +1028,34 @@ class SymmetrySubspaceSimulator:
         occ = _normalize_occupation(initial_occupation, n)
         k = len(occ)
         subspace_dim = math.comb(n, k)
-        if subspace_dim > self.config.max_subspace_dim:
+        if self.config.max_subspace_dim is not None and subspace_dim > self.config.max_subspace_dim:
             raise ValidationError(
                 f"Subspace dimension C({n}, {k})={subspace_dim} exceeds "
                 f"max_subspace_dim={self.config.max_subspace_dim}."
             )
-        full_dim = 1 << n
-
-        obs_tuple = _normalize_observables(observables, n)
-        resolved = _normalize_scalar_bindings(circuit, bindings)
-
-        # Validate all gates before allocating subspace arrays.
-        for op in circuit.operations:
-            if op.name not in _SUPPORTED_SUBSPACE_GATES:
-                raise ValidationError(
-                    f"Gate {op.name!r} does not conserve U(1) particle number or is "
-                    f"unsupported in subspace mode."
-                )
-
-        sector = _get_sector(n, k)
+        budget = resolve_memory_budget_bytes(self.config.max_memory_mb)
         cdtype = np.dtype(self.config.dtype)
         ctype = cdtype.type
         rtype = np.float32 if cdtype == np.complex64 else np.float64
+        if subspace_dim > sys.maxsize:
+            raise ResourceError("Subspace dimension exceeds NumPy index capacity.")
+        basis_bytes, pascal_bytes = _sector_storage(n, k, subspace_dim)
+        # Account for Pascal construction, ranking, gather/scatter and readout scratch.
+        base_workspace = 4 * basis_bytes + pascal_bytes + subspace_dim * (6 * cdtype.itemsize + 64)
+        _require_workspace(base_workspace, budget, "Symmetry subspace")
+        full_dim = 1 << n
+        obs_tuple = _normalize_observables(observables, n)
+        resolved = _normalize_scalar_bindings(circuit, bindings)
+        max_width = max(
+            (len(op.qubits) for op in circuit.operations if op.name not in _FAST_SUBSPACE_GATES),
+            default=0,
+        )
+        gate_workspace = 48 << (2 * max_width) if max_width else 0
+        required = base_workspace + gate_workspace
+        _require_workspace(required, budget, "Symmetry subspace")
+        cache_limit = min(_MAX_SECTOR_AUX_BYTES, (budget - required) // 2)
+        readout_workspace = budget - required - cache_limit
+        sector = _get_sector(n, k, cache_limit)
         state = np.zeros(subspace_dim, dtype=cdtype)
 
         if k == 0 or k == n:
@@ -948,8 +1063,15 @@ class SymmetrySubspaceSimulator:
         else:
             pascal = sector.pascal
             init_rank = 0
-            for j, pos in enumerate(sorted(n - 1 - q for q in occ), start=1):
+            if k == sector.rank_weight:
+                positions = sorted(n - 1 - q for q in occ)
+            else:
+                occupied = set(occ)
+                positions = (pos for pos in range(n) if n - 1 - pos not in occupied)
+            for j, pos in enumerate(positions, start=1):
                 init_rank += int(pascal[pos, j])
+            if k != sector.rank_weight:
+                init_rank = subspace_dim - 1 - init_rank
         state[init_rank] = 1.0
 
         use_idx1 = k <= (n >> 1)
@@ -1050,51 +1172,11 @@ class SymmetrySubspaceSimulator:
                     ij = ctype(1j)
                     state[idx_01] = ij * state[idx_10]
                     state[idx_10] = ij * a01
-            elif name == "givens":
-                if pending_1q or pending_byte_2q:
-                    global_factor *= _flush_pending_diagonal(
-                        state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
-                    )
-                q0, q1 = op.qubits
-                idx_01, idx_10 = sector.get_pair_hop(q0, q1)
-                if idx_01.size:
-                    theta = float(op.params[0].evaluate(resolved))
-                    c = rtype(math.cos(theta))
-                    s = rtype(math.sin(theta))
-                    a01 = state[idx_01]
-                    a10 = state[idx_10]
-                    out01 = a01 * c
-                    out01 -= a10 * s
-                    a10 *= c
-                    a10 += a01 * s
-                    state[idx_01] = out01
-                    state[idx_10] = a10
-            elif name == "xx_plus_yy":
-                if pending_1q or pending_byte_2q:
-                    global_factor *= _flush_pending_diagonal(
-                        state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
-                    )
-                q0, q1 = op.qubits
-                idx_01, idx_10 = sector.get_pair_hop(q0, q1)
-                if idx_01.size:
-                    theta = float(op.params[0].evaluate(resolved))
-                    beta = float(op.params[1].evaluate(resolved)) if len(op.params) > 1 else 0.0
-                    c = rtype(math.cos(0.5 * theta))
-                    s = math.sin(0.5 * theta)
-                    off01 = ctype(-1j * s * cmath.exp(-1j * beta))
-                    off10 = ctype(-1j * s * cmath.exp(1j * beta))
-                    a01 = state[idx_01]
-                    a10 = state[idx_10]
-                    out01 = a01 * c
-                    out01 += a10 * off01
-                    a10 *= c
-                    a10 += a01 * off10
-                    state[idx_01] = out01
-                    state[idx_10] = a10
-            elif name == "unitary":
-                mat = np.asarray(op.matrix, dtype=cdtype)
+            else:
                 nq = len(op.qubits)
+                mat = _numpy_gate_matrix(name, [p.evaluate(resolved) for p in op.params], op.matrix)
                 self._validate_unitary_u1(mat, nq)
+                mat = mat.astype(cdtype, copy=False)
                 if nq == 1:
                     q = op.qubits[0]
                     d0 = complex(mat[0, 0])
@@ -1119,6 +1201,9 @@ class SymmetrySubspaceSimulator:
                         global_factor *= _flush_pending_diagonal(
                             state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
                         )
+                    if nq > 2:
+                        self._apply_conserving_matrix(state, sector, mat, op.qubits)
+                        continue
                     q0, q1 = op.qubits
                     u00 = mat[0, 0]
                     u11 = mat[3, 3]
@@ -1163,20 +1248,37 @@ class SymmetrySubspaceSimulator:
             probs: np.ndarray | None = None
             exp_list: list[float] = []
             for ob in obs_tuple:
-                compiled = sector.get_compiled_observable(ob)
-                val, probs = _eval_compiled_observable(state, compiled, probs)
+                terms = _pauli_terms(ob)
+                if subspace_dim * 96 * len(terms) <= readout_workspace:
+                    compiled = sector.get_compiled_observable(ob)
+                    val, probs = _eval_compiled_observable(state, compiled, probs)
+                    del compiled
+                else:
+                    # Keep peak readout scratch independent of Hamiltonian term count.
+                    val = 0.0
+                    for term in terms:
+                        compiled = _compile_observable(sector, term)
+                        contribution, probs = _eval_compiled_observable(
+                            state, compiled, probs, allow_csr=False
+                        )
+                        val += contribution
+                        del compiled
                 exp_list.append(val)
             expectations = tuple(exp_list)
         else:
             expectations = ()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        try:
+            compression_ratio = full_dim / subspace_dim
+        except OverflowError:
+            compression_ratio = math.inf
         return SubspaceSimReport(
             num_qubits=n,
             particle_number=k,
             subspace_dim=subspace_dim,
             full_dim=full_dim,
-            compression_ratio=full_dim / subspace_dim,
+            compression_ratio=compression_ratio,
             statevector_subspace=state,
             expectations=expectations,
             elapsed_ms=elapsed_ms,
@@ -1204,16 +1306,23 @@ class CheckpointStatevectorSimulator:
             raise ValidationError(
                 "CheckpointStatevectorSimulator requires a unitary circuit without effects."
             )
-        from ..compute.kernel import check_qubit_memory_budget
-
-        check_qubit_memory_budget(
+        itemsize = np.dtype(self.config.dtype).itemsize
+        budget = check_qubit_memory_budget(
             circuit.num_qubits,
             exponent_scale=1,
-            itemsize=np.dtype(self.config.dtype).itemsize,
-            copies=2,
+            itemsize=itemsize,
+            copies=4,
             max_memory_mb=self.config.max_memory_mb,
             max_qubits=self.config.max_qubits,
             label="Checkpointed statevector",
+        )
+        local_width = max(
+            (len(op.qubits) for op in circuit.operations if op.name != "barrier"), default=0
+        )
+        _require_workspace(
+            (4 * itemsize << circuit.num_qubits) + (32 << (2 * local_width)),
+            budget,
+            "Checkpointed statevector",
         )
         resolved = _normalize_scalar_bindings(circuit, bindings)
         ops = _TensorOps()
@@ -1253,16 +1362,15 @@ class CheckpointStatevectorSimulator:
             raise ValidationError(
                 "Adjoint differentiation requires a unitary circuit without effects."
             )
-        from ..compute.kernel import check_qubit_memory_budget
-
-        check_qubit_memory_budget(
+        cdtype = np.dtype(self.config.dtype)
+        budget = check_qubit_memory_budget(
             circuit.num_qubits,
             exponent_scale=1,
-            itemsize=np.dtype(self.config.dtype).itemsize,
+            itemsize=cdtype.itemsize,
             copies=2,
             max_memory_mb=self.config.max_memory_mb,
             max_qubits=self.config.max_qubits,
-            label="Checkpointed statevector",
+            label="Checkpointed adjoint",
         )
 
         if isinstance(observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)):
@@ -1278,16 +1386,13 @@ class CheckpointStatevectorSimulator:
         resolved_bindings, count = _binding_columns(
             bindings, symbols, None, label="CheckpointedAdjoint"
         )
+        # Budget the binding snapshot, cotangents and returned gradient before allocation.
+        fixed_bytes = count * 8 * (len(symbols) + len(obs_tuple) + len(names))
+        _require_workspace(fixed_bytes, budget, "Checkpointed adjoint batch metadata")
         if cotangents is None:
             cotangent_arr = np.ones((count, len(obs_tuple)), dtype=float)
         else:
             cotangent_arr = _real_array(cotangents, (count, len(obs_tuple)), "Cotangents")
-
-        # Validate all angle expressions upfront.
-        circuit.global_phase.evaluate(resolved_bindings)
-        for op in circuit.operations:
-            for angle in op.params:
-                angle.evaluate(resolved_bindings)
 
         ops_list = [op for op in circuit.operations if op.name != "barrier"]
         num_ops = len(ops_list)
@@ -1314,11 +1419,14 @@ class CheckpointStatevectorSimulator:
             for op in ops_list
         ]
 
-        result = np.zeros((count, len(names)), dtype=float)
         if count == 0 or not any(op_derivs):
+            circuit.global_phase.evaluate(resolved_bindings)
+            for op in circuit.operations:
+                for angle in op.params:
+                    angle.evaluate(resolved_bindings)
             self.last_num_checkpoints = 0
             self.last_peak_states = 0
-            return result
+            return np.zeros((count, len(names)), dtype=float)
 
         # Partition operations into seg_count balanced segments.
         seg_ranges: list[tuple[int, int]] = []
@@ -1331,8 +1439,61 @@ class CheckpointStatevectorSimulator:
                     seg_ranges.append((cursor, cursor + length))
                     cursor += length
 
+        max_seg_len = max(end - start for start, end in seg_ranges)
+        self.last_num_checkpoints = len(seg_ranges)
+        self.last_peak_states = len(seg_ranges) + max_seg_len + 1
+        # Include checkpoint/local state copies, readout and matrix cotangent
+        # scratch, and the largest segment's retained batched local matrices.
+        state_bytes = cdtype.itemsize << circuit.num_qubits
+        matrix_bytes = [32 << (2 * len(op.qubits)) for op in ops_list]
+        max_segment_bytes = max(sum(matrix_bytes[start:end]) for start, end in seg_ranges)
+        term_count = sum(len(_pauli_terms(ob)) for ob in obs_tuple)
+        row_bytes = (
+            (self.last_peak_states + 8) * max(state_bytes, 16 << circuit.num_qubits)
+            + max_segment_bytes
+            + 4 * max(matrix_bytes)
+            + 32 * (term_count + max_seg_len * 3 + len(names))
+        )
+        _require_workspace(fixed_bytes + row_bytes, budget, "Checkpointed adjoint")
+        chunk_size = min(count, (budget - fixed_bytes) // row_bytes)
+        result = np.zeros((count, len(names)), dtype=float)
+        for start in range(0, count, chunk_size):
+            end = min(start + chunk_size, count)
+            columns = {name: values[start:end] for name, values in resolved_bindings.items()}
+            circuit.global_phase.evaluate(columns)
+            for op in ops_list:
+                for angle in op.params:
+                    angle.evaluate(columns)
+            self._adjoint_chunk(
+                circuit,
+                obs_tuple,
+                columns,
+                cotangent_arr[start:end],
+                result[start:end],
+                ops_list,
+                op_derivs,
+                seg_ranges,
+                cdtype,
+            )
+
+        if not np.isfinite(result).all():
+            raise ValidationError("Checkpointed adjoint derivatives exceed finite real precision.")
+        return result
+
+    @staticmethod
+    def _adjoint_chunk(
+        circuit,
+        obs_tuple,
+        resolved_bindings,
+        cotangent_arr,
+        result,
+        ops_list,
+        op_derivs,
+        seg_ranges,
+        cdtype,
+    ) -> None:
         ops = _TensorOps()
-        cdtype = np.dtype(self.config.dtype)
+        count = result.shape[0]
         state = np.zeros((count, 1 << circuit.num_qubits), dtype=cdtype)
         state[:, 0] = 1.0
 
@@ -1346,11 +1507,6 @@ class CheckpointStatevectorSimulator:
                     op.name, [p.evaluate(resolved_bindings) for p in op.params], ops, op.matrix
                 ).astype(state.dtype, copy=False)
                 state = _apply_matrix(state, matrix, op.qubits, circuit.num_qubits, ops)
-
-        self.last_num_checkpoints = len(checkpoints)
-        max_seg_len = max((end - start for start, end in seg_ranges), default=0)
-        # Peak = remaining checkpoints + recomputed local segment states + costate
-        self.last_peak_states = len(checkpoints) + max_seg_len + 1
 
         costate = _costate(state, obs_tuple, cotangent_arr).astype(cdtype, copy=False)
         del state
@@ -1392,7 +1548,3 @@ class CheckpointStatevectorSimulator:
                 costate = _apply_matrix(costate, inverse, op.qubits, circuit.num_qubits, ops)
 
             del local_states, local_matrices, local_params
-
-        if not np.isfinite(result).all():
-            raise ValidationError("Checkpointed adjoint derivatives exceed finite real precision.")
-        return result

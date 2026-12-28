@@ -504,3 +504,26 @@ off-diagonal edges to explore, so the seed list determines its search space.
 The Rust backend keeps reachable bitstrings and frontier entries in packed
 storage, and SciPy solves the projected eigenproblem. Set `backend="rust"`
 or `backend="python"` to select a specific projection implementation.
+
+## Fixed particle-number simulation
+
+`SymmetrySubspaceSimulator` evolves a circuit in its fixed Hamming-weight
+sector of dimension `C(n, k)`, where `k` is the number of initially occupied
+qubits. It accepts bound unitary gates of any local width if their matrices
+preserve particle number within the configured numerical tolerance. Common
+diagonal and two-wire gates use specialized paths; other gates act on
+particle-number blocks in their original wire order. The basis uses packed
+words for wide registers and ranks holes instead of particles near full
+occupation.
+
+`SubspaceSimConfig(max_memory_mb=...)` bounds the modeled numerical
+workspace, including the sector basis, gate matrices and readout. Larger
+Hamiltonians can be evaluated term by term when the fused readout would
+exceed that budget. Set `max_subspace_dim` or `max_qubits` only if an additional
+explicit limit is needed. The full dimension is an exact Python integer;
+the floating-point compression ratio is infinite when it cannot be represented.
+
+`CheckpointStatevectorSimulator.adjoint_vjp_checkpointed` similarly sizes
+batch chunks using the configured memory budget and the checkpoint segment
+length. It preserves the gradient's original row order and rejects requests
+that cannot fit even one row of working state.

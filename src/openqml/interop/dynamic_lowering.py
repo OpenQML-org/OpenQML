@@ -24,10 +24,17 @@ from typing import Any
 
 import numpy as np
 
+from ..compute.kernel import check_qubit_memory_budget
 from ..errors import ValidationError
 from ..ir._serialization import register_bit_budget
 from ..ir.core import CHANNEL_GATES, GATES, LOOP_OPERATIONS, Circuit, Operation
-from .qasm31 import _emit_ctrl_1q_unitary, _emit_multi_ctrl_1q_unitary, _op_unitary
+from ..sim.dense import _FIXED
+from .qasm31 import (
+    _emit_controlled_matrix,
+    _emit_ctrl_1q_unitary,
+    _emit_multi_ctrl_1q_unitary,
+    _op_unitary,
+)
 
 _UNSUPPORTED_DYNAMIC_OPS = (
     frozenset(CHANNEL_GATES)
@@ -85,21 +92,6 @@ _GATE_ALIASES: dict[str, str] = {
     "cu1": "cp",
     "toffoli": "ccx",
     "fredkin": "cswap",
-}
-
-_1Q_FIXED_MATRICES: dict[str, np.ndarray] = {
-    "id": np.eye(2, dtype=np.complex128),
-    "x": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-    "y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
-    "z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-    "h": np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0),
-    "s": np.diag([1.0, 1.0j]).astype(np.complex128),
-    "sdg": np.diag([1.0, -1.0j]).astype(np.complex128),
-    "t": np.diag([1.0, np.exp(1.0j * math.pi / 4.0)]).astype(np.complex128),
-    "tdg": np.diag([1.0, np.exp(-1.0j * math.pi / 4.0)]).astype(np.complex128),
-    "sx": np.array([[1.0 + 1.0j, 1.0 - 1.0j], [1.0 - 1.0j, 1.0 + 1.0j]], dtype=np.complex128) / 2.0,
-    "sxdg": np.array([[1.0 - 1.0j, 1.0 + 1.0j], [1.0 + 1.0j, 1.0 - 1.0j]], dtype=np.complex128)
-    / 2.0,
 }
 
 
@@ -311,18 +303,13 @@ class DynamicOp:
                 raise ValidationError("'measure' requires exactly 1 classical bit.")
         elif clbits:
             raise ValidationError(f"{norm_name!r} does not accept classical bits.")
-        if self.matrix is not None:
-            try:
-                mat = np.asarray(self.matrix, dtype=np.complex128)
-            except (TypeError, ValueError) as exc:
-                raise ValidationError("DynamicOp.matrix must be a complex 2D matrix.") from exc
-            dim = 1 << len(qubits)
-            if mat.ndim != 2 or mat.shape != (dim, dim):
-                raise ValidationError(
-                    f"DynamicOp.matrix must have shape ({dim}, {dim}); got {mat.shape}."
-                )
-            if not np.all(np.isfinite(mat)):
-                raise ValidationError("DynamicOp.matrix contains non-finite entries.")
+        if norm_name == "unitary":
+            # Use the same shape, finiteness and unitarity checks as the static IR.
+            # Snapshot mutable matrix inputs so later mutations cannot change the program.
+            static_op = Operation("unitary", tuple(range(len(qubits))), matrix=self.matrix)
+            object.__setattr__(self, "matrix", static_op.matrix)
+        elif self.matrix is not None:
+            raise ValidationError("Only unitary operations contain a matrix payload.")
 
 
 @dataclass(frozen=True)
@@ -1126,15 +1113,6 @@ def _dynamic_op_to_static_op(op: DynamicOp, wire_map: Mapping[int, int]) -> Oper
     return Operation(op.name, phys_qubits, params=params, matrix=op.matrix)
 
 
-def _op_1q_matrix(op: DynamicOp) -> np.ndarray:
-    if op.name in _1Q_FIXED_MATRICES:
-        return _1Q_FIXED_MATRICES[op.name]
-    static_op = Operation(
-        op.name, (0,), params=tuple(float(p) for p in op.params), matrix=op.matrix
-    )
-    return _op_unitary(static_op)
-
-
 def _emit_controlled_op(
     op: DynamicOp,
     controls: Sequence[int],
@@ -1171,7 +1149,7 @@ def _emit_controlled_op(
                 return [Operation("cp", (c, t), params=(math.pi / 4.0,))]
             if op.name == "tdg":
                 return [Operation("cp", (c, t), params=(-math.pi / 4.0,))]
-            return _emit_ctrl_1q_unitary(c, t, _op_1q_matrix(op))
+            return _emit_ctrl_1q_unitary(c, t, _gate_matrix_for_sim(op))
 
         if len(phys_qubits) == 2:
             a, b = phys_qubits
@@ -1188,7 +1166,7 @@ def _emit_controlled_op(
             if op.name in {"crx", "cry", "crz", "cp", "ch"}:
                 base_name = op.name[1:]
                 base_op = DynamicOp(base_name, (op.qubits[1],), params=op.params)
-                return _emit_multi_ctrl_1q_unitary((c, a), b, _op_1q_matrix(base_op))
+                return _emit_multi_ctrl_1q_unitary((c, a), b, _gate_matrix_for_sim(base_op))
             if op.name in {"rzz", "rxx", "ryy"}:
                 center = [
                     Operation("cx", (a, b)),
@@ -1222,13 +1200,7 @@ def _emit_controlled_op(
                     Operation("ccx", (c, a, b)),
                     Operation("h", (b,)),
                 ]
-            raise ValidationError(
-                f"Controlled lowering of 2-qubit gate {op.name!r} is not supported."
-            )
-
-        raise ValidationError(
-            f"Controlled lowering of {len(phys_qubits)}-qubit gate {op.name!r} is not supported."
-        )
+        return _emit_controlled_matrix(controls, phys_qubits, _gate_matrix_for_sim(op))
 
     # Multi-control (nested if-else)
     if len(phys_qubits) == 1:
@@ -1239,7 +1211,7 @@ def _emit_controlled_op(
             )
         if op.name == "id":
             return []
-        return _emit_multi_ctrl_1q_unitary(tuple(controls), t, _op_1q_matrix(op))
+        return _emit_multi_ctrl_1q_unitary(tuple(controls), t, _gate_matrix_for_sim(op))
 
     if len(phys_qubits) == 2:
         a, b = phys_qubits
@@ -1248,31 +1220,33 @@ def _emit_controlled_op(
                 f"Control wire cannot collide with target {op.name.upper()} wires."
             )
         if op.name == "cx":
-            return _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _1Q_FIXED_MATRICES["x"])
+            return _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _FIXED["x"])
         if op.name == "cz":
             return (
                 [Operation("h", (b,))]
-                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _1Q_FIXED_MATRICES["x"])
+                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _FIXED["x"])
                 + [Operation("h", (b,))]
             )
         if op.name == "cy":
             return (
                 [Operation("sdg", (b,))]
-                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _1Q_FIXED_MATRICES["x"])
+                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _FIXED["x"])
                 + [Operation("s", (b,))]
             )
         if op.name == "swap":
             return (
                 [Operation("cx", (b, a))]
-                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _1Q_FIXED_MATRICES["x"])
+                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _FIXED["x"])
                 + [Operation("cx", (b, a))]
             )
         if op.name in {"crx", "cry", "crz", "cp", "ch"}:
             base_name = op.name[1:]
             base_op = DynamicOp(base_name, (op.qubits[1],), params=op.params)
-            return _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _op_1q_matrix(base_op))
+            return _emit_multi_ctrl_1q_unitary(
+                tuple(controls) + (a,), b, _gate_matrix_for_sim(base_op)
+            )
         if op.name in {"rzz", "rxx", "ryy"}:
-            rz_mat = _op_1q_matrix(DynamicOp("rz", (op.qubits[1],), params=op.params))
+            rz_mat = _gate_matrix_for_sim(DynamicOp("rz", (op.qubits[1],), params=op.params))
             ctrl_rz = _emit_multi_ctrl_1q_unitary(tuple(controls), b, rz_mat)
             center = [Operation("cx", (a, b))] + ctrl_rz + [Operation("cx", (a, b))]
             if op.name == "rzz":
@@ -1296,27 +1270,27 @@ def _emit_controlled_op(
         if op.name == "iswap":
             ctrl_swap = (
                 [Operation("cx", (b, a))]
-                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _1Q_FIXED_MATRICES["x"])
+                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _FIXED["x"])
                 + [Operation("cx", (b, a))]
             )
-            ctrl_sa = _emit_multi_ctrl_1q_unitary(tuple(controls), a, _1Q_FIXED_MATRICES["s"])
-            ctrl_sb = _emit_multi_ctrl_1q_unitary(tuple(controls), b, _1Q_FIXED_MATRICES["s"])
+            ctrl_sa = _emit_multi_ctrl_1q_unitary(tuple(controls), a, _FIXED["s"])
+            ctrl_sb = _emit_multi_ctrl_1q_unitary(tuple(controls), b, _FIXED["s"])
             ctrl_cz = (
                 [Operation("h", (b,))]
-                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _1Q_FIXED_MATRICES["x"])
+                + _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _FIXED["x"])
                 + [Operation("h", (b,))]
             )
             return ctrl_swap + ctrl_sa + ctrl_sb + ctrl_cz
 
-    raise ValidationError(f"Nested multi-control lowering does not support {op.name!r}.")
+    return _emit_controlled_matrix(controls, phys_qubits, _gate_matrix_for_sim(op))
 
 
 # Pure-NumPy Exact Statevector & Projective Collapse Helpers
 
 
 def _gate_matrix_for_sim(op: DynamicOp) -> np.ndarray:
-    if op.name in _1Q_FIXED_MATRICES:
-        return _1Q_FIXED_MATRICES[op.name]
+    if op.name in _FIXED:
+        return _FIXED[op.name]
     static_op = Operation(
         op.name,
         tuple(range(len(op.qubits))),
@@ -1662,8 +1636,6 @@ class DynamicControlFlowLowerer:
             op_budget=op_budget,
         )
 
-        # Precompute whether each wire is modified after a given top-level index
-        # so we only allocate a measurement-copy ancilla when needed.
         wire_map: dict[int, int] = {q: q for q in range(program.num_qubits)}
         clbit_wire: dict[int, int] = {}
         next_ancilla = program.num_qubits
@@ -1721,7 +1693,7 @@ class DynamicControlFlowLowerer:
                                     _emit_multi_ctrl_1q_unitary(
                                         tuple(controls) + (old_wire,),
                                         anc,
-                                        _1Q_FIXED_MATRICES["x"],
+                                        _FIXED["x"],
                                     )
                                 )
                                 static_ops.append(Operation("cx", (anc, old_wire)))
@@ -1737,9 +1709,9 @@ class DynamicControlFlowLowerer:
                     counters["conditionals_lowered"] += 1
                     lc = int(stmt.clbit)
                     if lc not in clbit_wire:
-                        raise ValidationError(
-                            f"Classical bit c[{lc}] used in condition before any measurement."
-                        )
+                        branch = stmt.then_ops if stmt.value == 0 else stmt.else_ops
+                        _lower_stmts(branch, controls, active_wire_values)
+                        continue
                     c_wire = clbit_wire[lc]
                     if c_wire in active_wire_values:
                         # Condition wire is already constrained by an enclosing branch.
@@ -1822,6 +1794,9 @@ class DynamicControlFlowLowerer:
         """Exact pure-NumPy statevector + projective collapse dynamic sampler."""
         if not isinstance(program, DynamicProgramIR):
             raise ValidationError(f"Expected DynamicProgramIR; got {type(program).__name__}.")
+        check_qubit_memory_budget(
+            program.num_qubits, itemsize=16, copies=6, label="Dynamic statevector"
+        )
         n_shots = _validate_int(shots, "shots", minimum=1)
         if seed is not None:
             seed_val = _validate_int(seed, "seed")
@@ -1883,7 +1858,7 @@ class DynamicControlFlowLowerer:
                         q = int(stmt.qubits[0])
                         state, outcome = _measure_qubit(state, q, rng)
                         if outcome == 1:
-                            state = _apply_unitary_to_state(state, _1Q_FIXED_MATRICES["x"], (q,))
+                            state = _apply_unitary_to_state(state, _FIXED["x"], (q,))
                     else:
                         mat = _get_matrix(stmt)
                         state = _apply_unitary_to_state(

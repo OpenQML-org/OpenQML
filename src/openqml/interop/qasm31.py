@@ -12,11 +12,12 @@ from typing import Any, Literal
 import numpy as np
 
 from .._math import as_ir_circuit
+from ..compute.kernel import check_qubit_memory_budget
 from ..errors import ValidationError
-from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, Circuit, Operation
+from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, UNITARY_GATES, Circuit, Operation
 from ..ir.parameters import Expression
 from ..ir.zx_opt import optimize_zx
-from ..sim.dense import statevector
+from ..sim.dense import _numpy_gate_matrix
 from .qir import export_qir
 from .scheduling import dynamical_decoupling
 from .semantic_diff import SemanticDiffReport, semantic_diff
@@ -42,20 +43,38 @@ class GateModifier:
 
 
 def _op_unitary(op: Operation) -> np.ndarray:
-    n = len(op.qubits)
-    if n < 1:
-        return np.ones((1, 1), dtype=np.complex128)
-    sub = Circuit(n).append(
-        Operation(op.name, tuple(range(n)), op.params, op.clbits, op.matrix, op.kraus)
+    if op.name not in UNITARY_GATES or op.condition is not None:
+        raise ValidationError(f"Operation {op.name!r} does not have a local unitary matrix.")
+    check_qubit_memory_budget(
+        len(op.qubits),
+        exponent_scale=2,
+        itemsize=16,
+        copies=4,
+        label="Local gate matrix",
     )
-    cols = []
-    for k in range(1 << n):
-        prep = Circuit(n)
-        for q in range(n):
-            if (k >> (n - 1 - q)) & 1:
-                prep = prep.x(q)
-        cols.append(np.asarray(statevector(prep.compose(sub)), dtype=np.complex128))
-    return np.column_stack(cols)
+    return _numpy_gate_matrix(op.name, [p.evaluate({}) for p in op.params], op.matrix)
+
+
+def _emit_controlled_matrix(
+    controls: Sequence[int], targets: Sequence[int], matrix: np.ndarray
+) -> list[Operation]:
+    """Exact controlled local unitary in the original target wire order."""
+    wires = tuple(controls) + tuple(targets)
+    if len(set(wires)) != len(wires):
+        raise ValidationError("Control and target wires must be distinct.")
+    # The portable IR stores an explicit local matrix, including its Python payload.
+    # Preflight before construction and unitary validation, not after allocation.
+    check_qubit_memory_budget(
+        len(wires),
+        exponent_scale=2,
+        itemsize=16,
+        copies=8,
+        label="Controlled local gate matrix",
+    )
+    dim = 1 << len(targets)
+    controlled = np.eye(1 << len(wires), dtype=np.complex128)
+    controlled[-dim:, -dim:] = matrix
+    return [Operation("unitary", wires, matrix=controlled)]
 
 
 def zyz_decompose(u: np.ndarray, *, atol: float = 1e-12) -> tuple[float, float, float, float]:
@@ -280,20 +299,18 @@ class GateModifierLowerer:
             return []
 
         U = unitary_power(_op_unitary(op), eff_pow, atol=self.atol)
-        if len(op.qubits) != 1:
-            if not polarities:
-                return [Operation("unitary", op.qubits, matrix=U)]
-            raise ValidationError(
-                "Controlled multi-qubit operations require decomposition to 1Q+CX first."
-            )
+        if not polarities:
+            return [Operation("unitary", op.qubits, matrix=U)]
 
-        tgt = op.qubits[0]
         pre_x = [
             Operation("x", (w,))
             for w, pol in zip(control_wires, polarities, strict=False)
             if pol == 0
         ]
-        core = _emit_multi_ctrl_1q_unitary(control_wires, tgt, U, atol=self.atol)
+        if len(op.qubits) == 1:
+            core = _emit_multi_ctrl_1q_unitary(control_wires, op.qubits[0], U, atol=self.atol)
+        else:
+            core = _emit_controlled_matrix(control_wires, op.qubits, U)
         return pre_x + core + pre_x
 
     def lower_circuit(
@@ -356,20 +373,26 @@ class GateModifierLowerer:
         if abs(eff_pow - round(eff_pow)) > 1e-9:
             if len(circuit.operations) == 1:
                 op0 = circuit.operations[0]
-                lowered_ops = self.lower_operation(op0, modifiers, control_wires=control_wires)
                 eff_gp = circuit.global_phase * eff_pow
                 if not polarities:
                     if len(op0.qubits) == 1:
+                        # Keep the circuit-level result in the portable rotation basis
+                        # while retaining the U(2) phase separately on the circuit.
                         u_pow = unitary_power(_op_unitary(op0), eff_pow, atol=self.atol)
                         alpha, _, _, _ = zyz_decompose(u_pow, atol=self.atol)
-                        if abs(alpha) > self.atol:
-                            eff_gp = eff_gp + alpha
+                        lowered_ops = _emit_multi_ctrl_1q_unitary(
+                            (), op0.qubits[0], u_pow, atol=self.atol
+                        )
+                        eff_gp = eff_gp + alpha
+                    else:
+                        lowered_ops = self.lower_operation(op0, modifiers)
                     return Circuit(
                         n_total,
                         operations=tuple(lowered_ops),
                         num_clbits=circuit.num_clbits,
                         global_phase=eff_gp,
                     )
+                lowered_ops = self.lower_operation(op0, modifiers, control_wires=control_wires)
                 gp_val = (
                     float(eff_gp.evaluate({})) if isinstance(eff_gp, Expression) else float(eff_gp)
                 )
@@ -449,9 +472,7 @@ class GateModifierLowerer:
                     )
                 )
             else:
-                raise ValidationError(
-                    f"Controlled circuit lowering does not support 2Q gate {op.name!r}."
-                )
+                out_ops.extend(_emit_controlled_matrix(control_wires, op.qubits, _op_unitary(op)))
         out_ops.extend(pre_x)
         return Circuit(n_total, operations=tuple(out_ops), num_clbits=circuit.num_clbits)
 
