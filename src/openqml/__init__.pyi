@@ -485,7 +485,9 @@ from .qml.unified_hybrid import jax_quantum_apply as jax_quantum_apply
 from .quantumai import CharacterQuantumEncoder as CharacterQuantumEncoder
 from .quantumai import CharacterQuantumVocabulary as CharacterQuantumVocabulary
 from .quantumai import OmegaClosedLoopReport as OmegaClosedLoopReport
+from .quantumai import QuantumChannelProgram as QuantumChannelProgram
 from .quantumai import QuantumChannelReadout as QuantumChannelReadout
+from .quantumai import QuantumChannelStep as QuantumChannelStep
 from .quantumai import QuantumEncodingConfig as QuantumEncodingConfig
 from .quantumai import QuantumOmegaClosedLoop as QuantumOmegaClosedLoop
 from .quantumai import QuantumStateClassifier as QuantumStateClassifier

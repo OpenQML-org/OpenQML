@@ -1,0 +1,260 @@
+"""Composable local quantum channels over named, variable-dimension registers."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..errors import ValidationError, _as_tuple
+from ..ir.core import integer
+from ..sim.qinfo_bottleneck import _to_complex_array
+from ._channel_validation import _density
+from ._native_dense import DenseQuantumKernels, adjoint, hermitian
+from ._state_workspace import budget_bytes, require_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class QuantumChannelStep:
+    """Consume ordered quantum registers and produce new ordered registers.
+
+    Kraus matrices have shape (rank, product(output dimensions),
+    product(input dimensions)). An empty input prepares a state; an empty
+    output discards a subsystem. Live registers cannot be copied implicitly.
+    """
+
+    inputs: Sequence[str]
+    outputs: Mapping[str, int]
+    kraus: np.ndarray | Sequence[np.ndarray]
+
+
+def _registers(mapping):
+    if not isinstance(mapping, Mapping):
+        raise ValidationError("Registers must map unique names to dimensions.")
+    for name in mapping:
+        if not isinstance(name, str) or not name:
+            raise ValidationError("Register names must be nonempty strings.")
+    return tuple((name, integer(dim, f"dimension of {name}", 1)) for name, dim in mapping.items())
+
+
+def _dim(registers):
+    return math.prod(d for _, d in registers)
+
+
+def _permute(value, axes):
+    return value.permute(axes) if hasattr(value, "permute") else value.transpose(axes)
+
+
+def _reorder(value, source, destination):
+    if source == destination:
+        return value
+    # Trivial one-dimensional wires carry no tensor axes.
+    source = tuple(item for item in source if item[1] != 1)
+    destination = tuple(item for item in destination if item[1] != 1)
+    names = [n for n, _ in source]
+    axes = [names.index(n) for n, _ in destination]
+    prefix = value.ndim - 2
+    rank = len(source)
+    shape = tuple(d for _, d in source)
+    order = tuple(range(prefix)) + tuple(prefix + i for i in axes)
+    order += tuple(prefix + rank + i for i in axes)
+    return _permute(value.reshape(value.shape[:-2] + shape + shape), order).reshape(value.shape)
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalChannel:
+    before: tuple
+    after: tuple
+    selected: tuple
+    produced: tuple
+    untouched: tuple
+    operators: np.ndarray
+
+
+def _transform(k, rho, operators, before, selected, produced, untouched, after):
+    """Contract local Kraus axes without embedding matrices in the full register."""
+    local_in, local_out, rest = _dim(selected), _dim(produced), _dim(untouched)
+    batch = rho.shape[:-2]
+    reordered = _reorder(rho, before, selected + untouched)
+    reordered = reordered.reshape(batch + (local_in, rest * local_in * rest))
+    result = None
+    for op in operators:
+        left = k.matmul(op, reordered).reshape(batch + (local_out, rest, local_in, rest))
+        right = left.swapaxes(-1, -2).reshape(batch + (local_out * rest * rest, local_in))
+        term = k.matmul(right, adjoint(op)).reshape(batch + (local_out, rest, rest, local_out))
+        term = term.swapaxes(-1, -2).reshape(batch + (local_out * rest,) * 2)
+        if result is None:
+            result = term
+        else:
+            result += term
+    return _reorder(hermitian(result), produced + untouched, after)
+
+
+class _BoundChannel:
+    def __init__(self, program, kernels, budget, batch):
+        self.program = program
+        self.k = kernels
+        self.workspace_bytes = program._workspace(batch)
+        if kernels.device is not None:
+            available, _ = kernels.xp.cuda.mem_get_info(kernels.device)
+            budget = min(budget, available)
+        require_bytes(self.workspace_bytes, budget, "Quantum channel program")
+        self.operators = tuple(
+            kernels.array(node.operators if kernels.device is None else node.operators.copy())
+            for node in program._nodes
+        )
+
+    def forward(self, rho):
+        for node, operators in zip(self.program._nodes, self.operators, strict=True):
+            rho = _transform(
+                self.k,
+                rho,
+                operators,
+                node.before,
+                node.selected,
+                node.produced,
+                node.untouched,
+                node.after,
+            )
+        return _reorder(rho, self.program._final, self.program.output_registers)
+
+    def backward(self, effects):
+        effects = _reorder(effects, self.program.output_registers, self.program._final)
+        for node, operators in zip(
+            reversed(self.program._nodes), reversed(self.operators), strict=True
+        ):
+            effects = _transform(
+                self.k,
+                effects,
+                adjoint(operators),
+                node.after,
+                node.produced,
+                node.selected,
+                node.untouched,
+                node.before,
+            )
+        return effects
+
+
+class QuantumChannelProgram:
+    """A finite quantum process network with arbitrary local CPTP channels.
+
+    Registers are tracked by name, not by fixed positions. Channels may join,
+    split, prepare, discard, or change their dimensions, while other registers
+    retain their correlations. Each step consumes only its named live inputs.
+    By default unconsumed registers keep their relative order and new outputs
+    are appended; supply output_order to choose the final tensor basis order.
+    """
+
+    def __init__(
+        self,
+        input_registers: Mapping[str, int],
+        steps: Sequence[QuantumChannelStep],
+        *,
+        output_order: Sequence[str] | None = None,
+        max_memory_mb: float | None = None,
+    ):
+        self._input_registers = live = _registers(input_registers)
+        self._input_dim = _dim(live)
+        self._budget = budget_bytes(max_memory_mb)
+        self._max_dim = self.input_dim
+        self._operator_bytes = 0
+        self._nodes = []
+        for step in steps:
+            if not isinstance(step, QuantumChannelStep):
+                raise ValidationError("Provide QuantumChannelStep objects.")
+            names = dict(live)
+            inputs = _as_tuple(step.inputs, "channel inputs")
+            if any(not isinstance(name, str) or name not in names for name in inputs) or len(
+                set(inputs)
+            ) != len(inputs):
+                raise ValidationError("Each step must consume distinct live registers.")
+            selected = tuple((name, names[name]) for name in inputs)
+            untouched = tuple(item for item in live if item[0] not in inputs)
+            produced = _registers(step.outputs)
+            if set(dict(produced)).intersection(dict(untouched)):
+                raise ValidationError("A step cannot overwrite an unconsumed register.")
+            before, after = live, untouched + produced
+            din, dout = _dim(selected), _dim(produced)
+            ops = _to_complex_array(step.kraus, "Kraus operators")
+            if ops.ndim != 3 or ops.shape[1:] != (dout, din) or not len(ops):
+                raise ValidationError(f"Expected Kraus operators of shape (rank, {dout}, {din}).")
+            require_bytes(
+                self._operator_bytes + 2 * ops.nbytes + 48 * din * din,
+                self._budget,
+                "Quantum channel validation",
+            )
+            if not np.isfinite(ops).all():
+                raise ValidationError("Kraus operators must be finite.")
+            gram = np.zeros((din, din), np.complex128)
+            for op in ops:
+                gram += op.conj().T @ op
+            if not np.allclose(gram, np.eye(din), atol=1e-9, rtol=0):
+                raise ValidationError("Kraus operators must define a trace-preserving channel.")
+            ops = ops.copy()
+            ops.flags.writeable = False
+            self._operator_bytes += ops.nbytes
+            self._max_dim = max(self._max_dim, _dim(after))
+            self._nodes.append(_LocalChannel(before, after, selected, produced, untouched, ops))
+            live = after
+        self._nodes = tuple(self._nodes)
+        self._final = live
+        if output_order is not None:
+            order = _as_tuple(output_order, "output order")
+            if (
+                any(not isinstance(name, str) for name in order)
+                or len(order) != len(live)
+                or set(order) != set(dict(live))
+            ):
+                raise ValidationError("Output order must contain every live register exactly once.")
+            dimensions = dict(live)
+            live = tuple((name, dimensions[name]) for name in order)
+        self._output_registers = live
+        self._output_dim = _dim(live)
+
+    @property
+    def input_registers(self) -> tuple[tuple[str, int], ...]:
+        return self._input_registers
+
+    @property
+    def output_registers(self) -> tuple[tuple[str, int], ...]:
+        return self._output_registers
+
+    @property
+    def input_dim(self) -> int:
+        return self._input_dim
+
+    @property
+    def output_dim(self) -> int:
+        return self._output_dim
+
+    def _workspace(self, batch):
+        # Storage grows with the sum of local Kraus ranks, not their product.
+        return 3 * self._operator_bytes + 160 * max(batch, 1) * self._max_dim**2
+
+    def _bind(self, kernels, budget, batch=1):
+        return _BoundChannel(self, kernels, min(budget, self._budget), batch)
+
+    def evolve(self, state, *, backend: str = "auto") -> np.ndarray:
+        """Apply the process to one normalized statevector or density matrix."""
+        kernels = DenseQuantumKernels(backend)
+        program = self._bind(kernels, self._budget)
+        return kernels.host(program.forward(kernels.array(_density(state, self.input_dim))))
+
+    def pullback(self, effects, *, backend: str = "auto") -> np.ndarray:
+        """Apply the adjoint channel to a Hermitian observable or batch."""
+        values = _to_complex_array(effects, "effects")
+        if values.ndim < 2 or values.shape[-2:] != (self.output_dim,) * 2:
+            raise ValidationError("Expected Hermitian effects on the output registers.")
+        batch = math.prod(values.shape[:-2])
+        kernels = DenseQuantumKernels(backend)
+        if not batch:
+            return np.empty(values.shape[:-2] + (self.input_dim,) * 2, np.complex128)
+        program = self._bind(kernels, self._budget, batch)
+        if not np.isfinite(values).all() or not np.allclose(
+            values, adjoint(values), atol=1e-10, rtol=0
+        ):
+            raise ValidationError("Expected Hermitian effects on the output registers.")
+        return kernels.host(program.backward(kernels.array(values)))

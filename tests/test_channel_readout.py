@@ -293,3 +293,132 @@ def test_interference_embeds_all_outcomes_in_basis_order():
     expected = np.sqrt(long)
     expected[1] += 1
     np.testing.assert_allclose(result, expected / np.linalg.norm(expected))
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cpu", "cuda"])
+def test_channel_program_changes_named_register_topology_and_preserves_duality(backend):
+    if backend == "cpu":
+        pytest.importorskip("openqml.sim._cpu_kernels")
+    if backend == "cuda" and not pytest.importorskip("torch").cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    rng = np.random.default_rng(317)
+    vector = rng.normal(size=6) + 1j * rng.normal(size=6)
+    vector /= np.linalg.norm(vector)
+    rho = _pure(vector)
+    split = np.eye(4)[:, [0, 3]]
+    embed = np.eye(3)[:, :2]
+    merge = np.roll(np.eye(6), 1, axis=0)
+    prepared = np.diag(np.sqrt([0.3, 0.7]))[:, :, None]
+    program = oq.QuantumChannelProgram(
+        {"a": 2, "b": 3},
+        [
+            oq.QuantumChannelStep(("a",), {"x": 2, "y": 2}, [split]),
+            oq.QuantumChannelStep(("y",), {"q": 3}, [embed]),
+            oq.QuantumChannelStep(("b", "x"), {"joined": 6}, [merge]),
+            oq.QuantumChannelStep(("q",), {}, np.eye(3)[:, None, :]),
+            oq.QuantumChannelStep((), {"aux": 2}, prepared),
+        ],
+        output_order=("aux", "joined"),
+    )
+    # Tracing y dephases a but must preserve b's conditional off-diagonal terms.
+    blocks = rho.reshape(2, 3, 2, 3).copy()
+    blocks[0, :, 1, :] = blocks[1, :, 0, :] = 0
+    reordered = blocks.transpose(1, 0, 3, 2).reshape(6, 6)
+    expected = np.kron(np.diag([0.3, 0.7]), merge @ reordered @ merge.T)
+    actual = program.evolve(vector, backend=backend)
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
+    assert program.output_registers == (("aux", 2), ("joined", 6))
+    np.testing.assert_allclose(program.pullback(np.eye(12), backend=backend), np.eye(6), atol=1e-12)
+    random = rng.normal(size=(2, 3, 12, 12)) + 1j * rng.normal(size=(2, 3, 12, 12))
+    effects = random + random.conj().swapaxes(-1, -2)
+    pulled = program.pullback(effects, backend=backend)
+    np.testing.assert_allclose(
+        np.einsum("ij,...ji->...", actual, effects),
+        np.einsum("ij,...ji->...", rho, pulled),
+        atol=1e-11,
+    )
+    classifier = oq.QuantumStateClassifier(backend=backend).fit(np.eye(6), [0, 0, 1, 1, 2, 2])
+    readout = oq.QuantumChannelReadout(classifier, program=program)
+    recovered = readout.recover(readout.evolve(vector))
+    np.testing.assert_allclose(readout.evolve(vector), actual, atol=1e-12)
+    np.testing.assert_allclose(
+        readout.recover(readout.evolve(readout.reference_state)),
+        readout.reference_state,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        readout.probabilities(vector),
+        np.trace(readout.effects @ recovered, axis1=-2, axis2=-1).real,
+        atol=1e-12,
+    )
+
+
+def test_channel_program_factorized_noise_and_nonadjacent_interaction():
+    h = np.array([[1, 1], [1, -1]]) / np.sqrt(2.0)
+    noise = [np.diag([1.0, np.sqrt(0.97)]), np.array([[0.0, np.sqrt(0.03)], [0, 0]])]
+    cnot = np.eye(4)[[0, 1, 3, 2]]
+    stages = [oq.QuantumChannelStep(("a",), {"a": 2}, [h])]
+    stages.append(oq.QuantumChannelStep(("a", "c"), {"a": 2, "c": 2}, [cnot]))
+    stages.extend(oq.QuantumChannelStep(("c",), {"c": 2}, noise) for _ in range(40))
+    program = oq.QuantumChannelProgram(
+        {"a": 2, "b": 3, "c": 2}, stages, output_order=("a", "b", "c"), max_memory_mb=1
+    )
+    initial = np.zeros(12)
+    initial[2] = 1  # b=1, a=c=0
+    bell = np.zeros(12)
+    bell[[2, 9]] = 1 / np.sqrt(2.0)
+    survival = 0.97**40
+    expected = _pure(bell)
+    expected[9, 9] *= survival
+    expected[2, 9] *= np.sqrt(survival)
+    expected[9, 2] *= np.sqrt(survival)
+    expected[8, 8] = (1 - survival) / 2
+    np.testing.assert_allclose(program.evolve(initial, backend="numpy"), expected, atol=1e-12)
+
+
+def test_channel_program_validates_wires_and_physical_channels():
+    identity = [np.eye(2)]
+    with pytest.raises(ValidationError, match="distinct live"):
+        oq.QuantumChannelProgram({"a": 2}, [oq.QuantumChannelStep(("a", "a"), {}, identity)])
+    with pytest.raises(ValidationError, match="overwrite"):
+        oq.QuantumChannelProgram(
+            {"a": 2, "b": 2}, [oq.QuantumChannelStep(("a",), {"b": 2}, identity)]
+        )
+    with pytest.raises(ValidationError, match="trace-preserving"):
+        oq.QuantumChannelProgram(
+            {"a": 2}, [oq.QuantumChannelStep(("a",), {"b": 2}, [np.eye(2) / 2])]
+        )
+    with pytest.raises(ValidationError, match="Output order"):
+        oq.QuantumChannelProgram({"a": 2}, [], output_order=["a", "a"])
+    discard = oq.QuantumChannelProgram(
+        {"a": 2}, [oq.QuantumChannelStep(("a",), {}, np.eye(2)[:, None, :])]
+    )
+    np.testing.assert_allclose(discard.evolve([1, 0], backend="numpy"), [[1]])
+    np.testing.assert_allclose(discard.pullback([[3]], backend="numpy"), 3 * np.eye(2))
+    prep = oq.QuantumChannelProgram({}, [oq.QuantumChannelStep((), {"a": 2}, [[[0], [1]]])])
+    np.testing.assert_allclose(prep.evolve([[1]], backend="numpy"), np.diag([0, 1]))
+    with pytest.raises(ResourceError):
+        oq.QuantumChannelProgram({"a": 128}, [], max_memory_mb=1e-3).evolve(
+            np.eye(128)[0], backend="numpy"
+        )
+
+
+def test_existing_discourse_channel_uses_ordered_general_executor():
+    from openqml.quantumai.discocirc_language import apply_local_kraus, discourse_partial_trace
+
+    rng = np.random.default_rng(271)
+    vector = rng.normal(size=12) + 1j * rng.normal(size=12)
+    vector /= np.linalg.norm(vector)
+    rho = _pure(vector)
+    swap_order = vector.reshape(2, 3, 2).transpose(2, 0, 1).reshape(4, 3)
+    expected = swap_order @ swap_order.conj().T
+    np.testing.assert_allclose(discourse_partial_trace(rho, [2, 0], [2, 3, 2]), expected)
+    unitary = np.linalg.qr(rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))[0]
+    evolved = (unitary @ swap_order).reshape(2, 2, 3).transpose(1, 2, 0).ravel()
+    np.testing.assert_allclose(
+        apply_local_kraus(rho, [unitary], [2, 0], [2, 3, 2]), _pure(evolved), atol=1e-12
+    )
+    with pytest.raises(ValidationError, match="distinct"):
+        discourse_partial_trace(rho, [0, 0], [2, 3, 2])
+    with pytest.raises(ValidationError, match="trace-preserving"):
+        apply_local_kraus(rho, [np.eye(3) / 2], [1], [2, 3, 2])
