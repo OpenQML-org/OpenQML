@@ -12,6 +12,7 @@ import numpy as np
 
 from ..compute.kernel import _broadcast_shape, memory_budget
 from ..errors import ResourceError, ValidationError
+from ..ir._serialization import resolve_operation_limit
 from ..ir.core import Circuit, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import real
@@ -91,7 +92,7 @@ class QuantumChannelPlan:
     depth: int = 1
     num_outputs: int = 3
     reupload: bool = True
-    max_operations: int = 100_000
+    max_operations: int | None = None
     max_memory_mb: float = 256
     visible_qubits: int = 0
     spec: LayerSpec = field(init=False, repr=False)
@@ -102,9 +103,9 @@ class QuantumChannelPlan:
             "environment_qubits",
             "depth",
             "num_outputs",
-            "max_operations",
         ):
             object.__setattr__(self, name, integer(getattr(self, name), name, 1))
+        object.__setattr__(self, "max_operations", resolve_operation_limit(self.max_operations))
         object.__setattr__(
             self, "visible_qubits", integer(self.visible_qubits, "visible_qubits", 0)
         )
@@ -493,7 +494,7 @@ class QuantumChannelPlan:
         limit = (
             self.max_operations
             if max_operations is None
-            else integer(max_operations, "max_operations", 1)
+            else resolve_operation_limit(max_operations)
         )
         if len(controls) * len(self.spec.circuit.operations) > limit:
             raise ResourceError("Unrolled circuit exceeds max_operations.")

@@ -210,8 +210,11 @@ class _Namespace(ModuleType):
         return sorted(set(self.__dict__) | impl_names | set(self.__dict__["_namespace_children"]))
 
 
-def install_namespace(name, implementation, children):
+def install_namespace(name, implementation):
+    from pkgutil import iter_modules
+
     namespace = sys.modules[name]
+    children = (entry.name for entry in iter_modules(namespace.__path__))
     namespace.__dict__["_namespace_implementation"] = name + "." + implementation
     namespace.__dict__["_namespace_children"] = frozenset(children)
     namespace.__dict__["_namespace_forwarded"] = set()

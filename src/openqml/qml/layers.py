@@ -57,10 +57,9 @@ def validate_layer(circuit, inputs, weights, observables):
 
 class _LayerJSON:
     def to_json(self, *, indent=2, max_bytes=None):
-        from ..compute.kernel import resolve_memory_budget_bytes
-        from ..ir._serialization import bounded_json
+        from ..ir._serialization import bounded_json, resolve_serialization_limit
 
-        limit = resolve_memory_budget_bytes() if max_bytes is None else max_bytes
+        limit = resolve_serialization_limit(max_bytes)
         return bounded_json(self.to_dict(), limit, indent=indent)
 
     @classmethod
@@ -68,17 +67,17 @@ class _LayerJSON:
         cls,
         text,
         *,
-        max_bytes=2_000_000,
+        max_bytes=None,
         max_operations=None,
         max_depth=None,
         max_matrix_qubits=None,
         max_matrix_entries=None,
         max_register_bits=None,
     ):
-        from ..ir._serialization import load_json
+        from ..ir._serialization import load_json, resolve_serialization_limit
 
         return cls.from_dict(
-            load_json(text, max_bytes, label="Layer"),
+            load_json(text, resolve_serialization_limit(max_bytes), label="Layer"),
             max_operations=max_operations,
             max_depth=max_depth,
             max_matrix_qubits=max_matrix_qubits,

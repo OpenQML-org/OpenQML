@@ -22,9 +22,10 @@ from typing import Any
 
 import numpy as np
 
-from ..compute.kernel import check_qubit_memory_budget
+from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
 from ..errors import ValidationError
-from ..ir._serialization import register_bit_budget
+from ..ir._serialization import circuit_operation_budget, register_bit_budget
+from ..ir._traversal import run_generator_frames
 from ..ir.core import CHANNEL_GATES, GATES, LOOP_OPERATIONS, Circuit, Operation
 from ..sim.dense import _FIXED
 from ._arithmetic import numeric_expression
@@ -45,9 +46,7 @@ _UNSUPPORTED_DYNAMIC_OPS = (
     }
 )
 
-_MAX_UNROLL_OPS = 100_000
-_MAX_SOURCE_BYTES = 2_000_000
-_MAX_CONTROL_DEPTH = 64
+_KEYWORD = re.compile(r"[A-Za-z_]\w*")
 _DYNAMIC_OPERATORS = frozenset({"+", "-", "*", "/", "//", "%", "**"})
 
 _MATH_CONSTS: dict[str, float] = {
@@ -325,7 +324,7 @@ class ForLoopBlock:
         return range(self.start, self.stop - 1, self.step)
 
 
-DynamicStatement = DynamicOp | IfElseBlock | ForLoopBlock
+DynamicStatement = DynamicOp | ClassicalAssignOp | IfElseBlock | ForLoopBlock
 
 
 def _validate_statements(stmts: Any, label: str) -> tuple[DynamicStatement, ...]:
@@ -430,11 +429,19 @@ class DynamicProgramIR:
 
     @classmethod
     def from_openqasm3(
-        cls, source: str, *, max_register_bits: int | None = None
+        cls,
+        source: str,
+        *,
+        max_register_bits: int | None = None,
+        max_source_bytes: int | None = None,
+        max_depth: int | None = None,
     ) -> DynamicProgramIR:
         """Parse an OpenQASM 3.0/3.1 source string into a DynamicProgramIR."""
         return DynamicControlFlowLowerer().parse_openqasm3(
-            source, max_register_bits=max_register_bits
+            source,
+            max_register_bits=max_register_bits,
+            max_source_bytes=max_source_bytes,
+            max_depth=max_depth,
         )
 
 
@@ -524,19 +531,30 @@ class _Qasm3Parser:
         self,
         source: str,
         *,
-        max_source_bytes: int = _MAX_SOURCE_BYTES,
+        max_source_bytes: int | None = None,
         max_register_bits: int | None = None,
-        max_depth: int = _MAX_CONTROL_DEPTH,
+        max_depth: int | None = None,
+        max_operations: int | None = None,
     ) -> None:
         if not isinstance(source, str):
             raise ValidationError(f"OpenQASM source must be a string; got {type(source).__name__}.")
+        capacity = resolve_memory_budget_bytes() // 4
+        max_source_bytes = (
+            capacity
+            if max_source_bytes is None
+            else min(capacity, _validate_int(max_source_bytes, "max_source_bytes", minimum=1))
+        )
         if (
             len(source) > max_source_bytes
             or len(source.encode("utf-8", errors="replace")) > max_source_bytes
         ):
             raise ValidationError(f"OpenQASM 3 source exceeds max_source_bytes={max_source_bytes}.")
         self.max_register_bits = register_bit_budget(max_register_bits)
-        self.max_depth = _validate_int(max_depth, "max_depth", minimum=1)
+        self.max_depth = (
+            None if max_depth is None else _validate_int(max_depth, "max_depth", minimum=0)
+        )
+        self.max_operations = circuit_operation_budget(max_operations)
+        self.work = 0
         self.clean = _strip_qasm_comments(source).strip()
         self.pos = 0
         self.length = len(self.clean)
@@ -546,6 +564,17 @@ class _Qasm3Parser:
         self.num_clbits = 0
         self.primary_qreg: str | None = None
         self.primary_creg: str | None = None
+        self.custom_gates = {}
+        self.declared_gates = set()
+
+    def _charge(self, amount=1):
+        self.work += amount
+        if self.work > self.max_operations:
+            raise ValidationError("OpenQASM 3 exceeds the statement budget (max_operations).")
+
+    def _keyword(self):
+        match = _KEYWORD.match(self.clean, self.pos)
+        return match.group() if match else ""
 
     def _skip_ws(self) -> None:
         while self.pos < self.length and self.clean[self.pos].isspace():
@@ -629,7 +658,7 @@ class _Qasm3Parser:
         raise ValidationError(f"Invalid {kind} reference {arg!r}.")
 
     def parse(self) -> DynamicProgramIR:
-        stmts = self._parse_block(top_level=True, depth=0)
+        stmts = run_generator_frames(self._parse_block(top_level=True, depth=0))
         if self.num_qubits < 1:
             raise ValidationError("OpenQASM 3 program must declare at least 1 qubit.")
         return DynamicProgramIR(
@@ -641,7 +670,7 @@ class _Qasm3Parser:
         )
 
     def _parse_block(self, *, top_level: bool, depth: int = 0) -> tuple[DynamicStatement, ...]:
-        if depth > self.max_depth:
+        if self.max_depth is not None and depth > self.max_depth:
             raise ValidationError(f"OpenQASM 3 control nesting exceeds max_depth={self.max_depth}.")
         ops: list[DynamicStatement] = []
         while True:
@@ -654,46 +683,45 @@ class _Qasm3Parser:
                 self.pos += 1
                 break
 
-            rest = self.clean[self.pos :]
+            kw = self._keyword()
             # Header / include
-            if top_level and re.match(r"OPENQASM\b", rest):
+            if top_level and kw == "OPENQASM":
                 stmt = self._consume_until(";")
                 self._expect_char(";")
                 m = re.fullmatch(r"OPENQASM\s+(3(?:\.[01])?)", stmt)
                 if not m:
                     raise ValidationError(f"Expected OpenQASM 3.0/3.1 header; got {stmt!r}.")
                 continue
-            if top_level and re.match(r"include\b", rest):
+            if top_level and kw == "include":
                 self._consume_until(";")
                 self._expect_char(";")
                 continue
-            if top_level and re.match(r"gate\b(?![A-Za-z0-9_])", rest):
+            if top_level and kw == "gate":
                 self._parse_gate_decl()
                 continue
 
             # Register declarations
-            if top_level and re.match(r"(?:qubit|qreg)\b", rest):
+            if top_level and kw in {"qubit", "qreg"}:
                 stmt = self._consume_until(";")
                 self._expect_char(";")
                 self._parse_reg_decl(stmt, is_quantum=True)
                 continue
-            if top_level and re.match(r"(?:bit|creg)\b", rest):
+            if top_level and kw in {"bit", "creg"}:
                 stmt = self._consume_until(";")
                 self._expect_char(";")
                 self._parse_reg_decl(stmt, is_quantum=False)
                 continue
 
             # Control flow: if (...) { ... } else { ... }
-            if re.match(r"if\b(?![A-Za-z0-9_])", rest):
-                ops.append(self._parse_if_else(depth=depth))
+            if kw == "if":
+                ops.append((yield self._parse_if_else(depth=depth)))
                 continue
 
             # Control flow: for int i in [start:stop] { ... }
-            if re.match(r"for\b(?![A-Za-z0-9_])", rest):
-                ops.append(self._parse_for_loop(depth=depth))
+            if kw == "for":
+                ops.append((yield self._parse_for_loop(depth=depth)))
                 continue
-            if re.match(r"(?:while|switch)\b(?![A-Za-z0-9_])", rest):
-                kw = rest.split(None, 1)[0].split("(", 1)[0]
+            if kw in {"while", "switch"}:
                 raise ValidationError(
                     f"Unsupported OpenQASM 3 control flow {kw!r} in dynamic lowering."
                 )
@@ -702,30 +730,112 @@ class _Qasm3Parser:
             stmt = self._consume_until(";")
             self._expect_char(";")
             if stmt:
-                ops.extend(self._parse_simple_stmt(stmt))
+                parsed = self._parse_simple_stmt(stmt)
+                self._charge(len(parsed))
+                ops.extend(parsed)
         return tuple(ops)
 
     def _parse_gate_decl(self) -> None:
+        self._charge()
+        start = self.pos
         header = self._consume_until("{")
         self._expect_char("{")
-        m = re.match(r"gate\s+([A-Za-z_]\w*)\b", header)
-        if not m:
+        body_start = self.pos
+        match = re.fullmatch(r"gate\s+([A-Za-z_]\w*)\s*(?:\(([^()]*)\))?\s+(.+)", header)
+        if not match:
             raise ValidationError(f"Invalid gate declaration header {header!r}.")
-        gname = _GATE_ALIASES.get(m.group(1).lower(), m.group(1).lower())
-        if gname not in GATES:
-            raise ValidationError(
-                f"Unsupported custom gate declaration {m.group(1)!r} in dynamic lowering."
-            )
-        brace_depth = 1
-        while self.pos < self.length and brace_depth > 0:
-            ch = self.clean[self.pos]
-            if ch == "{":
-                brace_depth += 1
-            elif ch == "}":
-                brace_depth -= 1
+        name = match.group(1)
+        if name in self.declared_gates:
+            raise ValidationError(f"Duplicate custom gate declaration {name!r}.")
+        self.declared_gates.add(name)
+        params = tuple(v.strip() for v in (match.group(2) or "").split(",") if v.strip())
+        wires = tuple(v.strip() for v in match.group(3).split(","))
+        identifiers = params + wires
+        if (
+            not wires
+            or len(set(identifiers)) != len(identifiers)
+            or any(not re.fullmatch(r"[A-Za-z_]\w*", v) for v in identifiers)
+        ):
+            raise ValidationError(f"Invalid formal arguments for gate {name!r}.")
+        while self.pos < self.length and self.clean[self.pos] not in "{}":
             self.pos += 1
-        if brace_depth != 0:
-            raise ValidationError(f"Unterminated gate declaration {header!r}.")
+        if self.pos >= self.length or self.clean[self.pos] != "}":
+            raise ValidationError(f"Invalid or unterminated gate declaration {header!r}.")
+        body = self.clean[body_start : self.pos]
+        self.pos += 1
+        if body.strip() and not body.rstrip().endswith(";"):
+            raise ValidationError(f"Gate {name!r} body requires statement terminators.")
+        # Preserve the native operation identity on our own exact standard
+        # extension definitions; all other definitions are expanded as written.
+        canonical = DynamicControlFlowLowerer._QASM3_NON_STDGATE_DEFS.get(name)
+
+        def tokens(text):
+            return re.findall(r"[A-Za-z_]\w*|[0-9]+|[^\s]", text)
+
+        if canonical is not None and tokens(self.clean[start : self.pos]) == tokens(canonical):
+            return
+        statements = []
+        for raw in body.split(";"):
+            if not raw.strip():
+                continue
+            self._charge()
+            sub_name, sub_params, sub_wires = self._gate_call(raw.strip())
+            if sub_name.lower() in _UNSUPPORTED_DYNAMIC_OPS or sub_name.lower() in {
+                "measure",
+                "reset",
+                "unitary",
+            }:
+                raise ValidationError("Nonunitary operations are not permitted within a gate.")
+            if any(wire not in wires for wire in sub_wires):
+                raise ValidationError(f"Unknown formal qubit in gate {name!r}.")
+            for value in sub_params:
+                if isinstance(value, str):
+                    names = set(re.findall(r"\b[A-Za-z_]\w*\b", value))
+                    if names - set(params) - _MATH_CONSTS.keys() - _MATH_FUNCS.keys():
+                        raise ValidationError(f"Unknown formal parameter in gate {name!r}.")
+            statements.append((sub_name, sub_params, sub_wires))
+        self.custom_gates[name] = (params, wires, tuple(statements))
+
+    def _expand_gate(self, name, params, wires, active):
+        if name not in self.custom_gates:
+            if name.lower() == "u2":
+                if len(params) != 2:
+                    raise ValidationError("'u2' expects two parameters.")
+                name, params = "u", (math.pi / 2, *params)
+            return [DynamicOp(name=name, qubits=wires, params=params)]
+        if name in active:
+            raise ValidationError(f"Cyclic custom gate definition {name!r}.")
+        formal_params, formal_wires, body = self.custom_gates[name]
+        if len(params) != len(formal_params) or len(wires) != len(formal_wires):
+            raise ValidationError(f"Wrong number of arguments for custom gate {name!r}.")
+        active.add(name)
+        try:
+            env = dict(zip(formal_params, params, strict=True))
+            mapping = dict(zip(formal_wires, wires, strict=True))
+            result = []
+            for sub_name, sub_params, sub_wires in body:
+                self._charge()
+                actual_params = []
+                for expr in sub_params:
+                    if isinstance(expr, str):
+                        expr = re.sub(
+                            r"\b[A-Za-z_]\w*\b",
+                            lambda m: f"({env[m.group()]})" if m.group() in env else m.group(),
+                            expr,
+                        )
+                        try:
+                            expr = _eval_numeric_expr(expr, {})
+                        except ValidationError:
+                            if not _has_unbound_numeric_names(expr):
+                                raise
+                    actual_params.append(expr)
+                nested = yield self._expand_gate(
+                    sub_name, tuple(actual_params), tuple(mapping[w] for w in sub_wires), active
+                )
+                result.extend(nested)
+            return result
+        finally:
+            active.remove(name)
 
     def _parse_reg_decl(self, stmt: str, *, is_quantum: bool) -> None:
         m3 = re.fullmatch(r"(?:qubit|bit)\s*(?:\[\s*(.+?)\s*\])?\s+([A-Za-z_]\w*)", stmt)
@@ -764,8 +874,9 @@ class _Qasm3Parser:
                 self.primary_creg = name
 
     def _parse_if_else(self, *, depth: int = 0) -> IfElseBlock:
-        if depth >= self.max_depth:
+        if self.max_depth is not None and depth >= self.max_depth:
             raise ValidationError(f"OpenQASM 3 control nesting exceeds max_depth={self.max_depth}.")
+        self._charge()
         self.pos += 2  # consume 'if'
         cond_expr = self._read_paren_expr()
         m_eq = re.fullmatch(r"(.+?)\s*(==|!=)\s*(0|1|true|false)", cond_expr)
@@ -788,27 +899,26 @@ class _Qasm3Parser:
             clbit_ref = self._resolve_reg_arg(cond_expr, self.cregs, "classical")
             val = 1
 
-        then_ops = self._parse_branch_body(depth=depth + 1)
+        then_ops = yield self._parse_branch_body(depth=depth + 1)
         else_ops: tuple[DynamicStatement, ...] = ()
         self._skip_ws()
-        if re.match(r"else\b(?![A-Za-z0-9_])", self.clean[self.pos :]):
+        if self._keyword() == "else":
             self.pos += 4
-            else_ops = self._parse_branch_body(depth=depth + 1)
+            else_ops = yield self._parse_branch_body(depth=depth + 1)
         return IfElseBlock(clbit=clbit_ref, value=val, then_ops=then_ops, else_ops=else_ops)
 
     def _parse_branch_body(self, *, depth: int = 0) -> tuple[DynamicStatement, ...]:
-        if depth > self.max_depth:
+        if self.max_depth is not None and depth > self.max_depth:
             raise ValidationError(f"OpenQASM 3 control nesting exceeds max_depth={self.max_depth}.")
         if self._peek_char() == "{":
             self.pos += 1
-            return self._parse_block(top_level=False, depth=depth)
-        rest = self.clean[self.pos :]
-        if re.match(r"if\b(?![A-Za-z0-9_])", rest):
-            return (self._parse_if_else(depth=depth),)
-        if re.match(r"for\b(?![A-Za-z0-9_])", rest):
-            return (self._parse_for_loop(depth=depth),)
-        if re.match(r"(?:while|switch)\b(?![A-Za-z0-9_])", rest):
-            kw = rest.split(None, 1)[0].split("(", 1)[0]
+            return (yield self._parse_block(top_level=False, depth=depth))
+        kw = self._keyword()
+        if kw == "if":
+            return ((yield self._parse_if_else(depth=depth)),)
+        if kw == "for":
+            return ((yield self._parse_for_loop(depth=depth)),)
+        if kw in {"while", "switch"}:
             raise ValidationError(
                 f"Unsupported OpenQASM 3 control flow {kw!r} in dynamic lowering."
             )
@@ -816,11 +926,14 @@ class _Qasm3Parser:
         self._expect_char(";")
         if not stmt:
             raise ValidationError("Empty statement in conditional branch body.")
-        return self._parse_simple_stmt(stmt)
+        parsed = self._parse_simple_stmt(stmt)
+        self._charge(len(parsed))
+        return parsed
 
     def _parse_for_loop(self, *, depth: int = 0) -> ForLoopBlock:
-        if depth >= self.max_depth:
+        if self.max_depth is not None and depth >= self.max_depth:
             raise ValidationError(f"OpenQASM 3 control nesting exceeds max_depth={self.max_depth}.")
+        self._charge()
         self.pos += 3  # consume 'for'
         header = self._consume_until("{")
         self._expect_char("{")
@@ -852,7 +965,7 @@ class _Qasm3Parser:
             stop = _eval_signed_int(range_parts[2], "stop")
         else:
             raise ValidationError(f"Invalid for-loop range [{m.group(2)}].")
-        body = self._parse_block(top_level=False, depth=depth + 1)
+        body = yield self._parse_block(top_level=False, depth=depth + 1)
         return ForLoopBlock(var=var, start=start, stop=stop, step=step, body=body)
 
     def _resolve_reg_group(
@@ -863,6 +976,8 @@ class _Qasm3Parser:
             if stripped not in regs:
                 raise ValidationError(f"Undeclared {kind} register {stripped!r}.")
             offset, size = regs[stripped]
+            if size > self.max_operations - self.work:
+                raise ValidationError("Register expansion exceeds max_operations.")
             return tuple(range(offset, offset + size))
         return (self._resolve_reg_arg(stripped, regs, kind),)
 
@@ -943,7 +1058,17 @@ class _Qasm3Parser:
                         "arbitrary classical arithmetic is outside lossless IR scope."
                     ) from exc
 
-        # gate(params) qargs  OR  gate qargs (with balanced parenthesis scanning)
+        gate_name, params, raw_qargs = self._gate_call(stmt)
+        if gate_name.lower() == "barrier" and gate_name not in self.custom_gates:
+            qargs_flat: list[int | str] = []
+            for q_raw in raw_qargs:
+                qargs_flat.extend(self._resolve_reg_group(q_raw, self.qregs, "quantum"))
+            return (DynamicOp(name="barrier", qubits=tuple(qargs_flat)),)
+        qargs = tuple(self._resolve_reg_arg(q_raw, self.qregs, "quantum") for q_raw in raw_qargs)
+        return tuple(run_generator_frames(self._expand_gate(gate_name, params, qargs, set())))
+
+    def _gate_call(self, stmt):
+        # Parse a gate call independently of formal/physical qubit resolution.
         m_name = re.match(r"([A-Za-z_]\w*)\s*", stmt)
         if not m_name:
             raise ValidationError(f"Unrecognized OpenQASM 3 statement: {stmt!r}.")
@@ -982,23 +1107,7 @@ class _Qasm3Parser:
                         raise
                     params.append(p_raw)
 
-        if gate_name.strip().lower() == "u2":
-            if len(params) != 2:
-                raise ValidationError(f"'u2' expects 2 parameter(s); got {len(params)}.")
-            gate_name = "u"
-            params = [math.pi / 2.0, params[0], params[1]]
-
-        if gate_name.strip().lower() == "barrier":
-            qargs_flat: list[int | str] = []
-            for q_raw in _split_top_level_commas(qarg_str):
-                qargs_flat.extend(self._resolve_reg_group(q_raw, self.qregs, "quantum"))
-            return (DynamicOp(name="barrier", qubits=tuple(qargs_flat)),)
-
-        qargs = tuple(
-            self._resolve_reg_arg(q_raw, self.qregs, "quantum")
-            for q_raw in _split_top_level_commas(qarg_str)
-        )
-        return (DynamicOp(name=gate_name, qubits=qargs, params=tuple(params)),)
+        return gate_name, tuple(params), tuple(_split_top_level_commas(qarg_str))
 
 
 # Controlled Gate Lowering Helpers
@@ -1234,14 +1343,26 @@ def _measure_qubit(
 class DynamicControlFlowLowerer:
     """Parse, unroll, lower (OpenQASM 3.0 / Deferred Measurement), and simulate dynamic programs."""
 
-    def __init__(self, *, max_unroll_ops: int = _MAX_UNROLL_OPS) -> None:
-        self.max_unroll_ops = _validate_int(max_unroll_ops, "max_unroll_ops", minimum=1)
+    def __init__(self, *, max_unroll_ops: int | None = None) -> None:
+        if max_unroll_ops is not None:
+            _validate_int(max_unroll_ops, "max_unroll_ops", minimum=1)
+        self.max_unroll_ops = circuit_operation_budget(max_unroll_ops)
 
     def parse_openqasm3(
-        self, source: str, *, max_register_bits: int | None = None
+        self,
+        source: str,
+        *,
+        max_register_bits: int | None = None,
+        max_source_bytes: int | None = None,
+        max_depth: int | None = None,
     ) -> DynamicProgramIR:
         """Parse OpenQASM 3.0/3.1 dynamic control flow source into DynamicProgramIR."""
-        return _Qasm3Parser(source, max_register_bits=max_register_bits).parse()
+        return _Qasm3Parser(
+            source,
+            max_register_bits=max_register_bits,
+            max_source_bytes=max_source_bytes,
+            max_depth=max_depth,
+        ).parse()
 
     def unroll_loops(self, program: DynamicProgramIR) -> DynamicProgramIR:
         """Unroll all bounded ForLoopBlock statements into flat concrete operations/conditionals."""
@@ -1263,7 +1384,10 @@ class DynamicControlFlowLowerer:
             creg_name=program.creg_name,
         )
 
-    def _unroll_seq(
+    def _unroll_seq(self, *args, **kwargs):
+        return run_generator_frames(self._unroll_frame(*args, **kwargs))
+
+    def _unroll_frame(
         self,
         stmts: tuple[DynamicStatement, ...],
         *,
@@ -1271,40 +1395,35 @@ class DynamicControlFlowLowerer:
         num_qubits: int,
         num_clbits: int,
         op_budget: list[int],
-        depth: int = 0,
-    ) -> tuple[tuple[DynamicStatement, ...], int]:
-        if depth > 128:
-            raise ValidationError("Dynamic program control nesting exceeds maximum depth (128).")
+    ):
         out: list[DynamicStatement] = []
         loops_unrolled = 0
+
+        def charge():
+            op_budget[0] += 1
+            if op_budget[0] > self.max_unroll_ops:
+                raise ValidationError(
+                    f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}."
+                )
+
         for stmt in stmts:
+            charge()
             if isinstance(stmt, ForLoopBlock):
                 loops_unrolled += 1
                 for idx in stmt.indices():
-                    if not stmt.body:
-                        op_budget[0] += 1
-                        if op_budget[0] > self.max_unroll_ops:
-                            raise ValidationError(
-                                f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}."
-                            )
+                    charge()
                     child_env = dict(env)
                     child_env[stmt.var] = idx
-                    body_out, nested_loops = self._unroll_seq(
+                    body_out, nested_loops = yield self._unroll_frame(
                         stmt.body,
                         env=child_env,
                         num_qubits=num_qubits,
                         num_clbits=num_clbits,
                         op_budget=op_budget,
-                        depth=depth + 1,
                     )
                     out.extend(body_out)
                     loops_unrolled += nested_loops
             elif isinstance(stmt, ClassicalAssignOp):
-                op_budget[0] += 1
-                if op_budget[0] > self.max_unroll_ops:
-                    raise ValidationError(
-                        f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}."
-                    )
                 t_idx = _eval_int_expr(stmt.target, env, "clbit")
                 if t_idx >= num_clbits:
                     raise ValidationError(
@@ -1324,32 +1443,25 @@ class DynamicControlFlowLowerer:
                     raise ValidationError(
                         f"Classical bit {c_idx} out of bounds for num_clbits={num_clbits}."
                     )
-                then_out, n_then = self._unroll_seq(
+                then_out, n_then = yield self._unroll_frame(
                     stmt.then_ops,
                     env=env,
                     num_qubits=num_qubits,
                     num_clbits=num_clbits,
                     op_budget=op_budget,
-                    depth=depth + 1,
                 )
-                else_out, n_else = self._unroll_seq(
+                else_out, n_else = yield self._unroll_frame(
                     stmt.else_ops,
                     env=env,
                     num_qubits=num_qubits,
                     num_clbits=num_clbits,
                     op_budget=op_budget,
-                    depth=depth + 1,
                 )
                 loops_unrolled += n_then + n_else
                 out.append(
                     IfElseBlock(clbit=c_idx, value=stmt.value, then_ops=then_out, else_ops=else_out)
                 )
             else:
-                op_budget[0] += 1
-                if op_budget[0] > self.max_unroll_ops:
-                    raise ValidationError(
-                        f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}."
-                    )
                 qubits = tuple(_eval_int_expr(q, env, "qubit") for q in stmt.qubits)
                 if any(q >= num_qubits for q in qubits):
                     raise ValidationError(
@@ -1388,21 +1500,23 @@ class DynamicControlFlowLowerer:
         "rzz": "gate rzz(theta) a, b { cx a, b; rz(theta) b; cx a, b; }",
     }
 
-    @classmethod
-    def _collect_used_gates(
-        cls, stmts: tuple[DynamicStatement, ...], used: set[str], depth: int = 0
-    ) -> None:
-        if depth > 128:
-            return
-        for stmt in stmts:
+    def _collect_used_gates(self, stmts, used):
+        pending = [iter(stmts)]
+        work = 0
+        while pending:
+            stmt = next(pending[-1], None)
+            if stmt is None:
+                pending.pop()
+                continue
+            work += 1
+            if work > self.max_unroll_ops:
+                raise ValidationError("OpenQASM 3 export exceeds the statement budget.")
             if isinstance(stmt, DynamicOp):
                 used.add(stmt.name)
             elif isinstance(stmt, IfElseBlock):
-                cls._collect_used_gates(stmt.then_ops, used, depth + 1)
-                if stmt.else_ops:
-                    cls._collect_used_gates(stmt.else_ops, used, depth + 1)
+                pending.extend((iter(stmt.else_ops), iter(stmt.then_ops)))
             elif isinstance(stmt, ForLoopBlock):
-                cls._collect_used_gates(stmt.body, used, depth + 1)
+                pending.append(iter(stmt.body))
 
     def lower_to_openqasm3(self, program: DynamicProgramIR) -> str:
         """Export DynamicProgramIR to canonical OpenQASM 3.0 dynamic circuit text."""
@@ -1420,31 +1534,42 @@ class DynamicControlFlowLowerer:
         lines.append(f"qubit[{program.num_qubits}] {program.qreg_name};")
         if program.num_clbits > 0:
             lines.append(f"bit[{program.num_clbits}] {program.creg_name};")
-        self._emit_qasm3_block(
-            program.operations, lines, indent="", qreg=program.qreg_name, creg=program.creg_name
+        budget = resolve_memory_budget_bytes() // 4
+        size = sum(len(line.encode("utf-8")) + 1 for line in lines)
+
+        def append(line):
+            nonlocal size
+            size += len(line.encode("utf-8")) + 1
+            if size > budget:
+                raise ValidationError("OpenQASM 3 export exceeds the available memory budget.")
+            lines.append(line)
+
+        run_generator_frames(
+            self._emit_qasm3_block(
+                program.operations,
+                append,
+                indent="",
+                qreg=program.qreg_name,
+                creg=program.creg_name,
+            )
         )
         return "\n".join(lines) + "\n"
 
     def _emit_qasm3_block(
         self,
         stmts: tuple[DynamicStatement, ...],
-        lines: list[str],
+        append,
         *,
         indent: str,
         qreg: str,
         creg: str,
-        depth: int = 0,
-    ) -> None:
-        if depth > 128:
-            raise ValidationError("OpenQASM 3 export control nesting exceeds maximum depth (128).")
+    ):
         for stmt in stmts:
             if isinstance(stmt, DynamicOp):
                 if stmt.name == "measure":
-                    lines.append(
-                        f"{indent}measure {qreg}[{stmt.qubits[0]}] -> {creg}[{stmt.clbits[0]}];"
-                    )
+                    append(f"{indent}measure {qreg}[{stmt.qubits[0]}] -> {creg}[{stmt.clbits[0]}];")
                 elif stmt.name == "reset":
-                    lines.append(f"{indent}reset {qreg}[{stmt.qubits[0]}];")
+                    append(f"{indent}reset {qreg}[{stmt.qubits[0]}];")
                 elif stmt.name == "unitary":
                     raise ValidationError(
                         "Cannot export arbitrary 'unitary' matrix DynamicOp to OpenQASM 3."
@@ -1454,57 +1579,55 @@ class DynamicControlFlowLowerer:
                     q_str = ", ".join(f"{qreg}[{q}]" for q in stmt.qubits)
                     if stmt.params:
                         p_str = ", ".join(
-                            f"{float(p):.12g}" if isinstance(p, (int, float)) else str(p)
+                            repr(float(p)) if isinstance(p, (int, float)) else str(p)
                             for p in stmt.params
                         )
-                        lines.append(f"{indent}{qasm_name}({p_str}) {q_str};")
+                        append(f"{indent}{qasm_name}({p_str}) {q_str};")
                     else:
-                        lines.append(f"{indent}{qasm_name} {q_str};")
+                        append(f"{indent}{qasm_name} {q_str};")
             elif isinstance(stmt, ClassicalAssignOp):
                 if stmt.op == "const":
-                    lines.append(f"{indent}{creg}[{stmt.target}] = {stmt.value};")
+                    append(f"{indent}{creg}[{stmt.target}] = {stmt.value};")
                 elif stmt.op == "copy":
-                    lines.append(f"{indent}{creg}[{stmt.target}] = {creg}[{stmt.sources[0]}];")
+                    append(f"{indent}{creg}[{stmt.target}] = {creg}[{stmt.sources[0]}];")
                 elif stmt.op == "not":
-                    lines.append(f"{indent}{creg}[{stmt.target}] = ~{creg}[{stmt.sources[0]}];")
+                    append(f"{indent}{creg}[{stmt.target}] = ~{creg}[{stmt.sources[0]}];")
                 else:
                     sym = {"xor": "^", "and": "&", "or": "|"}[stmt.op]
-                    lines.append(
+                    append(
                         f"{indent}{creg}[{stmt.target}] = {creg}[{stmt.sources[0]}] "
                         f"{sym} {creg}[{stmt.sources[1]}];"
                     )
             elif isinstance(stmt, IfElseBlock):
                 bool_lit = "true" if stmt.value == 1 else "false"
-                lines.append(f"{indent}if ({creg}[{stmt.clbit}] == {bool_lit}) {{")
-                self._emit_qasm3_block(
+                append(f"{indent}if ({creg}[{stmt.clbit}] == {bool_lit}) {{")
+                yield self._emit_qasm3_block(
                     stmt.then_ops,
-                    lines,
+                    append,
                     indent=indent + "  ",
                     qreg=qreg,
                     creg=creg,
-                    depth=depth + 1,
                 )
                 if stmt.else_ops:
-                    lines.append(f"{indent}}} else {{")
-                    self._emit_qasm3_block(
+                    append(f"{indent}}} else {{")
+                    yield self._emit_qasm3_block(
                         stmt.else_ops,
-                        lines,
+                        append,
                         indent=indent + "  ",
                         qreg=qreg,
                         creg=creg,
-                        depth=depth + 1,
                     )
-                lines.append(f"{indent}}}")
+                append(f"{indent}}}")
             elif isinstance(stmt, ForLoopBlock):
                 if stmt.step == 1:
                     rng = f"[{stmt.start}:{stmt.stop}]"
                 else:
                     rng = f"[{stmt.start}:{stmt.step}:{stmt.stop}]"
-                lines.append(f"{indent}for int {stmt.var} in {rng} {{")
-                self._emit_qasm3_block(
-                    stmt.body, lines, indent=indent + "  ", qreg=qreg, creg=creg, depth=depth + 1
+                append(f"{indent}for int {stmt.var} in {rng} {{")
+                yield self._emit_qasm3_block(
+                    stmt.body, append, indent=indent + "  ", qreg=qreg, creg=creg
                 )
-                lines.append(f"{indent}}}")
+                append(f"{indent}}}")
             else:
                 raise ValidationError(
                     f"Unsupported statement {type(stmt).__name__!r} in OpenQASM 3 export."
@@ -1607,7 +1730,7 @@ class DynamicControlFlowLowerer:
                     lc = int(stmt.clbit)
                     if lc not in clbit_wire:
                         branch = stmt.then_ops if stmt.value == 0 else stmt.else_ops
-                        _lower_stmts(branch, controls, active_wire_values)
+                        yield _lower_stmts(branch, controls, active_wire_values)
                         continue
                     c_wire = clbit_wire[lc]
                     if c_wire in active_wire_values:
@@ -1615,17 +1738,17 @@ class DynamicControlFlowLowerer:
                         known_val = active_wire_values[c_wire]
                         if known_val == stmt.value:
                             if stmt.then_ops:
-                                _lower_stmts(stmt.then_ops, controls, active_wire_values)
+                                yield _lower_stmts(stmt.then_ops, controls, active_wire_values)
                         else:
                             if stmt.else_ops:
-                                _lower_stmts(stmt.else_ops, controls, active_wire_values)
+                                yield _lower_stmts(stmt.else_ops, controls, active_wire_values)
                     else:
                         if stmt.then_ops:
                             if stmt.value == 0:
                                 static_ops.append(Operation("x", (c_wire,)))
                             then_active = dict(active_wire_values)
                             then_active[c_wire] = stmt.value
-                            _lower_stmts(stmt.then_ops, controls + (c_wire,), then_active)
+                            yield _lower_stmts(stmt.then_ops, controls + (c_wire,), then_active)
                             if stmt.value == 0:
                                 static_ops.append(Operation("x", (c_wire,)))
                         if stmt.else_ops:
@@ -1633,7 +1756,7 @@ class DynamicControlFlowLowerer:
                                 static_ops.append(Operation("x", (c_wire,)))
                             else_active = dict(active_wire_values)
                             else_active[c_wire] = 1 - stmt.value
-                            _lower_stmts(stmt.else_ops, controls + (c_wire,), else_active)
+                            yield _lower_stmts(stmt.else_ops, controls + (c_wire,), else_active)
                             if stmt.value == 1:
                                 static_ops.append(Operation("x", (c_wire,)))
                 else:
@@ -1642,7 +1765,7 @@ class DynamicControlFlowLowerer:
                         f"measurement lowering."
                     )
 
-        _lower_stmts(unrolled_ops, (), {})
+        run_generator_frames(_lower_stmts(unrolled_ops, (), {}))
 
         # Permute final logical qubits back onto wires 0..num_qubits-1 via SWAPs if any reset moved
         # them
@@ -1786,9 +1909,13 @@ class DynamicControlFlowLowerer:
                         stat_counters["conditionals_lowered"] += 1
                     c_val = clbits[int(stmt.clbit)]
                     if c_val == stmt.value:
-                        state = _exec_stmts(stmt.then_ops, state, clbits, count_stats=count_stats)
+                        state = yield _exec_stmts(
+                            stmt.then_ops, state, clbits, count_stats=count_stats
+                        )
                     elif stmt.else_ops:
-                        state = _exec_stmts(stmt.else_ops, state, clbits, count_stats=count_stats)
+                        state = yield _exec_stmts(
+                            stmt.else_ops, state, clbits, count_stats=count_stats
+                        )
                 else:
                     raise ValidationError(
                         f"Unsupported statement {type(stmt).__name__!r} in dynamic simulation."
@@ -1801,7 +1928,9 @@ class DynamicControlFlowLowerer:
         for shot_idx in range(n_shots):
             state = init_state.copy()
             clbits = [0] * n_c
-            state = _exec_stmts(unrolled_ops, state, clbits, count_stats=(shot_idx == 0))
+            state = run_generator_frames(
+                _exec_stmts(unrolled_ops, state, clbits, count_stats=(shot_idx == 0))
+            )
             if n_c > 0:
                 bitstring = "".join("1" if b else "0" for b in clbits)
             else:

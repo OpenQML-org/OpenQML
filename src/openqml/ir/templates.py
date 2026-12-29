@@ -8,6 +8,7 @@ from itertools import combinations, pairwise
 from typing import TYPE_CHECKING
 
 from ..errors import ValidationError, _as_tuple
+from ._serialization import resolve_operation_limit
 from .core import CircuitBuilder, integer
 from .parameters import Parameter
 
@@ -100,7 +101,7 @@ class IdentityBlockInitialization:
     pairs: tuple
 
 
-def identity_block_ansatz(num_qubits, depth=2, *, max_operations=100_000):
+def identity_block_ansatz(num_qubits, depth=2, *, max_operations=None):
     """Independent forward/inverse parameters; RZZ entanglers remain trainable.
 
     Pairing reverse parameters with negative forward parameters initializes
@@ -112,7 +113,7 @@ def identity_block_ansatz(num_qubits, depth=2, *, max_operations=100_000):
 
     n = integer(num_qubits, "num_qubits", 1)
     depth = integer(depth, "depth", 1)
-    max_operations = integer(max_operations, "max_operations", 1)
+    max_operations = resolve_operation_limit(max_operations)
 
     if n + 2 * depth * (3 * n - 1) > max_operations:
         raise ResourceError("Identity-block construction exceeds max_operations.")

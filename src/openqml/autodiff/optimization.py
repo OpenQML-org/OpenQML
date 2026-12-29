@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 from ..errors import Diagnostic, ResourceError, ValidationError, conversion_error
+from ..ir._serialization import circuit_operation_budget
+from ..ir._traversal import run_frames
 from ..ir.compiler import CircuitStats, _sum_angles, circuit_stats, simplify
 from ..ir.core import Circuit, ClassicalCondition, Operation, _require_circuit, integer
 
@@ -167,8 +169,8 @@ def optimize_verified(circuit, *, proof_options=None, **optimization_options):
 def optimize(
     circuit,
     *,
-    max_operations=100_000,
-    max_depth=64,
+    max_operations=None,
+    max_depth=None,
     max_passes=4,
     pauli_fusion=False,
     max_pauli_work=1_000_000,
@@ -184,8 +186,9 @@ def optimize(
     No numeric probability pruning or approximation is performed.
     """
     _require_circuit(circuit)
-    integer(max_operations, "max_operations")
-    integer(max_depth, "max_depth")
+    max_operations = circuit_operation_budget(max_operations)
+    if max_depth is not None:
+        integer(max_depth, "max_depth")
     integer(max_passes, "max_passes", 1)
     if type(pauli_fusion) is not bool:
         raise ValidationError("pauli_fusion must be a boolean.")
@@ -193,10 +196,13 @@ def optimize(
     if type(phase_folding) is not bool:
         raise ValidationError("phase_folding must be a boolean.")
     integer(max_phase_work, "max_phase_work", 1)
+    # Reject cyclic IR before traversing the expanded control graph.
+    for _ in circuit._postorder_blocks():
+        pass
     pending, count = [(circuit, 0)], 0
     while pending:
         block, depth = pending.pop()
-        if depth > min(max_depth, 128):
+        if max_depth is not None and depth > max_depth:
             raise conversion_error(
                 "OPTIMIZATION_LIMIT", "Control depth exceeds the optimization limit."
             )
@@ -257,7 +263,7 @@ def optimize(
             mismatch = any(facts.get(bit) not in {None, value} for bit, value in pairs)
             if mismatch or not unknown:
                 folded += 1
-                selected = walk(op.blocks[1 if mismatch else 0], facts)
+                selected = yield (op.blocks[1 if mismatch else 0], facts)
                 phases.append(selected.global_phase)
                 for child in selected.operations:
                     append(child)
@@ -267,7 +273,9 @@ def optimize(
             if len(unknown) == 1:
                 bit = unknown[0]
                 right.values[bit] = 1 - dict(pairs)[bit]
-            blocks = (walk(op.blocks[0], left), walk(op.blocks[1], right))
+            left_block = yield (op.blocks[0], left)
+            right_block = yield (op.blocks[1], right)
+            blocks = (left_block, right_block)
             facts.merge(left, right)
             append(replace(op, condition=condition, blocks=blocks))
         result = replace(
@@ -287,7 +295,7 @@ def optimize(
     current, converged, passes = circuit, False, 0
     for _ in range(max_passes):
         passes += 1
-        updated = walk(current, _Facts())
+        updated = run_frames(walk, current, _Facts())
         if pauli_fusion and not updated.has_effects:
             from ..ir.pauli_fusion import fuse_pauli_rotations
 

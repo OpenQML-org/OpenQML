@@ -18,6 +18,7 @@ import numpy as np
 from ..compute._tensor_train import TensorTrainPlan
 from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError
+from ..ir._serialization import resolve_operation_limit, resolve_serialization_limit
 from ..ir.core import _ZERO_PHASE, Operation, OperationBuffer, _spawn_circuit, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import Expression, _make_param_expr, real
@@ -509,10 +510,11 @@ def _build_deep_quantum_plan(
 @lru_cache(maxsize=256)
 def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
     kind = spec.kind
+    limit = resolve_operation_limit(spec.max_operations)
     if kind == "activation":
         from .activations import QuantumActivationPlan
 
-        return QuantumActivationPlan(spec.depth, spec.num_outputs, spec.max_operations)
+        return QuantumActivationPlan(spec.depth, spec.num_outputs, limit)
     if kind == "memory":
         from .channels import QuantumChannelPlan
 
@@ -522,7 +524,7 @@ def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
             spec.depth,
             spec.num_outputs,
             spec.reupload,
-            spec.max_operations,
+            limit,
             effective_max_memory_mb,
             spec.visible_qubits,
         )
@@ -534,7 +536,7 @@ def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
             spec.visible_qubits,
             spec.depth,
             spec.reupload,
-            spec.max_operations,
+            limit,
             effective_max_memory_mb,
         )
     if kind in {"qcnn", "hardware-efficient"}:
@@ -543,7 +545,7 @@ def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
             spec.depth,
             spec.num_outputs,
             spec.reupload,
-            spec.max_operations,
+            limit,
             kind == "qcnn",
             spec.bond_qubits,
             spec.encoding_version == 1,
@@ -554,7 +556,7 @@ def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
             spec.depth,
             spec.reupload,
             spec.initial_mixing,
-            spec.max_operations,
+            limit,
         )
     return _build_multiscale_plan(
         spec.num_qubits,
@@ -562,7 +564,7 @@ def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
         spec.depth,
         spec.num_outputs,
         spec.reupload,
-        spec.max_operations,
+        limit,
         spec.encoding_version == 1,
         spec.pooling_version == 1,
     )
@@ -629,7 +631,7 @@ class QuantumCellSpec:
     num_outputs: int = 3
     reupload: bool = True
     initial_mixing: float = 0.1
-    max_operations: int = 100_000
+    max_operations: int | None = None
     program_json: str | None = None
     memory_qubits: int = 0
     visible_qubits: int = 0
@@ -645,7 +647,7 @@ class QuantumCellSpec:
         dp = integer(self.depth, "depth", 1)
         bq = integer(self.bond_qubits, "bond_qubits", 1)
         no = integer(self.num_outputs, "num_outputs", 1)
-        mo = integer(self.max_operations, "max_operations", 1)
+        mo = None if self.max_operations is None else resolve_operation_limit(self.max_operations)
         mq = integer(self.memory_qubits, "memory_qubits", 0)
         vq = integer(self.visible_qubits, "visible_qubits", 0)
         _obj_setattr(self, "num_qubits", nq)
@@ -688,7 +690,9 @@ class QuantumCellSpec:
 
             if not isinstance(self.program_json, str):
                 raise ValidationError("Custom cells require a portable LayerSpec JSON document.")
-            payload = load_json(self.program_json, 2_000_000, label="Custom quantum cell")
+            payload = load_json(
+                self.program_json, resolve_serialization_limit(), label="Custom quantum cell"
+            )
             spec = LayerSpec.from_dict(payload, max_operations=mo)
             if not spec.input_parameters:
                 raise ValidationError("A custom hybrid cell needs input parameters.")
@@ -698,7 +702,7 @@ class QuantumCellSpec:
             _obj_setattr(
                 self,
                 "program_json",
-                json.dumps(spec.to_dict(), sort_keys=True, separators=(",", ":")),
+                spec.to_json(indent=None, max_bytes=resolve_serialization_limit()),
             )
         elif self.program_json is not None:
             raise ValidationError("program_json is only valid for custom quantum cells.")
@@ -727,7 +731,7 @@ class QuantumCellSpec:
         return value
 
     @classmethod
-    def from_spec(cls, spec, *, max_operations=100_000):
+    def from_spec(cls, spec, *, max_operations=None):
         if not isinstance(spec, LayerSpec):
             raise ValidationError("Provide a portable LayerSpec.")
         return cls(kind="custom", program_json=spec.to_json(), max_operations=max_operations)
@@ -735,9 +739,20 @@ class QuantumCellSpec:
     def compile(self, *, max_memory_mb=256):
         if self.kind == "custom":
             return CustomCircuitPlan(self._custom_spec)
+
+        def checked(plan):
+            if (
+                self.max_operations is None
+                and len(plan.spec.circuit.operations) > resolve_operation_limit()
+            ):
+                raise ResourceError(
+                    "Cached cell construction exceeds the current operation budget."
+                )
+            return plan
+
         if self.kind in {"memory", "born"}:
             try:
-                return _compile_cell_cached(self, max_memory_mb)
+                return checked(_compile_cell_cached(self, max_memory_mb))
             except TypeError:
                 if self.kind == "memory":
                     from .channels import QuantumChannelPlan
@@ -762,7 +777,7 @@ class QuantumCellSpec:
                     self.max_operations,
                     max_memory_mb,
                 )
-        return _compile_cell_cached(self, None)
+        return checked(_compile_cell_cached(self, None))
 
 
 @dataclass(frozen=True)

@@ -292,3 +292,20 @@ def test_deep_expression_json_roundtrip():
     circuit = Circuit(1).rx(value, 0)
     if Circuit.from_json(circuit.to_json(indent=None)) != circuit:
         pytest.fail("Deep expression JSON roundtrip changed semantics")
+
+
+def test_circuit_json_auto_capacity_supports_large_documents():
+    from openqml import CircuitBuilder
+
+    b = CircuitBuilder(1)
+    for _ in range(18_000):
+        b.x(0)
+    circuit = b.build()
+    raw = circuit.to_json(indent=None)
+    if len(raw.encode()) <= 2_000_000:
+        pytest.fail("Exercise a document larger than the previous fixed cap.")
+    loaded = Circuit.from_json(raw)
+    if len(loaded.operations) != 18_000:
+        pytest.fail("Large document did not preserve its circuit.")
+    with pytest.raises(ValidationError, match="max_bytes"):
+        circuit.to_json(indent=None, max_bytes=2_000_000)

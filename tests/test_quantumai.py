@@ -2943,3 +2943,40 @@ def test_automatic_backend_uses_numpy_on_portable_install(monkeypatch):
         qai.QuantumOmegaClosedLoop(backend="cpu")
     with pytest.raises(ValidationError, match="backend"):
         qai.QuantumOmegaClosedLoop(backend="unsupported")
+
+
+def test_scar_and_floquet_small_and_odd_systems():
+    from openqml.errors import ValidationError
+
+    scar = qai.PXPQuantumScarMemory(5, pbc=True)
+    short = scar.simulate_neel_revivals(0.5, 2)
+    if short.first_revival_time is not None or short.first_revival_fidelity is not None:
+        pytest.fail("A revival must not be invented without an observed peak.")
+    single = qai.PXPQuantumScarMemory(1, pbc=False).simulate_neel_revivals(0, 1)
+    if not np.allclose(single.neel_fidelities, [1]):
+        pytest.fail("Incorrect initial fidelity.")
+    reservoir = qai.FloquetDTCReservoir(3)
+    result = reservoir.evolve_subharmonic(np.zeros(3), 1)
+    if result.feature_cycles != (1,) or result.features.shape != (5,):
+        pytest.fail("Short Floquet readout was lost.")
+    result = reservoir.evolve_subharmonic(np.zeros(3), 5, feature_stride=2)
+    if result.feature_cycles != (2, 4, 5):
+        pytest.fail("The feature sampling schedule is incorrect.")
+    with pytest.raises(ValidationError, match="one finite angle"):
+        reservoir.evolve_subharmonic(np.zeros(2), 1)
+
+
+def test_dla_dimension_is_not_silently_truncated_and_is_scale_invariant():
+    from openqml.errors import ResourceError
+
+    x = np.array([[0, 1], [1, 0]], dtype=np.complex128)
+    z = np.diag([1, -1]).astype(np.complex128)
+    if qai.compute_exact_dla_dim([1e-40 * x, 1e40 * z]) != 3:
+        pytest.fail("A generator scale changed the Lie algebra rank.")
+    with pytest.raises(ResourceError, match="DLA dimension"):
+        qai.compute_exact_dla_dim([x, z], max_dim=2)
+    if qai.compute_exact_dla_dim([x, z], max_dim=3) != 3:
+        pytest.fail("An exact rank equal to the budget should succeed.")
+    expected = np.kron(z, np.eye(2))
+    if not np.array_equal(qai.z2_gauss_law_operators(1)[0], expected):
+        pytest.fail("The repeated periodic link should cancel.")

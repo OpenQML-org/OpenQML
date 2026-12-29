@@ -8,6 +8,7 @@ import numpy as np
 from .._random import resolve_seed
 from ..compute.kernel import _array_backend, memory_budget
 from ..errors import ResourceError, ValidationError
+from ..ir._serialization import resolve_operation_limit
 from ..ir.core import integer
 from ..ir.observables import PauliString
 from ..ir.parameters import real
@@ -23,13 +24,14 @@ class BornCircuitPlan:
     visible_qubits: int = 1
     depth: int = 2
     reupload: bool = True
-    max_operations: int = 100_000
+    max_operations: int | None = None
     max_memory_mb: float = 256
     spec: LayerSpec = field(init=False, repr=False)
 
     def __post_init__(self):
-        for name in ("num_qubits", "visible_qubits", "depth", "max_operations"):
+        for name in ("num_qubits", "visible_qubits", "depth"):
             object.__setattr__(self, name, integer(getattr(self, name), name, 1))
+        object.__setattr__(self, "max_operations", resolve_operation_limit(self.max_operations))
         if self.visible_qubits > self.num_qubits:
             raise ValidationError("Visible width exceeds the circuit width.")
         object.__setattr__(self, "max_memory_mb", memory_budget(self.max_memory_mb))

@@ -5,13 +5,12 @@ import math
 from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
 from threading import RLock
 
 import numpy as np
 
 from ..compute._cache import SingleFlightCache
-from ..compute.kernel import get_compute_kernel, memory_budget
+from ..compute.kernel import _available_memory, get_compute_kernel, memory_budget
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES
 from ..ir.compiler import _check_circuit_limits
@@ -539,35 +538,13 @@ def analyze_circuit(circuit) -> CircuitProfile:
     return profile
 
 
-def _available_memory():
-    """Observe host availability and the remaining container limit when present."""
-    import psutil
-
-    available = int(psutil.virtual_memory().available)
-    for limit_path, used_path in (
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
-        (
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-        ),
-    ):
-        try:
-            limit = int(Path(limit_path).read_text().strip())
-            used = int(Path(used_path).read_text().strip())
-        except (OSError, ValueError):
-            continue
-        if 0 < limit < 1 << 60:
-            available = min(available, max(0, limit - used))
-    return available
-
-
 def _budget(value):
     if value is None:
         available = _available_memory()
-        budget = min(4096, available // (4 * 2**20))
-        if budget < 1:
+        budget = available / (4 * 2**20)
+        if budget <= 0:
             raise ResourceError("Available memory cannot support the automatic working budget.")
-        return float(budget), "quarter_available_host_or_container_memory_capped_at_4_GiB"
+        return float(budget), "quarter_available_host_or_container_memory"
     value = real(value)
     if value <= 0:
         raise ValidationError("max_memory_mb must be positive.")

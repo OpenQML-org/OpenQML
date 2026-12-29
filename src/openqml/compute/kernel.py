@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
 from functools import lru_cache, wraps
 from numbers import Integral, Real
+from pathlib import Path
 from threading import RLock
 from typing import NamedTuple
 
@@ -1887,19 +1888,57 @@ def memory_budget(requested):
     return get_compute_kernel().memory_budget(requested)
 
 
+def _available_memory():
+    """Host availability constrained by any applicable Linux cgroup limit."""
+    import psutil
+
+    available = int(psutil.virtual_memory().available)
+    groups = [
+        (Path("/sys/fs/cgroup"), "memory.max", "memory.current"),
+        (Path("/sys/fs/cgroup/memory"), "memory.limit_in_bytes", "memory.usage_in_bytes"),
+    ]
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            _, controllers, relative = line.split(":", 2)
+            if not controllers:
+                root, limit, used = groups[0]
+            elif "memory" in controllers.split(","):
+                root, limit, used = groups[1]
+            else:
+                continue
+            group = root / relative.lstrip("/")
+            # A nested cgroup inherits every ancestor's memory constraint.
+            for parent in (group, *group.parents):
+                if parent == root:
+                    break
+                if root not in parent.parents:
+                    break
+                groups.append((parent, limit, used))
+    except (OSError, ValueError):
+        pass
+    for directory, limit_name, used_name in groups:
+        try:
+            limit = int((directory / limit_name).read_text().strip())
+            used = int((directory / used_name).read_text().strip())
+        except (OSError, ValueError):
+            continue
+        # cgroup v1 reports enormous sentinel values for unlimited memory.
+        if 0 < limit < 1 << 60:
+            available = min(available, max(0, limit - used))
+    return available
+
+
 def resolve_memory_budget_bytes(max_memory_mb: float | None = None) -> int:
-    """Resolve active byte budget (override, ComputeKernel policy, or half host RAM)."""
+    """Resolve the explicit budget or half of available host/container memory."""
     kernel = get_compute_kernel()
     if max_memory_mb is not None:
         return kernel._prepare_budget(max_memory_mb).max_bytes
     if kernel.policy.max_memory_mb is not None:
         return kernel._prepare_budget(kernel.policy.max_memory_mb).max_bytes
-    try:
-        import psutil
-
-        return max(1 << 20, int(psutil.virtual_memory().available) // 2)
-    except Exception:
-        return kernel._prepare_budget(256).max_bytes
+    available = _available_memory()
+    if available < 2:
+        raise ResourceError("No automatic memory workspace is available.")
+    return available // 2
 
 
 def check_qubit_memory_budget(
@@ -1915,7 +1954,7 @@ def check_qubit_memory_budget(
     """Validate that a dense 2**(exponent_scale * num_qubits) allocation fits in memory budget.
 
     Uses ``max_memory_mb`` if given, else the active ``ComputeKernel`` policy ceiling,
-    or half of currently available host RAM (via ``psutil``) when no explicit process-wide
+    or half of currently available host/container RAM when no explicit process-wide
     ceiling is configured. Honors an optional caller-specified ``max_qubits`` override.
     Raises ``ResourceError`` when the required bytes exceed the memory budget.
     """

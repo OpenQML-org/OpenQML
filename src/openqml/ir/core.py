@@ -1856,10 +1856,10 @@ class Circuit(_CircuitGates):
                 pending.extend(zip(op.blocks, blocks, strict=True))
         return result
 
-    def to_json(self, *, indent: int | None = 2, max_bytes: int = 2_000_000) -> str:
-        from ._serialization import bounded_circuit_json
+    def to_json(self, *, indent: int | None = 2, max_bytes: int | None = None) -> str:
+        from ._serialization import bounded_circuit_json, resolve_serialization_limit
 
-        return bounded_circuit_json(self, max_bytes, indent=indent)
+        return bounded_circuit_json(self, resolve_serialization_limit(max_bytes), indent=indent)
 
     @classmethod
     def from_dict(
@@ -2034,17 +2034,17 @@ class Circuit(_CircuitGates):
         cls,
         text: str,
         *,
-        max_bytes=8_000_000,
+        max_bytes=None,
         max_operations=None,
         max_depth=DEFAULT_CIRCUIT_DEPTH,
         max_matrix_qubits=None,
         max_matrix_entries=None,
         max_register_bits=None,
     ) -> Circuit:
-        from ._serialization import load_json
+        from ._serialization import load_json, resolve_serialization_limit
 
         return cls.from_dict(
-            load_json(text, max_bytes),
+            load_json(text, resolve_serialization_limit(max_bytes)),
             max_operations=max_operations,
             max_depth=max_depth,
             max_matrix_qubits=max_matrix_qubits,

@@ -75,7 +75,7 @@ class LayerSpecMixin:
         num_outputs=3,
         retained_qubits=1,
         reupload=True,
-        max_operations=100_000,
+        max_operations=None,
         **kwargs,
     ):
         from ..cells import FeatureCircuitPlan
@@ -87,7 +87,7 @@ class LayerSpecMixin:
 
     @classmethod
     def feature_circuit(
-        cls, num_qubits, *, depth=1, num_outputs=3, reupload=True, max_operations=100_000, **kwargs
+        cls, num_qubits, *, depth=1, num_outputs=3, reupload=True, max_operations=None, **kwargs
     ):
         from ..cells import FeatureCircuitPlan
 
@@ -104,7 +104,7 @@ class LayerSpecMixin:
         *,
         reupload=True,
         initial_mixing=0.1,
-        max_operations=100_000,
+        max_operations=None,
         **kwargs,
     ):
         from ..deep import DeepQuantumPlan
@@ -124,7 +124,7 @@ class LayerSpecMixin:
         num_outputs=3,
         disentangle=True,
         reupload=True,
-        max_operations=100_000,
+        max_operations=None,
         **kwargs,
     ):
         from ..multiscale import MultiscalePlan
@@ -135,7 +135,7 @@ class LayerSpecMixin:
         return cls.from_spec(plan.to_spec(), **kwargs)
 
     @classmethod
-    def identity_blocks(cls, num_qubits, depth=2, *, max_operations=100_000, **kwargs):
+    def identity_blocks(cls, num_qubits, depth=2, *, max_operations=None, **kwargs):
         from ...ir.templates import identity_block_ansatz
 
         recipe = identity_block_ansatz(num_qubits, depth, max_operations=max_operations)

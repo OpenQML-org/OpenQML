@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 from ..errors import ResourceError, ValidationError
+from ..ir._serialization import resolve_operation_limit
 from ..ir.core import CircuitBuilder, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import Parameter
@@ -32,7 +33,7 @@ class FeatureCircuitPlan:
     depth: int = 1
     num_outputs: int = 3
     reupload: bool = True
-    max_operations: int = 100_000
+    max_operations: int | None = None
     pooling: bool = False
     retained_qubits: int = 1
     _initial_reupload: bool = field(default=False, kw_only=True, repr=False)
@@ -43,7 +44,8 @@ class FeatureCircuitPlan:
         n = integer(self.num_qubits, "num_qubits", 1)
         depth = integer(self.depth, "depth", 1)
         outputs = integer(self.num_outputs, "num_outputs", 1)
-        limit = integer(self.max_operations, "max_operations", 1)
+        limit = resolve_operation_limit(self.max_operations)
+        object.__setattr__(self, "max_operations", limit)
         retained = min(integer(self.retained_qubits, "retained_qubits", 1), n)
         if type(self.pooling) is not bool or type(self.reupload) is not bool:
             raise ValidationError("pooling and reupload must be booleans.")

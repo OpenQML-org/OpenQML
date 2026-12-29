@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from ..errors import MissingDependencyError, ValidationError
+from ..ir._serialization import resolve_operation_limit
 from ..ir.core import CircuitBuilder, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import Parameter
@@ -95,13 +96,13 @@ def _as_finite_float_array(x: np.ndarray, name: str) -> np.ndarray:
 class QuantumActivationPlan:
     depth: int = 3
     num_outputs: int = 3
-    max_operations: int = 100_000
+    max_operations: int | None = None
     spec: LayerSpec = field(init=False, repr=False)
 
     def __post_init__(self):
         depth = integer(self.depth, "depth", 1)
         outputs = integer(self.num_outputs, "num_outputs", 1)
-        limit = integer(self.max_operations, "max_operations", 1)
+        limit = resolve_operation_limit(self.max_operations)
         if outputs > 3 or 3 * depth > limit:
             raise ValidationError(
                 "num_outputs must be between 1 and 3, and 3 * depth must not exceed max_operations."
