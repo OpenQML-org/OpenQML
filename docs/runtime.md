@@ -313,9 +313,14 @@ For the fused CPU route, `RouterConfig(fusion_max_qubits=...)` requests a maximu
 block width. The actual width is reduced when the circuit or local matrix
 workspace is smaller. MPS can route nonadjacent unitary gates of arbitrary arity subject to local matrix and bond workspace, and Pauli
 propagation can traverse deeper circuits and higher-weight Pauli words. The
-`mps_max_bandwidth`, `pp_max_2q_depth`, and `pp_max_weight` options are optional
-limits when a specific workload requires them. Bond and term budgets still
-bound the approximation, and the report includes its error estimate.
+`mps_max_bandwidth`, `mps_max_bond_dim`, `pp_max_2q_depth`, and
+`pp_max_weight` options are optional limits when a workload requires them.
+With a circuit and observables, the router estimates the actual routed tensor
+shapes, including sparse readout cones and multi-wire gates. Without the circuit,
+the profile uses a conservative shape bound. The router prefers an exact MPS
+plan if it fits and considers a memory-admitted truncated plan only when a
+nonzero error target permits it. Bond and term budgets still bound the
+approximation, and the report includes its error estimate.
 
 The CPU `HPCBatchSimulator` also accepts any positive
 `HPCBatchConfig.max_fused_qubits`. Native specialized kernels handle small
@@ -403,8 +408,11 @@ trajectory weights have magnitude one. Other runs have an explicit weight
 bound and can raise if the requested budget is too small. The plan uses
 the same optimized parity-frame rates on each row. It can tighten the
 global bound by inspecting the observable's reachable orbit, up to
-`max_orbit_states`. The result reports
-the Monte Carlo standard error and the number of jumps. A caller can supply an
+an optional `max_orbit_states` limit or the available memory. Sparse models
+and readouts use compact active wire coordinates, regardless of declared
+register width. Orbit and sensitivity graph sizes are governed by the compute
+memory policy, with optional user-provided orbit, memory, and work limits.
+The result reports the Monte Carlo standard error and the number of jumps. A caller can supply an
 initial Pauli expectation function for an initial state other than all-zero.
 
 ```python

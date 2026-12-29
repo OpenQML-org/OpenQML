@@ -100,7 +100,9 @@ def _pairwise_pqk_reference(
     def _phi(X: np.ndarray) -> np.ndarray:
         out = np.empty((X.shape[0], len(obs)), dtype=np.float64)
         for i in range(X.shape[0]):
-            mapping = {feature_params[j]: float(X[i, j] * bw[j]) for j in range(len(feature_params))}
+            mapping = {
+                feature_params[j]: float(X[i, j] * bw[j]) for j in range(len(feature_params))
+            }
             for j, name in enumerate(weight_params):
                 mapping[name] = float(w[j])
             out[i] = np.asarray(expectations(circuit.bind(mapping), obs), dtype=np.float64)
@@ -225,7 +227,9 @@ def test_qkta_loss_and_alignment_utilities_parity() -> None:
     assert np.isfinite(adv.geometric_difference)
 
     c_no_w, fp_no_w, _ = _build_feature_map(4, with_weights=False)
-    aligner = QuantumGeometricKernelAligner(c_no_w, fp_no_w, gamma_grid=(0.5, 1.0), ridge_grid=(1e-2,))
+    aligner = QuantumGeometricKernelAligner(
+        c_no_w, fp_no_w, gamma_grid=(0.5, 1.0), ridge_grid=(1e-2,)
+    )
     rep = aligner.fit(X, y)
     preds = aligner.predict(X[:5])
     assert preds.shape == (5,)
@@ -327,8 +331,36 @@ def test_benchmark_blas_speedup_n8(n_samples: int) -> None:
     pqk_speedup = t_pqk_ref / max(t_pqk_opt, 1e-9)
     print(
         f"\n[n=8, N={n_samples}] "
-        f"Fidelity: ref={t_fid_ref*1e3:.2f}ms opt={t_fid_opt*1e3:.2f}ms ({fid_speedup:.1f}x) | "
-        f"PQK: ref={t_pqk_ref*1e3:.2f}ms opt={t_pqk_opt*1e3:.2f}ms ({pqk_speedup:.1f}x)"
+        f"Fidelity: ref={t_fid_ref * 1e3:.2f}ms opt={t_fid_opt * 1e3:.2f}ms ({fid_speedup:.1f}x) | "
+        f"PQK: ref={t_pqk_ref * 1e3:.2f}ms opt={t_pqk_opt * 1e3:.2f}ms ({pqk_speedup:.1f}x)"
     )
     assert fid_speedup > 2.0
     assert pqk_speedup > 5.0
+
+
+def test_fidelity_kernel_routes_multisite_gates_and_tiles_gram(monkeypatch):
+    from openqml.compute import kernel
+    from openqml.sim._mps import _canonical_mps_layout
+
+    x = oq.Parameter("x")
+    circuit = oq.Circuit(5).ry(x, 4).h(1).ccx(4, 1, 0).cswap(0, 4, 2).rz(x, 2)
+    dense = FidelityQuantumKernel(circuit, ("x",), backend="dense")
+    mps = FidelityQuantumKernel(circuit, ("x",), backend="mps")
+    a = np.linspace(0.1, 1.1, 7)[:, None]
+    b = np.linspace(-0.4, 0.4, 5)[:, None]
+    expected = dense.gram(a, b)
+    sym = dense.gram(a)
+    profile = _canonical_mps_layout(circuit.bind({"x": 0.1}), None, 1 << 30)
+    budget = 8 * 7 * 7 + profile["workspace_bytes"] + 3 * profile["resident_bytes"]
+    monkeypatch.setattr(kernel, "resolve_memory_budget_bytes", lambda: budget)
+    calls = []
+    real_states = mps._mps_states
+
+    def states(rows, weights, *, budget):
+        calls.append(len(rows))
+        return real_states(rows, weights, budget=budget)
+
+    monkeypatch.setattr(mps, "_mps_states", states)
+    np.testing.assert_allclose(mps.gram(a, b), expected, atol=1e-12)
+    np.testing.assert_allclose(mps.gram(a), sym, atol=1e-12)
+    assert max(calls) < len(a)

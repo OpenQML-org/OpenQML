@@ -9,6 +9,7 @@ import pytest
 from openqml import Circuit, PauliString
 from openqml.autodiff.gradients import finite_difference_jacobian
 from openqml.compute.kernel import ComputePolicy, compute_context
+from openqml.errors import ValidationError
 from openqml.finance.quantum_greeks import (
     QuantumAsianPricer,
     QuantumAutocallablePricer,
@@ -77,18 +78,61 @@ def test_fusion_wider_block_and_router_unclamped():
 def test_router_admits_feasible_dense_engine_beyond_previous_preference_width():
     c = Circuit(19).ry(0.23, 0).ccx(0, 9, 18)
     obs = PauliString("Z" + "I" * 18)
-    router = UnifiedSimRouter(RouterConfig(max_memory_mb=100))
+    cfg = RouterConfig(max_memory_mb=100, force_engine=EngineKind.FUSED_STATEVECTOR_C)
+    router = UnifiedSimRouter(cfg)
     report = router.run(c, obs)
     assert report.engine_used is EngineKind.FUSED_STATEVECTOR_C
     assert report.value == pytest.approx(math.cos(0.23))
-    with pytest.raises(MemoryBudgetExceededError):
-        UnifiedSimRouter(RouterConfig(max_memory_mb=100, sv_max_qubits=18)).run(c, obs)
+    with pytest.raises(ValidationError, match="not feasible"):
+        UnifiedSimRouter(replace(cfg, sv_max_qubits=18)).run(c, obs)
     with compute_context(policy=ComputePolicy(max_memory_mb=1)):
         assert not router.estimate_all(inspect_circuit(c, obs)[1])[
             EngineKind.FUSED_STATEVECTOR_C
         ].feasible
         with pytest.raises(MemoryBudgetExceededError):
             router.run(c, obs)
+
+
+def test_router_multisite_gate_uses_shared_mps_layout_and_memory():
+    from openqml import expectations
+
+    c = Circuit(12).ry(0.37, 0).h(4).h(7).ccx(0, 4, 11).ccx(4, 7, 0)
+    obs = (PauliString("Z" + "I" * 11), PauliString("I" * 11 + "X"))
+    router = UnifiedSimRouter(RouterConfig(force_engine=EngineKind.MPS_TENSOR_TRAIN, eps_target=0))
+    _, profile = inspect_circuit(c, obs)
+    estimate = router.estimate_all(profile, circuit=c, observables=obs)[EngineKind.MPS_TENSOR_TRAIN]
+    assert estimate.feasible and estimate.params["layout"] == "routed"
+    report = router.run(c, obs)
+    assert report.certified_error_bound == 0.0
+    np.testing.assert_allclose(report.value, expectations(c, obs, backend="numpy"), atol=1e-13)
+
+
+def test_router_mps_bond_capacity_follows_routed_shapes_not_64():
+    from openqml import expectations
+
+    width = 14
+    c = Circuit(width)
+    for q in range(width):
+        c = c.ry(0.2 + 0.03 * q, q)
+    for layer in range(width):
+        for q in range(layer % 2, width - 1, 2):
+            c = c.rxx(0.21 + 0.01 * q, q, q + 1).rzz(0.47, q, q + 1)
+    obs = PauliString("Z" * width)
+    config = RouterConfig(max_memory_mb=256, force_engine=EngineKind.MPS_TENSOR_TRAIN, eps_target=0)
+    router = UnifiedSimRouter(config)
+    _, profile = inspect_circuit(c, obs)
+    estimate = router.estimate_all(profile, circuit=c, observables=(obs,))[
+        EngineKind.MPS_TENSOR_TRAIN
+    ]
+    assert estimate.feasible and estimate.params["max_bond_dim"] > 64
+    report = router.run(c, obs)
+    assert report.diagnostics["peak_bond_dimension"] > 64
+    assert report.certified_error_bound == 0.0
+    np.testing.assert_allclose(
+        report.value, expectations(c, (obs,), backend="numpy")[0], atol=1e-12
+    )
+    with pytest.raises(ValidationError, match="not feasible"):
+        UnifiedSimRouter(replace(config, mps_max_bond_dim=64)).run(c, obs)
 
 
 def test_router_uses_requested_wide_fusion_and_bounds_large_requests(monkeypatch):

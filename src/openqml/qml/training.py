@@ -565,7 +565,7 @@ class VariationalQITE:
         *,
         parameters=None,
         backend: str = "dense",
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
         regularization: float = 1e-3,
         integrator: str = "heun",
     ) -> None:
@@ -579,7 +579,8 @@ class VariationalQITE:
             raise ValidationError(f"integrator must be 'heun' or 'euler'; got {integrator!r}.")
         if not math.isfinite(float(regularization)) or float(regularization) <= 0.0:
             raise ValidationError("regularization must be finite and > 0.")
-        integer(max_bond_dimension, "max_bond_dimension", 2)
+        if max_bond_dimension is not None:
+            integer(max_bond_dimension, "max_bond_dimension", 1)
 
         self.circuit = circuit
         self.observable = observable
@@ -591,7 +592,7 @@ class VariationalQITE:
         if not self.parameters:
             raise ValidationError("VariationalQITE requires at least one free parameter.")
         self.backend = backend
-        self.max_bond_dimension = int(max_bond_dimension)
+        self.max_bond_dimension = None if max_bond_dimension is None else int(max_bond_dimension)
         self.regularization = float(regularization)
         self.integrator = integrator
         self._metric_plan = None

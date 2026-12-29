@@ -12,7 +12,7 @@ import numpy as np
 from .._math import sigmoid as _sigmoid
 from .._math import softplus as _softplus
 from ..autodiff.adjoint import adjoint_vjp
-from ..errors import ValidationError
+from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit
 from ..ir.observables import PauliString
 from ..sim._mps import MPSBackend
@@ -353,7 +353,7 @@ class ProjectedQuantumKernel:
         shadow_samples: int = 256,
         seed: int | None = None,
         backend: str = "dense",
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
     ) -> None:
         if not isinstance(circuit, Circuit):
             raise ValidationError("circuit must be an OpenQML Circuit.")
@@ -367,7 +367,11 @@ class ProjectedQuantumKernel:
             raise ValidationError("feature_params must be non-empty.")
         self.gamma = _validate_positive_real(gamma, "gamma")
         self.backend = str(backend)
-        self.max_bond_dimension = _validate_int(max_bond_dimension, "max_bond_dimension", 1)
+        self.max_bond_dimension = (
+            None
+            if max_bond_dimension is None
+            else _validate_int(max_bond_dimension, "max_bond_dimension", 1)
+        )
         self.use_shadows = bool(use_shadows)
         if self.use_shadows and self.backend == "mps":
             raise ValidationError("Classical shadows require backend='dense'.")
@@ -690,7 +694,7 @@ class FidelityQuantumKernel:
         weight_params: Sequence[str] = (),
         *,
         backend: str = "dense",
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
     ) -> None:
         if not isinstance(circuit, Circuit):
             raise ValidationError("circuit must be an OpenQML Circuit.")
@@ -700,7 +704,11 @@ class FidelityQuantumKernel:
         self.feature_params = tuple(str(p) for p in feature_params)
         self.weight_params = tuple(str(p) for p in weight_params)
         self.backend = str(backend)
-        self.max_bond_dimension = _validate_int(max_bond_dimension, "max_bond_dimension", 1)
+        self.max_bond_dimension = (
+            None
+            if max_bond_dimension is None
+            else _validate_int(max_bond_dimension, "max_bond_dimension", 1)
+        )
         if not self.feature_params:
             raise ValidationError("feature_params must be non-empty.")
         if set(self.feature_params) & set(self.weight_params):
@@ -735,61 +743,17 @@ class FidelityQuantumKernel:
                 )
         return X_arr, w
 
-    def _mps_states(self, X_arr: np.ndarray, w: np.ndarray) -> list[list[np.ndarray]]:
-        from ..sim._mps import _apply_1q_site, _move_center, _routed, _two_site
-        from ..sim.dense import _FIXED, _gate_matrix, _TensorOps
+    def _mps_states(
+        self, X_arr: np.ndarray, w: np.ndarray, *, budget: int
+    ) -> list[list[np.ndarray]]:
+        from ..sim._mps import _canonical_mps_state
 
-        n_q = self.circuit.num_qubits
-        ops_helper = _TensorOps()
-        states: list[list[np.ndarray]] = []
-        for i in range(X_arr.shape[0]):
-            bound = self.circuit.bind(self._binding(X_arr[i], w))
-            order = list(range(n_q))
-            sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in range(n_q)]
-            center = 0
-            for gate, wires in _routed(bound, order):
-                mat = (
-                    _FIXED["swap"]
-                    if gate is None
-                    else _gate_matrix(
-                        gate.name,
-                        tuple(v.evaluate({}) for v in gate.params),
-                        ops_helper,
-                        gate.matrix,
-                    )
-                )
-                if len(wires) == 1:
-                    q = wires[0]
-                    sites[q] = _apply_1q_site(sites[q], mat, in_place=True)
-                else:
-                    left_w = min(wires)
-                    if center != left_w:
-                        _move_center(sites, center, left_w)
-                        center = left_w
-                    _two_site(sites, wires, mat, self.max_bond_dimension, None)
-                    center = left_w + 1
-            # Restore canonical qubit ordering (0..n_q-1) so inner products align across samples
-            if order != list(range(n_q)):
-                inv = {q: pos for pos, q in enumerate(order)}
-                for target_pos in range(n_q):
-                    cur = inv[target_pos]
-                    while cur > target_pos:
-                        left_w = cur - 1
-                        if center != left_w:
-                            _move_center(sites, center, left_w)
-                            center = left_w
-                        _two_site(
-                            sites, (cur - 1, cur), _FIXED["swap"], self.max_bond_dimension, None
-                        )
-                        center = cur
-                        q_left, q_right = order[cur - 1], order[cur]
-                        order[cur - 1], order[cur] = q_right, q_left
-                        inv[q_left], inv[q_right] = cur, cur - 1
-                        cur -= 1
-            norm = float(np.linalg.norm(sites[center]))
-            if norm > 0.0 and not np.isclose(norm, 1.0, atol=1e-12):
-                sites[center] = sites[center] / norm
+        states = []
+        for row in X_arr:
+            bound = self.circuit.bind(self._binding(row, w))
+            sites = _canonical_mps_state(bound, self.max_bond_dimension, budget=budget)
             states.append(sites)
+            budget -= sum(site.nbytes + 256 for site in sites)
         return states
 
     def gram(
@@ -805,27 +769,47 @@ class FidelityQuantumKernel:
         X_ref_arr = None if is_symmetric else self._prepare_inputs(X_ref, w)[0]
 
         if self._mps_backend is not None:
-            from ..sim._mps import _mps_inner_product
+            from ..compute.kernel import resolve_memory_budget_bytes
+            from ..sim._mps import _canonical_mps_layout, _mps_inner_product
 
-            states_a = self._mps_states(X_arr, w)
-            n = len(states_a)
-            if is_symmetric:
-                K = np.ones((n, n), dtype=np.float64)
-                for i in range(n):
-                    for j in range(i + 1, n):
-                        ov = _mps_inner_product(states_a[i], states_a[j])
-                        fid = float(min(1.0, max(0.0, ov.real * ov.real + ov.imag * ov.imag)))
-                        K[i, j] = fid
-                        K[j, i] = fid
-                return K
-            assert X_ref_arr is not None
-            states_b = self._mps_states(X_ref_arr, w)
-            m = len(states_b)
+            n = X_arr.shape[0]
+            reference = X_arr if is_symmetric else X_ref_arr
+            m = reference.shape[0]
+            budget = resolve_memory_budget_bytes() - 8 * n * m
+            first = self.circuit.bind(self._binding(X_arr[0], w))
+            layout = _canonical_mps_layout(first, self.max_bond_dimension, budget)
+            workspace = layout["workspace_bytes"]
+            per_state = layout["resident_bytes"]
+            if workspace + per_state > budget and not (is_symmetric and n == 1):
+                raise ResourceError("MPS fidelity pair workspace exceeds memory.")
+            tile = max(1, (budget - workspace + per_state) // (2 * per_state))
             K = np.empty((n, m), dtype=np.float64)
-            for i in range(n):
-                for j in range(m):
-                    ov = _mps_inner_product(states_a[i], states_b[j])
-                    K[i, j] = float(min(1.0, max(0.0, ov.real * ov.real + ov.imag * ov.imag)))
+            for i0 in range(0, n, tile):
+                i1 = min(n, i0 + tile)
+                a = self._mps_states(X_arr[i0:i1], w, budget=budget)
+                resident = sum(site.nbytes + 256 for state in a for site in state)
+                first_j = i0 if is_symmetric else 0
+                for j0 in range(first_j, m, tile):
+                    j1 = min(m, j0 + tile)
+                    b = (
+                        a
+                        if is_symmetric and j0 == i0
+                        else self._mps_states(reference[j0:j1], w, budget=budget - resident)
+                    )
+                    for i in range(i0, i1):
+                        for j in range(j0, j1):
+                            if is_symmetric and j < i:
+                                continue
+                            if is_symmetric and i == j:
+                                value = 1.0
+                            else:
+                                ov = _mps_inner_product(a[i - i0], b[j - j0])
+                                value = min(1.0, max(0.0, ov.real**2 + ov.imag**2))
+                            K[i, j] = value
+                            if is_symmetric:
+                                K[j, i] = value
+                    del b
+                del a
             return K
 
         states_a = _batched_statevectors(
@@ -978,7 +962,7 @@ class QuantumNeuralTangentKernel:
         observable: Any,
         *,
         backend: str = "dense",
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
     ) -> None:
         if not isinstance(circuit, Circuit):
             raise ValidationError("circuit must be an OpenQML Circuit.")
@@ -991,7 +975,11 @@ class QuantumNeuralTangentKernel:
             raise ValidationError("feature_params and weight_params must both be non-empty.")
         self.observable = observable
         self.backend = backend
-        self.max_bond_dimension = int(max_bond_dimension)
+        self.max_bond_dimension = (
+            None
+            if max_bond_dimension is None
+            else _validate_int(max_bond_dimension, "max_bond_dimension", 1)
+        )
 
     def _validate_inputs(
         self, X: np.ndarray, weights: Sequence[float] | np.ndarray

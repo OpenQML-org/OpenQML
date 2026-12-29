@@ -79,7 +79,7 @@ class RouterConfig:
     sv_max_qubits: int | None = None
     ext_stab_min_qubits: int = 17
     ext_stab_max_non_clifford: int = 10
-    mps_max_bond_dim: int = 64
+    mps_max_bond_dim: int | None = None
     mps_max_bandwidth: int | None = None
     pp_max_terms: int = 200_000
     pp_max_2q_depth: int | None = None
@@ -94,12 +94,15 @@ class RouterConfig:
         for name, minimum in (
             ("ext_stab_min_qubits", 1),
             ("ext_stab_max_non_clifford", 0),
-            ("mps_max_bond_dim", 1),
             ("pp_max_terms", 1),
             ("fusion_max_qubits", 1),
             ("trajectory_samples", 4),
         ):
             object.__setattr__(self, name, integer(getattr(self, name), name, minimum))
+        if self.mps_max_bond_dim is not None:
+            object.__setattr__(
+                self, "mps_max_bond_dim", integer(self.mps_max_bond_dim, "mps_max_bond_dim", 1)
+            )
         for name in ("sv_max_qubits", "mps_max_bandwidth", "pp_max_2q_depth", "pp_max_weight"):
             value = getattr(self, name)
             if value is not None:
@@ -470,6 +473,128 @@ def _iqp_candidate(circuit, profile):
     return _phase_polynomial(circuit)
 
 
+def _estimate_mps(config, profile, budget, *, circuit=None, observables=None):
+    from ._mps import MPSBackend, _admit_layout
+
+    engine = EngineKind.MPS_TENSOR_TRAIN
+
+    def unavailable(reason, memory=0.0):
+        return ResourceEstimate(engine, memory, math.inf, False, reason)
+
+    if (
+        profile.has_noise_model
+        or profile.has_runtime_control
+        or profile.has_effects
+        or not profile.observable_is_pauli
+    ):
+        return unavailable("MPS requires noiseless unitary Pauli readouts.")
+    if (
+        config.mps_max_bandwidth is not None
+        and profile.two_qubit_bandwidth > config.mps_max_bandwidth
+    ):
+        return unavailable("MPS logical wire span exceeds mps_max_bandwidth.")
+
+    capacity = budget.max_bytes
+    backend = MPSBackend(max_bond_dimension=config.mps_max_bond_dim, layout="auto")
+    rank_limit = backend._effective_bond_limit(capacity)
+
+    if circuit is None:
+        # Shape-only callers have no gate ordering. Bound the worst bond
+        # growth by bipartition size and the total operator-Schmidt growth;
+        # do not misrepresent this estimate as a routed layout.
+        width = profile.n_qubits
+        fixed = 288 * width + 2048
+        arity = profile.max_gate_arity
+        matrix_exp = 2 * arity + 6
+        if fixed >= capacity or matrix_exp >= capacity.bit_length():
+            return unavailable("MPS sites or local gate matrix exceed memory.", math.inf)
+        fixed += 1 << matrix_exp
+        if fixed >= capacity:
+            return unavailable("MPS sites or local gate matrix exceed memory.", math.inf)
+        rank_limit = min(rank_limit, math.isqrt((capacity - fixed) // (32 * width + 2048)))
+        if not rank_limit:
+            return unavailable("MPS tensor workspace exceeds memory.", math.inf)
+        exponent = min(width // 2, arity * profile.n_raw_gates) if arity > 1 else 0
+        truncated = exponent >= rank_limit.bit_length()
+        if truncated and config.eps_target == 0:
+            return unavailable("Exact shape-only MPS bound exceeds the rank budget.")
+        rank = rank_limit if truncated else 1 << exponent
+        peak = fixed + (32 * width + 2048) * rank * rank
+        work = 8 * max(1, profile.n_raw_gates) * rank**3 * max(1, profile.two_qubit_bandwidth)
+        return ResourceEstimate(
+            engine,
+            peak / 2**20,
+            _estimate_float(work),
+            True,
+            params={"max_bond_dim": rank, "truncate": truncated, "layout": "shape_bound"},
+        )
+
+    # Share the executor's admission model, including sparse descriptor
+    # storage, routed SWAPs, arbitrary local matrix arity and factorization.
+    available = capacity
+    if observables and any(
+        isinstance(o, (SparsePauliString, SparseHamiltonian)) for o in observables
+    ):
+        from ._mps_readout import sparse_readout_cone
+
+        try:
+            circuit, observables, _, available = sparse_readout_cone(
+                circuit, observables, max_work=math.inf, budget=capacity
+            )
+        except ResourceError as exc:
+            return unavailable(str(exc), math.inf)
+    if 256 * circuit.num_qubits > available or 512 * len(circuit.operations) > capacity:
+        return unavailable("MPS circuit bookkeeping exceeds memory.", math.inf)
+
+    def layout(rank, truncate):
+        return _admit_layout(
+            backend, circuit, available, math.inf, rank, 0.0 if truncate else None
+        )[0]
+
+    try:
+        planned = layout(rank_limit, False)
+        rank, truncated = planned["max_bond"], False
+    except ResourceError as exact_error:
+        if config.eps_target == 0:
+            return unavailable(str(exact_error))
+        # When exact evolution cannot fit, search the feasible capped
+        # factorization layouts. Trial ranks are admitted against every
+        # local tensor and matrix, rather than assuming a uniform bond.
+        try:
+            planned = layout(1, True)
+        except ResourceError as exc:
+            return unavailable(str(exc), math.inf)
+        low, high = 1, rank_limit
+        while low < high:
+            trial = (low + high + 1) // 2
+            try:
+                candidate = layout(trial, True)
+            except ResourceError:
+                high = trial - 1
+            else:
+                low, planned = trial, candidate
+        rank, truncated = low, True
+        # The local shape bound can be smaller than the admitted rank cap.
+        rank = min(rank, planned["max_bond"])
+    terms = sum(len(_pauli_terms(o)) for o in observables) if observables else 1
+    # Include single-site gates and readout sweeps, not just matrix splits.
+    work = planned["split_work"] + 8 * len(circuit.operations) * rank**2
+    work += 8 * circuit.num_qubits * terms * rank**3
+    peak = capacity - available + planned["workspace_bytes"]
+    return ResourceEstimate(
+        engine,
+        peak / 2**20,
+        _estimate_float(work),
+        True,
+        params={
+            "max_bond_dim": rank,
+            "truncate": truncated,
+            "layout": "routed",
+            "routing_swaps": planned["routing_swaps"],
+        },
+    )
+
+
 class UnifiedSimRouter:
     """Auto-routing multi-engine quantum simulator with memory budgets and error certificates."""
 
@@ -504,11 +629,14 @@ class UnifiedSimRouter:
             memory_copies=memory_copies,
         )
 
-    def estimate_all(self, profile: CircuitProfile) -> dict[EngineKind, ResourceEstimate]:
+    def estimate_all(
+        self, profile: CircuitProfile, *, circuit=None, observables=None
+    ) -> dict[EngineKind, ResourceEstimate]:
         from ..compute.kernel import get_compute_kernel
 
         cfg = self.config
-        memory_mb = get_compute_kernel()._prepare_budget(cfg.max_memory_mb).memory_mb
+        budget = get_compute_kernel()._prepare_budget(cfg.max_memory_mb)
+        memory_mb = budget.memory_mb
         n = profile.n_qubits
         width = _estimate_float(n)
         t = profile.non_clifford_count
@@ -616,49 +744,9 @@ class UnifiedSimRouter:
             params={"max_terms": cfg.pp_max_terms, "trunc_coeff": cfg.pp_trunc_coeff},
         )
 
-        # 5. MPS Tensor-Train (include two-site SVD/LAPACK workspace reserve matching _mps._layout)
-        mps_fixed_bytes = 288.0 * max(1, width) + 2048.0
-        mps_bytes_per_chi2 = 2.0 * elem_bytes * max(1, width) + 2048.0
-        max_mem_bytes = memory_mb * mb
-        if math.isfinite(max_mem_bytes):
-            avail_mps_bytes = max(0.0, max_mem_bytes - mps_fixed_bytes)
-            max_chi_mem = (
-                int(math.sqrt(avail_mps_bytes / mps_bytes_per_chi2)) if avail_mps_bytes > 0.0 else 0
-            )
-        else:
-            max_chi_mem = cfg.mps_max_bond_dim
-        min_chi = 1 if cfg.mps_max_bond_dim == 1 else 2
-        chi = max(min_chi, min(cfg.mps_max_bond_dim, max_chi_mem))
-        mps_mb = (mps_fixed_bytes + mps_bytes_per_chi2 * chi * chi) / mb
-        mps_ok = (
-            noiseless
-            and pure_unitary
-            and profile.observable_is_pauli
-            and profile.max_gate_arity <= 2
-            and (
-                cfg.mps_max_bandwidth is None
-                or profile.two_qubit_bandwidth <= cfg.mps_max_bandwidth
-            )
-            and mps_mb <= memory_mb
-        )
-        try:
-            mps_flops = (
-                float(profile.n_raw_gates)
-                * (float(chi) ** 3)
-                * 8.0
-                * _estimate_float(max(1, profile.two_qubit_bandwidth))
-            )
-        except OverflowError:
-            mps_flops = float("inf")
-        out[EngineKind.MPS_TENSOR_TRAIN] = ResourceEstimate(
-            engine=EngineKind.MPS_TENSOR_TRAIN,
-            peak_memory_mb=mps_mb,
-            estimated_flops=mps_flops,
-            feasible=mps_ok,
-            reason=""
-            if mps_ok
-            else f"requires <=2Q gates within budgets (span={profile.two_qubit_bandwidth})",
-            params={"max_bond_dim": chi},
+        # 5. MPS: execution uses the backend's actual routed tensor layout.
+        out[EngineKind.MPS_TENSOR_TRAIN] = _estimate_mps(
+            cfg, profile, budget, circuit=circuit, observables=observables
         )
 
         # 6. Quantum Trajectory MCWF (governed by RAM budget)
@@ -815,7 +903,7 @@ class UnifiedSimRouter:
             polynomial = _iqp_candidate(circuit, profile)
             if polynomial is not None:
                 profile = replace(profile, iqp_active_qubits=polynomial.width)
-        estimates = self.estimate_all(profile)
+        estimates = self.estimate_all(profile, circuit=circuit, observables=obs_tuple)
         chain = self.select_engine(profile, estimates)
 
         attempted: list[str] = []
@@ -1052,12 +1140,12 @@ class UnifiedSimRouter:
             from ..runtime.backends import ExecutionOptions
             from ._mps import MPSBackend
 
-            chi = int(estimate.params.get("max_bond_dim", self.config.mps_max_bond_dim))
-            if self.config.eps_target > 0.0:
+            chi = int(estimate.params["max_bond_dim"])
+            discard_tol = None
+            if estimate.params["truncate"]:
                 denom = max(1.0, 2.0 * profile.observable_op_norm * max(1, profile.n_raw_gates))
-                discard_tol = min(1e-12, (self.config.eps_target / denom) ** 2)
-            else:
-                discard_tol = 0.0
+                ratio = min(1.0, self.config.eps_target / denom)
+                discard_tol = min(math.nextafter(1.0, 0.0), ratio * ratio)
             mps = MPSBackend(
                 max_bond_dimension=chi,
                 max_discarded_weight=discard_tol,

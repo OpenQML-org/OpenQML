@@ -315,3 +315,21 @@ def test_depolarizing_parameter_matches_across_native_word_boundary():
             circuit, observable, tau=0, w_max=None, depolarizing_rate=0.3
         ).run()
         np.testing.assert_allclose(result.expectation, 0.7**2, atol=1e-14)
+
+
+def test_lindblad_trajectory_orbit_capacity_is_memory_derived():
+    from openqml.sim import _rust
+
+    if _rust.lindblad_kernel() is None:
+        pytest.skip("The optional native kernel is unavailable.")
+    width = 9
+    ham = oq.SparseHamiltonian(oq.SparsePauliString(width, {q: "X"}, 0.1) for q in range(width))
+    rates = {(q, "X"): 0.1 for q in range(width)}
+    plan = oq.sim.PauliLindbladPlan(ham, rates, max_memory_mb=16)
+    obs = oq.PauliString("Z" * width)
+    output = plan.estimate(obs, 0.05, samples=4096, backend="rust", seed=17)
+    expected = (math.exp(-0.01) * math.cos(0.01)) ** width
+    assert output.backend == "rust"
+    assert abs(output.value - expected) <= 5 * output.standard_error + 1e-12
+    with pytest.raises(oq.ResourceError, match="closed orbit"):
+        plan.estimate(obs, 0.05, samples=100, backend="rust", max_orbit_states=256)

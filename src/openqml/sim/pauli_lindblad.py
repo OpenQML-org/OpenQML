@@ -35,17 +35,35 @@ def _sites(x, z):
         active ^= bit
 
 
-def _hamiltonian_terms(hamiltonian):
+def _hamiltonian_terms(hamiltonian, locations):
     combined = {}
     for term in hamiltonian.terms:
         sites = _pauli_sites(term)
         if sites and term.coefficient:
-            combined.setdefault(_site_masks(sites), []).append(term.coefficient)
+            combined.setdefault(_local_masks(sites, locations), []).append(term.coefficient)
     return tuple(
         (x, z, coefficient)
         for (x, z), values in combined.items()
         if (coefficient := math.fsum(values))
     )
+
+
+def _local_masks(sites, locations):
+    return _site_masks((locations[q], axis) for q, axis in sites)
+
+
+def _hamiltonian_wires(hamiltonian):
+    if hamiltonian is None:
+        return set()
+    return {q for term in hamiltonian.terms if term.coefficient for q, _ in _pauli_sites(term)}
+
+
+def _local_decay(decay, locations):
+    return {(locations[q], axis): value for (q, axis), value in decay.items()}
+
+
+def _physical_sites(x, z, wires):
+    return tuple(sorted((wires[q], axis) for q, axis in _sites(x, z)))
 
 
 def _pauli_decay(rates, width, *, signed=False):
@@ -123,7 +141,7 @@ class PauliLindbladPlan:
         hamiltonian: Hamiltonian | SparseHamiltonian,
         rates: Mapping[tuple[int, str], float],
         *,
-        max_memory_mb: float = 256,
+        max_memory_mb: float | None = None,
     ):
         if not isinstance(hamiltonian, (Hamiltonian, SparseHamiltonian)):
             raise ValidationError("Provide a Pauli Hamiltonian.")
@@ -131,12 +149,20 @@ class PauliLindbladPlan:
             raise ValidationError("Provide jump rates keyed by (wire, axis).")
         self.num_qubits = hamiltonian.num_qubits
         self._memory = max_memory_mb
-        self._word_bytes = (self.num_qubits + 7) // 8
-        self._model_bytes = (len(hamiltonian.terms) + len(rates)) * (512 + 2 * self._word_bytes)
-        get_compute_kernel().admit(self._model_bytes, max_memory_mb, itemsize=1)
-        self._hamiltonian = _hamiltonian_terms(hamiltonian)
         exits = _pauli_decay(rates, self.num_qubits)
-        self._decay = exits
+        # Work in the local support, never shift an integer by a logical
+        # wire index or reserve memory proportional to the declared width.
+        self._wires = tuple(sorted(_hamiltonian_wires(hamiltonian) | {q for q, _ in exits}))
+        locations = {q: i for i, q in enumerate(self._wires)}
+        self._word_bytes = (len(self._wires) + 7) // 8
+        self._model_bytes = (
+            (len(hamiltonian.terms) + len(rates)) * (512 + 2 * self._word_bytes)
+            + sum(192 + (q.bit_length() + 7) // 8 for q in self._wires)
+            + 192 * sum(len(_pauli_sites(term)) for term in hamiltonian.terms)
+        )
+        get_compute_kernel().admit(self._model_bytes, max_memory_mb, itemsize=1)
+        self._hamiltonian = _hamiltonian_terms(hamiltonian, locations)
+        self._decay = exits = _local_decay(exits, locations)
         demand = {}
         for x, z, value in self._hamiltonian:
             for q, axis in _sites(x, z):
@@ -150,6 +176,12 @@ class PauliLindbladPlan:
         if not math.isfinite(self._growth) or not all(map(math.isfinite, exits.values())):
             raise ValidationError("Lindblad rates exceed finite precision.")
         self._rust_orbit_cache = None
+
+    def _coordinates(self, extra_wires):
+        # Append only new active wires; the compiled model's masks stay valid.
+        extra = tuple(sorted(set(extra_wires).difference(self._wires)))
+        wires = self._wires + extra
+        return wires, {q: i for i, q in enumerate(wires)}
 
     def __getstate__(self):
         return {name: value for name, value in vars(self).items() if name != "_rust_orbit_cache"}
@@ -256,8 +288,8 @@ class PauliLindbladPlan:
         time_tangent: float = 0.0,
         initial_expectation: Callable[[SparsePauliString], float] | None = None,
         initial_mps=None,
-        max_orbit_states: int = 4096,
-        max_work: int = 50_000_000,
+        max_orbit_states: int | None = None,
+        max_work: int | None = None,
         backend: Literal["auto", "rust", "python"] = "auto",
     ) -> PauliLindbladSensitivity:
         """Differentiate a static Lindblad expectation in one parameter direction.
@@ -297,7 +329,7 @@ class PauliLindbladPlan:
         seed: int | None = None,
         max_weight: float = 100.0,
         max_jumps: int = 5_000_000,
-        max_orbit_states: int = 256,
+        max_orbit_states: int | None = None,
         backend: Literal["auto", "python", "rust", "triton"] = "auto",
         workers: int | None = None,
         device: str | None = None,
@@ -309,13 +341,14 @@ class PauliLindbladPlan:
         a qubit TensorTrainState whose moments are evaluated without a dense state.
         Below the positivity threshold, weighted paths remain unbiased in
         exact arithmetic. If the observable's reachable orbit fits
-        max_orbit_states, it supplies a tighter weight bound. Set this budget
-        to zero to use the global bound directly. Weight and jump limits
+        the working-memory budget, it supplies a tighter weight bound. An
+        explicit max_orbit_states further limits that search; zero uses the
+        global bound directly. Weight and jump limits
         raise before returning a clipped estimate.
 
         Auto uses Rust when the reachable orbit fits the budgets. A compiled
         backend evaluates an initial expectation once per reachable word.
-        Pin both the backend and seed to reproduce an individual sample stream.
+        Pin both the backend and seed for a stable individual sample stream.
         Rust uses the CPUs available to the process by default. Set workers to
         override that limit. Small sample batches share a single shard.
         Select Triton by requesting a CUDA device or backend="triton".
@@ -332,7 +365,9 @@ class PauliLindbladPlan:
         duration, weight_limit = real(time), real(max_weight)
         count = integer(samples, "samples", 2)
         jump_limit = integer(max_jumps, "max_jumps", 1)
-        orbit_limit = integer(max_orbit_states, "max_orbit_states")
+        orbit_limit = (
+            None if max_orbit_states is None else integer(max_orbit_states, "max_orbit_states")
+        )
         workers = 0 if workers is None else integer(workers, "workers", 1)
         if workers > np.iinfo(np.uintp).max:
             raise ValidationError("workers exceeds the platform integer range.")
@@ -346,15 +381,17 @@ class PauliLindbladPlan:
         if duration < 0 or weight_limit < 1:
             raise ValidationError("Require nonnegative time and a weight budget of at least one.")
         observable_sites = _pauli_sites(observable)
+        wires, locations = self._coordinates(q for q, _ in observable_sites)
+        word_bytes = (len(wires) + 7) // 8
         readout = None
         budget = get_compute_kernel()._prepare_budget(self._memory).max_bytes
-        available = budget - self._model_bytes
+        available = budget - self._model_bytes - sum(192 + (q.bit_length() + 7) // 8 for q in wires)
         if initial_mps is not None:
             from ._lindblad_mps import InitialMPS
 
             if initial_expectation is not None:
                 raise ValidationError("Supply only one initial expectation source.")
-            readout = InitialMPS(initial_mps, width, available, orbit_limit)
+            readout = InitialMPS(initial_mps, width, available, orbit_limit, wires=wires)
             available = readout.available
         if not observable_sites or not observable.coefficient:
             return PauliLindbladEstimate(observable.coefficient, 0.0, count, 0, 1.0)
@@ -377,8 +414,10 @@ class PauliLindbladPlan:
                 raise MissingDependencyError("This OpenQML build has no Rust trajectory kernel.")
 
         moments_cache = {}
-        entry_bytes = 256 + 2 * self._word_bytes
-        cache_limit = min(orbit_limit, max(0, available) // (8 * entry_bytes)) if readout else 0
+        entry_bytes = 256 + 2 * word_bytes
+        cache_limit = max(0, available) // (8 * entry_bytes) if readout else 0
+        if orbit_limit is not None:
+            cache_limit = min(cache_limit, orbit_limit)
         available -= cache_limit * entry_bytes
 
         def terminal(x, z):
@@ -394,22 +433,21 @@ class PauliLindbladPlan:
                 return moments_cache[key]
             if initial_expectation is None:
                 return float(x == 0)
-            word = SparsePauliString(self.num_qubits, tuple(_sites(x, z)))
+            word = SparsePauliString(self.num_qubits, _physical_sites(x, z, wires))
             moment = real(initial_expectation(word))
             if abs(moment) > 1:
                 raise ValidationError("Initial Pauli expectations must lie in [-1, 1].")
             return moment
 
-        x0, z0 = _site_masks(observable_sites)
-        row_bytes = (len(self._hamiltonian) + 1) * (196 + 2 * self._word_bytes)
+        x0, z0 = _local_masks(observable_sites, locations)
+        row_bytes = (len(self._hamiltonian) + 1) * (196 + 2 * word_bytes)
         if readout is not None and duration == 0:
             value = observable.coefficient * terminal(x0, z0)
             return PauliLindbladEstimate(value, 0.0, count, 0, 1.0)
         if duration and available < row_bytes:
             raise ResourceError("Lindblad trajectory workspace exceeds max_memory_mb.")
-        orbit_limit = min(
-            orbit_limit, max(0, available - row_bytes) // (224 + 2 * self._word_bytes)
-        )
+        capacity = max(0, available - row_bytes) // (224 + 2 * word_bytes)
+        orbit_limit = capacity if orbit_limit is None else min(orbit_limit, capacity)
         table_limit = min(orbit_limit, available // (4 * row_bytes + 256), np.iinfo(np.uintp).max)
         can_pack = (
             (native is not None or gpu is not None)

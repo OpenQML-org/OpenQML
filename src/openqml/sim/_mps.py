@@ -110,7 +110,7 @@ def _contract_2q_block(left: np.ndarray, right: np.ndarray, matrix: np.ndarray) 
     return transformed.reshape(rows, columns)
 
 
-def _routed(circuit, order, *, multisite=False):
+def _routed(circuit, order, *, multisite=False, restore_order=False):
     """Maintain a logical-to-site permutation, including across remote gates."""
     position = [0] * len(order)
     for site, wire in enumerate(order):
@@ -153,6 +153,13 @@ def _routed(circuit, order, *, multisite=False):
             exchange(a, a + step)
             a += step
         yield gate, (a, b)
+
+    if restore_order:
+        for wire in range(len(order)):
+            while position[wire] > wire:
+                site = position[wire]
+                yield None, (site - 1, site)
+                exchange(site - 1, site)
 
 
 def _interaction_order(circuit):
@@ -203,6 +210,7 @@ def _layout(
     initial_order=None,
     initial_bonds=None,
     multisite=False,
+    restore_order=False,
 ):
     width = circuit.num_qubits
     if width > max_work or len(circuit.operations) > max_work:
@@ -220,7 +228,7 @@ def _layout(
     payload = 256 * width + 32 * sum(a * b for a, b in zip(bonds[:-1], bonds[1:], strict=True))
     peak = payload + 128
     split_work, svd_work = 0, 0
-    for op, wires in _routed(circuit, order, multisite=multisite):
+    for op, wires in _routed(circuit, order, multisite=multisite, restore_order=restore_order):
         if op is None:
             swaps += 1
             work += 1
@@ -309,6 +317,7 @@ def _layout(
         "max_bond": maximum,
         "max_log2_bond": maximum.bit_length() - 1,
         "workspace_bytes": peak,
+        "resident_bytes": payload,
         "analysis_complete": True,
         "routing_swaps": swaps,
         "svd_work": svd_work,
@@ -939,13 +948,15 @@ def _admit_layout(backend, circuit, budget, work_limit, bond_limit, tolerance, i
     return profile, initial_order
 
 
-def _evolve_sites(circuit, sites, order, bond_limit, tolerance, controller, input_bonds):
+def _evolve_sites(
+    circuit, sites, order, bond_limit, tolerance, controller, input_bonds, *, restore_order=False
+):
     from .dense import _FIXED, _gate_matrix, _TensorOps
 
     ops, center, angle = _TensorOps(), 0, 0.0
     peak = 1 if input_bonds is None else max(input_bonds)
     total_discarded = 0.0
-    for gate, wires in _routed(circuit, order, multisite=True):
+    for gate, wires in _routed(circuit, order, multisite=True, restore_order=restore_order):
         matrix = (
             _FIXED["swap"]
             if gate is None
@@ -989,6 +1000,45 @@ def _evolve_sites(circuit, sites, order, bond_limit, tolerance, controller, inpu
                 peak = max(peak, size)
     distance = math.sin(min(angle, math.pi / 2))
     return distance, peak, total_discarded
+
+
+def _canonical_mps_layout(circuit, max_bond_dimension, budget):
+    """Plan the complete state, including restoring canonical logical wire order."""
+    _require_circuit(circuit)
+    if circuit.parameters or circuit.has_effects:
+        raise ValidationError("Canonical MPS state preparation requires a bound unitary circuit.")
+    if 256 * circuit.num_qubits + 512 * len(circuit.operations) > budget:
+        raise ResourceError("Canonical MPS planning exceeds memory.")
+    cap = MPSBackend(max_bond_dimension=max_bond_dimension)._effective_bond_limit(budget)
+    profile, reason = _layout(circuit, cap, math.inf, multisite=True, restore_order=True)
+    if profile is None or not profile["analysis_complete"]:
+        raise ResourceError("Canonical MPS admission rejected the circuit: " + reason)
+    if profile["workspace_bytes"] > budget:
+        raise ResourceError("Canonical MPS tensors exceed memory.")
+    return profile
+
+
+def _canonical_mps_state(circuit, max_bond_dimension=None, *, budget=None):
+    """Exact state in source wire order using the same variable-arity MPS engine."""
+    if budget is None:
+        budget = resolve_memory_budget_bytes()
+    profile = _canonical_mps_layout(circuit, max_bond_dimension, budget)
+    order = list(range(circuit.num_qubits))
+    sites = [np.array([[[1], [0]]], dtype=np.complex128) for _ in order]
+    _evolve_sites(
+        circuit,
+        sites,
+        order,
+        profile["max_bond"],
+        None,
+        None,
+        None,
+        restore_order=True,
+    )
+    phase = real(circuit.global_phase.evaluate({}))
+    if phase:
+        sites[0] *= np.exp(1j * phase)
+    return sites
 
 
 @dataclass(frozen=True)
@@ -1625,7 +1675,7 @@ class MPSVariationalTrainer:
         circuit,
         observables,
         *,
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
         max_discarded_weight: float = 1e-10,
         grad_method: str = "parameter_shift",
         learning_rate: float = 0.08,

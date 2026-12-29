@@ -15,7 +15,6 @@ from ..ir.observables import (
     SparseHamiltonian,
     SparsePauliString,
     _pauli_sites,
-    _site_masks,
 )
 from ..ir.parameters import real
 from . import _rust
@@ -23,7 +22,11 @@ from .pauli_lindblad import (
     PauliLindbladSensitivity,
     _coherent_transitions,
     _hamiltonian_terms,
+    _hamiltonian_wires,
+    _local_decay,
+    _local_masks,
     _pauli_decay,
+    _physical_sites,
     _sites,
 )
 
@@ -160,18 +163,28 @@ def value_and_jvp(
     time, time_tangent = real(time), real(time_tangent)
     if time < 0 or backend not in ("auto", "rust", "python"):
         raise ValidationError("Require nonnegative time and backend 'auto', 'rust', or 'python'.")
-    work = integer(work_limit, "max_work", 1)
-    rows = integer(row_limit, "max_orbit_states", 1)
+    work = math.inf if work_limit is None else integer(work_limit, "max_work", 1)
+    rows = None if row_limit is None else integer(row_limit, "max_orbit_states", 1)
     budget = get_compute_kernel()._prepare_budget(plan._memory).max_bytes
-    tangent_terms = () if h_tangent is None else _hamiltonian_terms(h_tangent)
-    tangent_decay = {} if rate_tangents is None else _pauli_decay(rate_tangents, width, signed=True)
-    initial = _site_masks(_pauli_sites(observable))
+    physical_decay = (
+        {} if rate_tangents is None else _pauli_decay(rate_tangents, width, signed=True)
+    )
+    observable_sites = _pauli_sites(observable)
+    wires, locations = plan._coordinates(
+        _hamiltonian_wires(h_tangent)
+        | {q for q, _ in observable_sites}
+        | {q for q, _ in physical_decay}
+    )
+    tangent_terms = () if h_tangent is None else _hamiltonian_terms(h_tangent, locations)
+    tangent_decay = _local_decay(physical_decay, locations)
+    initial = _local_masks(observable_sites, locations)
+    word_bytes = (len(wires) + 7) // 8
     scale = observable.coefficient
 
     def moment(x, z):
         if state is None:
             return float(x == 0)
-        value = real(state(SparsePauliString(width, tuple(_sites(x, z)))))
+        value = real(state(SparsePauliString(width, _physical_sites(x, z, wires))))
         if abs(value) > 1:
             raise ValidationError("Initial Pauli expectations must lie in [-1, 1].")
         return value
@@ -181,19 +194,19 @@ def value_and_jvp(
         active |= x | z
     stride = 2 * ((active.bit_count() + 63) // 64)
     available = budget - plan._model_bytes
-    available -= (len(tangent_terms) + len(tangent_decay)) * (576 + 2 * plan._word_bytes)
+    available -= (len(tangent_terms) + len(tangent_decay)) * (576 + 2 * word_bytes)
+    available -= sum(192 + (q.bit_length() + 7) // 8 for q in wires)
     readout = None
     if mps is not None:
         from ._lindblad_mps import InitialMPS
 
-        readout = InitialMPS(mps, width, available, rows)
+        readout = InitialMPS(mps, width, available, rows, wires=wires)
         available = readout.available
     if initial == (0, 0) or scale == 0.0:
         return PauliLindbladSensitivity(scale, 0.0, 1, 1, "analytic")
     # Each stored label has a physical mask as well as its compact native row.
-    rows = min(
-        rows, available // (2 * (384 + 16 * stride + 2 * plan._word_bytes)), np.iinfo(np.int32).max
-    )
+    capacity = min(available // (2 * (384 + 16 * stride + 2 * word_bytes)), np.iinfo(np.int32).max)
+    rows = capacity if rows is None else min(rows, capacity)
     edges = min(available // 320, np.iinfo(np.int32).max)
     if rows < 1 or edges < 0:
         raise ResourceError(_BUDGET_ERROR)

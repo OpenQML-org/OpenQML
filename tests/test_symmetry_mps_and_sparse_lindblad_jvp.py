@@ -166,3 +166,58 @@ def test_lindblad_time_derivative_at_zero_and_admitted_work():
     np.testing.assert_allclose([value.value, value.jvp], [0.0, -0.4])
     with pytest.raises(oq.ResourceError, match="budget"):
         plan.value_and_jvp(oq.PauliString("Y"), 2.0, max_work=4)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_lindblad_support_is_independent_of_logical_register_indices(backend):
+    from openqml.sim import _rust
+
+    if backend == "rust" and not all(_rust.lindblad_jvp_api()):
+        pytest.skip("The optional native kernel is unavailable.")
+    width = 10**24
+    a, b = width - 2, width - 1
+    base = oq.SparseHamiltonian((oq.SparsePauliString(width, {a: "X"}, 0.3),))
+    tangent = oq.SparseHamiltonian((oq.SparsePauliString(width, {b: "X"}, 0.4),))
+    label = oq.SparsePauliString(width, {a: "Z", b: "Y"})
+    seen = set()
+
+    def moment(word):
+        seen.update(q for q, _ in word.sites)
+        return float(all(axis == "Z" for _, axis in word.sites))
+
+    plan = PauliLindbladPlan(base, {}, max_memory_mb=2)
+    t = 0.7
+    output = plan.value_and_jvp(
+        label, t, hamiltonian_tangent=tangent, initial_expectation=moment, backend=backend
+    )
+    np.testing.assert_allclose(
+        [output.value, output.jvp], [0, -0.8 * t * math.cos(0.6 * t)], atol=1e-13
+    )
+    assert seen == {a, b}
+    sampled = plan.estimate(
+        oq.SparsePauliString(width, {a: "Z"}),
+        0.1,
+        samples=4096,
+        initial_expectation=moment,
+        backend=backend,
+        seed=12,
+    )
+    assert abs(sampled.value - math.cos(0.06)) <= 5 * sampled.standard_error + 1e-12
+
+
+def test_lindblad_default_sensitivity_orbit_exceeds_4096_states():
+    from openqml.sim import _rust
+
+    if not all(_rust.lindblad_jvp_api()):
+        pytest.skip("The optional native kernel is unavailable.")
+    width = 13
+    hamiltonian = oq.SparseHamiltonian(
+        oq.SparsePauliString(width, {q: "X"}, 0.1) for q in range(width)
+    )
+    plan = PauliLindbladPlan(hamiltonian, {}, max_memory_mb=128)
+    obs = oq.PauliString("Z" * width)
+    result = plan.value_and_jvp(obs, 0.1, backend="rust")
+    assert result.orbit_states == 2**width
+    np.testing.assert_allclose(result.value, math.cos(0.02) ** width, atol=2e-13)
+    with pytest.raises(oq.ResourceError, match="budget"):
+        plan.value_and_jvp(obs, 0.1, backend="rust", max_orbit_states=4096)

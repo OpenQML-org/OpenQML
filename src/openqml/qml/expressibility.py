@@ -286,46 +286,13 @@ def mps_meyer_wallach_entanglement(sites: list[np.ndarray]) -> float:
     return float(np.clip(q_val, 0.0, 1.0))
 
 
-def _evolve_mps_canonical(circuit: Circuit, max_bond_dimension: int) -> list[np.ndarray]:
-    """Evolve a bound unitary circuit on MPS in fixed canonical wire order (0..n-1)."""
-    from ..compute.kernel import get_compute_kernel
-    from ..sim._mps import _move_center, _routed, _two_site
-    from ..sim.dense import _FIXED, _gate_matrix, _TensorOps
+def _evolve_mps_canonical(
+    circuit: Circuit, max_bond_dimension: int | None = None
+) -> list[np.ndarray]:
+    """Exact bound circuit evolution in canonical logical wire order."""
+    from ..sim._mps import _canonical_mps_state
 
-    n_qubits = int(circuit.num_qubits)
-    order = list(range(n_qubits))
-    sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in range(n_qubits)]
-    ops = _TensorOps()
-    kernel = get_compute_kernel()
-    center = 0
-    for gate, wires in _routed(circuit, order):
-        matrix = (
-            _FIXED["swap"]
-            if gate is None
-            else _gate_matrix(
-                gate.name,
-                tuple(v.evaluate({}) for v in gate.params),
-                ops,
-                gate.matrix,
-            )
-        )
-        if len(wires) == 1:
-            q = wires[0]
-            sites[q] = kernel.einsum("st,atb->asb", matrix, sites[q])
-        else:
-            _move_center(sites, center, min(wires))
-            center = min(wires) + 1
-            _two_site(sites, wires, matrix, max_bond_dimension, None)
-    swap_mat = _FIXED["swap"]
-    for target in range(n_qubits):
-        pos = order.index(target)
-        while pos > target:
-            _move_center(sites, center, pos - 1)
-            center = pos
-            _two_site(sites, (pos - 1, pos), swap_mat, max_bond_dimension, None)
-            order[pos - 1], order[pos] = order[pos], order[pos - 1]
-            pos -= 1
-    return sites
+    return _canonical_mps_state(circuit, max_bond_dimension)
 
 
 def haar_fidelity_bin_probs(num_qubits: int, num_bins: int = 75) -> np.ndarray:
@@ -379,7 +346,7 @@ def expressibility_kl(
     num_bins: int = 75,
     seed: int | None = None,
     backend: str = "dense",
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
 ) -> ExpressibilityReport:
     """Estimate ansatz expressibility D_KL(P_PQC || P_Haar), frame potential, and Meyer-Wallach Q.
 
@@ -405,7 +372,7 @@ def expressibility_kl(
         raise ValidationError("num_bins must be an integer >= 2.")
     if backend not in {"dense", "mps"}:
         raise ValidationError(f"backend must be 'dense' or 'mps'; got {backend!r}.")
-    if (
+    if max_bond_dimension is not None and (
         isinstance(max_bond_dimension, (bool, np.bool_))
         or not isinstance(max_bond_dimension, (int, np.integer))
         or int(max_bond_dimension) < 1
@@ -431,7 +398,7 @@ def expressibility_kl(
     if backend == "mps":
         from ..sim._mps import _mps_inner_product
 
-        chi = int(max_bond_dimension)
+        chi = max_bond_dimension
         if n_params == 0:
             s0 = _evolve_mps_canonical(circuit, chi)
             ov = complex(_mps_inner_product(s0, s0))
@@ -549,7 +516,7 @@ def quantum_effective_dimension(
     gamma: float = 1.0,
     seed: int | None = None,
     backend: str = "dense",
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
     rank_tol: float = 1e-8,
     fd_eps: float = 1e-5,
 ) -> EffectiveDimensionReport:
@@ -587,7 +554,7 @@ def quantum_effective_dimension(
         raise ValidationError("seed must be a non-negative integer.")
     if backend not in {"dense", "mps"}:
         raise ValidationError(f"backend must be 'dense' or 'mps'; got {backend!r}.")
-    if (
+    if max_bond_dimension is not None and (
         isinstance(max_bond_dimension, (bool, np.bool_))
         or not isinstance(max_bond_dimension, (int, np.integer))
         or int(max_bond_dimension) < 1
@@ -648,7 +615,7 @@ def quantum_effective_dimension(
             bind = {name: float(v) for name, v in zip(param_names, th, strict=False)}
             g_fs = np.asarray(
                 mps_fubini_study_metric(
-                    circuit, bind, param_names, max_bond_dimension=int(max_bond_dimension)
+                    circuit, bind, param_names, max_bond_dimension=max_bond_dimension
                 ),
                 dtype=np.float64,
             )

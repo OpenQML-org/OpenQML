@@ -521,3 +521,46 @@ def test_scalar_differentiation_compacts_sparse_register_and_admits_workspace(mo
             np.array([1.0]),
             ("theta",),
         )
+
+
+def test_sparse_batched_derivatives_admit_actual_active_coordinates(monkeypatch):
+    import openqml as oq
+    from openqml.qml import mps_layer as ml
+
+    width = 10**24
+    x, w = Parameter("x"), Parameter("w")
+    circuit = Circuit(width).ry(x, width - 1).cx(width - 1, 1).ry(w, 1)
+    obs = (oq.SparsePauliString(width, {1: "Z"}),)
+    xs = np.linspace(0.1, 0.8, 30)[:, None]
+    ws = np.array([0.31])
+    expected = np.cos(xs) * np.cos(ws)
+    jx = -np.sin(xs) * np.cos(ws)
+    jw = -np.cos(xs) * np.sin(ws)
+    monkeypatch.setattr(ml, "resolve_memory_budget_bytes", lambda: 64 * 1024)
+    calls = []
+    compile_tape = ml._compile_batched_tape
+
+    def tape(*args, **kwargs):
+        # Record the actual batch dimensions of the compiled tape.
+        calls.append(args[1].shape[0])
+        return compile_tape(*args, **kwargs)
+
+    # The tape is parameterized by the input batch, not logical width.
+    monkeypatch.setattr(ml, "_compile_batched_tape", tape)
+    y, _ = mps_layer_forward(circuit, obs, xs, ws, ("x",), ("w",))
+    gx, gw = ml._batched_mps_vjp_eval(
+        circuit, obs, xs, ws, np.ones_like(expected), ("x",), ("w",), None, True, True
+    )
+    jvp = ml._batched_mps_jvp_eval(
+        circuit, obs, xs, ws, np.ones_like(xs), np.ones_like(ws), ("x",), ("w",), None
+    )
+    np.testing.assert_allclose(y, expected, atol=1e-12)
+    np.testing.assert_allclose(gx, jx, atol=1e-12)
+    np.testing.assert_allclose(gw, [np.sum(jw)], atol=1e-12)
+    np.testing.assert_allclose(jvp, jx + jw, atol=1e-12)
+    assert max(calls) < len(xs)
+    for loss in (None, 0.0):
+        result, _ = mps_layer_forward(
+            circuit, obs, xs.reshape(5, 6, 1), ws, ("x",), ("w",), max_discarded_weight=loss
+        )
+        np.testing.assert_allclose(result, expected.reshape(5, 6, 1), atol=1e-12)

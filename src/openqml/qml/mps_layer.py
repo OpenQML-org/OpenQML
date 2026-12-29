@@ -46,6 +46,10 @@ def _validate_positive_int(val: Any, name: str) -> int:
     return ival
 
 
+def _optional_bond(value):
+    return None if value is None else _validate_positive_int(value, "max_bond_dimension")
+
+
 def build_mps_brickwall_circuit(
     num_qubits: int,
     depth: int,
@@ -700,6 +704,50 @@ def _compile_batched_tape(
     return compiled
 
 
+def _exact_batch_admission(circuit, observables, input_names, weight_names, bond, *, derivative):
+    from ..ir.observables import SparseHamiltonian, SparsePauliString
+    from ..sim._mps import _layout
+    from ..sim._mps_readout import sparse_readout_cone
+
+    if set(circuit.parameters) - (set(input_names) | set(weight_names)):
+        raise ValidationError("Bind parameters before numeric MPS execution.")
+    budget = resolve_memory_budget_bytes()
+    cap = MPSBackend(max_bond_dimension=bond)._effective_bond_limit(budget)
+    if any(isinstance(term, (SparsePauliString, SparseHamiltonian)) for term in observables):
+        circuit, observables, _, budget = sparse_readout_cone(
+            circuit, observables, max_work=math.inf, budget=budget
+        )
+    if 256 * circuit.num_qubits + 512 * len(circuit.operations) > budget:
+        raise ResourceError("Batched MPS circuit bookkeeping exceeds available memory.")
+    profile, reason = _layout(circuit, cap, math.inf, truncate=False, multisite=True)
+    if profile is None or not profile["analysis_complete"]:
+        raise ResourceError("MPS admission rejected the circuit: " + reason)
+    # Bound the resident gate tape (including parameter-dependent local
+    # generators) before any batch tensors or matrix arrays are allocated.
+    tape = 512 * profile["routing_swaps"]
+    for op in circuit.operations:
+        if op.name == "barrier":
+            continue
+        arity = len(op.qubits)
+        matrix_bytes = 16 * (1 << (2 * arity))
+        slots = len(op.params) if derivative else 0
+        references = sum(len(param.parameters) for param in op.params) if derivative else 0
+        tape += 512 + matrix_bytes * (1 + slots) + 128 * references
+    per_row = (
+        profile["workspace_bytes"]
+        + tape
+        + 128 * (len(input_names) + len(weight_names) + len(observables))
+    )
+    if derivative:
+        # Reverse ket and independent costate workspaces have separate
+        # runtime admission; reserve at least three forward working sets.
+        per_row += 2 * profile["workspace_bytes"]
+    tile = budget // max(1, per_row)
+    if tile < 1:
+        raise ResourceError("A single batched MPS row exceeds the available memory workspace.")
+    return circuit, tuple(observables), profile["max_bond"], tile
+
+
 def _batched_mps_forward_eval(
     circuit: Circuit,
     obs_tuple: tuple[PauliString | Hamiltonian, ...],
@@ -707,24 +755,35 @@ def _batched_mps_forward_eval(
     w_arr: np.ndarray,
     in_names: tuple[str, ...],
     w_names: tuple[str, ...],
-    max_bond_dimension: int,
+    max_bond_dimension: int | None,
 ) -> tuple[np.ndarray, float]:
     """True batched BLAS3 MPS forward pass when ``max_discarded_weight is None``."""
-    from ..sim._mps import _layout
     from ..sim.batch import _observables
 
     b_sz = x_2d.shape[0]
     obs_norm = _observables(obs_tuple, (circuit,), allow_sparse=True)
     if b_sz == 0:
         return np.empty((0, len(obs_norm)), dtype=np.float64), 0.0
-    missing = set(circuit.parameters) - (set(in_names) | set(w_names))
-    if missing:
-        raise ValidationError("Bind parameters before numeric MPS execution.")
-    profile, reason = _layout(circuit, max_bond_dimension, math.inf, truncate=False, multisite=True)
-    if profile is None or not profile["analysis_complete"]:
-        raise ResourceError("MPS admission rejected the circuit: " + reason)
-    if b_sz * profile["workspace_bytes"] > resolve_memory_budget_bytes():
-        raise ResourceError("Batched MPS tensors exceed the available memory workspace.")
+    circuit, obs_norm, max_bond_dimension, tile = _exact_batch_admission(
+        circuit, obs_norm, in_names, w_names, max_bond_dimension, derivative=False
+    )
+    if tile < b_sz:
+        result = np.empty((b_sz, len(obs_norm)), dtype=np.float64)
+        discarded = 0.0
+        for offset in range(0, b_sz, tile):
+            stop = min(b_sz, offset + tile)
+            values, loss = _batched_mps_forward_eval(
+                circuit,
+                obs_norm,
+                x_2d[offset:stop],
+                w_arr,
+                in_names,
+                w_names,
+                max_bond_dimension,
+            )
+            result[offset:stop] = values
+            discarded = max(discarded, loss)
+        return result, discarded
 
     n_q = circuit.num_qubits
     order = list(range(n_q))
@@ -772,7 +831,7 @@ def _b_run_forward_with_tape(
     compiled: list,
     n_sites: int,
     b_sz: int,
-    max_bond_dimension: int,
+    max_bond_dimension: int | None,
 ) -> tuple[list[np.ndarray], int, bool, int]:
     """Run batched forward pass tracking canonical center and earliest differentiated gate."""
     psi_sites: list[np.ndarray] = []
@@ -820,7 +879,7 @@ def _b_reverse_adjoint_multi(
     earliest_deriv_idx: int,
     center: int,
     canonical: bool,
-    max_bond_dimension: int,
+    max_bond_dimension: int | None,
     max_bond_costate: int,
     on_overlap: Callable[[int, np.ndarray, float | np.ndarray], None],
 ) -> None:
@@ -1104,7 +1163,7 @@ def _b_reverse_workspace(psi, compiled, cap):
         for cut in range(a + 1, b):
             rows = 2 * ranks[cut - 1]
             cols = (1 << (b - cut)) * right
-            rank = min(rows, cols, cap)
+            rank = min(rows, cols) if cap is None else min(rows, cols, cap)
             peak = max(peak, payload + partial + 512 * rows * cols + 64 * dim**2)
             partial += 32 * ranks[cut - 1] * rank
             ranks[cut] = rank
@@ -1126,26 +1185,12 @@ def _b_costate_resources(psi, compiled, forward_cap):
                 matrices[id(value)] = value.nbytes
     psi_bytes, _ = _b_reverse_workspace(psi, compiled, forward_cap)
     available = budget - sum(matrices.values()) - 2 * psi_bytes
-    minimum = max(site.shape[-1] for site in psi)
     if available <= 0:
         raise ResourceError("Batched MPS reverse workspace exceeds available memory.")
-    upper = max(minimum, math.isqrt(available // (256 * psi[0].shape[0])))
-    required, peak = _b_reverse_workspace(psi, compiled, upper)
-    if required <= available:
-        return max(minimum, peak), max(1, available // required)
-    low, high = minimum, upper
-    admitted = None
-    while low <= high:
-        cap = (low + high) // 2
-        needed, peak = _b_reverse_workspace(psi, compiled, cap)
-        if needed <= available:
-            admitted = max(minimum, peak), max(1, available // needed)
-            low = cap + 1
-        else:
-            high = cap - 1
-    if admitted is None:
-        raise ResourceError("Batched MPS costate tensors exceed available memory.")
-    return admitted
+    required, peak = _b_reverse_workspace(psi, compiled, None)
+    if required > available:
+        raise ResourceError("Exact batched MPS costate tensors exceed available memory.")
+    return peak, max(1, available // required)
 
 
 def _b_tiles(iterator, size):
@@ -1161,7 +1206,7 @@ def _batched_mps_vjp_eval(
     go_2d: np.ndarray,
     in_names: tuple[str, ...],
     w_names: tuple[str, ...],
-    max_bond_dimension: int,
+    max_bond_dimension: int | None,
     need_x: bool,
     need_w: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1184,6 +1229,28 @@ def _batched_mps_vjp_eval(
         return gx_2d, gw
     n_in_act = len(in_names) if need_x else 0
 
+    circuit, obs_norm, max_bond_dimension, tile = _exact_batch_admission(
+        circuit, obs_norm, in_names, w_names, max_bond_dimension, derivative=True
+    )
+    if tile < b_sz:
+        for offset in range(0, b_sz, tile):
+            stop = min(b_sz, offset + tile)
+            g_x, g_w = _batched_mps_vjp_eval(
+                circuit,
+                obs_norm,
+                x_2d[offset:stop],
+                w_arr,
+                go_2d[offset:stop],
+                in_names,
+                w_names,
+                max_bond_dimension,
+                need_x,
+                need_w,
+            )
+            gx_2d[offset:stop] = g_x
+            gw += g_w
+        return gx_2d, gw
+
     order = list(range(circuit.num_qubits))
     compiled = _compile_batched_tape(
         circuit,
@@ -1201,7 +1268,35 @@ def _batched_mps_vjp_eval(
     if earliest_deriv_idx == len(compiled):
         return gx_2d, gw
 
-    max_bond_costate, capacity = _b_costate_resources(psi_sites, compiled, max_bond_dimension)
+    try:
+        max_bond_costate, capacity = _b_costate_resources(psi_sites, compiled, max_bond_dimension)
+    except ResourceError:
+        # A smaller input tile may fit the exact auxiliary ranks. Release
+        # the current tape before retrying; never lower the auxiliary rank.
+        if b_sz <= 1:
+            raise
+        capacity = 0
+    if not capacity:
+        # Retry after leaving the exception handler, so its traceback no
+        # longer keeps the previous tensor/tape allocation alive.
+        del psi_sites, compiled
+        for offset in range(0, b_sz, (b_sz + 1) // 2):
+            stop = min(b_sz, offset + (b_sz + 1) // 2)
+            g_x, g_w = _batched_mps_vjp_eval(
+                circuit,
+                obs_norm,
+                x_2d[offset:stop],
+                w_arr,
+                go_2d[offset:stop],
+                in_names,
+                w_names,
+                max_bond_dimension,
+                need_x,
+                need_w,
+            )
+            gx_2d[offset:stop] = g_x
+            gw += g_w
+        return gx_2d, gw
     terms = _b_collect_costate_terms(psi_sites, obs_norm, go_2d, wire_order=order)
     for chunk in _b_tiles(terms, capacity):
         k_costates = len(chunk)
@@ -1239,7 +1334,7 @@ def _batched_mps_jvp_eval(
     dw_arr: np.ndarray,
     in_names: tuple[str, ...],
     w_names: tuple[str, ...],
-    max_bond_dimension: int,
+    max_bond_dimension: int | None,
 ) -> np.ndarray:
     """Single-forward-pass multi-costate batched MPS JVP (exact when no truncation occurs)."""
     from ..sim.batch import _observables
@@ -1256,6 +1351,25 @@ def _batched_mps_jvp_eval(
     if not np.any(dx_2d) and not np.any(dw_arr):
         return out
 
+    circuit, obs_norm, max_bond_dimension, tile = _exact_batch_admission(
+        circuit, obs_norm, in_names, w_names, max_bond_dimension, derivative=True
+    )
+    if tile < b_sz:
+        for offset in range(0, b_sz, tile):
+            stop = min(b_sz, offset + tile)
+            out[offset:stop] = _batched_mps_jvp_eval(
+                circuit,
+                obs_norm,
+                x_2d[offset:stop],
+                w_arr,
+                dx_2d[offset:stop],
+                dw_arr,
+                in_names,
+                w_names,
+                max_bond_dimension,
+            )
+        return out
+
     n_in = len(in_names)
     order = list(range(circuit.num_qubits))
     compiled = _compile_batched_tape(
@@ -1268,7 +1382,30 @@ def _batched_mps_jvp_eval(
     if earliest_deriv_idx == len(compiled):
         return out
 
-    max_bond_costate, capacity = _b_costate_resources(psi_sites, compiled, max_bond_dimension)
+    try:
+        max_bond_costate, capacity = _b_costate_resources(psi_sites, compiled, max_bond_dimension)
+    except ResourceError:
+        if b_sz <= 1:
+            raise
+        capacity = 0
+    if not capacity:
+        # Retry after leaving the exception handler, so its traceback no
+        # longer keeps the previous tensor/tape allocation alive.
+        del psi_sites, compiled
+        for offset in range(0, b_sz, (b_sz + 1) // 2):
+            stop = min(b_sz, offset + (b_sz + 1) // 2)
+            out[offset:stop] = _batched_mps_jvp_eval(
+                circuit,
+                obs_norm,
+                x_2d[offset:stop],
+                w_arr,
+                dx_2d[offset:stop],
+                dw_arr,
+                in_names,
+                w_names,
+                max_bond_dimension,
+            )
+        return out
 
     def slices():
         ones_b = np.ones((b_sz, 1), dtype=np.float64)
@@ -1380,7 +1517,7 @@ def _mps_batch_vjp_np(
     go_np: np.ndarray,
     input_parameters: tuple[str, ...],
     weight_parameters: tuple[str, ...],
-    max_bond_dimension: int,
+    max_bond_dimension: int | None,
     max_discarded_weight: float | None,
     need_x: bool = True,
     need_w: bool = True,
@@ -1444,7 +1581,7 @@ def _mps_batch_jvp_np(
     dw_np: np.ndarray | None,
     input_parameters: tuple[str, ...],
     weight_parameters: tuple[str, ...],
-    max_bond_dimension: int,
+    max_bond_dimension: int | None,
     max_discarded_weight: float | None,
 ) -> np.ndarray:
     """Batched MPS forward-mode JVP supporting 1D or 2D inputs."""
@@ -1501,7 +1638,7 @@ def mps_layer_forward(
     input_parameters: Sequence[str],
     weight_parameters: Sequence[str],
     *,
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
     max_discarded_weight: float | None = None,
 ) -> tuple[np.ndarray, float]:
     """Pure-NumPy batched forward pass through an MPS-backed quantum layer."""
@@ -1529,7 +1666,7 @@ def mps_layer_forward(
     if w_arr.shape[0] != len(w_names):
         raise ValidationError(f"Expected {len(w_names)} weights, got {w_arr.shape[0]}.")
     obs_tuple = tuple(observables)
-    chi = _validate_positive_int(max_bond_dimension, "max_bond_dimension")
+    chi = _optional_bond(max_bond_dimension)
     if max_discarded_weight is None:
         out, max_disc = _batched_mps_forward_eval(
             circuit, obs_tuple, x_2d, w_arr, in_names, w_names, chi
@@ -1552,6 +1689,8 @@ def mps_layer_forward(
         out[b] = vals
         if disc > max_disc:
             max_disc = disc
+    if lead_shape is not None:
+        return out.reshape(lead_shape + (out.shape[-1],)), max_disc
     return (out[0] if squeeze else out), max_disc
 
 
@@ -1608,7 +1747,7 @@ def _get_torch_mps_layer_fn():
             observables: tuple[PauliString | Hamiltonian, ...],
             input_parameters: tuple[str, ...],
             weight_parameters: tuple[str, ...],
-            max_bond_dimension: int,
+            max_bond_dimension: int | None,
             max_discarded_weight: float | None,
             need_x: bool,
             need_w: bool,
@@ -1808,7 +1947,7 @@ def _get_torch_mps_layer_fn():
             observables: tuple[PauliString | Hamiltonian, ...],
             input_parameters: tuple[str, ...],
             weight_parameters: tuple[str, ...],
-            max_bond_dimension: int,
+            max_bond_dimension: int | None,
             max_discarded_weight: float | None,
             need_x: bool,
             need_w: bool,
@@ -2058,7 +2197,7 @@ def _get_torch_mps_layer_fn():
             observables: tuple[PauliString | Hamiltonian, ...],
             input_parameters: tuple[str, ...],
             weight_parameters: tuple[str, ...],
-            max_bond_dimension: int,
+            max_bond_dimension: int | None,
             max_discarded_weight: float | None,
         ) -> torch.Tensor:
             if any(t is not None and _torch_capturing(t) for t in (x, weights, dx, dw)):
@@ -2239,7 +2378,7 @@ def _get_torch_mps_layer_fn():
             observables: tuple[PauliString | Hamiltonian, ...],
             input_parameters: tuple[str, ...],
             weight_parameters: tuple[str, ...],
-            max_bond_dimension: int,
+            max_bond_dimension: int | None,
             max_discarded_weight: float | None,
             tracker: dict[str, float],
         ) -> torch.Tensor:
@@ -2439,7 +2578,7 @@ def _create_torch_mps_quantum_layer():
             *,
             input_parameters: Sequence[str],
             weight_parameters: Sequence[str],
-            max_bond_dimension: int = 32,
+            max_bond_dimension: int | None = None,
             max_discarded_weight: float | None = None,
             init_strategy: str = "gaussian",
             seed: int | None = None,
@@ -2474,9 +2613,7 @@ def _create_torch_mps_quantum_layer():
                 raise ValidationError(
                     f"Unknown weight_parameters not in circuit.parameters: {unknown_w}."
                 )
-            self.max_bond_dimension = _validate_positive_int(
-                max_bond_dimension, "max_bond_dimension"
-            )
+            self.max_bond_dimension = _optional_bond(max_bond_dimension)
             self.max_discarded_weight = max_discarded_weight
             self._tracker: dict[str, float] = {"last_max_discarded_weight": 0.0}
 
@@ -2632,7 +2769,7 @@ def MPSQuantumLayer(
     *,
     input_parameters: Sequence[str],
     weight_parameters: Sequence[str],
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
     max_discarded_weight: float | None = None,
     init_strategy: str = "gaussian",
     seed: int | None = None,
@@ -2659,7 +2796,7 @@ def jax_mps_layer(
     *,
     input_parameters: Sequence[str],
     weight_parameters: Sequence[str],
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
     max_discarded_weight: float | None = None,
 ):
     """Create a JAX-differentiable (`@jax.custom_vjp`) MPS-backed quantum layer function.
@@ -2680,7 +2817,7 @@ def jax_mps_layer(
         raise ValidationError("observables must be non-empty.")
     in_names = tuple(str(p) for p in input_parameters)
     w_names = tuple(str(p) for p in weight_parameters)
-    chi = _validate_positive_int(max_bond_dimension, "max_bond_dimension")
+    chi = _optional_bond(max_bond_dimension)
 
     def _eval_np(x_np: np.ndarray, w_np: np.ndarray) -> np.ndarray:
         out_np, _ = mps_layer_forward(
@@ -2767,7 +2904,7 @@ def jax_mps_jvp_layer(
     *,
     input_parameters: Sequence[str],
     weight_parameters: Sequence[str],
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
     max_discarded_weight: float | None = None,
 ):
     """Create a forward-mode JAX-differentiable (`@jax.custom_jvp`) MPS quantum layer.
@@ -2787,7 +2924,7 @@ def jax_mps_jvp_layer(
         raise ValidationError("observables must be non-empty.")
     in_names = tuple(str(p) for p in input_parameters)
     w_names = tuple(str(p) for p in weight_parameters)
-    chi = _validate_positive_int(max_bond_dimension, "max_bond_dimension")
+    chi = _optional_bond(max_bond_dimension)
 
     def _eval_np(x_np: np.ndarray, w_np: np.ndarray) -> np.ndarray:
         out_np, _ = mps_layer_forward(
@@ -2976,7 +3113,7 @@ class MPSNaturalGradientOptimizer:
         *,
         learning_rate: float = 0.25,
         damping: float = 1e-2,
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
         max_discarded_weight: float | None = None,
     ) -> None:
         self.circuit = circuit
@@ -2990,7 +3127,7 @@ class MPSNaturalGradientOptimizer:
             raise ValidationError("damping must be a finite positive number.")
         self.learning_rate = lr_val
         self.damping = damp_val
-        self.max_bond_dimension = _validate_positive_int(max_bond_dimension, "max_bond_dimension")
+        self.max_bond_dimension = _optional_bond(max_bond_dimension)
         self.max_discarded_weight = max_discarded_weight
 
     def step(
@@ -3063,7 +3200,7 @@ class MPSBlockNaturalGradientOptimizer:
         blocks: Sequence[Sequence[int]] | None = None,
         learning_rate: float = 0.25,
         damping: float = 1e-2,
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
         max_discarded_weight: float | None = None,
     ) -> None:
         self.circuit = circuit
@@ -3093,7 +3230,7 @@ class MPSBlockNaturalGradientOptimizer:
             raise ValidationError("damping must be a finite positive number.")
         self.learning_rate = lr_val
         self.damping = damp_val
-        self.max_bond_dimension = _validate_positive_int(max_bond_dimension, "max_bond_dimension")
+        self.max_bond_dimension = _optional_bond(max_bond_dimension)
         self.max_discarded_weight = max_discarded_weight
 
     def step(

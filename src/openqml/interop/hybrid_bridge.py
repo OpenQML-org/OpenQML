@@ -444,13 +444,14 @@ class UniversalHybridBridge:
         max_memory_mb: float = 256.0,
         fd_eps: float = 1e-6,
         backend: str = "dense",
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
     ) -> None:
         if backend not in {"dense", "mps"}:
             raise ValidationError(f"backend must be 'dense' or 'mps'; got {backend!r}.")
-        integer(max_bond_dimension, "max_bond_dimension", 1)
+        if max_bond_dimension is not None:
+            integer(max_bond_dimension, "max_bond_dimension", 1)
         self.backend = str(backend)
-        self.max_bond_dimension = int(max_bond_dimension)
+        self.max_bond_dimension = None if max_bond_dimension is None else int(max_bond_dimension)
         self.graph = extract_parameter_graph(source, parameters=parameters)
         self.observables, self._multi_observable = _normalize_observables(
             observable, self.graph.circuit.num_qubits
@@ -526,7 +527,7 @@ class UniversalHybridBridge:
         parameters_b: Sequence[str] | None = None,
         method: str = "adjoint",
         backend: str = "dense",
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
     ) -> BridgeAuditReport:
         return audit_conversion(
             source_a,
@@ -3403,7 +3404,7 @@ def audit_conversion(
     parameters_b: Sequence[str] | None = None,
     method: str = "adjoint",
     backend: str = "dense",
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
 ) -> BridgeAuditReport:
     """Audit forward expectation and gradient consistency across two circuit representations."""
     seed = resolve_seed(seed)
@@ -3855,7 +3856,7 @@ def transpile_and_verify_across_frameworks(
     param_points: Sequence[Sequence[float]] | np.ndarray,
     *,
     basis_gates: Collection[str],
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
     atol: float = 1e-6,
 ) -> CrossFrameworkTranspileReport:
     """Transpile a parameterized circuit to native hardware basis and certify cross-framework

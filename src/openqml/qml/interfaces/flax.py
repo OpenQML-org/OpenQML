@@ -331,7 +331,7 @@ class MPSQuantumLayer(nn.Module):
     observables: tuple
     input_parameters: tuple
     weight_parameters: tuple
-    max_bond_dimension: int = 32
+    max_bond_dimension: int | None = None
     max_discarded_weight: float | None = None
     init_strategy: str = "gaussian"
     seed: int | None = None
