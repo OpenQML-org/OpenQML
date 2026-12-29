@@ -154,14 +154,18 @@ def test_adaptive_backend_routes_existing_numeric_and_gradient_apis():
         pytest.fail("Unexpected result.")
 
 
-def test_mps_admission_rejects_excessive_bonds_and_wide_gates_without_execution(monkeypatch):
+def test_mps_admission_rejects_excessive_bonds_without_execution(monkeypatch):
     def fail(*a, **k):
         pytest.fail("An inadmissible circuit reached a simulator")
 
     monkeypatch.setattr(MPSBackend, "expectations_batch", fail)
     for circuit in (nonclifford_chain(80, 50), oq.Circuit(80).ry(0.3, 0).ccx(0, 2, 79)):
         plan = oq.plan_execution(
-            circuit, (oq.PauliString("Z" * 80),), method="mps", max_memory_mb=16
+            circuit,
+            (oq.PauliString("Z" * 80),),
+            method="mps",
+            max_memory_mb=16,
+            max_bond_dimension=1,
         )
         if plan.supported:
             pytest.fail("Unexpected result.")
@@ -471,3 +475,83 @@ def test_clifford_projected_idle_register_and_pauli_word_inputs():
         pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError):
         oq.expectation(bell, "XYZ")
+
+
+@pytest.mark.parametrize("arity", [3, 4, 5])
+def test_mps_generic_local_gate_reversed_nonadjacent_wires(arity):
+    rng = np.random.default_rng(431 + arity)
+    dimension = 1 << arity
+    matrix, _ = np.linalg.qr(
+        rng.normal(size=(dimension, dimension)) + 1j * rng.normal(size=(dimension, dimension))
+    )
+    wires = (6, 0, 4, 2, 1)[:arity]
+    circuit = (
+        nonclifford_chain(7, depth=2).unitary(matrix, *wires).ccx(0, 5, 3).cswap(3, 4, 2).ry(0.4, 6)
+    )
+    observables = tuple(oq.PauliString(word) for word in ("XYZIXYZ", "ZZZZZZZ", "IIIIZII"))
+    reference = oq.expectations(circuit, observables, backend="numpy")
+    options = oq.ExecutionOptions(max_memory_mb=32)
+    for layout in ("source", "auto"):
+        report = MPSBackend(layout=layout).readout(circuit, observables, options=options)
+        np.testing.assert_allclose(report.values, reference, atol=2e-12)
+        assert report.trace_distance_bound == 0
+    plan = oq.plan_execution(circuit, observables, method="mps", max_memory_mb=32)
+    assert plan.supported
+    np.testing.assert_allclose(plan.evaluate(), reference, atol=2e-12)
+
+
+def test_mps_wide_sparse_cone_and_sampling():
+    width = 100_000
+    circuit = oq.Circuit(width).x(99999).x(391).ccx(99999, 391, 55)
+    observable = oq.SparsePauliString(width, {55: "Z"})
+    report = MPSBackend().readout(
+        circuit, [observable], options=oq.ExecutionOptions(max_memory_mb=2)
+    )
+    assert report.simulated_wires == (55, 391, 99999)
+    np.testing.assert_allclose(report.values, [-1])
+    plan = oq.plan_execution(circuit, [observable], method="mps", max_memory_mb=2)
+    np.testing.assert_allclose(plan.evaluate(), [-1])
+    small = oq.Circuit(5).x(4).x(1).ccx(4, 1, 0)
+    expected = oq.sample(small, shots=12, backend="numpy", seed=12)
+    assert oq.sample(small, shots=12, backend="mps", seed=12) == expected
+
+
+def test_mps_generic_gate_truncation_and_entanglement_report():
+    # A custom five-wire unitary maps |0> to a GHZ state without a gate decomposition.
+    matrix = np.eye(32, dtype=complex)
+    matrix[0, 0] = matrix[31, 0] = matrix[0, 31] = 1 / np.sqrt(2)
+    matrix[31, 31] = -1 / np.sqrt(2)
+    circuit = oq.Circuit(5).unitary(matrix, 4, 1, 0, 3, 2)
+    obs = (oq.PauliString("X" * 5), oq.PauliString("ZIIII"))
+    opts = oq.ExecutionOptions(max_memory_mb=4)
+    exact = MPSBackend().readout(circuit, obs, options=opts)
+    np.testing.assert_allclose(exact.values, [1, 0], atol=1e-12)
+    entanglement = oq.mps_entanglement_report(circuit, options=opts)
+    np.testing.assert_allclose(
+        [cut.von_neumann_entropy for cut in entanglement.cuts], 1, atol=1e-12
+    )
+    limited = MPSBackend(max_bond_dimension=1, max_discarded_weight=0.1)
+    truncated = limited.readout(circuit, obs, options=opts, strict=False, absolute_error=0.1)
+    assert truncated.discarded_weight > 0
+    assert truncated.max_bond_dimension == 1
+    assert np.all(
+        np.abs(np.array(exact.values) - truncated.values)
+        <= np.array(truncated.absolute_error_bounds) + 1e-12
+    )
+    with pytest.raises(oq.ResourceError, match="tolerance"):
+        limited.readout(circuit, obs, options=opts, absolute_error=0.1)
+    with pytest.raises(oq.ResourceError):
+        MPSBackend().readout(circuit, obs, options=oq.ExecutionOptions(max_memory_mb=0.005))
+
+
+def test_adaptive_mps_rank_admission_follows_workspace_not_fixed_default():
+    circuit = nonclifford_chain(18, depth=24)
+    observable = oq.PauliString("Z" * 18)
+    plan = oq.plan_execution(circuit, [observable], method="mps", max_memory_mb=256)
+    assert plan.supported and plan.mps_profile["max_bond"] == 512
+    constrained = oq.plan_execution(
+        circuit, [observable], method="mps", max_memory_mb=256, max_bond_dimension=256
+    )
+    assert not constrained.supported
+    insufficient = oq.plan_execution(circuit, [observable], method="mps", max_memory_mb=16)
+    assert not insufficient.supported

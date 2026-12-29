@@ -25,7 +25,13 @@ from ..errors import (
     _require_mapping,
 )
 from ..ir._control import flatten_static_control
-from ..ir._serialization import load_json, register_bit_budget
+from ..ir._serialization import (
+    circuit_operation_budget,
+    load_json,
+    register_bit_budget,
+    resolve_serialization_limit,
+)
+from ..ir._traversal import run_frames
 from ..ir.core import (
     CHANNEL_GATES,
     LOOP_OPERATIONS,
@@ -1136,145 +1142,184 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             ops_gp = base_p_ops
         return ops_gp, None
 
-    def _inline_custom_gate(
+    remaining = circuit_operation_budget()
+    active_gates: set[str] = set()
+
+    def charge(amount):
+        nonlocal remaining
+        remaining -= amount
+        if remaining < 0:
+            raise ResourceError("Custom gate expansion exceeds the configured operation workspace.")
+
+    def inline_frame(
         cg_name: str,
         actual_params: tuple[float, ...],
         actual_qubits: tuple[int, ...],
-        depth: int = 0,
-    ) -> tuple[list[Operation], float]:
-        if depth > 32:
-            raise ValidationError(
-                f"Custom gate expansion for {cg_name!r} exceeds maximum recursion depth (32)."
-            )
-        formal_params, formal_qubits, body_stmts = custom_gates[cg_name]
-        if len(actual_params) != len(formal_params):
-            raise ValidationError(
-                f"Custom gate {cg_name!r} expects {len(formal_params)} parameter(s); "
-                f"got {len(actual_params)}."
-            )
-        if len(actual_qubits) != len(formal_qubits):
-            raise ValidationError(
-                f"Custom gate {cg_name!r} expects {len(formal_qubits)} qubit(s); "
-                f"got {len(actual_qubits)}."
-            )
-        p_env = dict(zip(formal_params, actual_params, strict=True))
-        q_env = dict(zip(formal_qubits, actual_qubits, strict=True))
-        ops_out: list[Operation] = []
-        gphase_acc = 0.0
-        for bstmt in body_stmts:
-            if "@" in bstmt:
-                bparts = [pt.strip() for pt in bstmt.split("@")]
-                bmods, bctrl_n = _parse_modifier_tokens(bparts[:-1], param_env=p_env)
-                bcall = bparts[-1]
-            else:
-                bmods, bctrl_n = [], 0
-                bcall = bstmt
-            bmg0 = _GPHASE_ZERO_RE.match(bcall)
-            if bmg0:
-                gp_params = tuple(
-                    _eval_numeric_expr(a, env=p_env) for a in bmg0.group(1).split(",") if a.strip()
-                )
-                gp_ops, theta_zero = _lower_modified_gphase(gp_params, [], bmods, bctrl_n)
-                ops_out.extend(gp_ops)
-                if theta_zero is not None:
-                    gphase_acc += float(theta_zero)
-                continue
-            bmg = _GATE_CALL_RE.match(bcall)
-            if not bmg:
-                raise ValidationError(f"Invalid statement {bstmt!r} in custom gate {cg_name!r}.")
-            sname = bmg.group(1).lower()
-            if sname == "u3":
-                sname = "u"
-            if sname in _NON_UNITARY_OPS or sname == "barrier":
+    ):
+        if cg_name in active_gates:
+            raise ValidationError(f"Recursive custom gate dependency involving {cg_name!r}.")
+        charge(1)
+        active_gates.add(cg_name)
+        try:
+            formal_params, formal_qubits, body_stmts = custom_gates[cg_name]
+            if len(actual_params) != len(formal_params):
                 raise ValidationError(
-                    f"Non-unitary operation {sname!r} is not supported in modified custom gate "
-                    f"{cg_name!r}."
+                    f"Custom gate {cg_name!r} expects {len(formal_params)} parameter(s); "
+                    f"got {len(actual_params)}."
                 )
-            sparams = (
-                tuple(
-                    _eval_numeric_expr(a, env=p_env) for a in bmg.group(2).split(",") if a.strip()
-                )
-                if bmg.group(2) is not None
-                else ()
-            )
-            sq_tokens = [t.strip() for t in bmg.group(3).split(",") if t.strip()]
-            sall_q: list[int] = []
-            for qt in sq_tokens:
-                if qt not in q_env:
-                    raise ValidationError(
-                        f"Unknown formal qubit {qt!r} in custom gate {cg_name!r}."
-                    )
-                sall_q.append(q_env[qt])
-            if len(set(sall_q)) != len(sall_q):
+            if len(actual_qubits) != len(formal_qubits):
                 raise ValidationError(
-                    f"Duplicate qubit wire in custom gate {cg_name!r} body: {sall_q}."
+                    f"Custom gate {cg_name!r} expects {len(formal_qubits)} qubit(s); "
+                    f"got {len(actual_qubits)}."
                 )
-            if sname == "gphase":
-                gp_ops, theta_zero = _lower_modified_gphase(sparams, sall_q, bmods, bctrl_n)
-                ops_out.extend(gp_ops)
-                if theta_zero is not None:
-                    gphase_acc += float(theta_zero)
-                continue
-            if bmods:
-                if len(sall_q) <= bctrl_n:
-                    raise ValidationError(
-                        f"Gate {sname!r} with {bctrl_n} control(s) received only "
-                        f"{len(sall_q)} qubit(s)."
+            p_env = dict(zip(formal_params, actual_params, strict=True))
+            q_env = dict(zip(formal_qubits, actual_qubits, strict=True))
+            ops_out: list[Operation] = []
+            gphase_acc = 0.0
+            for bstmt in body_stmts:
+                charge(1)
+                if "@" in bstmt:
+                    bparts = [pt.strip() for pt in bstmt.split("@")]
+                    bmods, bctrl_n = _parse_modifier_tokens(bparts[:-1], param_env=p_env)
+                    bcall = bparts[-1]
+                else:
+                    bmods, bctrl_n = [], 0
+                    bcall = bstmt
+                bmg0 = _GPHASE_ZERO_RE.match(bcall)
+                if bmg0:
+                    gp_params = tuple(
+                        _eval_numeric_expr(a, env=p_env)
+                        for a in bmg0.group(1).split(",")
+                        if a.strip()
                     )
-                sctrl = tuple(sall_q[:bctrl_n])
-                stgt = tuple(sall_q[bctrl_n:])
-            else:
-                sctrl = ()
-                stgt = tuple(sall_q)
-
-            sub_gp = 0.0
-            if sname in custom_gates:
-                sub_ops, sub_gp = _inline_custom_gate(sname, sparams, stgt, depth + 1)
-            elif sname == "ecr":
-                sub_ops, sub_gp = _synthesize_2q_unitary_with_phase(
-                    _ECR_MATRIX, stgt[0], stgt[1], atol=atol
+                    gp_ops, theta_zero = _lower_modified_gphase(gp_params, [], bmods, bctrl_n)
+                    charge(len(gp_ops))
+                    ops_out.extend(gp_ops)
+                    if theta_zero is not None:
+                        gphase_acc += float(theta_zero)
+                    continue
+                bmg = _GATE_CALL_RE.match(bcall)
+                if not bmg:
+                    raise ValidationError(
+                        f"Invalid statement {bstmt!r} in custom gate {cg_name!r}."
+                    )
+                sname = bmg.group(1).lower()
+                if sname == "u3":
+                    sname = "u"
+                if sname in _NON_UNITARY_OPS or sname == "barrier":
+                    raise ValidationError(
+                        f"Non-unitary operation {sname!r} is not supported in modified custom gate "
+                        f"{cg_name!r}."
+                    )
+                sparams = (
+                    tuple(
+                        _eval_numeric_expr(a, env=p_env)
+                        for a in bmg.group(2).split(",")
+                        if a.strip()
+                    )
+                    if bmg.group(2) is not None
+                    else ()
                 )
-            elif len(stgt) == 1:
-                sub_ops = [Operation(sname, stgt, sparams)]
-            else:
-                sub_ops, _, sub_gp_val = _lower_operation_with_phase(
-                    Operation(sname, stgt, sparams),
-                    _MODIFIER_BASE_BASIS,
-                    atol=atol,
-                )
-                sub_gp = float(sub_gp_val)
+                sq_tokens = [t.strip() for t in bmg.group(3).split(",") if t.strip()]
+                sall_q: list[int] = []
+                for qt in sq_tokens:
+                    if qt not in q_env:
+                        raise ValidationError(
+                            f"Unknown formal qubit {qt!r} in custom gate {cg_name!r}."
+                        )
+                    sall_q.append(q_env[qt])
+                if len(set(sall_q)) != len(sall_q):
+                    raise ValidationError(
+                        f"Duplicate qubit wire in custom gate {cg_name!r} body: {sall_q}."
+                    )
+                if sname == "gphase":
+                    gp_ops, theta_zero = _lower_modified_gphase(sparams, sall_q, bmods, bctrl_n)
+                    charge(len(gp_ops))
+                    ops_out.extend(gp_ops)
+                    if theta_zero is not None:
+                        gphase_acc += float(theta_zero)
+                    continue
+                if bmods:
+                    if len(sall_q) <= bctrl_n:
+                        raise ValidationError(
+                            f"Gate {sname!r} with {bctrl_n} control(s) received only "
+                            f"{len(sall_q)} qubit(s)."
+                        )
+                    sctrl = tuple(sall_q[:bctrl_n])
+                    stgt = tuple(sall_q[bctrl_n:])
+                else:
+                    sctrl = ()
+                    stgt = tuple(sall_q)
 
-            if bmods:
-                sub_c = Circuit(max(sall_q) + 1, operations=tuple(sub_ops), global_phase=sub_gp)
-                lowered_sub = lowerer.lower_circuit(sub_c, bmods, control_wires=sctrl)
-                sub_ops = list(lowered_sub.operations)
-                gphase_acc += float(lowered_sub.global_phase.constant)
-            else:
-                gphase_acc += sub_gp
-            ops_out.extend(sub_ops)
-        return ops_out, gphase_acc
+                sub_gp = 0.0
+                if sname in custom_gates:
+                    sub_ops, sub_gp = yield (sname, sparams, stgt)
+                elif sname == "ecr":
+                    sub_ops, sub_gp = _synthesize_2q_unitary_with_phase(
+                        _ECR_MATRIX, stgt[0], stgt[1], atol=atol
+                    )
+                elif len(stgt) == 1:
+                    sub_ops = [Operation(sname, stgt, sparams)]
+                else:
+                    sub_ops, _, sub_gp_val = _lower_operation_with_phase(
+                        Operation(sname, stgt, sparams),
+                        _MODIFIER_BASE_BASIS,
+                        atol=atol,
+                    )
+                    sub_gp = float(sub_gp_val)
+
+                if sname not in custom_gates:
+                    charge(len(sub_ops))
+                if bmods:
+                    sub_c = Circuit(max(sall_q) + 1, operations=tuple(sub_ops), global_phase=sub_gp)
+                    lowered_sub = lowerer.lower_circuit(sub_c, bmods, control_wires=sctrl)
+                    sub_ops = list(lowered_sub.operations)
+                    charge(len(sub_ops))
+                    gphase_acc += float(lowered_sub.global_phase.constant)
+                else:
+                    gphase_acc += sub_gp
+                ops_out.extend(sub_ops)
+            return ops_out, gphase_acc
+        finally:
+            active_gates.remove(cg_name)
+
+    def _inline_custom_gate(cg_name, actual_params, actual_qubits):
+        return run_frames(inline_frame, cg_name, actual_params, actual_qubits)
 
     out_lines: list[str] = []
+    remaining_bytes = resolve_serialization_limit()
+
+    def emit(line):
+        nonlocal remaining_bytes
+        remaining_bytes -= len(line.encode("utf-8")) + 1
+        if remaining_bytes < 0:
+            raise ResourceError("Lowered OpenQASM source exceeds the configured byte workspace.")
+        out_lines.append(line)
+
+    def emit_all(rows):
+        for line in rows:
+            emit(line)
+
     gate_brace_depth = 0
     for raw_line in lines:
         stripped = raw_line.strip()
         if gate_brace_depth > 0:
-            out_lines.append(raw_line)
+            emit(raw_line)
             gate_brace_depth += stripped.count("{") - stripped.count("}")
             if gate_brace_depth < 0:
                 gate_brace_depth = 0
             continue
         if stripped.startswith("gate ") and ("{" in stripped or not stripped.endswith(";")):
-            out_lines.append(raw_line)
+            emit(raw_line)
             gate_brace_depth += stripped.count("{") - stripped.count("}")
             if gate_brace_depth < 0:
                 gate_brace_depth = 0
             continue
         if "@" not in raw_line and "ecr" not in raw_line:
-            out_lines.append(raw_line)
+            emit(raw_line)
             continue
         if not stripped:
-            out_lines.append(raw_line)
+            emit(raw_line)
             continue
         # Handle `ecr q[0], q[1];` without modifiers
         if "@" not in stripped:
@@ -1286,13 +1331,13 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 q0, q1 = _resolve_qubit(q_tokens[0]), _resolve_qubit(q_tokens[1])
                 ops = _synthesize_2q_unitary(_ECR_MATRIX, q0, q1, atol=atol)
                 indent = raw_line[: len(raw_line) - len(raw_line.lstrip())]
-                out_lines.extend(indent + _fmt_op(o) for o in ops)
+                emit_all(indent + _fmt_op(o) for o in ops)
                 continue
-            out_lines.append(raw_line)
+            emit(raw_line)
             continue
 
         if not stripped.endswith(";"):
-            out_lines.append(raw_line)
+            emit(raw_line)
             continue
 
         # Parse modifier chain: mod1 @ mod2 @ ... @ gate(params) qargs;
@@ -1306,9 +1351,9 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             params = tuple(_eval_numeric_expr(a) for a in mg0.group(1).split(",") if a.strip())
             gp_ops, theta_zero = _lower_modified_gphase(params, [], modifiers, total_ctrl_wires)
             if theta_zero is not None:
-                out_lines.append(indent + f"gphase({theta_zero!r});")
+                emit(indent + f"gphase({theta_zero!r});")
             else:
-                out_lines.extend(indent + _fmt_op(o) for o in gp_ops)
+                emit_all(indent + _fmt_op(o) for o in gp_ops)
             continue
         mg = _GATE_CALL_RE.match(gate_call)
         if not mg:
@@ -1345,7 +1390,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                     "crz",
                     "cp",
                 }:
-                    out_lines.append(indent + f"{gname}({expr_s}) {q_str};")
+                    emit(indent + f"{gname}({expr_s}) {q_str};")
                     continue
                 if (
                     len(non_inv) == 1
@@ -1354,7 +1399,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                     and gname in {"rx", "ry", "rz", "p"}
                     and len(all_q) == 2
                 ):
-                    out_lines.append(indent + f"c{gname}({expr_s}) {q_str};")
+                    emit(indent + f"c{gname}({expr_s}) {q_str};")
                     continue
             raise
         if len(set(all_q)) != len(all_q):
@@ -1362,9 +1407,9 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         if gname == "gphase":
             gp_ops, theta_zero = _lower_modified_gphase(params, all_q, modifiers, total_ctrl_wires)
             if theta_zero is not None:
-                out_lines.append(indent + f"gphase({theta_zero!r});")
+                emit(indent + f"gphase({theta_zero!r});")
             else:
-                out_lines.extend(indent + _fmt_op(o) for o in gp_ops)
+                emit_all(indent + _fmt_op(o) for o in gp_ops)
             continue
         if len(all_q) <= total_ctrl_wires:
             raise ValidationError(
@@ -1409,8 +1454,8 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             emitted_gp = float(lowered_c.global_phase.constant)
 
         if abs(emitted_gp) > atol:
-            out_lines.append(indent + f"gphase({emitted_gp!r});")
-        out_lines.extend(indent + _fmt_op(o) for o in lowered_ops)
+            emit(indent + f"gphase({emitted_gp!r});")
+        emit_all(indent + _fmt_op(o) for o in lowered_ops)
 
     return "\n".join(out_lines) + "\n"
 

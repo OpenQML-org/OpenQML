@@ -126,6 +126,50 @@ def _two_site(torch, sites, wires, matrix, bond_limit, truncate, *, sketch_cache
     return discarded, rank
 
 
+def _multi_site(torch, sites, wires, matrix, bond_limit, truncate, *, sketch_cache=None):
+    """Batched, resident local contraction and variable-length TT splitting."""
+    from ._mps import _ordered_multisite_matrix
+
+    start, arity = min(wires), len(wires)
+    end = start + arity
+    batch, left, _, _ = sites[start].shape
+    right = sites[end - 1].shape[-1]
+    matrix = _ordered_multisite_matrix(matrix, wires)
+    block = sites[start].reshape(batch, left * 2, -1)
+    for site in sites[start + 1 : end]:
+        block = (block @ site.flatten(2)).reshape(batch, block.shape[1] * 2, site.shape[-1])
+    block = matrix[:, None] @ block.reshape(batch, left, 1 << arity, right)
+    for index in range(start, end - 1):
+        rows = 2 * left
+        theta = block.reshape(batch, rows, -1)
+        columns = theta.shape[-1]
+        rank = min(rows, columns)
+        lost = None
+        if truncate and rank > bond_limit:
+            span = bond_limit + min(12, max(1, (rank - bond_limit) // 3))
+            if sketch_cache is not None and span < rank and 3 * bond_limit <= 2 * rank:
+                u, rem, lost = _range_split(torch, theta, bond_limit, span, sketch_cache)
+            else:
+                u, singular, vh = torch.linalg.svd(theta, full_matrices=False)
+                power = singular.square()
+                lost = (power[:, bond_limit:].sum(-1) / power.sum(-1)).clamp(0, 1)
+                kept = singular[:, :bond_limit]
+                rem = (kept / torch.linalg.vector_norm(kept, dim=-1, keepdim=True))[
+                    :, :, None
+                ] * vh[:, :bond_limit]
+                u = u[:, :, :bond_limit]
+            rank = bond_limit
+        elif rows <= columns:
+            u = torch.eye(rank, device=theta.device, dtype=theta.dtype).expand(batch, rank, rank)
+            rem = theta
+        else:
+            u, rem = torch.linalg.qr(theta, mode="reduced")
+        sites[index] = u.reshape(batch, left, 2, rank).contiguous()
+        block, left = rem, rank
+        yield lost, rank
+    sites[end - 1] = block.reshape(batch, left, 2, right).contiguous()
+
+
 def _left(env, site, pauli):
     return sum(
         coef * (site[:, :, bra, :].mH @ env @ site[:, :, ket, :])
@@ -265,9 +309,9 @@ def _evolve(
             .expand(batch, *core.shape)
             for core in initial.cores
         ]
-    routes = [_routed(circuit, order.copy()) for circuit in circuits]
+    routes = [_routed(circuit, order.copy(), multisite=True) for circuit in circuits]
     final_order = order.copy()
-    routes[0] = _routed(circuits[0], final_order)
+    routes[0] = _routed(circuits[0], final_order, multisite=True)
     distance = torch.zeros(batch, dtype=torch.float64, device=device)
     mass = torch.zeros_like(distance)
     peak, center = max(max(s.shape[1], s.shape[-1]) for s in sites), 0
@@ -281,16 +325,26 @@ def _evolve(
             sites[wires[0]] = matrix[:, None] @ site if updated is None else updated
             continue
         if truncate:
-            a, b = sorted(wires)
-            _shift_center(torch, sites, center, min(max(center, a), b))
+            a, b = min(wires), max(wires)
+            target = min(max(center, a), b) if len(wires) == 2 else a
+            _shift_center(torch, sites, center, target)
             center = b
-        discarded, rank = _two_site(
-            torch, sites, wires, matrix, bond_limit, truncate, sketch_cache=sketch_cache
+        updates = (
+            (
+                _two_site(
+                    torch, sites, wires, matrix, bond_limit, truncate, sketch_cache=sketch_cache
+                ),
+            )
+            if len(wires) == 2
+            else _multi_site(
+                torch, sites, wires, matrix, bond_limit, truncate, sketch_cache=sketch_cache
+            )
         )
-        peak = max(peak, rank)
-        if discarded is not None:
-            mass += discarded
-            distance += discarded.sqrt().asin()
+        for discarded, rank in updates:
+            peak = max(peak, rank)
+            if discarded is not None:
+                mass += discarded
+                distance += discarded.sqrt().asin()
     values, norms, transfers = _readout(torch, sites, final_order, observables, work_limit)
     trace = distance.clamp(max=math.pi / 2).sin()
     bounds = trace[:, None] * torch.as_tensor(norms, device=device, dtype=trace.dtype)
@@ -321,6 +375,9 @@ def resident_readout(
     groups = defaultdict(list)
     sparse = any(isinstance(obs, (SparseHamiltonian, SparsePauliString)) for obs in observables)
     budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
+    if device.type == "cuda":
+        free, _ = torch.cuda.mem_get_info(device)
+        budget = min(budget, int(free))
     work_limit = backend._work_limit
     if initial is not None:
         from .tensor_train import TensorTrainState
@@ -372,12 +429,17 @@ def resident_readout(
             circuit = group[0][1]
             order = list(range(width))
             profile, reason = _layout(
-                circuit, bond, work_limit, truncate=truncate, initial_bonds=bonds
+                circuit, bond, work_limit, truncate=truncate, initial_bonds=bonds, multisite=True
             )
             if backend.layout == "auto" and initial is None:
                 candidate = _interaction_order(circuit)
                 trial, _ = _layout(
-                    circuit, bond, work_limit, truncate=truncate, initial_order=candidate
+                    circuit,
+                    bond,
+                    work_limit,
+                    truncate=truncate,
+                    initial_order=candidate,
+                    multisite=True,
                 )
                 if (
                     trial
@@ -409,9 +471,19 @@ def resident_readout(
             # A single set of fixed matrices persists throughout each batch.
             fixed_bytes = sum(_FIXED[key].nbytes for key in keys if key in _FIXED)
             variable = bool(keys - _FIXED.keys() - {"barrier"})
-            # Reserve two tiles (host + device for each) and route metadata. The
-            # maximum gate matrix here is 4x4 complex128, not a full operator.
-            per_gate_row = 4 * 16 * np.dtype(np.complex128).itemsize + 128 if variable else 0
+            # Reserve host/device tiles for the largest actual local operator.
+            # Fixed matrices are already admitted separately.
+            max_entries = max(
+                (
+                    1 << (2 * len(op.qubits))
+                    for op in circuit.operations
+                    if op.name not in _FIXED and op.name != "barrier"
+                ),
+                default=0,
+            )
+            per_gate_row = (
+                4 * max_entries * np.dtype(np.complex128).itemsize + 128 if variable else 0
+            )
             base_per_row = bytes_needed + 32 * len(local_observables)
             chunk = (available - fixed_bytes) // (base_per_row + per_gate_row)
             if chunk < 1:

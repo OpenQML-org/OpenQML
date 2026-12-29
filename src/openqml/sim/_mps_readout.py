@@ -29,8 +29,8 @@ def sparse_readout_cone(circuit, observables, *, max_work, budget):
 
     if circuit.has_effects:
         raise ResourceError("MPS requires a unitary circuit.")
-    work = len(circuit.operations)
-    reserve = 512 * work
+    work = len(circuit.operations) + sum(len(op.qubits) for op in circuit.operations)
+    reserve = 512 * len(circuit.operations) + 64 * sum(len(op.qubits) for op in circuit.operations)
     for observable in observables:
         for term in _pauli_terms(observable):
             if isinstance(term, SparsePauliString):
@@ -47,8 +47,6 @@ def sparse_readout_cone(circuit, observables, *, max_work, budget):
     for gate in circuit.operations:
         if gate.name == "barrier":
             continue
-        if len(gate.qubits) > 2:
-            raise ResourceError("MPS requires one/two-wire gates.")
         touched.update(gate.qubits)
 
     live = set()

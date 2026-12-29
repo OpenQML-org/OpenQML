@@ -435,3 +435,41 @@ def test_physical_cuda_profile_warm_kernels_and_host_sync():
     (directory / "resident-kernels-profile.json").write_text(
         json.dumps(data, indent=2), encoding="utf-8"
     )
+
+
+@pytest.mark.parametrize("target", ["cpu", "cuda"])
+def test_resident_multisite_batched_exact_and_truncated(target):
+    torch = pytest.importorskip("torch")
+    if target == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Requires a physical CUDA GPU.")
+    from openqml.sim._mps_cuda import resident_readout
+
+    rng = np.random.default_rng(212)
+    matrices = [
+        np.linalg.qr(rng.normal(size=(16, 16)) + 1j * rng.normal(size=(16, 16)))[0]
+        for _ in range(3)
+    ]
+    circuits = tuple(
+        oq.Circuit(6).ry(angle, 4).h(2).cx(2, 5).unitary(mat, 5, 0, 3, 1).ccx(1, 4, 2)
+        for angle, mat in zip((0.2, 0.4, 0.7), matrices, strict=True)
+    )
+    obs = tuple(oq.PauliString(word) for word in ("XYZIXY", "IIZIII", "ZZZZZZ"))
+    opts = ExecutionOptions(max_memory_mb=32)
+    reference = oq.expectations_batch(circuits, obs, backend="numpy")
+    exact = resident_readout(MPSBackend(), circuits, obs, opts, torch, torch.device(target))
+    np.testing.assert_allclose([r.values for r in exact], reference, atol=2e-12)
+    truncated = resident_readout(
+        MPSBackend(max_bond_dimension=1, max_discarded_weight=0.2),
+        circuits,
+        obs,
+        opts,
+        torch,
+        torch.device(target),
+        truncate=True,
+    )
+    assert all(r.max_bond_dimension == 1 for r in truncated)
+    assert all(r.discarded_weight > 0 for r in truncated)
+    assert np.all(
+        np.abs(reference - [r.values for r in truncated])
+        <= np.array([r.absolute_error_bounds for r in truncated]) + 1e-12
+    )

@@ -311,7 +311,7 @@ explicit `sv_max_qubits` constraint govern admission.
 
 For the fused CPU route, `RouterConfig(fusion_max_qubits=...)` requests a maximum
 block width. The actual width is reduced when the circuit or local matrix
-workspace is smaller. MPS can route nonadjacent two-wire gates, and Pauli
+workspace is smaller. MPS can route nonadjacent unitary gates of arbitrary arity subject to local matrix and bond workspace, and Pauli
 propagation can traverse deeper circuits and higher-weight Pauli words. The
 `mps_max_bandwidth`, `pp_max_2q_depth`, and `pp_max_weight` options are optional
 limits when a specific workload requires them. Bond and term budgets still

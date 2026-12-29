@@ -607,7 +607,7 @@ def _sparse_mps_layout(circuit, observables, budget, max_bond_dimension, max_wor
         return None, str(error)
     if 256 * local.num_qubits > available:
         return None, "MPS site bookkeeping exceeds max_memory_mb."
-    profile, reason = _layout(local, max_bond_dimension, max_work)
+    profile, reason = _layout(local, max_bond_dimension, max_work, multisite=True)
     if profile is not None and profile["analysis_complete"]:
         profile["workspace_bytes"] += capacity - available
         profile["simulated_qubits"] = len(wires)
@@ -1058,9 +1058,7 @@ def _build_execution_plan(
                         None,
                         "MPS site or operation bookkeeping exceeds max_work.",
                     )
-                elif profile.max_arity > 2:
-                    mps_profile, reason = (None, "MPS requires one/two-wire gates.")
-                elif profile.two_qubit_count == 0:
+                elif profile.max_arity <= 1:
                     peak = width * 288 + 1280
                     mps_profile = {
                         "max_bond": 1,
@@ -1077,7 +1075,9 @@ def _build_execution_plan(
                 else:
                     from ._mps import _layout
 
-                    mps_profile, reason = _layout(circuit, max_bond_dimension, max_work)
+                    mps_profile, reason = _layout(
+                        circuit, max_bond_dimension, max_work, multisite=True
+                    )
 
                 eligible = bool(
                     mps_profile
@@ -1277,14 +1277,15 @@ def plan_execution(
     max_operations=None,
     max_work=1_000_000,
     max_pauli_terms=4096,
-    max_bond_dimension=256,
+    max_bond_dimension=None,
     device="CPU",
 ):
     """Plan before allocating quantum states; selection is inspectable and bounded.
 
     Automatic memory uses one quarter of observed host/container availability.
     No fixed source-width ceiling applies unless requested.
-    MPS admission uses structural upper bounds and disables truncation. It can
+    MPS admission derives the bond budget from workspace unless a stricter
+    limit is supplied. It uses structural upper bounds and disables truncation. It can
     reject circuits whose actual bond ranks would be lower. Selection never
     retries an execution failure with an unbudgeted algorithm.
     """
@@ -1299,7 +1300,8 @@ def plan_execution(
     max_operations = resolve_operation_limit(max_operations)
     integer(max_work, "max_work", 1)
     integer(max_pauli_terms, "max_pauli_terms", 1)
-    integer(max_bond_dimension, "max_bond_dimension", 1)
+    if max_bond_dimension is not None:
+        max_bond_dimension = integer(max_bond_dimension, "max_bond_dimension", 1)
     integer(max_branches, "max_branches", 1)
     if max_qubits is not None:
         integer(max_qubits, "max_qubits", 1)
@@ -1312,6 +1314,14 @@ def plan_execution(
     )
     if budget:
         budget = memory_budget(budget)
+    # Match MPSBackend's workspace-derived bond admission, including when
+    # the caller requests a stricter rank. An explicit width rejection needs
+    # no memory query and does not execute.
+    budget_bytes = get_compute_kernel()._prepare_budget(budget).max_bytes if budget else 0
+    budget_rank = max(1, math.isqrt(budget_bytes // 256))
+    max_bond_dimension = (
+        budget_rank if max_bond_dimension is None else min(budget_rank, max_bond_dimension)
+    )
 
     # Fast-path O(1) cache probe for already-normalized observable tuples.
     if device == "CPU" and not explicit_width and type(observables) is tuple:

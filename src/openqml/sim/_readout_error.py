@@ -8,7 +8,7 @@ from numbers import Real
 import numpy as np
 
 from ..errors import ResourceError, ValidationError
-from ..ir.observables import SparsePauliString, _pauli_terms
+from ..ir.observables import SparsePauliString, _pauli_sites, _pauli_terms
 from ..ir.parameters import real
 from .pauli import _CLIFFORD, _ROTATIONS, _clifford, _clifford_table, _masks
 
@@ -64,14 +64,21 @@ class ReadoutErrorBudget:
         estimate = 192 * (1 + events + nterms + width) + 32 * count * (2 + splits)
         estimate += 3 * nterms * ((width + 7) // 8)
         self.targets = np.asarray(targets)
-        if events * nterms + splits * count + nterms * width > max_work or estimate > workspace:
-            if not isinstance(terms[0][0], SparsePauliString) or 128 * count > workspace:
+        wide = any(len(op.qubits) > 2 and op.name != "barrier" for op in circuit.operations)
+        if (
+            wide
+            or events * nterms + splits * count + nterms * width > max_work
+            or estimate > workspace
+        ):
+            if (
+                not wide and not isinstance(terms[0][0], SparsePauliString)
+            ) or 128 * count > workspace:
                 raise ResourceError("Observable error planning exceeds the work or memory budget.")
             # For many local outputs, avoid the splits-by-outputs table. The total
             # state angle is bounded by the sum of asin(sqrt(discarded weight)).
             ratio = 1.0
             for target, row in zip(targets, terms, strict=True):
-                norm = sum(abs(t.coefficient) for t in row if t.sites)
+                norm = sum(abs(t.coefficient) for t in row if _pauli_sites(t))
                 if not math.isfinite(norm):
                     raise ValidationError("Observable coefficient norms exceed finite precision.")
                 if norm:

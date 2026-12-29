@@ -87,7 +87,7 @@ Use `max_bond_dimension`, `cutoff`, and the work and memory budgets to control
 the decomposition. Readout contracts the resulting tensors directly. The
 readout's own truncation report covers gate execution after preparation.
 
-`openqml.sim.MPSBackend().readout(circuit, observables)` evaluates bound one-wire and two-wire unitaries from the all-zero product state. Exact mode keeps the full bond rank at each split using an identity reshape when the left side fits or a reduced QR factorization when taller (no SVD required). Nonadjacent gates route via nearest-neighbor SWAPs while tracking logical wire order through measurement. Logical SWAPs update only the wire map. Workspace admission includes routing cost.
+`openqml.sim.MPSBackend().readout(circuit, observables)` evaluates bound local unitaries of any arity from the all-zero product state. A multi-wire gate is routed into a contiguous interval, applied to its contracted local tensor and split back into MPS tensors. The matrix size, spectator bonds and factorization workspace determine admission, not a gate-arity ceiling. Exact mode keeps the full bond rank at each split using an identity reshape when the left side fits or a reduced QR factorization when taller (no SVD required). Nonadjacent gates route via nearest-neighbor SWAPs while tracking logical wire order through measurement. Logical SWAPs update only the wire map. Workspace admission includes routing cost. The resident CUDA path applies the same variable-length decomposition to batched tensors; the one- and two-site kernels remain specialized fast paths.
 
 ### Automatic wire layout
 

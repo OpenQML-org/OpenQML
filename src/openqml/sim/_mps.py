@@ -17,7 +17,7 @@ from ..errors import (
     ValidationError,
 )
 from ..ir.compiler import _check_circuit_limits
-from ..ir.core import GATES, UNITARY_GATES, _require_circuit, integer
+from ..ir.core import UNITARY_GATES, _require_circuit, integer
 from ..ir.observables import (
     Hamiltonian,
     PauliString,
@@ -110,7 +110,7 @@ def _contract_2q_block(left: np.ndarray, right: np.ndarray, matrix: np.ndarray) 
     return transformed.reshape(rows, columns)
 
 
-def _routed(circuit, order):
+def _routed(circuit, order, *, multisite=False):
     """Maintain a logical-to-site permutation, including across remote gates."""
     position = [0] * len(order)
     for site, wire in enumerate(order):
@@ -128,8 +128,21 @@ def _routed(circuit, order):
         if nq == 1:
             yield gate, (position[qs[0]],)
             continue
+        if nq > 2 and multisite:
+            # Preserve existing site order and collect the selected wires into
+            # one interval. Return the gate's declared wire order independently.
+            selected = sorted(qs, key=position.__getitem__)
+            start = position[selected[0]]
+            for offset, wire in enumerate(selected[1:], 1):
+                target = start + offset
+                while position[wire] > target:
+                    site = position[wire]
+                    yield None, (site - 1, site)
+                    exchange(site - 1, site)
+            yield gate, tuple(position[q] for q in qs)
+            continue
         if nq != 2:
-            raise ResourceError("MPS requires gates on at most two wires.")
+            raise ResourceError("This MPS execution path requires one/two-wire gates.")
         a, b = position[qs[0]], position[qs[1]]
         if gate.name == "swap":
             exchange(a, b)
@@ -182,14 +195,21 @@ def _interaction_order(circuit):
 
 
 def _layout(
-    circuit, max_bond_dimension, max_work, *, truncate=False, initial_order=None, initial_bonds=None
+    circuit,
+    max_bond_dimension,
+    max_work,
+    *,
+    truncate=False,
+    initial_order=None,
+    initial_bonds=None,
+    multisite=False,
 ):
     width = circuit.num_qubits
     if width > max_work or len(circuit.operations) > max_work:
         return None, "MPS site or operation bookkeeping exceeds max_work."
     if circuit.has_effects:
         return None, "MPS requires a unitary circuit."
-    if any(len(g.qubits) > 2 and g.name != "barrier" for g in circuit.operations):
+    if not multisite and any(len(g.qubits) > 2 and g.name != "barrier" for g in circuit.operations):
         return None, "MPS requires one/two-wire gates."
     order = list(range(width) if initial_order is None else initial_order)
     work, swaps, center, splits = len(circuit.operations), 0, 0, 0
@@ -200,19 +220,62 @@ def _layout(
     payload = 256 * width + 32 * sum(a * b for a, b in zip(bonds[:-1], bonds[1:], strict=True))
     peak = payload + 128
     split_work, svd_work = 0, 0
-    for op, wires in _routed(circuit, order):
+    for op, wires in _routed(circuit, order, multisite=multisite):
         if op is None:
             swaps += 1
             work += 1
-        if len(wires) == 2 and truncate:
+        if len(wires) >= 2 and truncate:
             a = min(wires)
             work += abs(a - center)
-            center = a + 1
+            center = a + len(wires) - 1
         if work > max_work:
             return None, "MPS routing and canonical movement exceed max_work."
         if len(wires) == 1:
             q = wires[0]
             peak = max(peak, payload + 128 * bonds[q] * bonds[q + 1])
+            continue
+        if len(wires) > 2:
+            start, arity = min(wires), len(wires)
+            end = start + arity
+            dim = 1 << arity
+            left, right = bonds[start], bonds[end]
+            # Contract only the contiguous gate interval, including the
+            # rectangular intermediate products and local gate matrix.
+            largest = max(left * (1 << span) * bonds[start + span] for span in range(1, arity + 1))
+            peak = max(peak, payload + 64 * dim * dim + 512 * largest + 1024)
+            split_work += dim * dim * left * right
+            for span in range(1, arity):
+                split_work += left * (1 << span) * bonds[start + span] * 2 * bonds[start + span + 1]
+            old_payload = 32 * sum(bonds[i] * bonds[i + 1] for i in range(start, end))
+            work += arity - 2
+            if work > max_work:
+                return None, "MPS multi-site factorization exceeds max_work."
+            partial = 0
+            for cut in range(start + 1, end):
+                rows = 2 * bonds[cut - 1]
+                columns = (1 << (end - cut)) * right
+                size = min(rows, columns)
+                splits += 1
+                factor_work = rows * columns * size
+                if truncate:
+                    svd_work += factor_work
+                    size = min(size, max_bond_dimension)
+                split_work += factor_work
+                maximum = max(maximum, size)
+                if size > max_bond_dimension:
+                    return {
+                        "max_bond": size,
+                        "max_log2_bond": size.bit_length() - 1,
+                        "workspace_bytes": None,
+                        "analysis_complete": False,
+                    }, "Exact bond dimension exceeds max_bond_dimension."
+                peak = max(peak, payload + partial + 64 * dim * dim + 512 * rows * columns + 1024)
+                partial += 32 * bonds[cut - 1] * size
+                bonds[cut] = size
+            new_payload = 32 * sum(bonds[i] * bonds[i + 1] for i in range(start, end))
+            # Old sites can coexist with the newly split tensors.
+            peak = max(peak, payload + new_payload + 64 * dim * dim)
+            payload += new_payload - old_payload
             continue
         splits += 1
         cut = min(wires) + 1
@@ -533,6 +596,77 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance, *, center_left: bool =
     return discarded, size
 
 
+def _ordered_multisite_matrix(matrix, wires):
+    """Move local matrix row/column bits into increasing physical site order."""
+    arity = len(wires)
+    permutation = tuple(sorted(range(arity), key=wires.__getitem__))
+    if permutation == tuple(range(arity)):
+        return matrix
+    # Permute basis indices instead of materializing a rank-2*arity tensor.
+    # This also works on array runtimes with a fixed maximum number of axes.
+    source = np.arange(matrix.shape[-1], dtype=np.intp)
+    order = np.zeros_like(source)
+    for site, original in enumerate(permutation):
+        order |= ((source >> (arity - 1 - site)) & 1) << (arity - 1 - original)
+    if hasattr(matrix, "index_select"):
+        import torch
+
+        indices = torch.as_tensor(order, dtype=torch.long, device=matrix.device)
+        return matrix.index_select(-2, indices).index_select(-1, indices)
+    return np.take(np.take(matrix, order, axis=-2), order, axis=-1)
+
+
+def _multi_site(sites, wires, matrix, max_bond, tolerance, *, cutoff=None):
+    """Apply a local gate without expanding the rest of the MPS register.
+
+    Yield each split's Schmidt loss and retained rank, in left-to-right order.
+    """
+    start, arity = min(wires), len(wires)
+    end = start + arity
+    left, right = sites[start].shape[0], sites[end - 1].shape[-1]
+    matrix = _ordered_multisite_matrix(matrix, wires)
+    block = sites[start].reshape(2 * left, -1)
+    for site in sites[start + 1 : end]:
+        block = (block @ site.reshape(site.shape[0], -1)).reshape(
+            block.shape[0] * 2, site.shape[-1]
+        )
+    block = matrix @ block.reshape(left, 1 << arity, right)
+    for index in range(start, end - 1):
+        rows = 2 * left
+        block = block.reshape(rows, -1)
+        columns = block.shape[1]
+        if not np.isfinite(block).all():
+            raise NumericalError("MPS multi-site contraction produced nonfinite results.")
+        size = min(rows, columns)
+        loss = 0.0
+        if tolerance is None and size <= max_bond:
+            if rows <= columns:
+                u, rem = np.eye(rows, dtype=block.dtype), block
+            else:
+                try:
+                    u, rem = _mps_qr(block)
+                except np.linalg.LinAlgError as exc:
+                    raise NumericalError(
+                        "MPS multi-site QR decomposition did not converge."
+                    ) from exc
+        else:
+            current = min(tolerance, cutoff()) if cutoff is not None else tolerance
+            u, singular, vh = _svd_gesdd(block)
+            tail = _schmidt_tail(singular)
+            total = float(tail[-1])
+            if not math.isfinite(total) or total <= 0:
+                raise NumericalError("MPS multi-site factorization lost the state norm.")
+            drop = 0 if current is None else int(tail.searchsorted(current * total, side="right"))
+            size = min(max_bond, max(1, len(singular) - drop))
+            loss = float(tail[len(singular) - size - 1] / total) if size < len(singular) else 0.0
+            u, kept = u[:, :size], singular[:size]
+            rem = (kept / np.linalg.norm(kept))[:, None] * vh[:size]
+        sites[index] = np.ascontiguousarray(u).reshape(left, 2, size)
+        block, left = rem, size
+        yield min(max(loss, 0.0), 1.0), size
+    sites[end - 1] = np.ascontiguousarray(block).reshape(left, 2, right)
+
+
 def _move_center(sites, center, target):
     # Thin QR moves the orthogonality center without changing the state.
     move_c = _MPS_MOVE_C
@@ -723,6 +857,7 @@ def _admit_layout(backend, circuit, budget, work_limit, bond_limit, tolerance, i
         work_limit,
         truncate=tolerance is not None,
         initial_bonds=input_bonds,
+        multisite=True,
     )
     initial_order = range(circuit.num_qubits)
     inputs = len(circuit.operations)
@@ -740,6 +875,7 @@ def _admit_layout(backend, circuit, budget, work_limit, bond_limit, tolerance, i
                 work_limit,
                 truncate=tolerance is not None,
                 initial_order=candidate,
+                multisite=True,
             )
 
             def score(p):
@@ -768,7 +904,7 @@ def _evolve_sites(circuit, sites, order, bond_limit, tolerance, controller, inpu
     ops, center, angle = _TensorOps(), 0, 0.0
     peak = 1 if input_bonds is None else max(input_bonds)
     total_discarded = 0.0
-    for gate, wires in _routed(circuit, order):
+    for gate, wires in _routed(circuit, order, multisite=True):
         matrix = (
             _FIXED["swap"]
             if gate is None
@@ -783,17 +919,33 @@ def _evolve_sites(circuit, sites, order, bond_limit, tolerance, controller, inpu
             q = wires[0]
             sites[q] = _apply_1q_site(sites[q], matrix, in_place=True)
         else:
+            a_w = min(wires)
             if tolerance is not None:
-                a_w = min(wires)
-                _shift_center_to_pair(sites, center, a_w, a_w + 1)
-                center = a_w + 1
-            cutoff = min(tolerance, controller.cutoff()) if controller is not None else tolerance
-            weight, size = _two_site(sites, wires, matrix, bond_limit, cutoff)
-            if controller is not None:
-                controller.record(weight)
-            total_discarded += max(float(weight), 0.0)
-            angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
-            peak = max(peak, size)
+                if len(wires) == 2:
+                    _shift_center_to_pair(sites, center, a_w, a_w + 1)
+                else:
+                    _move_center(sites, center, a_w)
+                center = a_w + len(wires) - 1
+            if len(wires) == 2:
+                cutoff = (
+                    min(tolerance, controller.cutoff()) if controller is not None else tolerance
+                )
+                updates = (_two_site(sites, wires, matrix, bond_limit, cutoff),)
+            else:
+                updates = _multi_site(
+                    sites,
+                    wires,
+                    matrix,
+                    bond_limit,
+                    tolerance,
+                    cutoff=None if controller is None else controller.cutoff,
+                )
+            for weight, size in updates:
+                if controller is not None:
+                    controller.record(weight)
+                total_discarded += max(float(weight), 0.0)
+                angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
+                peak = max(peak, size)
     distance = math.sin(min(angle, math.pi / 2))
     return distance, peak, total_discarded
 
@@ -807,7 +959,7 @@ class MPSBackend:
     max_operations: int | None = None
     max_work: int | None = None
     capabilities: BackendCapabilities = BackendCapabilities(
-        gates=frozenset(g for g in UNITARY_GATES if GATES[g][0] in {1, 2, None}),
+        gates=UNITARY_GATES,
         native_expectations=True,
         deterministic_expectations=True,
         exact_expectations=True,
@@ -1254,6 +1406,7 @@ def mps_entanglement_report(
         work_limit,
         truncate=tolerance is not None,
         initial_order=initial_order,
+        multisite=True,
     )
     inputs = len(circ.operations)
     if (
@@ -1269,6 +1422,7 @@ def mps_entanglement_report(
                 work_limit,
                 truncate=tolerance is not None,
                 initial_order=candidate,
+                multisite=True,
             )
 
             def _score(p):
@@ -1295,7 +1449,7 @@ def mps_entanglement_report(
     discarded_weights: list[float] = []
     routing_swaps = 0
 
-    for gate, wires in _routed(circ, order):
+    for gate, wires in _routed(circ, order, multisite=True):
         if gate is None:
             routing_swaps += 1
         matrix = (
@@ -1312,15 +1466,23 @@ def mps_entanglement_report(
             q = wires[0]
             sites[q] = _apply_1q_site(sites[q], matrix, in_place=True)
         else:
+            a_w = min(wires)
             if tolerance is not None:
-                a_w = min(wires)
-                _shift_center_to_pair(sites, center, a_w, a_w + 1)
-                center = a_w + 1
-            weight, size = _two_site(sites, wires, matrix, bond_limit, tolerance)
-            if weight > 0.0:
-                discarded_weights.append(float(min(max(weight, 0.0), 1.0)))
-            angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
-            peak = max(peak, size)
+                if len(wires) == 2:
+                    _shift_center_to_pair(sites, center, a_w, a_w + 1)
+                else:
+                    _move_center(sites, center, a_w)
+                center = a_w + len(wires) - 1
+            updates = (
+                (_two_site(sites, wires, matrix, bond_limit, tolerance),)
+                if len(wires) == 2
+                else _multi_site(sites, wires, matrix, bond_limit, tolerance)
+            )
+            for weight, size in updates:
+                if weight > 0.0:
+                    discarded_weights.append(float(min(max(weight, 0.0), 1.0)))
+                angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
+                peak = max(peak, size)
 
     # Canonical sweep from site 0 to n-1 extracting exact bipartition Schmidt spectra
     n = len(sites)

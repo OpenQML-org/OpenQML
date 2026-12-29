@@ -287,3 +287,45 @@ def test_qir_adaptive_profile_auto_selection_and_qasm31_modifiers():
         "q;\nh q[0];\nctrl @ mygp q[0], q[1];\n"
     )
     assert universal_convert(qasm_custom, target="ir").output.num_qubits == 2
+
+
+def test_modified_custom_gate_expansion_is_stack_based_and_preserves_parameters():
+    from openqml.interop.universal_ir import _preprocess_qasm3_extensions, universal_convert
+
+    def source(depth):
+        declarations = ["gate layer0(t) q { ry(t) q; }"]
+        declarations.extend(f"gate layer{i}(t) q {{ layer{i - 1}(t) q; }}" for i in range(1, depth))
+        return (
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+            + "\n".join(declarations)
+            + f"\nqubit[2] q;\nx q[0];\nctrl @ layer{depth - 1}(0.4) q[0], q[1];\n"
+        )
+
+    # More than the host language's recursion depth, with an actual modifier.
+    lowered = _preprocess_qasm3_extensions(source(1250))
+    assert "ctrl @" not in lowered
+    assert "ry(" in lowered.rsplit("qubit[2]", 1)[1]
+    circuit = universal_convert(source(100), target="ir").output
+    import openqml as oq
+
+    np.testing.assert_allclose(
+        oq.statevector(circuit), [0, 0, np.cos(0.2), np.sin(0.2)], atol=2e-12
+    )
+
+
+def test_modified_custom_gate_recursion_and_work_budget_are_checked(monkeypatch):
+    from openqml.errors import ResourceError, ValidationError
+    from openqml.interop import universal_ir
+
+    header = 'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+    recursive = header + ("gate a q { b q; }\ngate b q { a q; }\nqubit[2] q;\nctrl @ a q[0], q[1];")
+    with pytest.raises(ValidationError, match="Recursive custom gate"):
+        universal_ir._preprocess_qasm3_extensions(recursive)
+    monkeypatch.setattr(universal_ir, "circuit_operation_budget", lambda: 12)
+    declarations = ["gate layer0 q { x q; }"]
+    declarations.extend(
+        f"gate layer{i} q {{ layer{i - 1} q; layer{i - 1} q; }}" for i in range(1, 8)
+    )
+    expanding = header + "\n".join(declarations) + "\nqubit[2] q;\nctrl @ layer7 q[0], q[1];"
+    with pytest.raises(ResourceError, match="operation workspace"):
+        universal_ir._preprocess_qasm3_extensions(expanding)
