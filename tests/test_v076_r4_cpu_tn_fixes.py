@@ -58,6 +58,17 @@ def test_multinode_distributed_valid_circuit_matches_dense() -> None:
     assert np.allclose(sv_dist, sv_ref, atol=1e-12)
 
 
+def test_multinode_distributed_small_shards():
+    """The rank permutation must also work when local_qubits < rank_bits."""
+    pytest.importorskip("torch")
+    c = Circuit(3).h(0).rx(0.23, 1).ry(-0.7, 2).rz(0.4, 0).h(1)
+    mn = MultiNodeStateSimulator(NodeTopologyConfig(n_nodes=2, ranks_per_node=2))
+    shards, report = mn.run_distributed(c, backend="gloo")
+    np.testing.assert_allclose(np.asarray(shards).reshape(-1), dense.statevector(c), atol=1e-12)
+    assert report.memory_per_rank_bytes == 2 * np.dtype("complex128").itemsize
+    assert report.exchange_stats.inter_node_bytes > 0
+
+
 # ---------------------------------------------------------------------------
 # 2. MultiNodeStateSimulator.expectation_distributed_rank observables & width
 # ---------------------------------------------------------------------------

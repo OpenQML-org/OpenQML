@@ -250,9 +250,7 @@ def test_collapse_axis_permutation_and_gate_fusion_helpers() -> None:
     # Fuse consecutive 1q + 2q gates and check product equivalence
     u1 = np.array([[0.8, 0.6j], [0.6j, 0.8]], dtype=np.complex128)
     u2 = np.array([[1.0, 0.0], [0.0, 1j]], dtype=np.complex128)
-    cx = np.array(
-        [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=np.complex128
-    )
+    cx = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=np.complex128)
     gates = [(u1, (0,)), (u2, (0,)), (u1, (1,)), (cx, (0, 1)), (u2, (1,))]
     fused = _fuse_gate_run(gates, np.dtype(np.complex128))
     assert len(fused) == 1
@@ -281,3 +279,189 @@ def test_benchmark_12q_to_16q_multi_shard() -> None:
         assert med_ms < 5000.0
         assert np.isfinite(val)
         assert abs(float(np.vdot(sv, sv).real) - 1.0) < 1e-10
+
+
+@pytest.mark.parametrize(
+    "n_qubits,rank_bits,node_bits", [(3, 3, 2), (4, 3, 1), (5, 3, 2), (6, 3, 1)]
+)
+def test_distributed_permutation_uses_shard_sized_transfers(
+    monkeypatch, n_qubits, rank_bits, node_bits
+):
+    """Exercise rank-local tensor routing without a network or accelerator."""
+    import queue
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    from openqml.sim.multi_node import _distributed_permute_rank
+
+    size = 1 << rank_bits
+    local_dim = 1 << (n_qubits - rank_bits)
+    group = object()
+    rank_ctx = threading.local()
+    # Nonconsecutive global ranks verify that P2P peers are translated through
+    # the subgroup rather than mistaken for world ranks.
+    peers = {r: 2 * r + 3 for r in range(size)}
+    mail = {(a, b): queue.Queue() for a in peers.values() for b in peers.values()}
+
+    def batch(ops):
+        me = peers[rank_ctx.rank]
+        receivers = []
+        for op in ops:
+            assert op.group is group
+            assert op.tensor.numel() <= local_dim * 2
+            if op.op is dist.isend:
+                mail[me, op.peer].put(op.tensor.clone())
+            else:
+                receivers.append(
+                    SimpleNamespace(
+                        wait=lambda op=op: op.tensor.copy_(mail[op.peer, me].get(timeout=10))
+                    )
+                )
+        return receivers
+
+    def all_to_all(output, data, *, group):
+        assert output.numel() == data.numel() == local_dim * 2
+        me = peers[rank_ctx.rank]
+        for r, peer in peers.items():
+            mail[me, peer].put(data[r].clone())
+        for r, peer in peers.items():
+            output[r].copy_(mail[peer, me].get(timeout=10))
+
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: rank_ctx.rank)
+    monkeypatch.setattr(dist, "get_global_rank", lambda g, r: peers[r])
+    monkeypatch.setattr(
+        dist,
+        "P2POp",
+        lambda op, tensor, peer, group=None: SimpleNamespace(
+            op=op, tensor=tensor, peer=peer, group=group
+        ),
+    )
+    monkeypatch.setattr(dist, "batch_isend_irecv", batch)
+    monkeypatch.setattr(dist, "all_to_all_single", all_to_all)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Full-state all_gather is not allowed during shard permutation.")
+
+    monkeypatch.setattr(dist, "all_gather", forbidden)
+
+    rng = np.random.default_rng(29)
+    state = rng.normal(size=1 << n_qubits) + 1j * rng.normal(size=1 << n_qubits)
+    identity = list(range(n_qubits))
+    # Include pure rank reorder, fully disjoint exchange where possible, and
+    # general non-identity source/target mappings.
+    rank_reverse = list(reversed(range(rank_bits))) + identity[rank_bits:]
+    targets = [rank_reverse, identity]
+    if n_qubits >= 2 * rank_bits:
+        targets.append(identity[rank_bits:] + identity[:rank_bits])
+    targets += [rng.permutation(n_qubits).tolist() for _ in range(12)]
+    current = identity
+    for target in targets:
+        current_p2l = sorted(identity, key=current.__getitem__)
+        target_p2l = sorted(identity, key=target.__getitem__)
+        before = state.reshape((2,) * n_qubits).transpose(current_p2l).reshape(size, local_dim)
+        expected = state.reshape((2,) * n_qubits).transpose(target_p2l).reshape(size, local_dim)
+
+        def permute(r, before=before, current=current, target=target):
+            rank_ctx.rank = r
+            shard = torch.from_numpy(before[r].copy())
+            return _distributed_permute_rank(
+                shard, current, target, n_qubits, node_bits, rank_bits - node_bits, group
+            )
+
+        with ThreadPoolExecutor(max_workers=size) as pool:
+            results = list(pool.map(permute, range(size)))
+        np.testing.assert_array_equal(np.stack([result[0].numpy() for result in results]), expected)
+        assert all(result[1:] == results[0][1:] for result in results)
+        assert all(q.empty() for q in mail.values())
+        current = target
+
+
+def test_distributed_rank_budget_and_topology(monkeypatch):
+    from openqml.errors import ResourceError, ValidationError
+
+    pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    topology = NodeTopologyConfig(n_nodes=2, ranks_per_node=4, max_memory_mb=1, dtype=np.complex128)
+    assert topology.dtype == "complex128"
+    sim = MultiNodeStateSimulator(topology)
+    with pytest.raises(ResourceError):
+        sim._validate_circuit_width(16)
+    assert sim._validate_circuit_width(16, distributed_rank=True)[-1] == 13
+    with pytest.raises(ResourceError):
+        sim._validate_circuit_width(16, distributed_rank=True, device_memory_bytes=256)
+    with pytest.raises(ResourceError):
+        sim._validate_circuit_width(18, distributed_rank=True)
+    with pytest.raises(ResourceError, match="max_qubits"):
+        MultiNodeStateSimulator(
+            NodeTopologyConfig(n_nodes=2, ranks_per_node=4, max_qubits=10)
+        )._validate_circuit_width(11, distributed_rank=True)
+    for value in (-1, 0, float("nan"), True):
+        with pytest.raises(ValidationError):
+            NodeTopologyConfig(max_memory_mb=value)
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 8)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    inferred = NodeTopologyConfig.from_process_group(dtype="complex64")
+    assert (inferred.n_nodes, inferred.ranks_per_node, inferred.dtype) == (2, 4, "complex64")
+    with pytest.raises(ValidationError, match="ranks_per_node"):
+        NodeTopologyConfig.from_process_group(process_group=object())
+    assert (
+        NodeTopologyConfig.from_process_group(process_group=object(), ranks_per_node=2).n_nodes == 4
+    )
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "xyz")
+    with pytest.raises(ValidationError, match="LOCAL_WORLD_SIZE"):
+        NodeTopologyConfig.from_process_group()
+
+
+def test_distributed_admission_rejects_invalid_rank_before_allocation(monkeypatch):
+    pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    from openqml.errors import ValidationError
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_backend", lambda group=None: "gloo")
+    sim = MultiNodeStateSimulator(NodeTopologyConfig(n_nodes=1, ranks_per_node=2))
+
+    rejected = []
+
+    def reject(tensor, **kwargs):
+        rejected.append(tensor[0].item())
+        tensor[0] = 0
+
+    monkeypatch.setattr(dist, "all_reduce", reject)
+    with pytest.raises(ValidationError, match="process-group rank"):
+        sim.run_distributed_rank(Circuit(3).h(0), rank=1)
+    with pytest.raises(ValidationError, match="peer rank"):
+        sim.run_distributed_rank(Circuit(3).h(0))
+    assert rejected == [0, 1]
+
+
+def test_distributed_admission_rejects_different_programs(monkeypatch):
+    pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    from openqml.errors import ValidationError
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_backend", lambda group=None: "gloo")
+
+    def disagree(tensor, **kwargs):
+        assert tensor[0] == 1
+        tensor[1] = max(0, tensor[1].item() - 1)
+        tensor[33] = 0
+
+    monkeypatch.setattr(dist, "all_reduce", disagree)
+    sim = MultiNodeStateSimulator(NodeTopologyConfig(n_nodes=1, ranks_per_node=2))
+    with pytest.raises(ValidationError, match="inconsistent"):
+        sim.run_distributed_rank(Circuit(3).h(0))

@@ -106,7 +106,16 @@ def hardware_summary() -> dict:
     )
     gpu_detected = gpu_hint and gpu_runtime_ready
     if gpu_detected:
-        resolved_engine = "gpu (CUDA)"
+        if gpu_mode != "verified":
+            resolved_engine = "gpu candidate (unverified)"
+        else:
+            version = getattr(sys.modules.get("torch"), "version", None)
+            if getattr(version, "hip", None):
+                resolved_engine = "gpu (PyTorch ROCm)"
+            elif getattr(version, "cuda", None):
+                resolved_engine = "gpu (CUDA)"
+            else:
+                resolved_engine = "gpu (PyTorch runtime)"
         fallback_chain = ["gpu", "cpu", "numpy"]
     elif c_simd:
         resolved_engine = "cpu (C/SIMD accelerated)"

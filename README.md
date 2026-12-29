@@ -250,6 +250,15 @@ Dense simulation paths and full-state `openqml.quantumai` routines check memory 
 
 Execution runs on compiled C99 / OpenMP / SIMD CPU kernels, pure NumPy, `CUDABackend`, `CuQuantumBackend`, `AerBackend`, Qiskit and Cirq executors, or custom QPU targets registered through `register_qpu_backend`. Built-in estimation and error mitigation include ZNE, PEC, CDR, readout mitigation, classical shadows, and adaptive amplitude estimation.
 
+OpenQML is currently a general-purpose single-machine research and hybrid modeling library,
+with an evolving distributed execution foundation. The longer-term engineering goal is
+multi-node, multi-accelerator execution and broader hardware interoperability.
+`MultiNodeStateSimulator` can use externally initialized PyTorch process groups; its
+binary statevector sharding requires uniform power-of-two node and rank counts and
+gates that fit within a rank's local qubits. Local worker spawning is not multi-host
+orchestration. See [distributed execution](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md#distributed-statevector-execution)
+for the current contract and limitations.
+
 See [Compute](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md) and [Runtime](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md).
 
 ## CLI

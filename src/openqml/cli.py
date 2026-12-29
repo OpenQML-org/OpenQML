@@ -47,6 +47,12 @@ def _read_input_text(path: Path, *, max_bytes: int, label: str = "Input file") -
         raise ValueError(f"{label} is not valid UTF-8 text: {path}") from exc
 
 
+def _gpu_detection_label(hw: dict) -> str:
+    if hw["gpu_detected"]:
+        return "yes" if hw.get("gpu_detection_mode") == "verified" else "unverified candidate"
+    return "no" if hw.get("gpu_detection_mode") == "verified" else "not verified"
+
+
 def _format_doctor_table(packages: dict, hw: dict) -> str:
     ml_keys = ("torch", "jax", "flax", "optax")
     opt_keys = (
@@ -68,7 +74,7 @@ def _format_doctor_table(packages: dict, hw: dict) -> str:
         ),
         f"  CPU Cores:            {hw['cpu_count']}",
         f"  C/SIMD Acceleration:  {'enabled' if hw['c_simd_kernel'] else 'numpy-fallback'}",
-        f"  GPU Detected:         {'yes' if hw['gpu_detected'] else 'no'}",
+        f"  GPU Detected:         {_gpu_detection_label(hw)}",
         f"  Recommended Backend:  {hw['recommended_backend']} -> {hw['resolved_default_engine']}",
         "",
         "Core Dependencies:",
@@ -99,7 +105,7 @@ def _format_info_table(payload: dict) -> str:
         f"  Python:               {payload['python']} ({payload['platform']})",
         f"  CPU Cores:            {hw['cpu_count']}",
         f"  C/SIMD Acceleration:  {'enabled' if hw['c_simd_kernel'] else 'numpy-fallback'}",
-        f"  GPU Detected:         {'yes' if hw['gpu_detected'] else 'no'}",
+        f"  GPU Detected:         {_gpu_detection_label(hw)}",
         f"  ML Frameworks Ready:  {', '.join(ml_ready) if ml_ready else 'none'}",
         f"  Recommended Backend:  {hw['recommended_backend']} ({hw['resolved_default_engine']})",
         f"  Fallback Chain:       {' -> '.join(hw['fallback_chain'])}",
