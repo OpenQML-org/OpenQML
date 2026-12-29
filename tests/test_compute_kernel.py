@@ -366,7 +366,8 @@ def test_automatic_resource_capacity_inherits_nested_container_limits(monkeypatc
 
     import psutil
 
-    from openqml.compute.kernel import _available_memory, resolve_memory_budget_bytes
+    from openqml.compute import kernel
+    from openqml.compute.kernel import _cgroup_available_memory, resolve_memory_budget_bytes
     from openqml.ir._serialization import resolve_operation_limit
 
     gib = 2**30
@@ -379,14 +380,16 @@ def test_automatic_resource_capacity_inherits_nested_container_limits(monkeypatc
     }
 
     def read(path, *args, **kwargs):
-        if str(path) not in files:
-            raise FileNotFoundError(str(path))
-        return files[str(path)]
+        key = path.as_posix()
+        if key not in files:
+            raise FileNotFoundError(key)
+        return files[key]
 
     monkeypatch.setattr(Path, "read_text", read)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=100 * gib))
-    if _available_memory() != 3 * gib // 2:
+    if _cgroup_available_memory(100 * gib) != 3 * gib // 2:
         pytest.fail("Parent cgroup memory limit was ignored.")
+    monkeypatch.setattr(kernel, "_available_memory", lambda: _cgroup_available_memory(100 * gib))
     if resolve_memory_budget_bytes() != 3 * gib // 4:
         pytest.fail("Automatic budget did not follow container availability.")
     if resolve_operation_limit() <= 100_000 or resolve_operation_limit(25) != 25:
@@ -421,3 +424,22 @@ def test_automatic_simulation_memory_is_shared_and_observes_available_ram(monkey
     with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=64)):
         if ExecutionOptions().max_memory_mb != 64:
             pytest.fail("The configured policy was ignored.")
+
+
+def test_nonlinux_memory_discovery_does_not_read_linux_resource_paths(monkeypatch):
+    from types import SimpleNamespace
+
+    import psutil
+
+    from openqml.compute import kernel
+
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=123456))
+    with monkeypatch.context() as platform:
+        platform.setattr(kernel.sys, "platform", "win32")
+        platform.setattr(
+            kernel,
+            "_cgroup_available_memory",
+            lambda _: pytest.fail("Linux cgroup reader requested on Windows."),
+        )
+        if kernel._available_memory() != 123456:
+            pytest.fail("Host availability was not used on Windows.")

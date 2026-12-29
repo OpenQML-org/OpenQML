@@ -1896,10 +1896,15 @@ def memory_budget(requested=None):
 
 
 def _available_memory():
-    """Host availability constrained by any applicable Linux cgroup limit."""
+    """Host availability constrained by any applicable OS resource limit."""
     import psutil
 
     available = int(psutil.virtual_memory().available)
+    return _cgroup_available_memory(available) if sys.platform.startswith("linux") else available
+
+
+def _cgroup_available_memory(available):
+    """Resolve inherited Linux cgroup limits independently of host discovery."""
     groups = [
         (Path("/sys/fs/cgroup"), "memory.max", "memory.current"),
         (Path("/sys/fs/cgroup/memory"), "memory.limit_in_bytes", "memory.usage_in_bytes"),
