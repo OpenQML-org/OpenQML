@@ -34,8 +34,8 @@ from typing import Literal
 import numpy as np
 
 from .._random import resolve_seed
-from ..errors import ValidationError
-from ..ir.core import Circuit, CircuitBuilder
+from ..errors import ResourceError, ValidationError
+from ..ir.core import Circuit, CircuitBuilder, integer
 from .quantum_risk import (
     _append_grover_rudolph,
     _append_ucry,
@@ -1104,14 +1104,78 @@ class QuantumJumpDiffusionResult:
     num_qubits: int
 
 
+def _poisson_window(mean, max_jumps, tail_probability, *, require_coverage):
+    """Choose a probability-controlled integer support, not a fixed jump count."""
+    from scipy.stats import poisson
+
+    mean = _validate_finite(mean, "Poisson mean")
+    tail = _validate_finite(tail_probability, "tail_probability")
+    if mean < 0 or not 0 < tail < 1:
+        raise ValidationError("Require nonnegative Poisson mean and 0 < tail_probability < 1.")
+    cap = None if max_jumps is None else integer(max_jumps, "max_jumps")
+    if mean == 0:
+        return 0, 0
+    if cap is not None and not require_coverage:
+        # The analytical API also permits explicitly requested partial sums.
+        return 0, cap
+    lower = float(poisson.ppf(tail / 2, mean))
+    upper = float(poisson.isf(tail / 2, mean))
+    if not math.isfinite(lower) or not math.isfinite(upper) or upper >= 2**53:
+        raise ResourceError("Poisson support exceeds reliable floating-point count resolution.")
+    if cap is not None:
+        if float(poisson.sf(cap, mean)) > tail / 2:
+            raise ResourceError("max_jumps cannot cover the requested Poisson tail probability.")
+        upper = min(upper, cap)
+    return max(0, int(lower)), int(upper)
+
+
+def _poisson_blocks(mean, bounds, *, bytes_per_term, reserved_bytes=0):
+    """Stream log-domain Poisson weights in workspace-sized blocks."""
+    from scipy.stats import poisson
+
+    from ..compute.kernel import resolve_memory_budget_bytes
+
+    capacity = (resolve_memory_budget_bytes() - reserved_bytes) // bytes_per_term
+    if capacity < 1:
+        raise ResourceError("Poisson mixture exceeds the memory budget.")
+    first, last = bounds
+    if last >= 2**53:
+        raise ResourceError("Poisson support exceeds reliable floating-point count resolution.")
+    for start in range(first, last + 1, capacity):
+        counts = np.arange(start, min(start + capacity, last + 1), dtype=np.float64)
+        yield counts, np.exp(poisson.logpmf(counts, mean))
+
+
+def _jump_mixture_bins(
+    edges, base_mean, base_variance, mean, jump_mean, jump_variance, max_jumps, tail_probability
+):
+    bounds = _poisson_window(mean, max_jumps, tail_probability, require_coverage=True)
+    probs = np.zeros(len(edges) - 1, dtype=np.float64)
+    for counts, weights in _poisson_blocks(
+        mean, bounds, bytes_per_term=64 * len(edges) + 128, reserved_bytes=48 * len(edges)
+    ):
+        means = base_mean + counts * jump_mean
+        deviations = np.sqrt(base_variance + counts * jump_variance)
+        if not np.all(np.isfinite(deviations)) or np.any(deviations <= 0):
+            raise ResourceError(
+                "Jump-diffusion variance exceeds reliable floating-point resolution."
+            )
+        cdf = _norm_cdf_vec((edges[None, :] - means[:, None]) / deviations[:, None])
+        probs += weights @ np.maximum(np.diff(cdf, axis=1), 0.0)
+    mass = float(probs.sum())
+    if not math.isfinite(mass) or mass <= 0:
+        raise ResourceError("Jump-diffusion grid captures no representable probability mass.")
+    return probs / mass
+
+
 class QuantumJumpDiffusionPricer:
     """Native {RY, CX} + IQAE pricer for Merton (1976) Jump-Diffusion options.
 
-    Encodes the exact non-Gaussian Poisson-mixture log-normal jump-diffusion density
-        p(x) = sum_{m=0}^{M} [exp(-lam*T)*(lam*T)^m / m!] * N(x; mu_m, var_m)
-    directly onto ``num_qubits`` via native ``{RY, CX}`` Grover-Rudolph circuits
-    and estimates the discounted European call/put payoff via IQAE, capturing fat
-    tails and volatility skew with an exact Merton analytical series benchmark.
+    Encodes the discretized Poisson mixture of conditional log-normal laws
+    onto ``num_qubits`` via native ``{RY, CX}`` Grover-Rudolph circuits. The jump
+    count interval is selected by omitted probability mass and contracted in
+    workspace-sized blocks. IQAE estimates the discounted payoff on this
+    finite grid; the analytical Merton series uses the same tail policy.
     """
 
     def __init__(
@@ -1119,11 +1183,12 @@ class QuantumJumpDiffusionPricer:
         *,
         num_qubits: int,
         z_max: float,
-        max_jumps: int,
+        max_jumps: int | None = None,
         epsilon: float,
         confidence_alpha: float,
         shots_per_round: int,
         seed: int | None = None,
+        tail_probability: float = 1e-12,
     ) -> None:
         if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
             num_qubits, (int, np.integer)
@@ -1138,7 +1203,10 @@ class QuantumJumpDiffusionPricer:
             self.num_qubits, exponent_scale=1, itemsize=16, copies=4, label="Quantum Greeks grid"
         )
         self.z_max = float(z_max)
-        self.max_jumps = int(max_jumps)
+        self.max_jumps = None if max_jumps is None else integer(max_jumps, "max_jumps")
+        self.tail_probability = _validate_finite(tail_probability, "tail_probability")
+        if not 0 < self.tail_probability < 1:
+            raise ValidationError("tail_probability must lie strictly between zero and one.")
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
         self.shots_per_round = int(shots_per_round)
@@ -1156,37 +1224,44 @@ class QuantumJumpDiffusionPricer:
         jump_mean: float,
         jump_std: float,
         option_type: Literal["european_call", "european_put"] = "european_call",
-        max_jumps: int = 30,
+        max_jumps: int | None = None,
+        tail_probability: float = 1e-12,
     ) -> float:
-        """Exact Merton (1976) infinite-series analytical price."""
-        kappa = math.exp(jump_mean + 0.5 * jump_std * jump_std) - 1.0
-        lam_p = jump_intensity * (1.0 + kappa)
-        lam_pt = lam_p * maturity
-        n_terms = max_jumps + 1
-        m_arr = np.arange(n_terms, dtype=np.float64)
-        weights = np.empty(n_terms, dtype=np.float64)
-        w = math.exp(-lam_pt)
-        weights[0] = w
-        for m in range(1, n_terms):
-            w *= lam_pt / float(m)
-            weights[m] = w
-
-        log_1pk = math.log(1.0 + kappa)
-        r_m = rate - jump_intensity * kappa + (m_arr * log_1pk) / maturity
-        sig_m = np.sqrt(sigma * sigma + (m_arr * (jump_std * jump_std)) / maturity)
-        sd_m = sig_m * math.sqrt(maturity)
-        d1 = (math.log(spot / strike) + (r_m + 0.5 * sig_m * sig_m) * maturity) / sd_m
-        d2 = d1 - sd_m
-        disc_m = np.exp(-r_m * maturity)
-        if option_type == "european_call":
-            bs_vals = spot * _norm_cdf_vec(d1) - strike * disc_m * _norm_cdf_vec(d2)
-        elif option_type == "european_put":
-            bs_vals = strike * disc_m * _norm_cdf_vec(-d2) - spot * _norm_cdf_vec(-d1)
-        else:
-            raise ValidationError(
-                f"option_type must be 'european_call' or 'european_put', got {option_type!r}."
-            )
-        return float(np.dot(weights, bs_vals))
+        """Merton series with probability-controlled support or an explicit partial sum."""
+        spot = _validate_pos(spot, "spot")
+        strike = _validate_pos(strike, "strike")
+        maturity = _validate_pos(maturity, "maturity")
+        rate = _validate_finite(rate, "rate")
+        sigma = _validate_pos(sigma, "sigma")
+        lam = _validate_finite(jump_intensity, "jump_intensity")
+        mu = _validate_finite(jump_mean, "jump_mean")
+        std = _validate_finite(jump_std, "jump_std")
+        if lam < 0 or std < 0:
+            raise ValidationError("jump_intensity and jump_std must be nonnegative.")
+        if option_type not in {"european_call", "european_put"}:
+            raise ValidationError("Expected a European call or put.")
+        log_growth = mu + 0.5 * std**2
+        kappa = math.expm1(log_growth)
+        poisson_means = lam * math.exp(log_growth) * maturity, lam * maturity
+        base_mean = (rate - lam * kappa - 0.5 * sigma**2) * maturity
+        base_variance = sigma**2 * maturity
+        sign = 1 if option_type == "european_call" else -1
+        values = []
+        # Use separate original and stock-numeraire Poisson laws. This avoids
+        # multiplying tiny tilted weights by exponentially huge discount factors.
+        for tilted, mean in enumerate(poisson_means):
+            bounds = _poisson_window(mean, max_jumps, tail_probability, require_coverage=False)
+            value = 0.0
+            for counts, weights in _poisson_blocks(mean, bounds, bytes_per_term=128):
+                sd = np.sqrt(base_variance + counts * std**2)
+                d2 = (math.log(spot) - math.log(strike) + base_mean + counts * mu) / sd
+                d = d2 + sd if tilted == 0 else d2
+                value += float(weights @ _norm_cdf_vec(sign * d))
+            values.append(value)
+        result = sign * (spot * values[0] - strike * math.exp(-rate * maturity) * values[1])
+        # A probability-controlled truncation can leave a tiny negative
+        # residual for a nearly worthless option.
+        return float(max(0.0, result))
 
     def price(
         self,
@@ -1230,25 +1305,16 @@ class QuantumJumpDiffusionPricer:
         edges = np.linspace(mean_x - self.z_max * std_x, mean_x + self.z_max * std_x, n_bins + 1)
         x_mid = 0.5 * (edges[:-1] + edges[1:])
 
-        # Exact discretized Poisson-mixture CDF differences over bins
-        lam_t = lam * t
-        n_terms = self.max_jumps + 1
-        w_all = np.empty(n_terms, dtype=np.float64)
-        w = math.exp(-lam_t)
-        w_all[0] = w
-        for m in range(1, n_terms):
-            w *= lam_t / float(m)
-            w_all[m] = w
-        active_m = np.flatnonzero(w_all >= 1e-14)
-        if active_m.size > 0:
-            m_f = active_m.astype(np.float64)
-            mu_m = base_mu + m_f * mu_j
-            sd_m = np.sqrt(np.maximum(vol * vol * t + m_f * (sig_j * sig_j), 1e-12))
-            cdf_edges = _norm_cdf_vec((edges[None, :] - mu_m[:, None]) / sd_m[:, None])
-            probs = w_all[active_m] @ np.maximum(np.diff(cdf_edges, axis=1), 0.0)
-        else:
-            probs = np.full(n_bins, 1.0 / float(n_bins), dtype=np.float64)
-        probs /= float(np.sum(probs))
+        probs = _jump_mixture_bins(
+            edges,
+            base_mu,
+            vol * vol * t,
+            lam * t,
+            mu_j,
+            sig_j * sig_j,
+            self.max_jumps,
+            self.tail_probability,
+        )
 
         s_t = s0 * np.exp(x_mid)
         payoff = (
@@ -1266,6 +1332,7 @@ class QuantumJumpDiffusionPricer:
             jump_mean=mu_j,
             jump_std=sig_j,
             option_type=option_type,
+            tail_probability=self.tail_probability,
         )
         if p_max <= 1e-15:
             return QuantumJumpDiffusionResult(
@@ -2921,7 +2988,8 @@ class QuantumVarianceSwapPricer:
         jump_intensity: float = 0.0,
         jump_mean: float = 0.0,
         jump_std: float = 0.0,
-        max_jumps: int = 12,
+        max_jumps: int | None = None,
+        tail_probability: float = 1e-12,
     ) -> QuantumVarianceSwapResult:
         """Estimate fair Variance Swap strike & MTM PV via Log-Contract + native {RY, CX} + IQAE."""
         _validate_pos(spot, "spot")
@@ -2953,21 +3021,16 @@ class QuantumVarianceSwapPricer:
         )
         y_mid = 0.5 * (edges[:-1] + edges[1:])
 
-        lam_t = lam * t
-        n_max = 0 if lam_t <= 1e-15 else int(max_jumps)
-        n_terms = n_max + 1
-        w_all = np.empty(n_terms, dtype=np.float64)
-        pois = math.exp(-lam_t)
-        w_all[0] = pois
-        for m in range(1, n_terms):
-            pois *= lam_t / float(m)
-            w_all[m] = pois
-        m_f = np.arange(n_terms, dtype=np.float64)
-        mu_m = (-0.5 * vol * vol - lam * kappa) * t + m_f * mu_j
-        sd_m = np.sqrt(np.maximum(vol * vol * t + m_f * (sig_j * sig_j), 1e-15))
-        cdf_m = _norm_cdf_vec((edges[None, :] - mu_m[:, None]) / sd_m[:, None])
-        probs = w_all @ np.maximum(np.diff(cdf_m, axis=1), 0.0)
-        probs /= float(np.sum(probs))
+        probs = _jump_mixture_bins(
+            edges,
+            (-0.5 * vol * vol - lam * kappa) * t,
+            vol * vol * t,
+            lam * t,
+            mu_j,
+            sig_j * sig_j,
+            max_jumps,
+            tail_probability,
+        )
 
         # Log-contract payoff: k_var = -(2/T) * E[y] = (2/T) * (E[y_max - y] - y_max)
         y_max = float(np.max(y_mid))

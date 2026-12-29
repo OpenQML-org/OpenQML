@@ -114,6 +114,12 @@ Key scheduling contracts:
 - **Adaptive wall-time tracking**: recent completed numeric calls refine future wall-time forecasts within the same topology class without submitting extra calibration jobs.
 - **Budget reservations**: `BudgetLedger` atomically reserves quoted spend before numeric submissions (failed runs keep their reservation and never auto-resubmit). These are forecast reservations rather than reconciled cloud invoices.
 
+Whole-network scheduling retains the nondominated partial schedules after
+each stage, merging identical time, cost and error forecasts. It uses the
+active memory budget rather than a fixed beam width. Pass `max_states` to
+require a smaller frontier; exceeding it raises a resource error rather
+than returning a potentially infeasible schedule.
+
 Scheduling draws on [Qonductor](https://arxiv.org/abs/2408.04312) and [Qurator](https://arxiv.org/abs/2604.05505) using direct finite Pareto enumeration with augmented Chebyshev scoring.
 
 ## Backend registration and memory limits
@@ -569,3 +575,7 @@ imposed by default. Truncation follows the requested discarded-weight
 tolerance; explicit bond and memory limits remain available. Imaginary-time
 evolution normalizes the state, and the returned loss accounts for routed
 splits, not the Trotter discretization error.
+
+### Noisy trajectories
+
+`NoiseModel(default_by_arity={...})` configures quantum channels by positive gate arity, including gates on three or more wires. Explicit gate overrides take precedence, followed by the arity mapping and the existing one- and two-wire defaults. Single-wire channels are applied to each wire of a multi-wire gate; a joint custom Kraus channel must match that gate's full dimension. Kraus operators are copied and validated for completeness when creating the channel.

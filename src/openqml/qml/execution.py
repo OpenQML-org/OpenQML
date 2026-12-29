@@ -87,7 +87,7 @@ def schedule_network(
     scheduler=None,
     workload=None,
     active_depth=None,
-    max_states=64,
+    max_states=None,
     native_devices=("CPU", "GPU"),
     metadata=None,
     microbatch_samples=None,
@@ -99,7 +99,8 @@ def schedule_network(
     workload = scheduler.workload if workload is None else workload
     if not isinstance(workload, TrainingWorkload):
         raise ValidationError("workload must be TrainingWorkload.")
-    integer(max_states, "max_states", 1)
+    if max_states is not None:
+        max_states = integer(max_states, "max_states", 1)
     depth = architecture.active(active_depth)
     options = ExecutionOptions(max_memory_mb=architecture.max_memory_mb)
     alternatives, baseline = [], []
@@ -173,9 +174,44 @@ def schedule_network(
         0,
         "whole_network_quote",
     )
+    from ..compute.kernel import resolve_memory_budget_bytes
+
+    path, cost, searched = _search_network(
+        alternatives,
+        initial,
+        scheduler,
+        memory_bytes=resolve_memory_budget_bytes(architecture.max_memory_mb),
+        max_states=max_states,
+    )
+    return NetworkExecutionPlan(architecture.fingerprint, depth, path, cost, searched, indices)
+
+
+def _network_metrics(cost):
+    return cost.upper_seconds, cost.upper_cost, cost.estimated_rmse
+
+
+def _network_frontier(records, policy):
+    entries = list(records.values())
+    _, frontier = select_cost([cost for _, cost in entries], policy)
+    return [entries[i] for i in frontier]
+
+
+def _search_network(alternatives, initial, scheduler, *, memory_bytes, max_states=None):
+    """Exact stage-wise Pareto search with bounded storage and stable metric ties.
+
+    Future stages add time/cost and take the maximum error. Consequently a
+    dominated partial schedule cannot become preferable, and equal metric
+    triples need only one deterministic representative.
+    """
     states, searched = [((), initial)], 0
-    for choices in alternatives:
-        expanded = []
+    for depth, choices in enumerate(alternatives, start=1):
+        # Include path references, forecast objects, dictionary keys and the
+        # transient lists/maps allocated by the Pareto sweep.
+        entry_bytes = 2048 + 8 * depth
+        capacity = memory_bytes // entry_bytes - len(states) - 1
+        if capacity < 1:
+            raise ResourceError("Network scheduling frontier exceeds its memory budget.")
+        expanded = {}
         for path, cost in states:
             for plan, other in choices:
                 searched += 1
@@ -203,15 +239,29 @@ def schedule_network(
                         raise ResourceError("Network exceeds the remaining spending budget.")
                 except ResourceError:
                     continue
-                expanded.append((path + (plan,), total))
+                key = _network_metrics(total)
+                if key in expanded:
+                    continue
+                expanded[key] = (path + (plan,), total)
+                if len(expanded) > capacity:
+                    # Compact the chunk including the new candidate; a later
+                    # candidate can dominate all previously accumulated states.
+                    expanded = {
+                        _network_metrics(c): (p, c)
+                        for p, c in _network_frontier(expanded, scheduler.policy)
+                    }
+                    if len(expanded) > capacity:
+                        raise ResourceError(
+                            "Network scheduling frontier exceeds its memory budget."
+                        )
         if not expanded:
             raise ResourceError(
                 "No whole-network schedule meets the shared cost/time/error constraints."
             )
-        _, frontier = select_cost([c for _, c in expanded], scheduler.policy)
-        states = [expanded[i] for i in frontier]
-        states = states[:max_states]
+        states = _network_frontier(expanded, scheduler.policy)
+        if max_states is not None and len(states) > max_states:
+            raise ResourceError("Network scheduling frontier exceeds max_states.")
     selected, _ = select_cost([c for _, c in states], scheduler.policy)
     path, cost = states[selected]
     check_cost(cost, scheduler.policy)
-    return NetworkExecutionPlan(architecture.fingerprint, depth, path, cost, searched, indices)
+    return path, cost, searched

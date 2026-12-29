@@ -369,3 +369,47 @@ def test_accelerator_batch_template_preserves_full_complex_phase_on_native_tenso
         pytest.fail("Unexpected result.")
     if not arrays_close(values.numpy(), reference, atol=1e-14):
         pytest.fail("Numerical results differ.")
+
+
+def test_runtime_error_classification_has_no_fixed_chain_depth():
+    from openqml.runtime.recovery import RecoveryPolicy
+    from openqml.runtime.scheduler import _is_gpu_degradation_error
+
+    transient = TimeoutError("provider wait")
+    oom = MemoryError("device memory")
+    for _ in range(1200):
+        nested = RuntimeError("wrapped provider failure")
+        nested.__cause__ = transient
+        transient = nested
+        nested = RuntimeError("wrapped device failure")
+        nested.__cause__ = oom
+        oom = nested
+    assert RecoveryPolicy().transient(transient)
+    assert _is_gpu_degradation_error(oom)
+
+    cycle = RuntimeError("cycle")
+    cycle.__cause__ = cycle
+    assert not RecoveryPolicy().transient(cycle)
+    assert not _is_gpu_degradation_error(cycle)
+
+
+def test_runtime_error_classification_shared_and_nested_batch_failures():
+    from types import SimpleNamespace
+
+    from openqml.runtime.scheduler import _is_gpu_degradation_error
+
+    repeated = MemoryError("device memory")
+    batch = RuntimeError("batch failed")
+    batch.pending = SimpleNamespace(failures={0: repeated, 1: repeated})
+    assert _is_gpu_degradation_error(batch)
+    batch.pending.failures[2] = ValueError("invalid circuit")
+    assert not _is_gpu_degradation_error(batch)
+    batch.pending.failures.pop(2)
+    batch.pending.failures[2] = batch
+    assert not _is_gpu_degradation_error(batch)
+    batch.pending.failures.pop(2)
+    for _ in range(1200):
+        nested = RuntimeError("batch failed")
+        nested.pending = SimpleNamespace(failures={0: batch})
+        batch = nested
+    assert _is_gpu_degradation_error(batch)

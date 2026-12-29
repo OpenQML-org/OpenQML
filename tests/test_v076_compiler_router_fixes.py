@@ -201,16 +201,18 @@ class TestChannelSpecValidation:
         with pytest.raises(ValidationError, match="Unsupported channel kind"):
             ChannelSpec("depolarizing", 0.5)
 
-    def test_trajectory_dispatch_rejects_mismatched_channel_kind(self):
-        sim = QuantumTrajectoryPlan(Circuit(1).x(0), NoiseModel())
-        states = np.array([[1.0 + 0.0j, 0.0 + 0.0j]], dtype=np.complex128)
-        u = np.array([0.25], dtype=np.float64)
-        amp_spec = ChannelSpec(ChannelKind.AMPLITUDE_DAMPING, 0.3)
-        dep_spec = ChannelSpec(ChannelKind.DEPOLARIZING_1Q, 0.3)
-        with pytest.raises(ValidationError, match="Unsupported unitary-mixture channel kind"):
-            sim._apply_unitary_mixture(states, (0,), amp_spec, u)
-        with pytest.raises(ValidationError, match="Unsupported non-unitary channel kind"):
-            sim._apply_non_unitary_kraus(states, (0,), dep_spec, u)
+    def test_trajectory_dispatch_rejects_mismatched_channel_arity(self):
+        two_wire_noise = ChannelSpec(ChannelKind.DEPOLARIZING_2Q, 0.3)
+        plan = QuantumTrajectoryPlan(Circuit(1).x(0), NoiseModel(default_1q=(two_wire_noise,)))
+        with pytest.raises(ValidationError, match="requires a 2-qubit gate"):
+            plan.run([PauliString("Z")])
+
+        three_wire_noise = ChannelSpec(ChannelKind.CUSTOM_KRAUS, kraus_ops=(np.eye(8),))
+        plan = QuantumTrajectoryPlan(
+            Circuit(2).cx(0, 1), NoiseModel(default_2q=(three_wire_noise,))
+        )
+        with pytest.raises(ValidationError, match="incompatible"):
+            plan.run([PauliString("ZI")])
 
 
 # 4. transpile basis_gates compliance & unitary equivalence

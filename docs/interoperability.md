@@ -162,6 +162,11 @@ constraint. Optional SDK frontends retain their own representability and import
 policies. `QuantumProgram.convert` uses the same optional resource limits as
 the direct conversion API, and `QuantumProgram.from_qasm` preserves explicitly
 supplied depth limits without imposing a new depth during SDK capture.
+`compile_program` likewise resolves operation and text budgets from the
+shared workspace policy when omitted. Its native Qiskit gate-definition
+lowering keeps an explicit continuation stack rather than relying on
+Python recursion; external SDK importers and exporters still have their own
+syntax and representability constraints.
 
 Supported nodes follow [Qiskit's typed classical-expression API](https://quantum.cloud.ibm.com/docs/en/api/qiskit/circuit_classical). Retaining structured control flow aligns with [structured quantum programs (September 2026)](https://arxiv.org/abs/2609.16171).
 

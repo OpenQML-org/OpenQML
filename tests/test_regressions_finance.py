@@ -322,3 +322,45 @@ def test_mixed_portfolio_respects_cardinality_and_group_exposures(search_budget)
         pytest.fail("Mixed allocation failed to find the feasible optimal support.")
     with pytest.raises(ValidationError, match="No portfolio"):
         opt.optimize(cov=np.eye(4), asset_bounds=(0.1, 0.3), linear_constraints=constraints)
+
+
+@pytest.mark.parametrize("option_type", ["european_call", "european_put"])
+def test_merton_analytical_beyond_poisson_zero_term_underflow(option_type):
+    from openqml.finance import quantum_greeks as qg
+    from openqml.finance.rough_vol_iqae import black_scholes_price
+
+    # A Poisson mean of 1000 makes exp(-mean) underflow. Zero-sized jumps
+    # leave the law exactly Black-Scholes independently of the jump count.
+    actual = qg.QuantumJumpDiffusionPricer.merton_analytical(
+        spot=100,
+        strike=105,
+        maturity=1.2,
+        rate=0.03,
+        sigma=0.2,
+        jump_intensity=1000,
+        jump_mean=0,
+        jump_std=0,
+        option_type=option_type,
+    )
+    expected = black_scholes_price(100, 105, 1.2, 0.03, 0.2, option_type)
+    assert actual == pytest.approx(expected, abs=1e-8)
+
+
+def test_jump_mixture_adapts_support_without_uniform_fallback(monkeypatch):
+    from scipy.special import ndtr
+
+    from openqml import ResourceError
+    from openqml.compute import kernel
+    from openqml.finance import quantum_greeks as qg
+
+    edges = np.linspace(-1, 1, 65)
+    expected = np.diff(ndtr(edges / 0.2))
+    expected /= expected.sum()
+    # Require chunked evaluation rather than materializing the whole mixture.
+    monkeypatch.setattr(
+        kernel, "resolve_memory_budget_bytes", lambda *args: 64 * len(edges) * 4 + 512
+    )
+    actual = qg._jump_mixture_bins(edges, 0, 0.04, 1000, 0, 0, None, 1e-12)
+    np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-14)
+    with pytest.raises(ResourceError, match="max_jumps"):
+        qg._jump_mixture_bins(edges, 0, 0.04, 1000, 0, 0, 30, 1e-12)

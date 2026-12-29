@@ -442,3 +442,79 @@ def test_spending_reservations_are_atomic_and_failed_calls_are_not_retried(devic
 def test_invalid_profiles_reject_before_execution(kwargs):
     with pytest.raises(q.ValidationError):
         q.ExecutionProfile(0.1, **kwargs)
+
+
+def test_network_frontier_retains_feasible_extreme_beyond_old_beam_cap():
+    from types import SimpleNamespace
+
+    from openqml.qml.execution import _search_network
+    from openqml.runtime.costs import ExecutionCost
+
+    def quote(seconds, cost):
+        return ExecutionCost(seconds, seconds, cost, cost, 0, 0, 0, 1, 1, "test")
+
+    scheduler = SimpleNamespace(
+        policy=q.SchedulingPolicy(max_cost=100, max_seconds=100), ledger=None
+    )
+    # A wide nondominated frontier. Only the cheapest extreme remains
+    # feasible after adding the final stage; it ranks outside the old top 64.
+    choices = tuple((i, quote(i, 81 - i)) for i in range(1, 81))
+    alternatives = (choices, (("last", quote(0, 99)),))
+    path, cost, searched = _search_network(alternatives, quote(0, 0), scheduler, memory_bytes=2**20)
+    assert path == (80, "last")
+    assert cost.upper_cost == 100
+    assert searched == 160
+    with pytest.raises(q.ResourceError, match="max_states"):
+        _search_network(alternatives, quote(0, 0), scheduler, memory_bytes=2**20, max_states=64)
+
+
+def test_network_frontier_deduplicates_repeated_metric_states():
+    from types import SimpleNamespace
+
+    from openqml.qml.execution import _search_network
+    from openqml.runtime.costs import ExecutionCost
+
+    initial = ExecutionCost(0, 0, 0, 0, 0, 0, 0, 0, 0, "test")
+    stage = ExecutionCost(1, 1, 1, 1, 0, 0, 0, 1, 1, "test")
+    scheduler = SimpleNamespace(policy=q.SchedulingPolicy(), ledger=None)
+    choices = (("a", stage), ("b", stage), ("c", stage))
+    path, cost, searched = _search_network((choices,) * 80, initial, scheduler, memory_bytes=2**20)
+    assert searched == 240
+    assert path == ("a",) * 80
+    assert cost.upper_cost == cost.upper_seconds == 80
+
+
+def test_cost_frontier_matches_exhaustive_dominance_with_ties():
+    from openqml.runtime.costs import ExecutionCost, select_cost
+
+    rng = np.random.default_rng(52)
+    triples = rng.integers(0, 20, size=(250, 3)).tolist()
+    triples.extend(triples[:20])
+    forecasts = [ExecutionCost(t, t, c, c, e, 0, 0, 0, 0, "test") for t, c, e in triples]
+    _, frontier = select_cost(forecasts, q.SchedulingPolicy())
+    expected = {
+        i
+        for i, a in enumerate(triples)
+        if not any(b != a and all(x <= y for x, y in zip(b, a, strict=True)) for b in triples)
+    }
+    assert set(frontier) == expected
+    # Descending cost coordinates force adversarial sorted-list insertions;
+    # all points remain nondominated, including repeated exact ties.
+    wide = [
+        ExecutionCost(i, i, 20_000 - i, 20_000 - i, 0, 0, 0, 0, 0, "test") for i in range(20_000)
+    ]
+    _, frontier = select_cost(wide, q.SchedulingPolicy())
+    assert len(frontier) == len(wide)
+
+
+def test_backend_admission_uses_compiler_basis_rules_not_a_duplicate_lookup():
+    from openqml.ir import compiler
+    from openqml.runtime import scheduler
+
+    basis = frozenset({"rz", "sx", "cx", "x"})
+    circuit = q.Circuit(3).ccx(0, 1, 2)
+    table = scheduler._basis_expansion_table(basis)
+    assert table["ccx"] == len(compiler.decompose(circuit, basis=basis).operations)
+    assert scheduler._is_decomposable_fast(
+        scheduler._get_circuit_summary(circuit), basis, q.ir.UNITARY_GATES
+    )

@@ -407,3 +407,9 @@ sector's carrier capacity are rejected before encoding.
 matrix factors. In particular, identical density matrices have zero distance
 even when rank deficient. Both changes address numerical cases also discussed
 in the [QuTiP 5.4 release notes](https://github.com/qutip/qutip/releases/tag/v5.4.0).
+
+### Quantum graph inference and binary MERA
+
+`run_loopy_quantum_bp` takes a simple undirected graph, one Hermitian two-dimensional Hamiltonian per node and one four-dimensional Hamiltonian per edge. The edge matrix follows the supplied endpoint order. By default it includes exact Gibbs diagnostics; pass `exact_diagnostics=False` to run only local message passing and avoid creating a full-system density matrix. Exact free energy and marginal-error diagnostics are then `None`. Use `max_memory_mb` to bound the workspace.
+
+`HolographicHyperbolicMERA` accepts one pair of isometry angles per layer and one swap angle between successive layers. A hierarchy of depth `d` has `2**d` leaves. Its isometry is built by local tensor contractions, and pairwise information metrics use pure-state reductions rather than full density matrices. The statevector still grows exponentially with the number of leaves; the memory policy rejects configurations that exceed the admitted workspace.

@@ -24,7 +24,24 @@ from openqml.sim.trajectories import (
     NoiseModel,
     QuantumTrajectoryPlan,
     TrajectoryConfig,
+    _apply_channel_nb,
+    _compile_channel,
 )
+
+
+def _apply_compiled(states, channel, uniforms, eps=1e-15):
+    columns = np.ascontiguousarray(states.T)
+    evolved, _ = _apply_channel_nb(
+        columns,
+        np.empty_like(columns),
+        np.empty(columns.shape, dtype=float),
+        _compile_channel(channel, (0,)),
+        uniforms,
+        1,
+        eps,
+    )
+    states[:] = evolved.T
+
 
 # ---------------------------------------------------------------------------
 # Defect 1: General Kraus sampling never selects zero-probability trailing op
@@ -48,15 +65,10 @@ def test_r9_d1_general_kraus_never_selects_trailing_zero_prob_op() -> None:
     m3 = np.array([[0.0, 0.0], [0.0, 1.0]], dtype=np.complex128)
     ch4 = ChannelSpec(ChannelKind.CUSTOM_KRAUS, kraus_ops=(m0, m1, m2, m3))
 
-    circ = Circuit(1).x(0).x(0)
-    plan = QuantumTrajectoryPlan(
-        circ, NoiseModel(default_1q=(ch,)), TrajectoryConfig(n_trajectories=8)
-    )
-
     u_edge = np.array([np.nextafter(1.0, 0.0), np.nextafter(1.0, 0.0)], dtype=np.float64)
     for channel in (ch, ch4):
         states = np.array([[1.0 + 0.0j, 0.0 + 0.0j], [1.0 + 0.0j, 0.0 + 0.0j]], dtype=np.complex128)
-        plan._apply_non_unitary_kraus(states, (0,), channel, u_edge)
+        _apply_compiled(states, channel, u_edge)
         norms = np.linalg.norm(states, axis=1)
         assert np.all(np.isfinite(states))
         assert np.allclose(norms, 1.0, atol=1e-12)
@@ -65,7 +77,7 @@ def test_r9_d1_general_kraus_never_selects_trailing_zero_prob_op() -> None:
     # Also test non-unitary PHASE_DAMPING on |0> with u = nextafter(1.0, 0.0)
     pd = ChannelSpec(ChannelKind.PHASE_DAMPING, p=0.5, use_unitary_dephasing=False)
     states_pd = np.array([[1.0 + 0.0j, 0.0 + 0.0j]], dtype=np.complex128)
-    plan._apply_non_unitary_kraus(states_pd, (0,), pd, np.array([np.nextafter(1.0, 0.0)]))
+    _apply_compiled(states_pd, pd, np.array([np.nextafter(1.0, 0.0)]))
     assert np.isclose(np.linalg.norm(states_pd[0]), 1.0, atol=1e-12)
 
 
@@ -91,7 +103,7 @@ def test_r9_d2_amplitude_damping_gamma_one_norm_drift() -> None:
         dtype=np.complex128,
     )
     u = np.array([np.nextafter(1.0, 0.0), 1.0], dtype=np.float64)
-    plan._apply_non_unitary_kraus(states, (0,), ad, u)
+    _apply_compiled(states, ad, u)
 
     assert np.all(np.isfinite(states))
     assert np.allclose(np.linalg.norm(states, axis=1), 1.0, atol=1e-12)
@@ -100,7 +112,7 @@ def test_r9_d2_amplitude_damping_gamma_one_norm_drift() -> None:
 
     # Pure |0> state must NOT jump when gamma = 1.0
     states_zero = np.array([[1.0 + 0.0j, 0.0 + 0.0j]], dtype=np.complex128)
-    plan._apply_non_unitary_kraus(states_zero, (0,), ad, np.array([0.0], dtype=np.float64))
+    _apply_compiled(states_zero, ad, np.array([0.0], dtype=np.float64))
     assert np.allclose(states_zero, [[1.0 + 0.0j, 0.0 + 0.0j]], atol=1e-12)
 
     # End-to-end run: X|0> = |1>, then AD(1.0) -> |0>, so <Z> == 1.0
@@ -352,3 +364,39 @@ def test_r9_d8_trajectories_input_validation_gaps() -> None:
     ):
         with pytest.raises(ValidationError):
             plan.run(bad_obs)  # type: ignore[arg-type]
+
+
+def test_trajectory_defaults_for_arbitrary_gate_arity():
+    from dataclasses import replace
+
+    flip = ChannelSpec(ChannelKind.BIT_FLIP, p=1.0)
+    noise = NoiseModel(default_by_arity={3: (flip,), 4: (flip,)})
+    assert not noise.is_empty
+    assert noise.channels_for("ccx", 3) == (flip,)
+    assert noise.channels_for("unitary", 4) == (flip,)
+    assert replace(noise, default_1q=(flip,)).channels_for("x", 1) == (flip,)
+    assert NoiseModel(default_1q=(flip,), default_by_arity={1: ()}).is_empty
+    assert (
+        NoiseModel(default_by_arity={3: (flip,)}, gate_overrides={"CCX": ()}).channels_for("ccx", 3)
+        == ()
+    )
+    plan = QuantumTrajectoryPlan(
+        Circuit(3).ccx(0, 1, 2), noise, TrajectoryConfig(n_trajectories=4, seed=0)
+    )
+    np.testing.assert_allclose(plan.run([PauliString("ZZZ")]).expectations, [-1.0], atol=1e-12)
+    with pytest.raises(ValidationError, match="gate arity"):
+        NoiseModel(default_by_arity={0: (flip,)})
+
+
+def test_trajectory_kraus_stack_is_validated_and_owned():
+    original = np.eye(2, dtype=complex)[None, ...]
+    channel = ChannelSpec(ChannelKind.CUSTOM_KRAUS, kraus_ops=original)
+    original[:] = 0
+    np.testing.assert_array_equal(channel.kraus_ops[0], np.eye(2))
+    assert not channel.kraus_ops[0].flags.writeable
+    with pytest.raises(ValidationError, match="completeness"):
+        ChannelSpec(ChannelKind.CUSTOM_KRAUS, kraus_ops=(1.000001 * np.eye(2),))
+    with pytest.raises(ValidationError, match="numeric array"):
+        ChannelSpec(ChannelKind.CUSTOM_KRAUS, kraus_ops=(np.eye(2).astype(str),))
+    with pytest.raises(ValidationError, match="boolean"):
+        ChannelSpec(ChannelKind.PHASE_DAMPING, p=0.2, use_unitary_dephasing="false")
