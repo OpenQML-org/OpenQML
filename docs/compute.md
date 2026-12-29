@@ -253,3 +253,52 @@ Implementation references:
 - [PyTorch tensor contractions](https://docs.pytorch.org/docs/stable/generated/torch.einsum.html)
 - [PyTorch numerical accuracy](https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html)
 - [JAX functional error checks](https://docs.jax.dev/en/latest/debugging/checkify_guide.html)
+
+
+## Distributed statevector execution
+
+`MultiNodeStateSimulator` supports a local NumPy shard execution path and a
+PyTorch distributed rank path. For multi-host jobs, initialize a PyTorch process
+group on every participating process using your cluster launcher. Use the same
+circuit, bindings and execution options on every rank.
+
+```python
+import torch.distributed as dist
+from openqml import Circuit
+from openqml.sim.multi_node import MultiNodeStateSimulator, NodeTopologyConfig
+
+# The launcher supplies rendezvous and rank information; choose a supported
+# process-group backend (for example, Gloo on CPU or NCCL on CUDA).
+dist.init_process_group(backend="gloo")
+try:
+    topology = NodeTopologyConfig.from_process_group()
+    simulator = MultiNodeStateSimulator(topology)
+    circuit = Circuit(topology.total_rank_bits + 2).h(0)
+    shard, report, logical_to_physical = simulator.run_distributed_rank(circuit)
+finally:
+    dist.destroy_process_group()
+```
+
+The discovery method uses `LOCAL_WORLD_SIZE` for the default group (as supplied
+by torchrun). If your launcher does not expose this variable, or you use a
+subgroup, pass `ranks_per_node` explicitly. The topology assumes uniform nodes
+and node-contiguous group rank ordering. Both node count and ranks per node
+must be powers of two for the binary sharding scheme. Each gate must fit in
+the local qubits per rank. The rank path keeps state shards on their own device
+and exchanges only the necessary chunks during permutations, including cases
+where the local qubit count is below the rank-bit count.
+
+The optional `max_qubits` limits the global circuit width. `max_memory_mb` is
+a modeled workspace limit: for local NumPy execution it applies to the complete
+state, while distributed ranks admit their local state and communication
+buffers. This is not a bound on total process RSS or accelerator allocator
+overhead. Communication reports count modeled intra- and inter-node payload
+bytes, excluding protocol overhead; bandwidth-based latency remains an estimate.
+Rank admission checks and input agreement can reject invalid jobs collectively,
+but do not provide recovery after process, network or hardware failures.
+The convenience launcher starts processes on a single machine and is not a
+cluster scheduler; real multi-host jobs must be launched externally.
+
+Production cluster orchestration, heterogeneous-node layouts, arbitrary
+rank counts, and broad multi-vendor accelerator qualification remain future
+engineering work.

@@ -124,6 +124,11 @@ def test_auto_select_backend_falls_back_when_gpu_unavailable(monkeypatch):
     selected = runtime_backends.auto_select_backend(prefer_gpu=True, fallback="numpy")
     assert selected.name == "numpy"
 
+    # The runtime may work in containers without nvidia-smi.
+    monkeypatch.setattr(
+        "openqml.runtime.environment.hardware_summary",
+        lambda: {"gpu_detected": False},
+    )
     monkeypatch.setattr(runtime_backends, "get_backend", _fake_get_backend_available)
     selected_gpu = runtime_backends.auto_select_backend(prefer_gpu=True, fallback="numpy")
     assert selected_gpu.name == "gpu"
@@ -471,3 +476,24 @@ def test_launch_mps_overlap_preserves_dtype(cdtype_name, atol):
             "from test_v076_gpu_accelerator_fixes import _verify_mps_overlap; "
             f"_verify_mps_overlap(torch.{cdtype_name}, {atol!r})"
         )
+
+
+def test_lazy_hardware_report_distinguishes_hints_from_runtime(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from openqml.cli import _gpu_detection_label
+    from openqml.runtime import environment
+
+    monkeypatch.setattr(environment, "_c_simd_available", lambda: True)
+    monkeypatch.setattr(environment, "_package_installed", lambda name: name == "torch")
+    monkeypatch.setattr(environment, "_detect_gpu_hint", lambda: (True, "hint"))
+    report = environment.hardware_summary()
+    assert report["resolved_default_engine"] == "gpu candidate (unverified)"
+    assert _gpu_detection_label(report) == "unverified candidate"
+
+    monkeypatch.setattr(environment, "_detect_gpu_hint", lambda: (True, "verified"))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=SimpleNamespace(hip="6.0")))
+    report = environment.hardware_summary()
+    assert report["resolved_default_engine"] == "gpu (PyTorch ROCm)"
+    assert _gpu_detection_label(report) == "yes"

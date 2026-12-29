@@ -419,7 +419,7 @@ def auto_select_backend(*, prefer_gpu: bool = True, fallback: str = "cpu") -> St
     """Automatically choose the best available local backend without requiring manual simulator
     selection.
 
-    Degrades cleanly from GPU (when CUDA is detected and requested) to adaptive CPU/SIMD
+    Degrades cleanly from a requested, available GPU runtime to adaptive CPU/SIMD
     and finally to the pure-NumPy backend if optional packages are unavailable.
     """
     if not isinstance(prefer_gpu, bool):
@@ -441,19 +441,17 @@ def auto_select_backend(*, prefer_gpu: bool = True, fallback: str = "cpu") -> St
             except Exception as exc:
                 _LOGGER.debug("Custom GPU backend %r unavailable: %s", custom_gpu.name, exc)
 
-        from .environment import hardware_summary
-
-        if hardware_summary().get("gpu_detected"):
-            for candidate_name in ("cuquantum", "gpu"):
-                try:
-                    gpu = get_backend(candidate_name)
-                    if gpu.is_available():
-                        return gpu
-                    _LOGGER.debug(
-                        "GPU backend %r reported unavailable; trying next.", candidate_name
-                    )
-                except Exception as exc:
-                    _LOGGER.debug("GPU backend %r initialization failed: %s", candidate_name, exc)
+        # The lazy hardware report is only a hint: nvidia-smi can be absent in
+        # containers or installed on machines without an accessible GPU.
+        # Explicit automatic selection should probe the actual runtime.
+        for candidate_name in ("cuquantum", "gpu"):
+            try:
+                gpu = get_backend(candidate_name)
+                if gpu.is_available():
+                    return gpu
+                _LOGGER.debug("GPU backend %r reported unavailable; trying next.", candidate_name)
+            except Exception as exc:
+                _LOGGER.debug("GPU backend %r initialization failed: %s", candidate_name, exc)
     try:
         return get_backend(fallback)
     except Exception as exc:
