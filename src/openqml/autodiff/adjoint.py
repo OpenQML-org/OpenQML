@@ -838,7 +838,7 @@ def _forward_scheduled_numpy(circuit, bindings, batch_size, schedule):
     return arr[0]
 
 
-def _forward(circuit, bindings, batch_size, *, max_memory_mb=256, _schedule=None):
+def _forward(circuit, bindings, batch_size, *, max_memory_mb=None, _schedule=None):
     if not circuit.operations:
         state = np.zeros((batch_size, 1 << circuit.num_qubits), dtype=np.complex128)
         state[:, 0] = 1.0
@@ -2770,7 +2770,7 @@ class AdjointPlan:
     observables: tuple
     parameters: tuple | None = None
     max_qubits: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     _derivatives: tuple = field(init=False, repr=False)
     _symbols: tuple = field(init=False, repr=False)
     _row_mib: float = field(init=False, repr=False)
@@ -3223,7 +3223,7 @@ def adjoint_vjp(
     *,
     parameters=None,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
     batch_chunk_size=None,
 ):
     """Return bounded, first-order (batch, parameters) NumPy reverse products.
@@ -3245,7 +3245,7 @@ def adjoint_jvp(
     *,
     parameters=None,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
     batch_chunk_size=None,
 ):
     """Return (batch, observables) products using one forward tangent sweep per chunk.
@@ -3265,7 +3265,7 @@ def adjoint_jacobian(
     *,
     parameters=None,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
     batch_chunk_size=None,
     batch_size=None,
 ):

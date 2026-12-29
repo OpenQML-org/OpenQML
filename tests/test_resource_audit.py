@@ -247,7 +247,7 @@ def test_opt_in_statevector_policy_uses_memory_budget_without_relaxing_it(
         pytest.fail("Unexpected result.")
     if not (4 * 16 * batch * 2**expected <= budget * 2**20):
         pytest.fail("Unexpected result.")
-    if not (defaults.max_qubits is None and defaults.max_memory_mb == 256):
+    if not (defaults.max_qubits is None and defaults.max_memory_mb > 0):
         pytest.fail("Unexpected result.")
 
 

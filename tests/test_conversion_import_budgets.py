@@ -261,3 +261,23 @@ def test_pennylane_decomposition_obeys_global_source_expansion_limits():
         convert(native, target="ir", max_depth=0)
     if len(convert(native, target="ir", max_operations=3).value.operations) != 3:
         pytest.fail("Unexpected result.")
+
+
+def test_default_conversion_budgets_allow_deep_ir_and_large_json():
+    from openqml import ClassicalCondition
+
+    circuit = Circuit(1, num_clbits=1).x(0)
+    for _ in range(150):
+        circuit = Circuit(1, num_clbits=1).if_else(ClassicalCondition((0,), 1), circuit)
+    encoded = convert(circuit, target="json").value
+    if len(encoded.encode("utf-8")) <= 2_000_000:
+        pytest.fail("Test did not cross the previous serialization ceiling.")
+    restored = convert(encoded, target="ir").value
+    for _ in range(150):
+        restored = restored.operations[0].blocks[0]
+    if restored.operations[0].name != "x":
+        pytest.fail("Nested IR lost its terminal operation.")
+    with pytest.raises(ConversionError, match="DEPTH"):
+        convert(circuit, target="json", max_depth=64)
+    with pytest.raises(ConversionError):
+        convert(circuit, target="json", max_output_bytes=1024)

@@ -301,7 +301,7 @@ class LindbladPlan:
     damping_qubits: tuple = ()
     observables: tuple | None = None
     substeps: int = 4
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_work: int = 10_000_000_000
     _components: tuple = field(init=False, repr=False)
     _commuting: bool = field(init=False, repr=False)

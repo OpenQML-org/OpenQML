@@ -58,9 +58,9 @@ def estimate_resources(
     *,
     batch_size=1,
     max_qubits=None,
-    max_memory_mb=256,
-    max_operations=100_000,
-    max_depth=64,
+    max_memory_mb=None,
+    max_operations=None,
+    max_depth=None,
 ):
     """Estimate dense storage without constructing a state or declaring solver feasibility.
 

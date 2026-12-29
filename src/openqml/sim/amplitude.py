@@ -28,7 +28,7 @@ class AmplitudeOracle:
     preparation: Circuit
     good_qubit: int
     max_operations: int = 100_000
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     _adjoint: Circuit = field(init=False, repr=False)
     _matrix_entries: int = field(init=False, repr=False)
 
@@ -219,7 +219,7 @@ class AmplitudeEstimationPlan:
     shots: object = 128
     confidence: float = 0.95
     visibility: object = 1
-    max_memory_mb: float = 128
+    max_memory_mb: float | None = None
     max_work: int = 100_000_000
 
     def __post_init__(self):

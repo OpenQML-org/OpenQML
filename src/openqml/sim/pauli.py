@@ -340,7 +340,7 @@ class PauliPlan:
     max_nodes: int = 100_000
     max_work: int = 1_000_000
     max_operations: int = 100_000
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     active_parameters: tuple = field(init=False)
     peak_terms: int = field(init=False)
     propagation_work: int = field(init=False)

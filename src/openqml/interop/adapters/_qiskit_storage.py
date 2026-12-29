@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from numbers import Integral
 
 from ...errors import conversion_error
+from ...ir._traversal import run_frames
 
 
 def _nodes(value, limit):
@@ -33,7 +34,7 @@ def _nodes(value, limit):
             pending.extend((node.target, node.index))
 
 
-def _variables(value, limit=100_000):
+def _variables(value, limit):
     from qiskit.circuit import ClassicalRegister, Clbit
     from qiskit.circuit.classical import expr
 
@@ -124,7 +125,7 @@ class _Storage:
                 if (id(body), level) in seen:
                     continue
                 seen[id(body), level] = body
-                if level > 128 or len(seen) > limit:
+                if len(seen) > limit or 2 * level > limit:
                     self.fail("Loop storage analysis exceeds its budget.", "EXPANSION_LIMIT")
                 self.loop_depth = max(self.loop_depth, level)
                 for item in body.data:
@@ -153,12 +154,12 @@ class _Storage:
             self.initial.extend((bit, (int(value) >> i) & 1) for i, bit in enumerate(bits))
         if set(supplied) - used:
             self.fail("classical_inputs contains an undeclared input variable.")
-        self._check(native, set(self.inputs), limit)
+        run_frames(self._check, native, set(self.inputs))
 
     def fail(self, message, code="CLASSICAL_STORAGE"):
         raise conversion_error(code, message, "classical_storage")
 
-    def _check(self, native, initialized, limit, depth=0):
+    def _check(self, native, initialized):
         from qiskit.circuit import (
             BreakLoopOp,
             ContinueLoopOp,
@@ -169,8 +170,9 @@ class _Storage:
             WhileLoopOp,
         )
 
-        if depth > 128:
-            self.fail("Storage analysis exceeds the nesting ceiling.", "EXPANSION_LIMIT")
+        self.remaining -= 1
+        if self.remaining < 0:
+            self.fail("Storage analysis exceeds max_operations.", "EXPANSION_LIMIT")
         initialized = initialized - {v.var for v in native.iter_declared_vars()}
 
         def read(value):
@@ -194,7 +196,9 @@ class _Storage:
                     read(op.lvalue)
             elif isinstance(op, IfElseOp):
                 read(op.condition)
-                branches = [self._check(b, initialized, limit, depth + 1) for b in op.blocks]
+                branches = []
+                for block in op.blocks:
+                    branches.append((yield (block, initialized)))
                 if len(branches) == 1:
                     branches.append(initialized)
                 branches = [branch for branch in branches if branch is not None]
@@ -205,7 +209,9 @@ class _Storage:
                 from qiskit.circuit import CASE_DEFAULT
 
                 read(op.target)
-                branches = [self._check(b, initialized, limit, depth + 1) for b in op.blocks]
+                branches = []
+                for block in op.blocks:
+                    branches.append((yield (block, initialized)))
                 if not any(CASE_DEFAULT in labels for labels, _ in op.cases_specifier()):
                     branches.append(initialized)
                 branches = [branch for branch in branches if branch is not None]
@@ -214,10 +220,10 @@ class _Storage:
                 initialized = set.intersection(*branches)
             elif isinstance(op, WhileLoopOp):
                 read(op.condition)
-                self._check(op.blocks[0], initialized, limit, depth + 1)
+                yield (op.blocks[0], initialized)
             elif isinstance(op, ForLoopOp):
                 if op.params[0]:
-                    self._check(op.blocks[0], initialized, limit, depth + 1)
+                    yield (op.blocks[0], initialized)
                 # A loop may exit early. Keep only assignments known on entry.
             elif isinstance(op, (BreakLoopOp, ContinueLoopOp)):
                 return None

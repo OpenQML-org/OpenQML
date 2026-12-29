@@ -20,6 +20,44 @@ def _modes(values, name, *, allow_empty=False):
     return values
 
 
+def _feature_modes(a, b):
+    bits_a, bits_b = (a - 1).bit_length(), (b - 1).bit_length()
+    count = max(1, (max(bits_a, bits_b) + 1) // 2)
+
+    def modes(bits):
+        result = [1] * count
+        for i in reversed(range(count)):
+            local = min(2, bits)
+            result[i] = 1 << local
+            bits -= local
+        return tuple(result)
+
+    return modes(bits_a), modes(bits_b)
+
+
+def _tensor_train_shapes(ins, outs, bond_dimension):
+    if isinstance(bond_dimension, (int, np.integer)):
+        cap = integer(bond_dimension, "bond_dimension", 1)
+        caps = (cap,) * (len(ins) - 1)
+    else:
+        caps = _modes(bond_dimension, "bond_dimension", allow_empty=len(ins) == 1)
+        if len(caps) != len(ins) - 1:
+            raise ValidationError("Provide one bond dimension per internal cut.")
+    pairs = tuple(i * o for i, o in zip(ins, outs, strict=True))
+    left, right = 1, math.prod(pairs)
+    ranks = [1]
+    for pair, cap in zip(pairs[:-1], caps, strict=True):
+        left *= pair
+        right //= pair
+        ranks.append(min(cap, left, right))
+    ranks.append(1)
+    ranks = tuple(ranks)
+    shapes = tuple(
+        (ranks[k], i, o, ranks[k + 1]) for k, (i, o) in enumerate(zip(ins, outs, strict=True))
+    )
+    return ranks, shapes
+
+
 @dataclass(frozen=True)
 class TensorTrainPlan:
     input_modes: tuple
@@ -38,18 +76,16 @@ class TensorTrainPlan:
     @classmethod
     def from_features(cls, in_features, out_features, **kwargs):
         a, b = integer(in_features, "in_features", 1), integer(out_features, "out_features", 1)
-        bits_a, bits_b = (a - 1).bit_length(), (b - 1).bit_length()
-        count = max(1, (max(bits_a, bits_b) + 1) // 2)
+        ins, outs = _feature_modes(a, b)
+        return cls(ins, outs, in_features=a, out_features=b, **kwargs)
 
-        def modes(bits):
-            result = [1] * count
-            for i in reversed(range(count)):
-                local = min(2, bits)
-                result[i] = 1 << local
-                bits -= local
-            return tuple(result)
-
-        return cls(modes(bits_a), modes(bits_b), in_features=a, out_features=b, **kwargs)
+    @classmethod
+    def parameter_count_for_features(cls, in_features, out_features, bond_dimension=8):
+        """Compute the structural parameter count without allocating or sizing a workspace."""
+        a = integer(in_features, "in_features", 1)
+        b = integer(out_features, "out_features", 1)
+        _, shapes = _tensor_train_shapes(*_feature_modes(a, b), bond_dimension)
+        return sum(math.prod(shape) for shape in shapes)
 
     def __post_init__(self):
         ins, outs = (
@@ -67,24 +103,7 @@ class TensorTrainPlan:
         bf = b if self.out_features is None else integer(self.out_features, "out_features", 1)
         if af > a or bf > b:
             raise ValidationError("Feature dimensions cannot exceed the physical modes.")
-        if isinstance(self.bond_dimension, (int, np.integer)):
-            cap = integer(self.bond_dimension, "bond_dimension", 1)
-            caps = (cap,) * (len(ins) - 1)
-        else:
-            caps = _modes(self.bond_dimension, "bond_dimension", allow_empty=len(ins) == 1)
-            if len(caps) != len(ins) - 1:
-                raise ValidationError("Provide one bond dimension per internal cut.")
-        pairs = tuple(i * o for i, o in zip(ins, outs, strict=True))
-        ranks = (
-            (1,)
-            + tuple(
-                min(c, math.prod(pairs[:k]), math.prod(pairs[k:])) for k, c in enumerate(caps, 1)
-            )
-            + (1,)
-        )
-        shapes = tuple(
-            (ranks[k], i, o, ranks[k + 1]) for k, (i, o) in enumerate(zip(ins, outs, strict=True))
-        )
+        ranks, shapes = _tensor_train_shapes(ins, outs, self.bond_dimension)
         params = sum(math.prod(s) for s in shapes)
         if params > self.max_work or 16 * params >= budget * 2**20:
             raise ResourceError("Tensor-train parameters exceed the work/memory budget.")

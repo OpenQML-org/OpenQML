@@ -455,3 +455,26 @@ def test_automatic_quantum_cell_budget_is_portable_and_revalidates_cache(monkeyp
     monkeypatch.setattr(_serialization, "circuit_operation_budget", lambda limit=None: 300_000)
     if equivalent.compile() is not cached:
         pytest.fail("Equivalent cells should reuse their compiled plan.")
+
+
+def test_automatic_architecture_layout_and_fingerprint_do_not_depend_on_host_ram(monkeypatch):
+    import openqml.compute.kernel as kernel
+
+    # More than the old fixed one-million-parameter default, without materializing weights.
+    monkeypatch.setattr(kernel, "_available_memory", lambda: 2 * 2**30)
+    first = q.HybridArchitecture(
+        1100,
+        2,
+        hidden_features=1024,
+        depth=1,
+        projection_policy="dense",
+        quantum=q.QuantumCellSpec(kind="hardware-efficient", num_qubits=2),
+    )
+    if sum(__import__("math").prod(p.shape) for p in first.parameters) <= 1_000_000:
+        pytest.fail("The test did not reach the previous architecture limit.")
+    monkeypatch.setattr(kernel, "_available_memory", lambda: 2**29)
+    second = q.HybridArchitecture.from_dict(first.to_dict())
+    if second.fingerprint != first.fingerprint or second.max_memory_mb == first.max_memory_mb:
+        pytest.fail("Portable model identity changed with available RAM.")
+    if second.to_dict()["max_memory_mb"] is not None:
+        pytest.fail("An automatically selected host budget leaked into the model schema.")

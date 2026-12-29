@@ -13,6 +13,7 @@ from ..compute._cache import SingleFlightCache
 from ..compute.kernel import _available_memory, get_compute_kernel, memory_budget
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES
+from ..ir._serialization import resolve_operation_limit
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import (
     _EFFECT_EXEMPT_GATES,
@@ -1270,7 +1271,7 @@ def plan_execution(
     max_memory_mb=None,
     max_qubits=None,
     max_branches=256,
-    max_operations=100_000,
+    max_operations=None,
     max_work=1_000_000,
     max_pauli_terms=4096,
     max_bond_dimension=256,
@@ -1278,8 +1279,8 @@ def plan_execution(
 ):
     """Plan before allocating quantum states; selection is inspectable and bounded.
 
-    Automatic memory uses one quarter of observed host/container availability,
-    capped at 4 GiB. No fixed source-width ceiling applies unless requested.
+    Automatic memory uses one quarter of observed host/container availability.
+    No fixed source-width ceiling applies unless requested.
     MPS admission uses structural upper bounds and disables truncation. It can
     reject circuits whose actual bond ranks would be lower. Selection never
     retries an execution failure with an unbudgeted algorithm.
@@ -1292,7 +1293,7 @@ def plan_execution(
     ):
         raise ValidationError("Unknown execution method or device (CPU, GPU, auto).")
     _require_circuit(circuit)
-    integer(max_operations, "max_operations", 1)
+    max_operations = resolve_operation_limit(max_operations)
     integer(max_work, "max_work", 1)
     integer(max_pauli_terms, "max_pauli_terms", 1)
     integer(max_bond_dimension, "max_bond_dimension", 1)

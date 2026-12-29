@@ -304,7 +304,7 @@ class PortfolioAllocation:
 
     def summary(self) -> str:
         """Return a concise classical portfolio summary string."""
-        active = int(np.sum(np.asarray(self.weights) > 1e-6))
+        active = int(np.sum(np.abs(np.asarray(self.weights)) > 1e-6))
         mode_label = self.mode_used
         return (
             f"PortfolioAllocation(mode={mode_label}, active_assets={active}, "
@@ -706,8 +706,16 @@ class QuantPortfolioOptimizer:
         cov: Any = None,
         prices: Any = None,
         prev_weights: Any = None,
+        asset_bounds=None,
+        linear_constraints=None,
     ) -> PortfolioAllocation:
-        """Compute constrained portfolio weights from returns, prices, or covariance."""
+        """Optimize portfolio weights with optional per-asset and linear exposure bounds.
+
+        asset_bounds overrides the scalar bounds with a lower/upper pair of arrays
+        or scalars. linear_constraints accepts scipy.optimize.LinearConstraint
+        objects with one column per asset. With cardinality, asset bounds apply to
+        selected assets; use exposure constraints for mandatory positions.
+        """
         n_sources = sum(x is not None for x in (returns, cov, prices))
         if n_sources != 1:
             raise ValidationError("Supply exactly one of returns, prices, or cov.")
@@ -769,7 +777,8 @@ class QuantPortfolioOptimizer:
             if w_prev.shape != (n,) or not np.all(np.isfinite(w_prev)):
                 raise ValidationError(f"prev_weights must be a finite vector of length {n}.")
 
-        if self.cardinality is not None:
+        structured = asset_bounds is not None or linear_constraints is not None
+        if self.cardinality is not None and not structured:
             k = self.cardinality
             if k > n:
                 raise ValidationError(f"cardinality ({k}) cannot exceed number of assets ({n}).")
@@ -778,7 +787,7 @@ class QuantPortfolioOptimizer:
                     f"Infeasible weight bounds [{self.min_weight}, {self.max_weight}] "
                     f"for cardinality={k}."
                 )
-        else:
+        elif not structured:
             if n * self.min_weight > 1.0 + 1e-12 or n * self.max_weight < 1.0 - 1e-12:
                 raise ValidationError(
                     f"Infeasible weight bounds [{self.min_weight}, {self.max_weight}] "
@@ -786,7 +795,35 @@ class QuantPortfolioOptimizer:
                 )
 
         is_quantum_path = False
-        if self.mode == "continuous" or (self.mode == "auto" and self.cardinality is None):
+        if structured:
+            from ._portfolio_constraints import constrained_allocation
+
+            candidate = None
+            if (
+                self.mode in {"hybrid", "born"}
+                and self.cardinality is not None
+                and (
+                    self.max_exact_states is not None
+                    and self.cardinality <= n
+                    and math.comb(n, self.cardinality) > self.max_exact_states
+                )
+            ):
+                prior = self._born_prior(r, mu, cov_mat)
+                candidate = mu + 0.20 * max(float(np.std(mu)), 1e-6) * (prior - 1.0 / n)
+            w, mode_used, is_quantum_path = constrained_allocation(
+                mu,
+                cov_mat,
+                w_prev,
+                risk=self.risk_aversion,
+                turnover=self.turnover_penalty,
+                cardinality=self.cardinality,
+                exact_budget=self.max_exact_states,
+                default_bounds=(self.min_weight, self.max_weight),
+                asset_bounds=asset_bounds,
+                constraints=linear_constraints,
+                candidate_mu=candidate,
+            )
+        elif self.mode == "continuous" or (self.mode == "auto" and self.cardinality is None):
             # Pure classical exact FISTA on convex QP (never claimed as quantum-enhanced)
             if self.cardinality is not None:
                 w_full = self._solve_continuous_subspace(mu, cov_mat, w_prev, min_weight=0.0)

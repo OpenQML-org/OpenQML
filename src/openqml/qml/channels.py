@@ -93,7 +93,7 @@ class QuantumChannelPlan:
     num_outputs: int = 3
     reupload: bool = True
     max_operations: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     visible_qubits: int = 0
     spec: LayerSpec = field(init=False, repr=False)
 

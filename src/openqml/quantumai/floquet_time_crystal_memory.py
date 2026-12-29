@@ -39,7 +39,7 @@ class FloquetDTCConfig:
     seed: int | None = None
     local_fields: np.ndarray | tuple[tuple[float, ...], ...] | None = None
     disorder_scale: float = 0.0
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +101,7 @@ def floquet_modes(
     period: float,
     *,
     unitary_tolerance: float = 1e-10,
-    max_memory_mb: float = 256,
+    max_memory_mb: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ordered quasienergies and orthonormal complex Schur modes."""
     duration, tolerance = real(period), real(unitary_tolerance)

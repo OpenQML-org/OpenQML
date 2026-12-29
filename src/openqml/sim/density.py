@@ -1337,7 +1337,7 @@ def _simulate(
     backend="numpy",
     like=None,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
     batch_shape=None,
     max_branches=256,
     max_loop_steps=100_000,
@@ -1346,6 +1346,8 @@ def _simulate(
 ):
     from .dense import _state_batch_shape, _TensorOps
 
+    if max_memory_mb is None:
+        max_memory_mb = memory_budget()
     integer(max_branches, "max_branches", 1)
     bindings = {} if bindings is None else bindings
     if set(bindings) != set(circuit.parameters):
@@ -1424,7 +1426,7 @@ def density_matrix(
     backend="auto",
     like=None,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
     batch_shape=None,
     max_branches=256,
     max_loop_steps=100_000,
@@ -1437,6 +1439,8 @@ def density_matrix(
     changes the graph at zero-weight branches.
     """
     _require_circuit(circuit)
+    if max_memory_mb is None:
+        max_memory_mb = memory_budget()
     if bindings is not None:
         _require_mapping(bindings)
     integer(max_branches, "max_branches", 1)
@@ -1780,7 +1784,7 @@ def execute_density(
     shots=None,
     seed=None,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
     max_branches=256,
     max_loop_steps=100_000,
     classical_bits=None,

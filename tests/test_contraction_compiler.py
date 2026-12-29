@@ -27,8 +27,8 @@ def circuit(seed=1, n=6, depth=6):
 @pytest.mark.parametrize("seed", range(4))
 def test_portfolio_reduces_arithmetic_and_preserves_independent_dense_values(seed):
     c, obs = circuit(seed), (q.PauliString("ZZZZZZ"), q.PauliString("XYZXYZ"))
-    greedy = TensorNetworkPlan(c, obs)
-    optimized = TensorNetworkPlan(c, obs, optimizer="portfolio")
+    greedy = TensorNetworkPlan(c, obs, max_memory_mb=256)
+    optimized = TensorNetworkPlan(c, obs, optimizer="portfolio", max_memory_mb=256)
     before = sum(g[6] for g in greedy._graphs)
     after = sum(g[6] for g in optimized._graphs)
     if not (after < before):
@@ -36,7 +36,10 @@ def test_portfolio_reduces_arithmetic_and_preserves_independent_dense_values(see
     expected = q.expectations(c, obs, backend="numpy")
     if not arrays_close(optimized.evaluate(), expected, atol=3e-14):
         pytest.fail("Numerical results differ.")
-    if optimized.to_dict() != TensorNetworkPlan(c, obs, optimizer="portfolio").to_dict():
+    if (
+        optimized.to_dict()
+        != TensorNetworkPlan(c, obs, optimizer="portfolio", max_memory_mb=256).to_dict()
+    ):
         pytest.fail("Unexpected result.")
     if not (optimized.working_bytes <= optimized.max_memory_mb * 2**20):
         pytest.fail("Unexpected result.")

@@ -17,7 +17,7 @@ _LOW_PRECISION = {jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)}
 
 
 class IQPQuantumLayer:
-    def __init__(self, num_qubits, *, edges=None, max_memory_mb=256, max_work=2_000_000):
+    def __init__(self, num_qubits, *, edges=None, max_memory_mb=None, max_work=2_000_000):
         self.graph = IQPGraph(num_qubits, edges, max_memory_mb, max_work)
 
     def init(self, key, *, scale=0.1, dtype=jnp.float32):
@@ -54,7 +54,7 @@ class HyperQuantumAdapter:
         edges=None,
         residual_scale=0.01,
         batch_chunk_size=256,
-        max_memory_mb=256,
+        max_memory_mb=None,
     ):
         self.features = integer(features, "features", 1)
         self.rank = integer(rank, "rank", 1)

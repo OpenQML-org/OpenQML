@@ -107,6 +107,35 @@ class NetworkOperator:
     stateful = False
     native_state = False
     uses_decode = True
+    input_lifts = ("none",)
+    entry_lifts = ("none",)
+    streaming_prefix = False
+    streaming_head = False
+    probability_output = False
+
+    def supports_input_lift(self, lift, *, entry=False):
+        """Declare which input representations this operator consumes at its position."""
+        return lift in (self.entry_lifts if entry else self.input_lifts)
+
+    def validate_output(self, width, pooling, config):
+        """Validate a terminal operator's externally visible output contract."""
+        if self.terminal and pooling == "pair-invariant":
+            raise ValidationError("Pair-invariant pooling changes the terminal output width.")
+
+    def validate_compiled_cell(self, cell, config):
+        """Check native evaluator requirements without comparing registered operator names."""
+        self.validate_cell(cell.to_spec(), config)
+        if self.native_state:
+            from .channels import QuantumChannelPlan
+
+            if not isinstance(cell, QuantumChannelPlan):
+                raise ValidationError("A stateful quantum operator requires a memory cell.")
+
+    def declare_with_resources(
+        self, hidden, readouts, config, projection, parameter, *, max_memory_mb
+    ):
+        """Optional resource-aware declaration hook; existing declarations remain valid."""
+        self.declare(hidden, readouts, config, projection, parameter)
 
     def validate(self, config):
         if config:
@@ -511,6 +540,8 @@ class _StateAttention(NetworkOperator):
 
 
 class _PairGraph(NetworkOperator):
+    input_lifts = entry_lifts = ("graph-pairs",)
+
     def validate(self, c):
         _fields(c, _PAIR_GRAPH_FIELDS)
         integer(c["edge_features"], "edge_features", 0)
@@ -538,6 +569,7 @@ class _PairGraph(NetworkOperator):
 
 class _QuantumKAN(NetworkOperator):
     uses_decode = False
+    streaming_prefix = True
 
     def validate(self, c):
         _fields(c, _KAN_FIELDS)
@@ -577,6 +609,7 @@ class _QuantumKAN(NetworkOperator):
 
 class _Memory(NetworkOperator):
     stateful = native_state = True
+    streaming_prefix = True
 
     def validate(self, c):
         _fields(c, _MEMORY_FIELDS)
@@ -635,6 +668,17 @@ class _Memory(NetworkOperator):
 class _Born(NetworkOperator):
     terminal = True
     uses_decode = False
+    probability_output = True
+    input_lifts = ("none", "graph-pairs")
+
+    def validate_output(self, width, pooling, config):
+        if (
+            width.bit_length() != config["visible_qubits"] + 1
+            or width != 1 << config["visible_qubits"]
+        ):
+            raise ValidationError("Probability output width must equal 2**visible_qubits.")
+        if pooling not in {"none", "mean", "first"}:
+            raise ValidationError("Probability outputs support none, mean or first pooling.")
 
     def validate(self, c):
         from ..ir.parameters import real
@@ -703,6 +747,21 @@ class _Born(NetworkOperator):
 class _BornMemory(_Memory):
     terminal = True
     uses_decode = False
+    streaming_prefix = False
+    streaming_head = True
+    probability_output = True
+
+    def validate_output(self, width, pooling, config):
+        _Born.validate_output(self, width, pooling, config)
+
+    def validate_compiled_cell(self, cell, config):
+        super().validate_compiled_cell(cell, config)
+        self.validate_memory(cell, config)
+
+    def declare_with_resources(
+        self, hidden, readouts, config, projection, parameter, *, max_memory_mb
+    ):
+        self.declare(hidden, readouts, config, projection, parameter, max_memory_mb=max_memory_mb)
 
     def validate(self, c):
         from ..ir.parameters import real
@@ -740,7 +799,7 @@ class _BornMemory(_Memory):
             max_memory_mb,
         )
 
-    def declare(self, hidden, readouts, c, projection, parameter, *, max_memory_mb=256):
+    def declare(self, hidden, readouts, c, projection, parameter, *, max_memory_mb=None):
         super().declare(hidden, readouts, c, projection, parameter)
         if c["measurement"] == "povm":
             plan = self._povm(c, max_memory_mb)
@@ -919,8 +978,13 @@ class OperatorContext:
         )
 
 
+class _Pointwise(NetworkOperator):
+    input_lifts = ("none", "graph-pairs")
+    streaming_prefix = True
+
+
 for _name, _operator in (
-    ("pointwise", NetworkOperator()),
+    ("pointwise", _Pointwise()),
     ("convolution", _Convolution()),
     ("attention", _Attention()),
     ("graph", _Graph()),

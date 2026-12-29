@@ -72,7 +72,7 @@ class CardinalityProblem:
     linear: object
     cardinality: int
     offset: float = 0
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
 
     def __post_init__(self):
         linear = _fixed(self.linear)
@@ -269,7 +269,7 @@ class PortfolioSelection:
     fees: object = 0
     turnover: float = 0
     ridge: float = 0
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     problem: CardinalityProblem = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -303,6 +303,7 @@ class PortfolioSelection:
             self, "problem", CardinalityProblem(matrix, linear, k, offset, self.max_memory_mb)
         )
         object.__setattr__(self, "cardinality", k)
+        object.__setattr__(self, "max_memory_mb", self.problem.max_memory_mb)
         for name, value in (
             ("expected_returns", mean),
             ("covariance", covariance),

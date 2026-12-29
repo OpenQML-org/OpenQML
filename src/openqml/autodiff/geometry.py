@@ -48,7 +48,7 @@ class QuantumMetricPlan:
     circuit: object
     parameters: tuple | None = None
     max_qubits: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_work: int = 1_000_000
     _plans: tuple = field(init=False, repr=False)
     _row_mib: float = field(init=False, repr=False)
@@ -295,7 +295,7 @@ class QuantumMetricPlan:
 
 
 def quantum_metric(
-    circuit, *, parameters=None, max_qubits=None, max_memory_mb=256, max_work=1_000_000
+    circuit, *, parameters=None, max_qubits=None, max_memory_mb=None, max_work=1_000_000
 ):
     """Prepare matrix-free metric products and damped natural-gradient solves."""
     return QuantumMetricPlan(circuit, parameters, max_qubits, max_memory_mb, max_work)

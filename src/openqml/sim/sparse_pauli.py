@@ -213,7 +213,7 @@ class SparsePauliPlan:
     max_error: float = 0.0
     max_terms: int = 4096
     coefficient_cutoff: float = 0.0
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_work: int = 2_000_000
     max_operations: int = 100_000
     max_qubits: int | None = None

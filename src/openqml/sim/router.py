@@ -27,6 +27,7 @@ from typing import Any
 import numpy as np
 
 from .._math import as_ir_circuit
+from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError
 from ..ir.core import LOOP_OPERATIONS, UNITARY_GATES, Circuit, Operation, integer
 from ..ir.observables import (
@@ -73,7 +74,7 @@ class MemoryBudgetExceededError(ResourceError, MemoryError):
 
 @dataclass(frozen=True)
 class RouterConfig:
-    max_memory_mb: float = 2048.0
+    max_memory_mb: float | None = None
     eps_target: float = 1e-4
     sv_max_qubits: int | None = None
     ext_stab_min_qubits: int = 17
@@ -108,6 +109,7 @@ class RouterConfig:
                 object.__setattr__(self, "force_engine", EngineKind(self.force_engine))
             except (TypeError, ValueError) as exc:
                 raise ValidationError(f"Unknown simulator engine {self.force_engine!r}.") from exc
+        object.__setattr__(self, "max_memory_mb", memory_budget(self.max_memory_mb))
         if not math.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0.0:
             raise ValidationError(
                 f"max_memory_mb must be finite and > 0; got {self.max_memory_mb!r}."

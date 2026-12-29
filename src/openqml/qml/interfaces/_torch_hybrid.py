@@ -74,7 +74,7 @@ class IQPQuantumLayer(nn.Module):
         init_scale=0.1,
         dtype=None,
         device=None,
-        max_memory_mb=256,
+        max_memory_mb=None,
         max_work=2_000_000,
     ):
         super().__init__()
@@ -149,7 +149,7 @@ class HyperQuantumAdapter(nn.Module):
         batch_chunk_size=256,
         dtype=None,
         device=None,
-        max_memory_mb=256,
+        max_memory_mb=None,
     ):
         super().__init__()
         dtype = torch.get_default_dtype() if dtype is None else dtype

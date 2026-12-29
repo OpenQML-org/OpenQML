@@ -426,7 +426,7 @@ def _run_flat_fast(flat_program, program, raw, assignment, ops, statistics=None)
 class TensorNetworkPlan:
     circuit: object
     observables: tuple
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_work: int = 1_000_000
     max_operations: int = 100_000
     max_slices: int = 64
@@ -445,6 +445,7 @@ class TensorNetworkPlan:
     _reuse_bytes: int = field(init=False, repr=False)
     _programs: tuple = field(init=False, repr=False)
     _flat_programs: tuple = field(init=False, repr=False)
+    _automatic_memory: bool = field(init=False, repr=False)
 
     def __post_init__(self):
         if type(self.rematerialize) is not bool:
@@ -575,6 +576,7 @@ class TensorNetworkPlan:
             ("_reuse_bytes", reuse_bytes),
             ("active_parameters", tuple(sorted(active))),
             ("planning_work", work),
+            ("_automatic_memory", self.max_memory_mb is None),
             ("max_memory_mb", budget),
         ):
             object.__setattr__(self, name, value)
@@ -584,7 +586,9 @@ class TensorNetworkPlan:
         return max(
             0,
             int(
-                memory_budget(self.max_memory_mb) * 2**20 - self._metadata_bytes - self._reuse_bytes
+                memory_budget(None if self._automatic_memory else self.max_memory_mb) * 2**20
+                - self._metadata_bytes
+                - self._reuse_bytes
             )
             // max(1, self.working_bytes - self._metadata_bytes - self._reuse_bytes),
         )
@@ -806,7 +810,8 @@ class TensorNetworkPlan:
         if (
             rows > self.batch_capacity
             or 8 * rows * (num_bindings + len(self.observables))
-            > memory_budget(self.max_memory_mb) * 2**20 - self._metadata_bytes
+            > memory_budget(None if self._automatic_memory else self.max_memory_mb) * 2**20
+            - self._metadata_bytes
         ):
             raise ResourceError("Tensor network batch exceeds max_memory_mb; reduce the batch.")
 

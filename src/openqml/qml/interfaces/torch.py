@@ -101,7 +101,7 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         device=None,
         init_scale=0.1,
         max_qubits=None,
-        max_memory_mb=256,
+        max_memory_mb=None,
         backend=None,
         batch_chunk_size=None,
         checkpoint_interval=None,
@@ -584,7 +584,7 @@ class QuantumConv2d(nn.Module):
         dtype=None,
         device=None,
         backend=None,
-        max_memory_mb=256,
+        max_memory_mb=None,
     ):
         super().__init__()
         if device is None:

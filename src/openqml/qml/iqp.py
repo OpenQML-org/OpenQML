@@ -24,7 +24,7 @@ from ..sim.dense import _TensorOps
 class IQPGraph:
     num_qubits: int
     edges: tuple | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_work: int = 2_000_000
     _groups: tuple = field(init=False, repr=False, compare=False)
     _order: tuple = field(init=False, repr=False, compare=False)

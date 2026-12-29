@@ -3,7 +3,8 @@
 import re
 
 from ..errors import conversion_error
-from ..ir._serialization import register_bit_budget
+from ..ir._serialization import register_bit_budget, resolve_serialization_limit
+from ..ir._traversal import run_frames
 from ..ir.core import integer
 
 _DECIMAL = r"[0-9](?:_?[0-9])*"
@@ -49,8 +50,12 @@ def unsigned_literal(text, location=None):
 _CLEAN_SCAN_RE = re.compile(r"""//[^\n]*|/\*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|["']""")
 
 
-def clean_source(text, max_source_bytes=2_000_000):
-    integer(max_source_bytes, "max_source_bytes", 1)
+def clean_source(text, max_source_bytes=None):
+    max_source_bytes = (
+        resolve_serialization_limit()
+        if max_source_bytes is None
+        else integer(max_source_bytes, "max_source_bytes", 1)
+    )
     if not isinstance(text, str):
         raise conversion_error("SOURCE_TYPE", "OpenQASM source must be a string.")
     if len(text) > max_source_bytes:
@@ -135,7 +140,8 @@ def expand_includes(text, include_paths, version, max_source_bytes, max_include_
     """Inline custom files from explicit roots with cumulative read/expansion limits."""
     from pathlib import Path
 
-    integer(max_include_depth, "max_include_depth")
+    if max_include_depth is not None:
+        integer(max_include_depth, "max_include_depth")
     if isinstance(include_paths, (str, bytes)):
         raise conversion_error("INCLUDE_PATH", "include_paths must be a sequence of directories.")
     try:
@@ -168,7 +174,7 @@ def expand_includes(text, include_paths, version, max_source_bytes, max_include_
                 raise conversion_error(
                     "INCLUDE_PATH", "Custom includes require explicit include_paths."
                 )
-            if len(stack) >= max_include_depth:
+            if max_include_depth is not None and len(stack) >= max_include_depth:
                 raise conversion_error(
                     "INCLUDE_DEPTH_LIMIT", "Custom include nesting exceeds max_include_depth."
                 )
@@ -201,7 +207,11 @@ def expand_includes(text, include_paths, version, max_source_bytes, max_include_
                 raise conversion_error(
                     "SOURCE_LIMIT", "Source and included files exceed max_source_bytes."
                 )
-            remaining -= len(payload)
+            remaining -= len(payload) + 2
+            if remaining < 0:
+                raise conversion_error(
+                    "SOURCE_LIMIT", "Source and included files exceed max_source_bytes."
+                )
             try:
                 child = clean_source(payload.decode("utf-8"), max_source_bytes)
             except UnicodeError as exc:
@@ -210,7 +220,7 @@ def expand_includes(text, include_paths, version, max_source_bytes, max_include_
                 (
                     code[end : match.start()],
                     "\n",
-                    expand(child, resolved.parent, stack + (resolved,)),
+                    (yield (child, resolved.parent, stack + (resolved,))),
                     "\n",
                 )
             )
@@ -218,12 +228,7 @@ def expand_includes(text, include_paths, version, max_source_bytes, max_include_
         pieces.append(code[end:])
         return "".join(pieces)
 
-    try:
-        output = expand(text, None, ())
-    except RecursionError as exc:
-        raise conversion_error(
-            "INCLUDE_DEPTH_LIMIT", "Include nesting exceeds the Python recursion limit."
-        ) from exc
+    output = run_frames(expand, text, None, ())
     if len(output.encode("utf-8")) > max_source_bytes:
         raise conversion_error("SOURCE_LIMIT", "Expanded source exceeds max_source_bytes.")
     return output

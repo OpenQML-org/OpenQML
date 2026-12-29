@@ -13,6 +13,7 @@ from ..errors import (
     _require_mapping,
     conversion_error,
 )
+from ..ir._serialization import load_json, resolve_operation_limit, resolve_serialization_limit
 from ..ir.core import Circuit
 from ..ir.parameters import real
 
@@ -27,11 +28,11 @@ def detect_framework(value):
 
             return f"openqasm{validate_header(clean_source(value))}"
         if stripped.startswith("{"):
-            import json
-
             try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError:
+                parsed = load_json(
+                    stripped, resolve_serialization_limit(), label="Circuit detection"
+                )
+            except ValidationError:
                 parsed = None
             if isinstance(parsed, dict) and parsed.get("schema") in {
                 "openqml.ir",
@@ -82,18 +83,23 @@ class QuantumProgram:
         *,
         version=None,
         include_paths=(),
-        max_source_bytes=2_000_000,
-        max_operations=100_000,
+        max_source_bytes=None,
+        max_operations=None,
         max_register_bits=None,
         max_depth=64,
         max_matrix_qubits=None,
-        max_include_depth=16,
+        max_include_depth=None,
     ):
         from ..ir.core import integer
         from ._qasm import check_literal_registers, clean_source, expand_includes, validate_header
         from .adapters._common import dependency
 
-        integer(max_operations, "max_operations", 1)
+        max_operations = resolve_operation_limit(max_operations)
+        max_source_bytes = (
+            resolve_serialization_limit()
+            if max_source_bytes is None
+            else integer(max_source_bytes, "max_source_bytes", 1)
+        )
         integer(max_depth, "max_depth")
         if max_matrix_qubits is not None:
             max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)

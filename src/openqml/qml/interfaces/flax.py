@@ -56,7 +56,7 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
     dtype: object = jnp.float32
     init_scale: float = 0.1
     max_qubits: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     backend: object = None
     batch_chunk_size: int | None = None
     checkpoint_interval: int | str | None = None
@@ -236,7 +236,7 @@ class IQPQuantumLayer(nn.Module):
     edges: tuple | None = None
     dtype: object = jnp.float32
     init_scale: float = 0.1
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
 
     @nn.compact
     def __call__(self, inputs):
@@ -256,7 +256,7 @@ class HyperQuantumAdapter(nn.Module):
     edges: tuple | None = None
     residual_scale: float = 0.01
     batch_chunk_size: int | None = 256
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     dtype: object = jnp.float32
 
     @nn.compact

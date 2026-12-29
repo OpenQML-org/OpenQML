@@ -4,6 +4,7 @@ import operator
 import re
 
 from ...errors import conversion_error
+from ...ir._traversal import run_generator_frames
 from .._qasm import _DECIMAL, _UNSIGNED_LITERAL, decimal_integer, unsigned_literal
 from ._classical_predicate import _BitVectors
 
@@ -66,14 +67,14 @@ class _Parser:
         self.bdd.charge(max(1, value.bit_length()))
         return unsigned_bits(value), value
 
-    def primary(self, depth):
+    def primary(self):
         token = self.take()
         if token == "(":
-            result = self.expression(depth=depth + 1)
+            result = yield self.expression()
             self.take(")")
             return result
         if token in {"!", "~"}:
-            bits, literal = self.expression(11, depth + 1)
+            bits, literal = yield self.expression(11)
             if token == "!":
                 return (self.bdd.apply("xor", self.bdd.truth(bits), 1),), None
             if literal is not None:
@@ -93,7 +94,7 @@ class _Parser:
                 width = decimal_integer(size, self.bdd.location)
                 self.take("]")
             self.take("(")
-            bits, _ = self.expression(depth=depth + 1)
+            bits, _ = yield self.expression()
             self.take(")")
             if token == "bool":
                 return (self.bdd.truth(bits),), None
@@ -106,7 +107,7 @@ class _Parser:
         start, width = self.registers[token]
         if self.token == "[":
             self.take("[")
-            index, literal = self.expression(depth=depth + 1)
+            index, literal = yield self.expression()
             self.take("]")
             if literal is not None:
                 if literal >= width:
@@ -120,10 +121,8 @@ class _Parser:
             return self.vectors.shift(bits, index, index=True)[:1], None
         return bits, None
 
-    def expression(self, minimum=1, depth=0):
-        if depth >= 64:
-            self.fail("Classical expression nesting exceeds 64 levels.", "EXPRESSION_LIMIT")
-        left, literal = self.primary(depth)
+    def expression(self, minimum=1):
+        left, literal = yield self.primary()
         while (precedence := _PRECEDENCE.get(self.token, 0)) >= minimum:
             op = self.take()
             if op in {"&&", "||"}:
@@ -131,12 +130,14 @@ class _Parser:
                 reachable = self.bdd.reachable
                 needed = condition if op == "&&" else self.bdd.apply("xor", condition, 1)
                 self.bdd.reachable = self.bdd.apply("and", reachable, needed)
-                right, _ = self.expression(precedence + 1, depth + 1)
-                self.bdd.reachable = reachable
+                try:
+                    right, _ = yield self.expression(precedence + 1)
+                finally:
+                    self.bdd.reachable = reachable
                 logic = "and" if op == "&&" else "or"
                 left, literal = (self.bdd.apply(logic, condition, self.bdd.truth(right)),), None
             else:
-                right, other = self.expression(precedence + 1, depth + 1)
+                right, other = yield self.expression(precedence + 1)
                 left, literal = self.binary(op, left, right, literal, other)
         return left, literal
 
@@ -178,7 +179,7 @@ class _Parser:
 
 def expression_bits(text, registers, bdd, *, known_zero=frozenset()):
     parser = _Parser(text, registers, bdd, known_zero)
-    bits, _ = parser.expression()
+    bits, _ = run_generator_frames(parser.expression())
     if parser.token:
         parser.fail(f"Unexpected {parser.token!r} in a classical expression.")
     return bits
