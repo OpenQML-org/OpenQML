@@ -358,3 +358,36 @@ def test_hybrid_projections_accept_jax_mixed_precision_inputs():
     )
     if not (bool(jnp.isfinite(result).all())):
         pytest.fail("Unexpected result.")
+
+
+def test_automatic_resource_capacity_inherits_nested_container_limits(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import psutil
+
+    from openqml.compute.kernel import _available_memory, resolve_memory_budget_bytes
+    from openqml.ir._serialization import resolve_operation_limit
+
+    gib = 2**30
+    files = {
+        "/proc/self/cgroup": "0::/team/work",
+        "/sys/fs/cgroup/memory.max": str(8 * gib),
+        "/sys/fs/cgroup/memory.current": str(gib),
+        "/sys/fs/cgroup/team/memory.max": str(2 * gib),
+        "/sys/fs/cgroup/team/memory.current": str(gib // 2),
+    }
+
+    def read(path, *args, **kwargs):
+        if str(path) not in files:
+            raise FileNotFoundError(str(path))
+        return files[str(path)]
+
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=100 * gib))
+    if _available_memory() != 3 * gib // 2:
+        pytest.fail("Parent cgroup memory limit was ignored.")
+    if resolve_memory_budget_bytes() != 3 * gib // 4:
+        pytest.fail("Automatic budget did not follow container availability.")
+    if resolve_operation_limit() <= 100_000 or resolve_operation_limit(25) != 25:
+        pytest.fail("Operation capacity must follow resources or the caller's explicit limit.")

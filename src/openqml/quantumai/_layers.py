@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from ..errors import ResourceError, ValidationError
+from ..ir._serialization import resolve_operation_limit
 from ..ir.core import CircuitBuilder, integer
 from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
 from ..ir.parameters import Parameter
@@ -19,7 +20,7 @@ def hardware_efficient_layer_spec(
     input_layers: int = 0,
     observables: Iterable[PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian]
     | None = None,
-    max_operations: int = 100_000,
+    max_operations: int | None = None,
 ) -> LayerSpec:
     """Build the character encoder's RZ–RY–RZ and CNOT-ring circuit as a layer.
 
@@ -34,7 +35,7 @@ def hardware_efficient_layer_spec(
     if input_layers > layers:
         raise ValidationError("input_layers cannot exceed layers.")
     gates = layers * n * (4 if n > 1 else 3)
-    if gates > integer(max_operations, "max_operations", 1):
+    if gates > resolve_operation_limit(max_operations):
         raise ResourceError("Quantum AI layer construction exceeds max_operations.")
 
     count = 3 * n * layers

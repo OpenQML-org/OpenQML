@@ -254,3 +254,18 @@ def test_finance_init_pyi_stub_matches_all_exports() -> None:
         "QuantumSwaptionResult",
     ):
         assert hasattr(finance, sym), f"{sym} not resolvable from openqml.finance"
+
+
+def test_clopper_pearson_extreme_tails_do_not_round_to_zero_or_one():
+    from scipy.special import betainc
+
+    from openqml.finance.rough_vol_iqae import clopper_pearson_interval
+
+    alpha = 1e-30
+    lower, upper = clopper_pearson_interval(30, 100, alpha)
+    if not (0 < lower < upper < 1):
+        pytest.fail("The interval lost a representable tail.")
+    if not math.isclose(betainc(30, 71, lower), alpha / 2, rel_tol=1e-9, abs_tol=0):
+        pytest.fail("Inaccurate lower binomial tail.")
+    if not math.isclose(betainc(70, 31, 1 - upper), alpha / 2, rel_tol=1e-9, abs_tol=0):
+        pytest.fail("Inaccurate upper binomial tail.")

@@ -49,6 +49,27 @@ def circuit_operation_budget(limit=None):
     return capacity if limit is None else min(capacity, integer(limit, "max_operations"))
 
 
+def resolve_operation_limit(limit=None, *, minimum=1):
+    """Resolve an automatic construction budget or validate a caller-chosen limit."""
+    from .core import integer
+
+    return (
+        circuit_operation_budget() if limit is None else integer(limit, "max_operations", minimum)
+    )
+
+
+def resolve_serialization_limit(limit=None):
+    """Allow text plus decoded metadata within the active workspace policy."""
+    from ..compute.kernel import resolve_memory_budget_bytes
+    from .core import integer
+
+    return (
+        max(1, resolve_memory_budget_bytes() // 4)
+        if limit is None
+        else integer(limit, "max_bytes", 1)
+    )
+
+
 def _deep_json_load(text, decoder):
     """Fallback for JSON nesting beyond the interpreter's recursive decoder."""
     stack = []

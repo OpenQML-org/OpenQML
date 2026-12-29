@@ -9,6 +9,7 @@ coarse blocks; evaluation therefore uses a general circuit execution engine.
 from dataclasses import dataclass, field
 
 from ..errors import ResourceError, ValidationError
+from ..ir._serialization import resolve_operation_limit
 from ..ir.core import CircuitBuilder, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import Parameter
@@ -23,7 +24,7 @@ class MultiscalePlan:
     num_outputs: int = 3
     disentangle: bool = True
     reupload: bool = True
-    max_operations: int = 100_000
+    max_operations: int | None = None
     _initial_reupload: bool = field(default=False, kw_only=True, repr=False)
     _preserve_old_pooling: bool = field(default=False, kw_only=True, repr=False)
     spec: LayerSpec = field(init=False, repr=False)
@@ -35,7 +36,7 @@ class MultiscalePlan:
         k = min(integer(self.bond_qubits, "bond_qubits", 1), n)
         integer(self.depth, "depth", 1)
         outputs = integer(self.num_outputs, "num_outputs", 1)
-        integer(self.max_operations, "max_operations", 1)
+        object.__setattr__(self, "max_operations", resolve_operation_limit(self.max_operations))
         if type(self.disentangle) is not bool or type(self.reupload) is not bool:
             raise ValidationError("disentangle and reupload must be booleans.")
         if outputs.bit_length() > 2 * k:

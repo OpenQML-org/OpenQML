@@ -458,9 +458,13 @@ def _operation_location(path):
     )
 
 
-def _check_circuit_limits(circuit, *, max_operations=100_000, max_depth=None):
+def _check_circuit_limits(circuit, *, max_operations=None, max_depth=None):
     """Bound work before recursive transforms or parameter traversal start."""
     _require_circuit(circuit)
+    if max_operations is None:
+        from ._serialization import circuit_operation_budget
+
+        max_operations = circuit_operation_budget()
     integer(max_operations, "max_operations")
     if max_depth is not None:
         integer(max_depth, "max_depth")
@@ -530,7 +534,7 @@ def _fold_phase(
 
 
 def decompose(
-    circuit: Circuit, *, basis=PORTABLE_BASIS, max_operations=100_000, max_depth=None
+    circuit: Circuit, *, basis=PORTABLE_BASIS, max_operations=None, max_depth=None
 ) -> Circuit:
     """Lower to a requested gate set, preserving symbolic angles and full phase.
 
@@ -544,6 +548,10 @@ def decompose(
         raise ValidationError(
             "basis must be a nonempty collection of supported unitary gate names."
         )
+    if max_operations is None:
+        from ._serialization import circuit_operation_budget
+
+        max_operations = circuit_operation_budget()
     _check_circuit_limits(circuit, max_operations=max_operations, max_depth=max_depth)
     if basis == UNITARY_GATES:
         return circuit

@@ -9,7 +9,8 @@ import numpy as np
 from .._random import resolve_seed
 from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError, _as_tuple
-from ..ir.core import Circuit, CircuitBuilder, integer
+from ..ir._serialization import resolve_operation_limit
+from ..ir.core import Circuit, CircuitBuilder
 from ..ir.parameters import real
 from ..sim.amplitude import AmplitudeEstimationPlan, AmplitudeOracle
 from ._array import Ops, admission
@@ -33,7 +34,7 @@ class PayoffOraclePlan:
     control_values: object = None
     control_expectation: float | None = None
     control_coefficient: float = 1
-    max_operations: int = 100_000
+    max_operations: int | None = None
     max_memory_mb: float = 256
     _oracle: object = field(default=None, init=False, repr=False, compare=False)
     offset: float = field(init=False)
@@ -56,7 +57,7 @@ class PayoffOraclePlan:
         ):
             raise ValidationError("Payoff entries must match every q0-MSB scenario basis state.")
         memory, discount = memory_budget(self.max_memory_mb), real(self.discount)
-        limit = integer(self.max_operations, "max_operations", 1)
+        limit = resolve_operation_limit(self.max_operations)
         admission(12 * len(values), memory, work=8 * len(values) * len(values).bit_length())
         if discount <= 0:
             raise ValidationError("Discount must be positive.")

@@ -191,8 +191,6 @@ _STATIC_DECOMP_RULES = {
     "iswap": ("swap", "s", "s", "cz"),
 }
 _U_SHORTCUT_GATES = frozenset({"rx", "ry", "rz", "p"})
-_MAX_DECOMP_OPS = 100_000
-_MAX_DECOMP_DEPTH = 64
 _MAX_SUMMARY_CACHE = 4096
 
 _CIRCUIT_SUMMARY_CACHE: dict[int, tuple[weakref.ref, "_CircuitSummary"]] = {}
@@ -253,7 +251,6 @@ def _get_circuit_summary(circuit):
     max_depth = 0
     non_unitary = 0
     counts: dict[str, int] = {}
-    pending = None
 
     for op in ops:
         name = op.name
@@ -270,74 +267,36 @@ def _get_circuit_summary(circuit):
                 has_effects = True
         if op.blocks:
             has_blocks = True
-            if pending is None:
-                pending = []
-            for block in op.blocks:
-                pending.append((block, 1))
 
-    if pending is not None:
-        height_memo = {}
-
-        def _dag_height(node):
-            nid = id(node)
-            cached_h = height_memo.get(nid)
-            if cached_h is not None:
-                return cached_h
-            best = 0
-            for child_op in node.operations:
-                if child_op.blocks:
-                    for sub in child_op.blocks:
-                        h = 1 + _dag_height(sub)
-                        if h > best:
-                            best = h
-            height_memo[nid] = best
-            return best
-
-        max_depth = _dag_height(circuit)
-        block_memo: dict[int, tuple[int, int, dict[str, int]]] = {}
-        active_blocks: set[int] = {cid}
-
-        def _block_stats(body: Circuit) -> tuple[int, int, dict[str, int]]:
-            bid = id(body)
-            cached = block_memo.get(bid)
-            if cached is not None:
-                return cached
-            if bid in active_blocks:
-                return 0, 0, {}
-            active_blocks.add(bid)
-            bops = body.operations
-            b_total = len(bops)
+    if has_blocks:
+        # Aggregate the immutable DAG bottom-up without Python recursion.
+        # Shared blocks are counted once in the memo but once per call site
+        # in the expanded totals.
+        memo = {}
+        for body in circuit._postorder_blocks():
+            height = 0
+            b_total = len(body.operations)
             b_non_unitary = 0
-            b_counts: dict[str, int] = {}
-            for bop in bops:
-                bname = bop.name
-                if bname in UNITARY_GATES:
-                    bkey = (
-                        ("unitary:1" if len(bop.qubits) == 1 else "unitary:multi")
-                        if bname == "unitary"
-                        else bname
+            b_counts = {}
+            for op in body.operations:
+                if op.name in UNITARY_GATES:
+                    key = (
+                        ("unitary:1" if len(op.qubits) == 1 else "unitary:multi")
+                        if op.name == "unitary"
+                        else op.name
                     )
-                    b_counts[bkey] = b_counts.get(bkey, 0) + 1
+                    b_counts[key] = b_counts.get(key, 0) + 1
                 else:
                     b_non_unitary += 1
-                if bop.blocks:
-                    for child in bop.blocks:
-                        c_total, c_non_u, c_counts = _block_stats(child)
-                        b_total += c_total
-                        b_non_unitary += c_non_u
-                        for ck, cv in c_counts.items():
-                            b_counts[ck] = b_counts.get(ck, 0) + cv
-            active_blocks.remove(bid)
-            res = (b_total, b_non_unitary, b_counts)
-            block_memo[bid] = res
-            return res
-
-        for body, _depth in pending:
-            b_total, b_non_u, b_counts = _block_stats(body)
-            total_ops += b_total
-            non_unitary += b_non_u
-            for bk, bv in b_counts.items():
-                counts[bk] = counts.get(bk, 0) + bv
+                for child in op.blocks:
+                    h, ct, cn, cc = memo[id(child)]
+                    height = max(height, h + 1)
+                    b_total += ct
+                    b_non_unitary += cn
+                    for key, count in cc.items():
+                        b_counts[key] = b_counts.get(key, 0) + count
+            memo[id(body)] = (height, b_total, b_non_unitary, b_counts)
+        max_depth, total_ops, non_unitary, counts = memo[cid]
 
     summary = _CircuitSummary(
         has_effects,
@@ -402,7 +361,10 @@ def _basis_expansion_table(basis):
 
 def _is_decomposable_fast(summary, basis, full_basis):
     """Return True if circuit is guaranteed to pass decompose(circuit, basis=basis)."""
-    if summary.max_depth > _MAX_DECOMP_DEPTH or summary.total_ops > _MAX_DECOMP_OPS:
+    from ..ir._serialization import circuit_operation_budget
+
+    limit = circuit_operation_budget()
+    if summary.total_ops > limit:
         return False
     if basis == full_basis:
         return True
@@ -413,7 +375,7 @@ def _is_decomposable_fast(summary, basis, full_basis):
         if factor is None:
             return False
         expanded += factor * count
-        if expanded > _MAX_DECOMP_OPS:
+        if expanded > limit:
             return False
     return True
 

@@ -16,7 +16,6 @@ from openqml.interop.dynamic_lowering import (
     DynamicControlFlowLowerer,
     DynamicProgramIR,
     ForLoopBlock,
-    IfElseBlock,
 )
 from openqml.interop.dynamic_lowering import (
     _eval_numeric_expr as dyn_eval_expr,
@@ -76,26 +75,52 @@ def test_openqasm_include_traversal_and_cycles(tmp_path: Path):
     assert exc_cyc.value.diagnostics[0].code == "INCLUDE_CYCLE"
 
 
-def test_dynamic_lowering_deep_nesting_rejected():
+def test_dynamic_lowering_deep_nesting_and_explicit_budgets():
+    depth = 1200
     deep_if = (
         "OPENQASM 3.0;\nqubit[1] q;\nbit[1] c;\n"
-        + ("if (c[0] == 1) {\n" * 200)
+        + ("if (c[0] == 0) {\n" * depth)
         + "x q[0];\n"
-        + ("}\n" * 200)
+        + ("}\n" * depth)
+        + "measure q[0] -> c[0];"
     )
     with pytest.raises(ValidationError, match="max_depth"):
-        DynamicProgramIR.from_openqasm3(deep_if)
-
-    # Programmatic deep IfElseBlock nesting must fail cleanly in unroll & export
-    stmt: object = DynamicProgramIR(1, 1).gate("x", 0).operations[0]
-    for _ in range(150):
-        stmt = IfElseBlock(clbit=0, value=1, then_ops=(stmt,))
-    prog = DynamicProgramIR(num_qubits=1, num_clbits=1, operations=(stmt,))
+        DynamicProgramIR.from_openqasm3(deep_if, max_depth=64)
     lowerer = DynamicControlFlowLowerer()
-    with pytest.raises(ValidationError, match="depth"):
-        lowerer.unroll_loops(prog)
-    with pytest.raises(ValidationError, match="depth"):
-        lowerer.lower_to_openqasm3(prog)
+    program = DynamicProgramIR.from_openqasm3(deep_if)
+    unrolled = lowerer.unroll_loops(program)
+    exported = lowerer.lower_to_openqasm3(unrolled)
+    if exported.count("if (") != depth:
+        pytest.fail("Deep control-flow export lost branches.")
+    counts, _ = lowerer.simulate_dynamic(DynamicProgramIR.from_openqasm3(exported), shots=2, seed=5)
+    if counts != {"1": 2}:
+        pytest.fail("Deep dynamic execution did not preserve the measurement.")
+    with pytest.raises(ValidationError, match="max_unroll_ops"):
+        DynamicControlFlowLowerer(max_unroll_ops=100).unroll_loops(program)
+    with pytest.raises(ValidationError, match="statement budget"):
+        DynamicControlFlowLowerer(max_unroll_ops=100).lower_to_openqasm3(program)
+    with pytest.raises(ValidationError, match="max_source_bytes"):
+        DynamicProgramIR.from_openqasm3(deep_if, max_source_bytes=100)
+
+
+def test_dynamic_lowering_charges_structural_work_and_preserves_custom_gates():
+    lowerer = DynamicControlFlowLowerer(max_unroll_ops=5)
+    program = lowerer.parse_openqasm3(
+        "OPENQASM 3.0; qubit[1] q; bit[1] c; for int i in [0:30] { if (c[0]==0) {} }"
+    )
+    with pytest.raises(ValidationError, match="max_unroll_ops"):
+        lowerer.unroll_loops(program)
+    custom = lowerer.parse_openqasm3("OPENQASM 3.0; gate x a { z a; } qubit[1] q; x q[0];")
+    if custom.operations[0].name != "z":
+        pytest.fail("The custom gate definition was silently replaced by a built-in gate.")
+    with pytest.raises(ValidationError, match="Cyclic custom gate"):
+        lowerer.parse_openqasm3("OPENQASM 3.0; gate g a { g a; } qubit[1] q; g q[0];")
+    symbolic = lowerer.parse_openqasm3(
+        "OPENQASM 3.0; gate f(a) b { rx(a/2) b; } qubit[2] q; for int i in [0:1] { f(pi*i) q[i]; }"
+    )
+    ops = lowerer.unroll_loops(symbolic).operations
+    if len(ops) != 2 or not np.isclose(ops[1].params[0], np.pi / 2):
+        pytest.fail("Custom gate expansion lost the symbolic loop binding.")
 
 
 def test_dynamic_lowering_register_and_loop_bounds():

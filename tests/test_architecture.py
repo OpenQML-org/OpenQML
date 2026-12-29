@@ -436,3 +436,22 @@ def test_integrated_native_training_reserves_shared_budget_before_updates(framew
         update()
     if not (trainer.updates == 1 and ledger.reserved == pytest.approx(1.9)):
         pytest.fail("Unexpected result.")
+
+
+def test_automatic_quantum_cell_budget_is_portable_and_revalidates_cache(monkeypatch):
+    from openqml.errors import ResourceError
+    from openqml.ir import _serialization
+    from openqml.qml.architecture import QuantumCellSpec
+
+    monkeypatch.setattr(_serialization, "circuit_operation_budget", lambda limit=None: 200_000)
+    spec = QuantumCellSpec(kind="hardware-efficient", num_qubits=2)
+    cached = spec.compile()
+    monkeypatch.setattr(_serialization, "circuit_operation_budget", lambda limit=None: 1)
+    equivalent = QuantumCellSpec(kind="hardware-efficient", num_qubits=2)
+    if equivalent.to_dict() != spec.to_dict() or spec.max_operations is not None:
+        pytest.fail("Automatic budget must not make portable model identity host-specific.")
+    with pytest.raises(ResourceError, match="Cached cell construction"):
+        equivalent.compile()
+    monkeypatch.setattr(_serialization, "circuit_operation_budget", lambda limit=None: 300_000)
+    if equivalent.compile() is not cached:
+        pytest.fail("Equivalent cells should reuse their compiled plan.")

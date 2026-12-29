@@ -566,3 +566,19 @@ def test_deep_qasm_angles_and_large_affine_terms_preserve_semantics():
     wide = parse_angle_expression("+".join(["weight"] * 5000), {"weight"}, "angle")
     if wide.evaluate({"weight": 0.5}) != 2500.0:
         pytest.fail("Wide angle has the wrong value")
+
+
+def test_deep_control_optimization_and_scheduler_use_iterative_traversal():
+    from openqml.runtime.scheduler import _get_circuit_summary
+
+    c = Circuit(1, num_clbits=1).x(0)
+    for _ in range(1200):
+        c = Circuit(1, num_clbits=1).if_else(ClassicalCondition((0,), 0), c)
+    summary = _get_circuit_summary(c)
+    if summary.max_depth != 1200 or summary.total_ops != 1201:
+        pytest.fail("Incorrect expanded control metadata.")
+    report = optimize(c)
+    if report.folded_conditionals != 1200 or report.circuit.operations[0].name != "x":
+        pytest.fail("Deep known guards were not folded.")
+    with pytest.raises(ConversionError, match="OPTIMIZATION_LIMIT"):
+        optimize(c, max_depth=100)

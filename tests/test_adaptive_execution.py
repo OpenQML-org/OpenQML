@@ -214,7 +214,7 @@ def test_automatic_budget_observes_container_available_memory(monkeypatch):
     if plan.max_memory_mb != 3072:
         pytest.fail("Unexpected result.")
     monkeypatch.setattr(adaptive, "_available_memory", lambda: 100 * 2**30)
-    if oq.plan_execution(oq.Circuit(1), (oq.PauliString("Z"),)).max_memory_mb != 4096:
+    if oq.plan_execution(oq.Circuit(1), (oq.PauliString("Z"),)).max_memory_mb != 25 * 1024:
         pytest.fail("Unexpected result.")
 
 

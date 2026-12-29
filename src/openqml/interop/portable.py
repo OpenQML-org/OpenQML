@@ -4,8 +4,8 @@ import json
 from dataclasses import dataclass
 
 from ..errors import ValidationError
-from ..ir._serialization import load_json
-from ..ir.core import Circuit, _require_circuit, integer
+from ..ir._serialization import load_json, resolve_serialization_limit
+from ..ir.core import Circuit, _require_circuit
 
 _TARGETS = frozenset({"cirq", "pennylane", "openqasm2", "openqasm3", "qiskit"})
 
@@ -22,8 +22,8 @@ class PortableProgram:
         if not isinstance(self.target_format, str) or self.target_format not in _TARGETS:
             raise ValidationError("A portable program needs a native target format.")
 
-    def to_json(self, *, max_bytes=2_000_000):
-        max_bytes = integer(max_bytes, "max_bytes", 1)
+    def to_json(self, *, max_bytes=None):
+        max_bytes = resolve_serialization_limit(max_bytes)
         header = (
             json.dumps(
                 {"schema": "openqml.portable_program", "version": 1, "target": self.target_format}
@@ -36,8 +36,8 @@ class PortableProgram:
         return header + self.circuit.to_json(indent=None, max_bytes=remaining) + "}"
 
     @classmethod
-    def from_json(cls, text, *, max_bytes=2_000_000, **limits):
-        payload = load_json(text, max_bytes, label="Portable program")
+    def from_json(cls, text, *, max_bytes=None, **limits):
+        payload = load_json(text, resolve_serialization_limit(max_bytes), label="Portable program")
         if (
             not isinstance(payload, dict)
             or set(payload) != {"schema", "version", "target", "circuit"}

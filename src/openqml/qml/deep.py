@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from ..errors import ResourceError, ValidationError
+from ..ir._serialization import resolve_operation_limit
 from ..ir.core import CircuitBuilder, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import Parameter, real
@@ -24,7 +25,7 @@ class DeepQuantumPlan:
     depth: int = 4
     reupload: bool = True
     initial_mixing: float = 0.1
-    max_operations: int = 100_000
+    max_operations: int | None = None
     spec: LayerSpec = field(init=False, repr=False)
     initialization_pairs: tuple = field(init=False, repr=False)
     initialization_values: tuple = field(init=False, repr=False)
@@ -32,7 +33,7 @@ class DeepQuantumPlan:
     def __post_init__(self):
         n = integer(self.num_qubits, "num_qubits", 1)
         depth = integer(self.depth, "depth", 1)
-        integer(self.max_operations, "max_operations", 1)
+        object.__setattr__(self, "max_operations", resolve_operation_limit(self.max_operations))
         if type(self.reupload) is not bool:
             raise ValidationError("reupload must be a boolean.")
         p = real(self.initial_mixing)

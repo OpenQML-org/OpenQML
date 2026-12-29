@@ -256,3 +256,29 @@ def test_training_tree_cannot_reuse_tensor_records():
     tree = {"list": [{"tensor": 0}, {"tensor": 0}]}
     with pytest.raises(oq.ValidationError, match="unique"):
         _restore_tree(tree, {"array_0": np.zeros(1)}, set())
+
+
+def test_deep_training_state_archive_codec():
+    import pytest
+
+    from openqml.errors import ResourceError, ValidationError
+    from openqml.ir._serialization import bounded_json, load_json
+    from openqml.qml._checkpoint import _restore_tree, _tensor_tree
+
+    pytest.importorskip("torch")
+    tree = 7
+    for _ in range(1200):
+        tree = [tree]
+    encoded = _tensor_tree(tree, [])
+    text = bounded_json(encoded, 100_000)
+    restored = _restore_tree(load_json(text, 100_000), {}, set())
+    for _ in range(1200):
+        restored = restored[0]
+    if restored != 7:
+        pytest.fail("Deep training state did not roundtrip.")
+    with pytest.raises(ResourceError, match="node budget"):
+        _restore_tree(encoded, {}, set(), max_nodes=100)
+    cyclic = []
+    cyclic.append(cyclic)
+    with pytest.raises(ValidationError, match="cycle"):
+        _tensor_tree(cyclic, [])

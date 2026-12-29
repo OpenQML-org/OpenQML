@@ -12,6 +12,7 @@ import numpy as np
 
 from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import NumericalError, ResourceError, ValidationError
+from ..ir._serialization import resolve_operation_limit
 from ..ir.core import CircuitBuilder, integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Parameter, real
@@ -319,7 +320,7 @@ class CardinalityQAOAPlan:
     counterdiabatic: str = "local"
     initial_selection: object = None
     initial_mixing: float = np.pi / 4
-    max_operations: int = 100_000
+    max_operations: int | None = None
     spec: LayerSpec = field(init=False, repr=False)
     _initial: tuple = field(init=False, repr=False)
     _cd_pairs: tuple = field(init=False, repr=False)
@@ -330,7 +331,7 @@ class CardinalityQAOAPlan:
             raise ValidationError("Provide a CardinalityProblem.")
         depth, limit = (
             integer(self.depth, "depth", 1),
-            integer(self.max_operations, "max_operations", 1),
+            resolve_operation_limit(self.max_operations),
         )
         if self.topology not in {"line", "ring"} or self.counterdiabatic not in {
             "none",
@@ -467,6 +468,7 @@ class CardinalityQAOAPlan:
             LayerSpec(circuit, (), tuple(parameters), (Hamiltonian(tuple(observables)),)),
         )
         object.__setattr__(self, "depth", depth)
+        object.__setattr__(self, "max_operations", limit)
         object.__setattr__(self, "_initial", tuple(initial))
         object.__setattr__(self, "_cd_pairs", tuple(cd_pairs))
         object.__setattr__(self, "energy_scale", norm)

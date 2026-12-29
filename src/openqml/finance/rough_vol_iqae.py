@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
+from scipy import special
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, CircuitBuilder
@@ -239,138 +240,25 @@ def _norm_cdf_vec(x: np.ndarray) -> np.ndarray:
     return 0.5 * _erfc_vec(-np.asarray(x, dtype=np.float64) * _INV_SQRT2)
 
 
-def _norm_ppf_approx(q: float) -> float:
-    """Fast rational approximation to standard normal quantile (Abramowitz & Stegun 26.2.23)."""
-    if q < 0.5:
-        t = math.sqrt(-2.0 * math.log(q))
-        sign = -1.0
-    else:
-        t = math.sqrt(-2.0 * math.log(1.0 - q))
-        sign = 1.0
-    num = 2.515517 + t * (0.802853 + t * 0.010328)
-    den = 1.0 + t * (1.432788 + t * (0.189269 + t * 0.001308))
-    return sign * (t - num / den)
-
-
-def _betacf(a: float, b: float, x: float) -> float:
-    """Continued fraction for regularized incomplete beta (Lentz's method)."""
-    max_iter = 200
-    eps = 3.0e-14
-    fpmin = 1.0e-300
-
-    qab = a + b
-    qap = a + 1.0
-    qam = a - 1.0
-    c = 1.0
-    d = 1.0 - qab * x / qap
-    if abs(d) < fpmin:
-        d = fpmin
-    d = 1.0 / d
-    h = d
-
-    for m in range(1, max_iter + 1):
-        m2 = 2 * m
-        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
-        d = 1.0 + aa * d
-        if abs(d) < fpmin:
-            d = fpmin
-        c = 1.0 + aa / c
-        if abs(c) < fpmin:
-            c = fpmin
-        d = 1.0 / d
-        h *= d * c
-
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
-        d = 1.0 + aa * d
-        if abs(d) < fpmin:
-            d = fpmin
-        c = 1.0 + aa / c
-        if abs(c) < fpmin:
-            c = fpmin
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < eps:
-            break
-    return h
-
-
-def _regularized_incomplete_beta_pre(x: float, a: float, b: float, neg_log_beta: float) -> float:
-    """Regularized incomplete beta I_x(a, b) using precomputed -log B(a, b)."""
-    if x <= 0.0:
-        return 0.0
-    if x >= 1.0:
-        return 1.0
-    log_bt = neg_log_beta + a * math.log(x) + b * math.log(1.0 - x)
-    bt = math.exp(log_bt) if log_bt > -745.0 else 0.0
-    if x < (a + 1.0) / (a + b + 2.0):
-        return min(1.0, max(0.0, bt * _betacf(a, b, x) / a))
-    return min(1.0, max(0.0, 1.0 - bt * _betacf(b, a, 1.0 - x) / b))
-
-
 def _regularized_incomplete_beta(x: float, a: float, b: float) -> float:
-    """Compute regularized incomplete beta function I_x(a, b) to machine precision."""
-    if x <= 0.0:
-        return 0.0
-    if x >= 1.0:
-        return 1.0
-    neg_log_beta = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
-    return _regularized_incomplete_beta_pre(x, a, b, neg_log_beta)
+    """Regularized incomplete beta evaluated by SciPy."""
+    return float(special.betainc(a, b, min(1.0, max(0.0, x))))
 
 
 def _beta_ppf(q: float, a: float, b: float) -> float:
-    """Inverse of the regularized incomplete beta function via safeguarded Halley's method."""
-    if q <= 0.0:
-        return 0.0
-    if q >= 1.0:
-        return 1.0
-    if a == 1.0:
-        return 1.0 - (1.0 - q) ** (1.0 / b)
-    if b == 1.0:
-        return q ** (1.0 / a)
+    """Inverse beta CDF without a fixed Newton iteration or absolute tail cutoff."""
+    return float(special.betaincinv(a, b, min(1.0, max(0.0, q))))
 
-    neg_log_beta = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
-    am1 = a - 1.0
-    bm1 = b - 1.0
 
-    # Normal / Wilson-Hilferty initial estimate
-    ab = a + b
-    mean = a / ab
-    if a > 1.0 and b > 1.0:
-        z = _norm_ppf_approx(q)
-        std = math.sqrt((a * b) / (ab * ab * (ab + 1.0)))
-        x = mean + z * std
-        if not (1e-6 < x < 1.0 - 1e-6):
-            x = mean
-    else:
-        x = mean
+def _beta_isf(q: float, a: float, b: float) -> float:
+    """Inverse survival function, including probabilities below machine epsilon."""
+    inverse = getattr(special, "betainccinv", None)
+    if inverse is not None:
+        return float(inverse(a, b, q))
+    # SciPy 1.10 exposes the Boost inverse-survival routine through stats.beta.
+    from scipy.stats import beta
 
-    lo, hi = 0.0, 1.0
-    for _ in range(50):
-        fx = _regularized_incomplete_beta_pre(x, a, b, neg_log_beta) - q
-        if fx < 0.0:
-            lo = x
-        else:
-            hi = x
-        if abs(fx) <= 1e-15 or (hi - lo) <= 1e-15:
-            return x
-
-        log_pdf = neg_log_beta + am1 * math.log(x) + bm1 * math.log(1.0 - x)
-        if log_pdf > -700.0:
-            pdf = math.exp(log_pdf)
-            dn = fx / pdf
-            # Halley correction: f''(x) / f'(x) = (a - 1)/x - (b - 1)/(1 - x)
-            ratio = am1 / x - bm1 / (1.0 - x)
-            denom = 1.0 - 0.5 * dn * ratio
-            step = dn / denom if abs(denom) > 1e-12 else dn
-            x_new = x - step
-            if lo < x_new < hi:
-                if abs(x_new - x) <= 1e-15:
-                    return x_new
-                x = x_new
-                continue
-        x = 0.5 * (lo + hi)
-    return 0.5 * (lo + hi)
+    return float(beta.isf(q, a, b))
 
 
 def clopper_pearson_interval(
@@ -387,7 +275,7 @@ def clopper_pearson_interval(
     half_alpha = 0.5 * alpha_val
 
     lower = 0.0 if k == 0 else _beta_ppf(half_alpha, float(k), float(n - k + 1))
-    upper = 1.0 if k == n else _beta_ppf(1.0 - half_alpha, float(k + 1), float(n - k))
+    upper = 1.0 if k == n else _beta_isf(half_alpha, float(k + 1), float(n - k))
     return (max(0.0, min(1.0, lower)), max(0.0, min(1.0, upper)))
 
 
@@ -403,7 +291,7 @@ def chernoff_hoeffding_interval(
         alpha, "alpha", min_value=0.0, strict_min=True, max_value=1.0, strict_max=True
     )
     p_hat = k / n
-    radius = math.sqrt(math.log(2.0 / alpha_val) / (2.0 * n))
+    radius = math.sqrt((math.log(2.0) - math.log(alpha_val)) / (2.0 * n))
     return (max(0.0, p_hat - radius), min(1.0, p_hat + radius))
 
 

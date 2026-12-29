@@ -90,7 +90,7 @@ def _native_fusion(circuit, kernel, max_work):
     return PauliFusionResult(result, before, after, fused, conjugations, work)
 
 
-def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=100_000, backend="auto"):
+def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=None, backend="auto"):
     """Fuse equal Pauli rotations across exact Clifford conjugations.
 
     Binary symplectic masks avoid matrices of size 2**n. An incoming rotation

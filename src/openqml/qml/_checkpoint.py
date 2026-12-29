@@ -11,8 +11,10 @@ from pathlib import Path
 
 import numpy as np
 
+from ..compute.kernel import resolve_memory_budget_bytes
 from ..errors import ResourceError, ValidationError
-from ..ir._serialization import load_json
+from ..ir._serialization import bounded_json, load_json
+from ..ir._traversal import run_frames
 from ..ir.core import integer
 from ._archive import check_npz_payload, read_zip_member
 from ._model_tasks import model_task
@@ -31,9 +33,6 @@ _CONFIG = (
     "seed",
 )
 
-_MAX_TREE_DEPTH = 64
-_MAX_TREE_NODES = 65_536
-
 
 def _is_finite_real(value):
     return (
@@ -44,83 +43,120 @@ def _is_finite_real(value):
 
 
 def _tensor_tree(value, arrays):
-    """Encode Torch training state as data; never pickle arbitrary objects."""
+    """Encode Torch training state without recursive Python frames or pickle."""
     import torch
 
-    if isinstance(value, torch.Tensor):
-        index = len(arrays)
-        host = value.detach().cpu()
-        if host.dtype == torch.bfloat16:
-            arrays.append(host.contiguous().view(torch.int16).numpy())
-            return {"bfloat16": index}
-        arrays.append(host.numpy())
-        return {"tensor": index}
-    if value is None or type(value) in {bool, int, float, str}:
-        return {"scalar": value}
-    if isinstance(value, dict):
-        return {
-            "dict": [[_tensor_tree(k, arrays), _tensor_tree(v, arrays)] for k, v in value.items()]
-        }
-    if isinstance(value, (tuple, list)):
-        return {
-            "tuple" if isinstance(value, tuple) else "list": [
-                _tensor_tree(v, arrays) for v in value
-            ]
-        }
-    raise ValidationError(
-        "Model training state contains an unsupported object; use native checkpoints."
-    )
+    active = set()
+    limit = resolve_memory_budget_bytes() // 128
+    work = 0
+
+    def walk(item):
+        nonlocal work
+        work += 1
+        if work > limit:
+            raise ResourceError("Training-state tree exceeds the available memory budget.")
+        if isinstance(item, torch.Tensor):
+            index = len(arrays)
+            host = item.detach().cpu()
+            if host.dtype == torch.bfloat16:
+                arrays.append(host.contiguous().view(torch.int16).numpy())
+                return {"bfloat16": index}
+            arrays.append(host.numpy())
+            return {"tensor": index}
+        if item is None or type(item) in {bool, int, float, str}:
+            return {"scalar": item}
+        if not isinstance(item, (dict, tuple, list)):
+            raise ValidationError(
+                "Model training state contains an unsupported object; use native checkpoints."
+            )
+        key = id(item)
+        if key in active:
+            raise ValidationError("Training-state tree contains a cycle.")
+        active.add(key)
+        try:
+            result = []
+            if isinstance(item, dict):
+                for k, v in item.items():
+                    encoded_key = yield (k,)
+                    encoded_value = yield (v,)
+                    result.append([encoded_key, encoded_value])
+                return {"dict": result}
+            for v in item:
+                result.append((yield (v,)))
+            return {"tuple" if isinstance(item, tuple) else "list": result}
+        finally:
+            active.remove(key)
+
+    return run_frames(walk, value)
 
 
-def _restore_tree(tree, arrays, seen, *, _depth=0, _budget=None):
+def _restore_tree(tree, arrays, seen, *, max_nodes=None):
     import torch
 
-    if _budget is None:
-        _budget = [0]
-    _budget[0] += 1
-    if _depth > _MAX_TREE_DEPTH or _budget[0] > _MAX_TREE_NODES:
-        raise ValidationError("Training-state tree exceeds its depth or node budget.")
-    if not isinstance(tree, dict) or len(tree) != 1:
-        raise ValidationError("Malformed training-state tree.")
-    kind, value = next(iter(tree.items()))
-    if kind in {"tensor", "bfloat16"}:
-        index = integer(value, "tensor index")
-        if index in seen:
-            raise ValidationError("Training-state tensor indices must be unique.")
-        seen.add(index)
-        key = f"array_{index}"
-        if key not in arrays:
-            raise ValidationError("Missing training-state tensor.")
-        array = arrays[key]
-        if kind == "bfloat16":
-            if array.dtype != np.dtype("int16"):
-                raise ValidationError("Malformed bfloat16 training tensor.")
-            value = torch.from_numpy(array).view(torch.bfloat16)
-        else:
-            value = torch.from_numpy(array)
-        if (value.is_floating_point() or value.is_complex()) and not torch.isfinite(value).all():
-            raise ValidationError("Training tensors must be finite.")
-        return value
-    if kind == "scalar" and (value is None or type(value) in {bool, int, float, str}):
-        return value
-    if kind in {"tuple", "list"} and isinstance(value, list):
-        result = [_restore_tree(v, arrays, seen, _depth=_depth + 1, _budget=_budget) for v in value]
-        return tuple(result) if kind == "tuple" else result
-    if kind == "dict" and isinstance(value, list):
-        restored = {}
-        for entry in value:
-            if not isinstance(entry, list) or len(entry) != 2:
-                raise ValidationError("Malformed training-state dictionary entry.")
-            k = _restore_tree(entry[0], arrays, seen, _depth=_depth + 1, _budget=_budget)
-            v = _restore_tree(entry[1], arrays, seen, _depth=_depth + 1, _budget=_budget)
-            try:
-                if k in restored:
-                    raise ValidationError("Duplicate training-state dictionary key.")
-                restored[k] = v
-            except TypeError as exc:
-                raise ValidationError("Training-state dictionary keys must be hashable.") from exc
-        return restored
-    raise ValidationError("Unsupported training-state tree node.")
+    limit = resolve_memory_budget_bytes() // 128
+    if max_nodes is not None:
+        limit = min(limit, integer(max_nodes, "max_nodes"))
+    work = 0
+    active = set()
+
+    def walk(node):
+        nonlocal work
+        work += 1
+        if work > limit:
+            raise ResourceError("Training-state tree exceeds its node budget.")
+        if not isinstance(node, dict) or len(node) != 1:
+            raise ValidationError("Malformed training-state tree.")
+        if id(node) in active:
+            raise ValidationError("Training-state tree contains a cycle.")
+        kind, value = next(iter(node.items()))
+        if kind in {"tensor", "bfloat16"}:
+            index = integer(value, "tensor index")
+            if index in seen:
+                raise ValidationError("Training-state tensor indices must be unique.")
+            seen.add(index)
+            key = f"array_{index}"
+            if key not in arrays:
+                raise ValidationError("Missing training-state tensor.")
+            array = arrays[key]
+            if kind == "bfloat16":
+                if array.dtype != np.dtype("int16"):
+                    raise ValidationError("Malformed bfloat16 training tensor.")
+                value = torch.from_numpy(array).view(torch.bfloat16)
+            else:
+                value = torch.from_numpy(array)
+            if (value.is_floating_point() or value.is_complex()) and not torch.isfinite(
+                value
+            ).all():
+                raise ValidationError("Training tensors must be finite.")
+            return value
+        if kind == "scalar" and (value is None or type(value) in {bool, int, float, str}):
+            return value
+        active.add(id(node))
+        try:
+            if kind in {"tuple", "list"} and isinstance(value, list):
+                result = []
+                for v in value:
+                    result.append((yield (v,)))
+                return tuple(result) if kind == "tuple" else result
+            if kind == "dict" and isinstance(value, list):
+                restored = {}
+                for entry in value:
+                    if not isinstance(entry, list) or len(entry) != 2:
+                        raise ValidationError("Malformed training-state dictionary entry.")
+                    k = yield (entry[0],)
+                    v = yield (entry[1],)
+                    try:
+                        if k in restored:
+                            raise ValidationError("Duplicate training-state dictionary key.")
+                        restored[k] = v
+                    except (TypeError, RecursionError) as exc:
+                        raise ValidationError("Invalid training-state dictionary key.") from exc
+                return restored
+            raise ValidationError("Unsupported training-state tree node.")
+        finally:
+            active.remove(id(node))
+
+    return run_frames(walk, tree)
 
 
 def save_model(model, path):
@@ -157,7 +193,7 @@ def save_model(model, path):
         else:
             model.trainer.save(folder / "training")
         try:
-            manifest = json.dumps(metadata, allow_nan=False)
+            manifest = bounded_json(metadata, resolve_memory_budget_bytes())
         except (TypeError, ValueError) as exc:
             raise ValidationError("Model checkpoint metadata must be finite JSON.") from exc
         archive_path = folder / "archive"
@@ -229,7 +265,9 @@ def load_model(cls, path, *, device, backend, max_bytes):
 
                 with np.load(io.BytesIO(training), allow_pickle=False) as arrays:
                     seen = set()
-                    state = _restore_tree(metadata["state_tree"], arrays, seen)
+                    state = _restore_tree(
+                        metadata["state_tree"], arrays, seen, max_nodes=len(manifest)
+                    )
                     if set(arrays.files) != {f"array_{index}" for index in seen}:
                         raise ValidationError("Model archive contains unused training tensors.")
                 values = state["model"]
