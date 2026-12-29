@@ -267,7 +267,9 @@ class LayerSpec(_LayerJSON):
             for k in ("input_parameters", "weight_parameters", "observables")
         ):
             raise ValidationError("Layer parameters and observables must be JSON arrays.")
-        circuit = Circuit.from_dict(
+        from ..ir._serialization import check_ir_payload
+
+        check_ir_payload(
             payload["circuit"],
             max_operations=max_operations,
             max_depth=max_depth,
@@ -275,6 +277,7 @@ class LayerSpec(_LayerJSON):
             max_matrix_entries=max_matrix_entries,
             max_register_bits=max_register_bits,
         )
+        circuit = Circuit._from_dict(payload["circuit"])
 
         def term(value, sparse):
             if sparse:

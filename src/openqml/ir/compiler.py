@@ -1479,7 +1479,13 @@ def circuit_stats(circuit: Circuit) -> CircuitStats:
     _require_circuit(circuit)
     from ._serialization import circuit_operation_budget
 
-    _check_circuit_limits(circuit, max_operations=circuit_operation_budget())
+    # Existing IR metadata is not newly allocated simulation workspace. In
+    # particular, a per-rank tensor memory budget may be smaller than the
+    # circuit object itself. Charge only additional expanded graph work.
+    stored_operations = sum(len(body.operations) for body in circuit._postorder_blocks())
+    _check_circuit_limits(
+        circuit, max_operations=max(stored_operations, circuit_operation_budget())
+    )
     gates = 0
     multi = 0
     measurements = 0

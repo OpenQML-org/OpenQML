@@ -11,6 +11,7 @@ _install_namespace(
         "_control",
         "_serialization",
         "_structure",
+        "_traversal",
         "compiler",
         "core",
         "dla",
