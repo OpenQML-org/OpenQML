@@ -36,6 +36,7 @@ from ..ir.observables import (
     SparseHamiltonian,
     SparsePauliString,
     _observable_storage,
+    _pauli_sites,
     _pauli_terms,
 )
 
@@ -81,9 +82,9 @@ class RouterConfig:
     ext_stab_max_non_clifford: int = 10
     mps_max_bond_dim: int | None = None
     mps_max_bandwidth: int | None = None
-    pp_max_terms: int = 200_000
+    pp_max_terms: int | None = None
     pp_max_2q_depth: int | None = None
-    pp_trunc_coeff: float = 1e-5
+    pp_trunc_coeff: float = 0.0
     fusion_max_qubits: int = 3
     trajectory_samples: int = 512
     trajectory_seed: int | None = None
@@ -94,11 +95,12 @@ class RouterConfig:
         for name, minimum in (
             ("ext_stab_min_qubits", 1),
             ("ext_stab_max_non_clifford", 0),
-            ("pp_max_terms", 1),
             ("fusion_max_qubits", 1),
             ("trajectory_samples", 4),
         ):
             object.__setattr__(self, name, integer(getattr(self, name), name, minimum))
+        if self.pp_max_terms is not None:
+            object.__setattr__(self, "pp_max_terms", integer(self.pp_max_terms, "pp_max_terms", 1))
         if self.mps_max_bond_dim is not None:
             object.__setattr__(
                 self, "mps_max_bond_dim", integer(self.mps_max_bond_dim, "mps_max_bond_dim", 1)
@@ -721,9 +723,37 @@ class UnifiedSimRouter:
             params={"max_branches": 1 << t if math.isfinite(branches) else -1},
         )
 
-        # 4. Heisenberg Pauli Propagation
-        words = max(1, (n + 63) // 64)
-        pp_mb = _estimate_float(cfg.pp_max_terms * (16 * words + 16)) / mb
+        # 4. Heisenberg Pauli propagation. Account for one actual active-wire
+        # workspace per readout, not a fixed table indexed by the declared width.
+        from .pauli_prop import _bounded_pauli_terms, _pauli_rotations, _pauli_workspace
+
+        shapes = []
+        if circuit is not None and observables:
+            ops = tuple(op for op in circuit.operations if op.name not in {"id", "barrier"})
+            gate_wires = {q for op in ops for q in op.qubits}
+            rotations = _pauli_rotations(ops)
+            for obs in observables:
+                terms = _pauli_terms(obs)
+                active = gate_wires.union(
+                    q for term in terms if term.coefficient for q, _ in _pauli_sites(term)
+                )
+                shapes.append((max(1, len(active)), len(ops), len(terms), rotations))
+        else:
+            shapes.append((n, profile.n_raw_gates, 1, 3 * profile.n_raw_gates))
+        pp_bytes = pp_work = pp_terms = pp_width = 0
+        pp_fits = True
+        for active_width, n_ops, initial, rotations in shapes:
+            metadata, per_term, capacity = _pauli_workspace(
+                active_width, n_ops, initial, budget.max_bytes
+            )
+            cap = capacity if cfg.pp_max_terms is None else min(capacity, cfg.pp_max_terms)
+            terms = max(1, _bounded_pauli_terms(active_width, initial, rotations, cap))
+            pp_fits &= capacity >= max(1, initial)
+            pp_bytes = max(pp_bytes, metadata + per_term * max(initial, terms))
+            pp_work += max(1, n_ops) * terms * max(1, (active_width + 63) // 64)
+            pp_terms = max(pp_terms, terms)
+            pp_width = max(pp_width, active_width)
+        pp_mb = _estimate_float(pp_bytes) / mb
         pp_ok = (
             noiseless
             and pure_unitary
@@ -731,17 +761,23 @@ class UnifiedSimRouter:
             and profile.pauli_prop_compatible
             and profile.max_gate_arity <= 2
             and (cfg.pp_max_2q_depth is None or profile.two_qubit_depth <= cfg.pp_max_2q_depth)
+            and pp_fits
             and pp_mb <= memory_mb
         )
         out[EngineKind.HEISENBERG_PAULI_PROP] = ResourceEstimate(
             engine=EngineKind.HEISENBERG_PAULI_PROP,
             peak_memory_mb=pp_mb,
-            estimated_flops=_estimate_float(profile.n_raw_gates * cfg.pp_max_terms * words),
+            estimated_flops=_estimate_float(pp_work),
             feasible=pp_ok,
             reason=""
             if pp_ok
             else f"requires <=2Q gates and depth/memory budget (depth={profile.two_qubit_depth})",
-            params={"max_terms": cfg.pp_max_terms, "trunc_coeff": cfg.pp_trunc_coeff},
+            params={
+                "max_terms": cfg.pp_max_terms,
+                "estimated_terms": pp_terms,
+                "active_width": pp_width,
+                "trunc_coeff": cfg.pp_trunc_coeff,
+            },
         )
 
         # 5. MPS: execution uses the backend's actual routed tensor layout.
@@ -1176,7 +1212,7 @@ class UnifiedSimRouter:
 
             vals = []
             max_err = 0.0
-            kept = 0
+            kept = peak = active = 0
             for o in obs_tuple:
                 pp = PauliPropagationPlan(
                     circuit,
@@ -1190,6 +1226,8 @@ class UnifiedSimRouter:
                 vals.append(float(rep.expectation))
                 max_err = max(max_err, float(rep.eps_trunc_op))
                 kept = max(kept, int(rep.final_terms))
+                peak = max(peak, int(rep.peak_terms))
+                active = max(active, len(pp.active_wires))
             vals_t = tuple(vals)
             return SimulationReport(
                 value=vals_t[0] if single else vals_t,
@@ -1197,7 +1235,12 @@ class UnifiedSimRouter:
                 certified_error_bound=max_err,
                 gate_fusion_ratio=1.0,
                 wall_time_ms=0.0,
-                diagnostics={"eps_trunc_op": max_err, "pauli_terms_kept": kept},
+                diagnostics={
+                    "eps_trunc_op": max_err,
+                    "pauli_terms_kept": kept,
+                    "pauli_peak_terms": peak,
+                    "pauli_active_width": active,
+                },
             )
 
         if engine is EngineKind.QUANTUM_TRAJECTORY:

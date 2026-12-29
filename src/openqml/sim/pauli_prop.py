@@ -16,8 +16,15 @@ import numpy as np
 
 from ..compute.kernel import get_compute_kernel
 from ..errors import BackendError, ResourceError, ValidationError
-from ..ir.core import Circuit, Operation
-from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
+from ..ir.core import Circuit, Operation, integer
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _pauli_sites,
+    _pauli_terms,
+)
 from ..ir.parameters import Expression, real
 from . import _rust
 from ._pauli_native import PackedPauliCircuit
@@ -688,6 +695,105 @@ class PauliPropagationResult:
     n_qubits: int
 
 
+def _bounded_pauli_terms(width, initial_terms, rotation_count, capacity):
+    """Conservative support bound without constructing a register-sized power."""
+    if initial_terms == 0 or capacity < 1:
+        return 0
+    bound = capacity
+    if 2 * width < capacity.bit_length():
+        bound = min(bound, 1 << (2 * width))
+    if rotation_count < bound.bit_length():
+        bound = min(bound, initial_terms << rotation_count)
+    return bound
+
+
+def _pauli_workspace(width, operations, initial_terms, budget):
+    """Account for compiled gates, live maps, branching buffers and sorting."""
+    blocks = max(1, (width + 63) // 64)
+    metadata = 512 * (operations + width + 1) + (256 + 32 * blocks) * initial_terms
+    # U can expand into multiple rotations before truncation. Reserve
+    # space for intermediate maps, native hash tables and reallocation.
+    per_term = 2048 + 512 * blocks
+    capacity = max(0, (budget - metadata) // per_term)
+    return metadata, per_term, capacity
+
+
+def _pauli_rotations(operations):
+    return sum(
+        3 if op.name == "u" else 1
+        for op in operations
+        if op.name
+        in {
+            "rx",
+            "ry",
+            "rz",
+            "p",
+            "t",
+            "tdg",
+            "rxx",
+            "ryy",
+            "rzz",
+            "u",
+        }
+    )
+
+
+def _compact_propagation_layout(circuit, observable, budget):
+    """Build logical coordinates only for actual operations and Pauli support."""
+    from ..ir._structure import remap_circuit
+
+    if circuit.has_effects or circuit.has_runtime_control:
+        raise ValidationError("PauliPropagationPlan requires a unitary circuit.")
+    if 512 * (len(circuit.operations) + 1) > budget:
+        raise ResourceError("Pauli propagation operation metadata exceeds max_memory_mb.")
+    if isinstance(observable, str):
+        observable = PauliString(observable)
+    if not isinstance(observable, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)):
+        raise ValidationError("PauliPropagationPlan requires a Pauli observable.")
+    terms = _pauli_terms(observable)
+    operations = tuple(op for op in circuit.operations if op.name not in {"id", "barrier"})
+    wires = {q for op in operations for q in op.qubits}
+    # Charge sparse coordinates before constructing arbitrary-precision masks.
+    support = []
+    descriptors = 512 * (len(operations) + 1)
+    for term in terms:
+        width = term.num_qubits if isinstance(term, SparsePauliString) else len(term.paulis)
+        if width != circuit.num_qubits:
+            raise ValidationError("Observable width does not match circuit qubits.")
+        sites = _pauli_sites(term)
+        descriptors += 256 + sum(128 + (q.bit_length() + 7) // 8 for q, _ in sites)
+        if descriptors > budget:
+            raise ResourceError("Pauli observable metadata exceeds max_memory_mb.")
+        support.append((sites, term.coefficient))
+        if term.coefficient:
+            wires.update(q for q, _ in sites)
+    active_wires = tuple(sorted(wires))
+    positions = {q: i for i, q in enumerate(active_wires)}
+    if _pauli_workspace(len(positions), len(operations), len(terms), budget)[2] < 1:
+        raise ResourceError("Pauli propagation setup exceeds max_memory_mb.")
+    initial = {}
+    for sites, coefficient in support:
+        if not coefficient:
+            continue
+        x = z = 0
+        for q, axis in sites:
+            bit = 1 << positions[q]
+            if axis in {"X", "Y"}:
+                x |= bit
+            if axis in {"Z", "Y"}:
+                z |= bit
+        initial[x, z] = initial.get((x, z), 0.0) + coefficient
+    if any(not math.isfinite(value) for value in initial.values()):
+        raise ValidationError("Combined Pauli coefficients must remain finite.")
+    initial = {key: value for key, value in initial.items() if value}
+    compact = (
+        circuit
+        if len(positions) == circuit.num_qubits and len(operations) == len(circuit.operations)
+        else remap_circuit(circuit, positions, {}, operations=operations)
+    )
+    return compact, active_wires, initial
+
+
 class PauliPropagationPlan:
     """Sparse Heisenberg-picture Pauli propagation with CPU kernel selection.
 
@@ -696,20 +802,22 @@ class PauliPropagationPlan:
     {G, P}=0), applying coefficient cutoff `tau`, Pauli-weight cap `w_max`, and optional local
     depolarizing damping `(1 - p)^{w(P)}`. Returns exact <0|O_tilde|0> alongside strict
     certified Hilbert-Schmidt (`eps_trunc_hs`) and operator-norm (`eps_trunc_op`) bounds.
-    Select ``backend="rust"`` to use a compact active register and a bounded native workspace.
+    Every backend works in compact active-wire coordinates. The default retains
+    every term that fits the compute memory policy; explicit approximation
+    controls enable truncation with reported error bounds.
     """
 
     def __init__(
         self,
         circuit: Circuit,
-        observable: PauliString | Hamiltonian | str,
+        observable: PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian | str,
         *,
-        tau: float = 1e-4,
-        w_max: int | None = 8,
-        max_terms: int = 100_000,
+        tau: float = 0.0,
+        w_max: int | None = None,
+        max_terms: int | None = None,
         depolarizing_rate: float = 0.0,
         backend: str = "auto",
-        max_memory_mb: float = 256,
+        max_memory_mb: float | None = None,
     ) -> None:
         if not isinstance(circuit, Circuit):
             raise ValidationError("circuit must be an OpenQML Circuit.")
@@ -718,9 +826,6 @@ class PauliPropagationPlan:
             or not isinstance(tau, (int, float, np.number))
             or not math.isfinite(float(tau))
             or float(tau) < 0.0
-            or isinstance(max_terms, bool)
-            or not isinstance(max_terms, (int, np.integer))
-            or int(max_terms) < 1
             or isinstance(depolarizing_rate, bool)
             or not isinstance(depolarizing_rate, (int, float, np.number))
             or not math.isfinite(float(depolarizing_rate))
@@ -733,44 +838,65 @@ class PauliPropagationPlan:
             raise ValidationError("w_max must be an integer >= 0 or None.")
         if backend not in ("auto", "c99", "rust", "python"):
             raise ValidationError("backend must be 'auto', 'c99', 'rust', or 'python'.")
+        requested = None if max_terms is None else integer(max_terms, "max_terms", 1)
         self.circuit = circuit
         self.num_qubits = circuit.num_qubits
         self.tau = float(tau)
         self.w_max = None if w_max is None else int(w_max)
-        self.max_terms = int(max_terms)
         self.depolarizing_rate = float(depolarizing_rate)
-        self._init_map = self._parse_observable(observable)
+        budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
+        circuit, self.active_wires, self._init_map = _compact_propagation_layout(
+            circuit, observable, budget
+        )
+        self._active_width = circuit.num_qubits
+        if self.w_max is not None and self.w_max >= self._active_width:
+            self.w_max = None
+        metadata, _, capacity = _pauli_workspace(
+            self._active_width, len(circuit.operations), len(self._init_map), budget
+        )
+        if capacity < max(1, len(self._init_map)):
+            raise ResourceError("Pauli propagation initial workspace exceeds max_memory_mb.")
+        available = min(capacity, int(np.iinfo(np.intp).max) // 8)
+        limit = available if requested is None else min(requested, available)
+        self.max_terms = max(
+            1,
+            _bounded_pauli_terms(
+                self._active_width, len(self._init_map), _pauli_rotations(circuit.operations), limit
+            ),
+        )
+        self._require_exact = (
+            self.tau == 0.0 and self.w_max is None and (requested is None or requested > available)
+        )
         self._c99_u64_ready = (
             backend in ("auto", "c99")
             and _CK is not None
             and hasattr(_CK, "pauli_prop_run_u64")
-            and 1 <= self.num_qubits <= 64
+            and 1 <= self._active_width <= 64
         )
         self._c99_mw_ready = (
             backend in ("auto", "c99")
             and _CK is not None
             and hasattr(_CK, "pauli_prop_run_mw")
-            and self.num_qubits > 64
+            and self._active_width > 64
         )
         self._c99_ready = self._c99_u64_ready or self._c99_mw_ready
         self._rust_program = None
-        if backend == "rust" or (backend == "auto" and not self._c99_u64_ready):
+        if backend == "rust" or (backend == "auto" and not self._c99_ready):
             if _rust.propagation_kernel() is not None:
                 observed = {q for x, z in self._init_map for q in _rust._set_bits(x | z)}
                 program = PackedPauliCircuit.compile(
                     circuit,
                     observed,
-                    fewer_than_blocks=(self.num_qubits + 63) // 64 if self._c99_ready else None,
+                    fewer_than_blocks=None,
                 )
                 if program is None and backend == "rust":
                     raise ValidationError(
                         "The circuit contains a gate unsupported by Rust Pauli propagation."
                     )
                 if program is not None:
-                    budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
                     size = (16 * program.blocks + 8) * len(self._init_map)
                     size += program.gates.nbytes + program.steps.nbytes + 24 * program.gates.size
-                    slots = program.scratch_slots(budget - size)
+                    slots = program.scratch_slots(budget - metadata - size)
                     if not slots:
                         if backend == "rust" or not self._c99_ready:
                             raise ResourceError("Pauli propagation setup exceeds max_memory_mb.")
@@ -798,7 +924,7 @@ class PauliPropagationPlan:
                     (k[1] for k in self._init_map), dtype=np.uint64, count=n_init
                 )
             else:
-                n_words = (self.num_qubits + 63) // 64
+                n_words = (self._active_width + 63) // 64
                 n_bytes = n_words * 8
                 ix_arr = np.empty((n_init, n_words), dtype=np.uint64)
                 iz_arr = np.empty((n_init, n_words), dtype=np.uint64)
@@ -865,62 +991,6 @@ class PauliPropagationPlan:
                     extra = (ba, bb)
                 compiled.append((name, b_ab, b_ab, extra, op.params))
         return tuple(compiled)
-
-    def _parse_observable(
-        self,
-        observable: PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian | str,
-    ) -> dict[tuple[int, int], float]:
-        if isinstance(observable, str):
-            observable = PauliString(observable)
-        if isinstance(observable, (SparsePauliString, SparseHamiltonian)):
-            s_terms = (
-                (observable,) if isinstance(observable, SparsePauliString) else observable.terms
-            )
-            out: dict[tuple[int, int], float] = {}
-            for st in s_terms:
-                if st.num_qubits != self.num_qubits:
-                    raise ValidationError(
-                        f"Observable qubit count {st.num_qubits} does not match circuit qubits "
-                        f"{self.num_qubits}."
-                    )
-                if abs(np.imag(st.coefficient)) > 1e-12:
-                    raise ValidationError("PauliPropagationPlan requires Hermitian observables.")
-                xm = 0
-                zm = 0
-                for q_idx, ch in st.sites:
-                    bit = 1 << q_idx
-                    if ch == "X":
-                        xm |= bit
-                    elif ch == "Z":
-                        zm |= bit
-                    elif ch == "Y":
-                        xm |= bit
-                        zm |= bit
-                val = float(np.real(st.coefficient))
-                if abs(val) > 0.0:
-                    key = (xm, zm)
-                    out[key] = out.get(key, 0.0) + val
-            return {k: v for k, v in out.items() if abs(v) > 0.0}
-        if not isinstance(observable, (PauliString, Hamiltonian)):
-            raise ValidationError(
-                "observable must be a PauliString, Hamiltonian, SparsePauliString, "
-                "SparseHamiltonian, or Pauli string."
-            )
-        terms = (observable,) if isinstance(observable, PauliString) else observable.terms
-        out = {}
-        for t in terms:
-            if len(t.paulis) != self.num_qubits:
-                raise ValidationError(
-                    f"Observable length {len(t.paulis)} does not match circuit qubits "
-                    f"{self.num_qubits}."
-                )
-            if abs(np.imag(t.coefficient)) > 1e-12:
-                raise ValidationError("PauliPropagationPlan requires Hermitian observables.")
-            key = _pauli_key(t.paulis)
-            val = float(np.real(t.coefficient))
-            if abs(val) > 0.0:
-                out[key] = out.get(key, 0.0) + val
-        return {k: v for k, v in out.items() if abs(v) > 0.0}
 
     def _truncate(
         self, cur: dict[tuple[int, int], float]
@@ -1128,7 +1198,12 @@ class PauliPropagationPlan:
         """Back-propagate the observable and evaluate <0...0| U^dag O U |0...0> with error
         certificates.
         """
-        return self._run(bindings)
+        return self._checked_result(self._run(bindings))
+
+    def _checked_result(self, result):
+        if self._require_exact and result.eps_trunc_op > 0.0:
+            raise ResourceError("Exact Pauli propagation support exceeds max_memory_mb.")
+        return result
 
     def generator_overlap(self, bindings: Mapping[str, float] | None = None):
         """Return the propagated single-Pauli self-overlap, HS truncation bound and peak terms.
@@ -1140,7 +1215,7 @@ class PauliPropagationPlan:
             raise ValidationError("Generator overlap requires one unit-coefficient Pauli.")
         if self.depolarizing_rate != 0 or self.circuit.has_effects:
             raise ValidationError("Generator overlap requires noiseless unitary evolution.")
-        result = self._run(bindings, read_coefficient=True)
+        result = self._checked_result(self._run(bindings, read_coefficient=True))
         return result.expectation, result.eps_trunc_hs, result.peak_terms
 
     def _run(self, bindings=None, *, read_coefficient=False):
@@ -1214,7 +1289,7 @@ class PauliPropagationPlan:
                 self._c99_q0s,
                 self._c99_q1s,
                 angles,
-                self.num_qubits,
+                self._active_width,
                 self.tau,
                 -1 if self.w_max is None else self.w_max,
                 self.max_terms,

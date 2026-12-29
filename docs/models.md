@@ -1,6 +1,6 @@
 # Models and Estimators (`openqml.qml`)
 
-[README](../README.md) · [Deep Learning](deep-learning.md) · [Hybrid Training](hybrid-training.md) · [Stateful & Generative Models](frontier-models.md) · [Quantum AI](quantum-ai.md) · [Runtime](runtime.md)
+[README](../README.md) | [Deep Learning](deep-learning.md) | [Hybrid Training](hybrid-training.md) | [Stateful & Generative Models](frontier-models.md) | [Quantum AI](quantum-ai.md) | [Runtime](runtime.md)
 
 OpenQML provides drop-in quantum layers for deep learning frameworks alongside NumPy tabular estimators and structured `HybridArchitecture` builders. Layers act on the last feature axis. Classifier probability columns follow the fitted `classes_` order.
 

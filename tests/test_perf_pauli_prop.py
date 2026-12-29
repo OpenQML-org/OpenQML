@@ -53,8 +53,8 @@ def _plan_heisenberg_coeffs(op: Operation, n_qubits: int, label: str) -> dict[st
     """Run one Heisenberg back-propagation step through PauliPropagationPlan._step_op."""
     circ = Circuit(n_qubits)
     plan = PauliPropagationPlan(circ, label, tau=0.0, w_max=None)
-    cur = dict(plan._init_map)
-    cur, _ = plan._step_op(cur, op, {})
+    # Test the raw bitwise kernel directly in physical label coordinates.
+    cur, _ = plan._step_op({_pauli_key(label): 1.0}, op, {})
     return {_key_to_label(k, n_qubits): v for k, v in cur.items() if abs(v) > 1e-12}
 
 
@@ -107,9 +107,7 @@ def test_exhaustive_1q_u_gate_heisenberg_parity() -> None:
 
 @pytest.mark.parametrize("gate_name", ["cx", "cz", "cy", "swap", "iswap"])
 @pytest.mark.parametrize("qubits", [(0, 1), (1, 0)])
-def test_exhaustive_2q_cliffords_heisenberg_parity(
-    gate_name: str, qubits: tuple[int, int]
-) -> None:
+def test_exhaustive_2q_cliffords_heisenberg_parity(gate_name: str, qubits: tuple[int, int]) -> None:
     """Every 2-qubit Clifford must match dense U^dag P U on all 16 Paulis in both qubit orders."""
     u_mat = dense._numpy_gate_matrix(gate_name, ())
     if qubits == (1, 0):
@@ -154,7 +152,7 @@ def test_generic_multiqubit_apply_rot_heisenberg_parity(gen_label: str, angle: f
         label = "".join(bits)
         expected = _dense_heisenberg_coeffs(u_mat, label)
         plan = PauliPropagationPlan(circ, label, tau=0.0, w_max=None)
-        cur = plan._apply_rot(dict(plan._init_map), gen_key, angle)
+        cur = plan._apply_rot({_pauli_key(label): 1.0}, gen_key, angle)
         got = {_key_to_label(k, 3): v for k, v in cur.items() if abs(v) > 1e-12}
         _assert_pauli_maps_close(got, expected, f"3q R_{gen_label}({angle}) on {label}")
 
@@ -261,9 +259,7 @@ def test_certified_error_bounds_and_depolarizing_damping() -> None:
     assert abs(res.expectation - exact) <= res.eps_trunc_op + 1e-12
 
     # Depolarizing noise shrinks expectation magnitude on a pure Clifford+rot circuit
-    res_noisy = PauliPropagationPlan(
-        circ, obs, tau=1e-4, w_max=6, depolarizing_rate=0.05
-    ).run()
+    res_noisy = PauliPropagationPlan(circ, obs, tau=1e-4, w_max=6, depolarizing_rate=0.05).run()
     assert math.isfinite(res_noisy.expectation)
     assert math.isfinite(res_noisy.eps_trunc_op)
 

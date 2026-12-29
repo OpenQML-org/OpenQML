@@ -118,5 +118,15 @@ def test_sparse_batch_can_fit_mps_without_dense_word_expansion():
             config=RouterConfig(force_engine=EngineKind.CLIFFORD_TABLEAU, max_memory_mb=2),
         )
     report = auto_simulate(circuit, obs, config=RouterConfig(max_memory_mb=2, mps_max_bond_dim=2))
-    assert report.engine_used is EngineKind.MPS_TENSOR_TRAIN
-    assert report.value == (1.0,) * (n - 1) + (-1.0,)
+    assert report.engine_used in {EngineKind.MPS_TENSOR_TRAIN, EngineKind.HEISENBERG_PAULI_PROP}
+    expected = (1.0,) * (n - 1) + (-1.0,)
+    assert report.value == expected
+    forced = auto_simulate(
+        circuit,
+        obs,
+        config=RouterConfig(
+            force_engine=EngineKind.MPS_TENSOR_TRAIN, max_memory_mb=2, mps_max_bond_dim=2
+        ),
+    )
+    assert forced.engine_used is EngineKind.MPS_TENSOR_TRAIN
+    assert forced.value == expected

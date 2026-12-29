@@ -1,8 +1,9 @@
 # Quantum AI (`openqml.quantumai`)
 
-[README](../README.md) · [Python API](api.md#quantum-ai-research-apis) · [Hybrid Training](hybrid-training.md) · [Compute Kernels](compute.md#dense-quantum-ai-kernels) · [Interoperability](interoperability.md#quantum-ai-circuit-export)
+[README](../README.md) | [Python API](api.md#quantum-ai-research-apis) | [Hybrid Training](hybrid-training.md) | [Compute Kernels](compute.md#dense-quantum-ai-kernels) | [Interoperability](interoperability.md#quantum-ai-circuit-export)
 
-`openqml.quantumai` provides supervised learning, sequence transformation, retrieval, and open-system readout models built directly on quantum states, CPTP channels, and POVM measurements. 
+We pioneered a research and development approach to native quantum AI in which text is encoded directly into quantum states and quantum states themselves serve as weights. We are currently designing a native quantum AI model that differs from conventional Transformer and autoregressive architectures, aiming to perform learning and inference through quantum states, quantum channels, and measurements rather than attention mechanisms or token-by-token generation. OpenQML already supports training quantum-state weights represented as matrix product states (MPS), and we are investigating text classification, sequence generation, and variable-length string transduction. At this stage, experiments are conducted primarily in simulated quantum state spaces.
+
 ## Overview
 
 | Model | Representation | Use Case |

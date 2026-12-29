@@ -5,11 +5,11 @@
   <img src="https://raw.githubusercontent.com/OpenUSA/OpenUSA/main/quantum_formula_matrix.gif" alt="Quantum Mechanics LaTeX Stream" width="100%" />
 </p>
 
-With AGI as our goal and exploration as our driving force, we push the boundaries of intelligence, empowering AI to move beyond understanding toward genuine reasoning. Contributions, issues, and ideas are always welcome.
+Our long-term goal is to explore artificial general intelligence (AGI) and investigate how quantum information processing can support learning and reasoning. Contributions, issues, and ideas are welcome.
 
 OpenQML (Open Quantum Machine Learning) is a Python library for native quantum-state AI, quantum-classical hybrid deep learning, quantitative finance, and cross-framework quantum programming.
 
-The core install depends only on NumPy, SciPy, `packaging`, and `psutil`. Heavy numerical routines use an optional C99 / OpenMP / SIMD CPU extension, with Triton CUDA and NVIDIA cuQuantum available on Linux GPUs. All nine subpackages load lazily on first access, so importing `openqml` stays fast even alongside PyTorch, JAX, or Qiskit.
+The core install depends only on NumPy, SciPy, `packaging`, and `psutil`. Heavy numerical routines use an optional C99 / OpenMP / SIMD CPU extension, with Triton CUDA and NVIDIA cuQuantum available on Linux GPUs. Subpackages load lazily on first access, so importing `openqml` stays fast even alongside PyTorch, JAX, or Qiskit.
 
 ## Installation
 
@@ -43,7 +43,7 @@ python -m openqml doctor --table
 
 ### Quantum AI (`openqml.quantumai`)
 
-`openqml.quantumai` builds models directly on quantum states, CPTP channels, and POVM measurements without Transformer attention or token-by-token autoregression.
+We pioneered a research and development approach to native quantum AI in which text is encoded directly into quantum states and quantum states themselves serve as weights. We are currently designing a native quantum AI model that differs from conventional Transformer and autoregressive architectures, aiming to perform learning and inference through quantum states, quantum channels, and measurements rather than attention mechanisms or token-by-token generation. OpenQML already supports training quantum-state weights represented as matrix product states (MPS), and we are investigating text classification, sequence generation, and variable-length string transduction. At this stage, experiments are conducted primarily in simulated quantum state spaces.
 
 Each training example below accepts your observations and training settings. A training call returns a report. Keep the model instance for prediction and checkpoints. The angular input map requires retraining older prototype and joint-sequence weights. Existing transducer checkpoints use a separate input map.
 
@@ -145,8 +145,6 @@ def train_channel(inputs, targets, query, *, bond_dim, iterations, seed=None):
 - **Open-system dynamics**: Built-in CPTP Kraus channels, continuous-time Lindblad rollouts, non-unitary LCHS evolution, and Petz transpose recovery maps (`petz_recovery_map`).
 - **Geometry and research engines**: Bures-Wasserstein barycenters and geodesics, entropic quantum optimal transport, GQSP operator synthesis, median-of-means classical shadows, barren-plateau diagnostics, and research engines such as `QuantumOmegaClosedLoop` for continual learning and associative memory.
 
-This subpackage targets simulated quantum state spaces rather than general-purpose language modeling.
-
 See [docs/quantum-ai.md](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md).
 
 ### Hybrid AI (`openqml.qml` and `openqml.autodiff`)
@@ -185,7 +183,7 @@ Beyond basic layers, `openqml.qml` includes MPS and data-reuploading layers, pro
 
 `openqml.autodiff` handles gradients and manifold geometry across backends: native PyTorch and JAX autodiff, reversible adjoint differentiation (`AdjointPlan`), hardware-compatible parameter-shift rules, exact quantum Fisher and Fubini-Study metrics, geometry-aware optimizers such as `QuantumNaturalGradientOptimizer` and `QuantumMuonOptimizer`, and trainability diagnostics.
 
-See [Models](https://github.com/OpenQML-org/OpenQML/blob/main/docs/models.md) · [Deep learning](https://github.com/OpenQML-org/OpenQML/blob/main/docs/deep-learning.md) · [Hybrid training](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md) · [Quantum geometry](https://github.com/OpenQML-org/OpenQML/blob/main/docs/native-geometry.md) · [Stateful & generative models](https://github.com/OpenQML-org/OpenQML/blob/main/docs/frontier-models.md).
+See [Models](https://github.com/OpenQML-org/OpenQML/blob/main/docs/models.md), [Deep learning](https://github.com/OpenQML-org/OpenQML/blob/main/docs/deep-learning.md), [Hybrid training](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md), [Quantum geometry](https://github.com/OpenQML-org/OpenQML/blob/main/docs/native-geometry.md), and [Stateful & generative models](https://github.com/OpenQML-org/OpenQML/blob/main/docs/frontier-models.md).
 
 ### Quantitative Finance (`openqml.finance`)
 
@@ -236,12 +234,12 @@ See [docs/interoperability.md](https://github.com/OpenQML-org/OpenQML/blob/main/
 
 | Engine | Best Fit |
 | --- | --- |
-| Dense statevector (`StatevectorBackend`) | Exact small-to-medium pure states (`O(2^n)`) |
+| Dense statevector (`StatevectorBackend`) | Exact pure states within memory (`O(2^n)`) |
 | IQP phase polynomial (`EngineKind.IQP_FWHT`) | Exact parity-phase circuit readouts via Walsh–Hadamard transforms |
 | Dense density matrix (`DensityMatrixBackend`) | Exact noisy mixed states and Kraus channels (`O(4^n)`) |
-| Tensor networks & MPS (`TensorNetworkSimulator`) | Hundreds of qubits at low-to-moderate entanglement |
-| Clifford & stabilizer (`StimBackend`) | Thousands of qubits for Clifford and QEC workloads |
-| Sparse Pauli propagation (`PauliPropagationPlan`) | Tens of thousands of qubits for sparse observables |
+| Tensor networks & MPS (`TensorNetworkSimulator`) | Low-to-moderate entanglement, with size determined by bond structure and memory |
+| Clifford & stabilizer (`StimBackend`) | Clifford and QEC workloads |
+| Sparse Pauli propagation (`PauliPropagationPlan`) | Sparse observables and controlled Pauli support growth |
 | Symmetry subspace & VMC (`QuantumVMCSolver`) | Conserved-sector and neural-state variational problems |
 
 ### Error Handling
@@ -252,7 +250,7 @@ Dense simulation paths and full-state `openqml.quantumai` routines check memory 
 
 Execution runs on compiled C99 / OpenMP / SIMD CPU kernels, pure NumPy, `CUDABackend`, `CuQuantumBackend`, `AerBackend`, Qiskit and Cirq executors, or custom QPU targets registered through `register_qpu_backend`. Built-in estimation and error mitigation include ZNE, PEC, CDR, readout mitigation, classical shadows, and adaptive amplitude estimation.
 
-See [Compute](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md) · [Runtime](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md).
+See [Compute](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md) and [Runtime](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md).
 
 ## CLI
 

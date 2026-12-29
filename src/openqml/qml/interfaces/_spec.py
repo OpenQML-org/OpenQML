@@ -330,10 +330,11 @@ def prepare_readout(circuit, observables, *, enabled, backend):
 class _ScalableReadoutPlan:
     """Expectation-plan adapter wrapping MPSBackend, PauliPropagationPlan, or UnifiedSimRouter."""
 
-    def __init__(self, circuit, observables, method: str = "mps") -> None:
+    def __init__(self, circuit, observables, method: str = "mps", *, settings=None) -> None:
         self.circuit = circuit
         self.observables = tuple(observables)
         self.method = method
+        self.settings = dict(settings or {})
         self.active_parameters = frozenset(circuit.parameters)
 
     def evaluate(self, bindings=None, *, backend="numpy", like=None, batch_shape=None, **options):
@@ -346,6 +347,7 @@ class _ScalableReadoutPlan:
     ):
         import numpy as np
 
+        options = {**self.settings, **options}
         bind_map = {} if bindings is None else dict(bindings)
         sample_vals = [
             v.detach().cpu().numpy() if hasattr(v, "detach") else np.asarray(v)
@@ -369,58 +371,67 @@ class _ScalableReadoutPlan:
         }
 
         if self.method == "mps":
+            from ...runtime.backends import ExecutionOptions
             from ...sim._mps import MPSBackend
 
             mps = MPSBackend()
+            execution_options = ExecutionOptions(max_memory_mb=options.get("max_memory_mb"))
             for i in range(flat_n):
                 row = {k: float(v[i]) for k, v in bcast_maps.items()}
                 bc = self.circuit.bind(row) if row else self.circuit
                 out[i] = np.asarray(
-                    np.real(mps.readout(bc, self.observables).values), dtype=np.float64
+                    np.real(mps.readout(bc, self.observables, options=execution_options).values),
+                    dtype=np.float64,
                 )
         elif self.method == "pauli-prop":
             import warnings
 
             from ...sim.pauli_prop import PauliPropagationPlan
 
-            pp_kwargs = {
-                k: options[k]
-                for k in ("max_weight", "max_terms", "coeff_threshold")
-                if k in options
-            }
+            pp_kwargs = {}
+            for source, target in (
+                ("max_weight", "w_max"),
+                ("coeff_threshold", "tau"),
+                ("w_max", "w_max"),
+                ("tau", "tau"),
+                ("max_terms", "max_terms"),
+                ("max_memory_mb", "max_memory_mb"),
+            ):
+                if source in options:
+                    if target in pp_kwargs:
+                        raise ValidationError(f"Duplicate Pauli propagation option: {target}.")
+                    pp_kwargs[target] = options[source]
             truncation_tol = float(options.get("truncation_tol", 1e-2))
             allow_truncated = bool(options.get("allow_truncated", False))
-            plans = [
-                PauliPropagationPlan(self.circuit, obs, **pp_kwargs) for obs in self.observables
-            ]
             max_eps = 0.0
             total_truncated = 0
-            diagnostics: list[tuple[float, int]] = []
-            for i in range(flat_n):
-                row = {k: float(v[i]) for k, v in bcast_maps.items()}
-                for j, p in enumerate(plans):
-                    res = p.run(row)
+            diagnostics = [(0.0, 0)] * (flat_n * len(self.observables))
+            for j, obs in enumerate(self.observables):
+                plan = PauliPropagationPlan(self.circuit, obs, **pp_kwargs)
+                for i in range(flat_n):
+                    row = {k: float(v[i]) for k, v in bcast_maps.items()}
+                    res = plan.run(row)
                     out[i, j] = float(res.expectation)
-                    eps_hs = float(getattr(res, "eps_trunc_hs", 0.0))
-                    n_trunc = int(getattr(res, "truncated_terms", 0))
-                    diagnostics.append((eps_hs, n_trunc))
-                    if eps_hs > max_eps:
-                        max_eps = eps_hs
+                    error_bound = float(res.eps_trunc_op)
+                    n_trunc = int(res.truncated_terms)
+                    diagnostics[i * len(self.observables) + j] = (error_bound, n_trunc)
+                    max_eps = max(max_eps, error_bound)
                     total_truncated += n_trunc
+                del plan
             self.last_diagnostics = tuple(diagnostics)
             self.last_max_truncation_error = max_eps
             if total_truncated > 0 and max_eps > truncation_tol and not allow_truncated:
                 warnings.warn(
                     f"PauliPropagationPlan truncated {total_truncated} term(s) with max "
-                    f"HS error bound eps_trunc_hs={max_eps:.4g} > {truncation_tol:.4g}; "
+                    f"operator error bound eps_trunc_op={max_eps:.4g} > {truncation_tol:.4g}; "
                     f"increase max_weight/max_terms or use method='mps'/'router'.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
         else:
-            from ...sim.router import UnifiedSimRouter
+            from ...sim.router import RouterConfig, UnifiedSimRouter
 
-            router = UnifiedSimRouter()
+            router = UnifiedSimRouter(RouterConfig(max_memory_mb=options.get("max_memory_mb")))
             for i in range(flat_n):
                 row = {k: float(v[i]) for k, v in bcast_maps.items()}
                 bc = self.circuit.bind(row) if row else self.circuit
@@ -472,9 +483,10 @@ def prepare_execution(
     ):
         raise ValidationError("tensor_options requires tensor-network execution and a mapping.")
     if options is not None and (
-        method not in {"pauli", "pauli-transfer", "planned"} or not isinstance(options, Mapping)
+        method not in {"pauli", "pauli-transfer", "planned", "pauli-prop"}
+        or not isinstance(options, Mapping)
     ):
-        raise ValidationError("pauli_options requires pauli/planned execution and a mapping.")
+        raise ValidationError("pauli_options requires a Pauli execution method and a mapping.")
     if planning_options is not None and (
         method != "planned" or not isinstance(planning_options, Mapping)
     ):
@@ -502,7 +514,19 @@ def prepare_execution(
             max_branches=limits.get("max_branches"),
         )
     if method in {"mps", "pauli-prop", "router"}:
-        return _ScalableReadoutPlan(circuit, observables, method=method)
+        settings = {} if options is None else dict(options)
+        if set(settings) - {
+            "max_weight",
+            "w_max",
+            "coeff_threshold",
+            "tau",
+            "max_terms",
+            "truncation_tol",
+            "allow_truncated",
+        }:
+            raise ValidationError("Unknown Pauli propagation option.")
+        settings["max_memory_mb"] = limits["max_memory_mb"]
+        return _ScalableReadoutPlan(circuit, observables, method=method, settings=settings)
     if method == "tensor-network":
         from ...compute._contraction import TensorNetworkPlan
 
@@ -639,7 +663,12 @@ def admit_native_execution(circuit, observables, plan, *, backend, method, limit
                     TensorNetworkPlan, circuit, observables, max_memory_mb=limits["max_memory_mb"]
                 )
             except (ConversionError, ResourceError):
-                return _ScalableReadoutPlan(circuit, observables, method="mps")
+                return _ScalableReadoutPlan(
+                    circuit,
+                    observables,
+                    method="mps",
+                    settings={"max_memory_mb": limits["max_memory_mb"]},
+                )
     return None
 
 

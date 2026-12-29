@@ -40,6 +40,9 @@ def test_pauli_prop_c99_mw_matches_python_fallback(n_qubits: int) -> None:
     """Multi-word C99 pauli_prop_run_mw must match Python fallback within 1e-12."""
     assert hasattr(_cpu_kernels, "pauli_prop_run_mw")
     c = oq.Circuit(n_qubits)
+    # Retain 65 active coordinates after compaction, then straddle the word boundary.
+    for q in range(65):
+        c = c.x(q).x(q)
     # Straddle the 63|64 word boundary and high qubits
     c = c.h(62).rx(0.37, 63).ry(0.51, 64).cx(63, 64).rzz(0.29, 62, 64)
     c = c.rxx(0.19, 63, 64).ryy(0.23, 62, n_qubits - 1).cz(0, n_qubits - 1)
@@ -103,7 +106,8 @@ def test_pauli_prop_and_router_10000_qubits_sparse_observable() -> None:
     c = oq.Circuit(n).ry(0.6, 0).cx(0, 9999).rz(0.3, 9999)
     obs = SparsePauliString(n, ((9999, "Z"),))
     plan = PauliPropagationPlan(c, obs)
-    assert plan._c99_mw_ready is True
+    assert plan.active_wires == (0, 9999)
+    assert plan._c99_u64_ready is True
     res = plan.run()
     expected = math.cos(0.6)
     assert math.isclose(res.expectation, expected, abs_tol=1e-12)
@@ -445,7 +449,7 @@ def test_scalable_readout_pauli_prop_warns_on_truncation():
     obs = oq.PauliString("Z" + "I" * (n - 2) + "Z")
     plan = _ScalableReadoutPlan(c, (obs,), method="pauli-prop")
     with pytest.warns(RuntimeWarning, match="PauliPropagationPlan truncated"):
-        vals = plan.expectations()
+        vals = plan.expectations(max_weight=1)
     assert plan.last_max_truncation_error > 0.5
     assert vals.shape == (1,)
 

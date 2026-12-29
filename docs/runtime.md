@@ -507,11 +507,15 @@ independent draws over the CPUs available to the process. Use
 worker. Seeded streams are specific to each backend.
 See [Minervini et al.](https://arxiv.org/abs/2612.06260).
 
-`PauliPropagationPlan` compacts active wires on sparse wide circuits when
-the Rust kernel is available. Use `backend="rust"` to select it explicitly
-and `max_memory_mb` to limit its workspace. Both operator and Hilbert–Schmidt
-truncation bounds are reported. The planner also exposes `backend="c99"`
-and `backend="python"` for CPU portability.
+`PauliPropagationPlan` compacts active wires for every backend without
+allocating masks indexed by the declared register width. Its default
+execution is exact up to floating-point precision: support capacity follows
+the circuit, observable and memory budget rather than a fixed term or
+Pauli-weight ceiling. Exact execution raises a resource error if that
+capacity is exhausted. Pass `tau`, `w_max` or `max_terms` explicitly to
+allow truncation; both operator and Hilbert–Schmidt error bounds are reported.
+Use `max_memory_mb` to control workspace and `backend="rust"`,
+`backend="c99"` or `backend="python"` to select a CPU implementation.
 
 ## Sparse bitstring subspaces
 
