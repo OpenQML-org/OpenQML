@@ -86,7 +86,7 @@ class QuantumProgram:
         max_source_bytes=None,
         max_operations=None,
         max_register_bits=None,
-        max_depth=64,
+        max_depth=None,
         max_matrix_qubits=None,
         max_include_depth=None,
     ):
@@ -100,7 +100,8 @@ class QuantumProgram:
             if max_source_bytes is None
             else integer(max_source_bytes, "max_source_bytes", 1)
         )
-        integer(max_depth, "max_depth")
+        if max_depth is not None:
+            max_depth = integer(max_depth, "max_depth")
         if max_matrix_qubits is not None:
             max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)
         source = clean_source(source, max_source_bytes)
@@ -149,15 +150,12 @@ class QuantumProgram:
                     "OPERATION_LIMIT", "SDK instruction count exceeds the configured limit."
                 )
             pending.extend(iter(block.data) for block in getattr(item.operation, "blocks", ()))
-        return cls(
-            native,
-            "qiskit",
-            (
-                ("max_operations", max_operations),
-                ("max_depth", max_depth),
-                ("max_matrix_qubits", max_matrix_qubits),
-            ),
-        )
+        options = [("max_operations", max_operations), ("max_matrix_qubits", max_matrix_qubits)]
+        # Capture itself does not lower nested gates. Preserve an explicit
+        # caller constraint, but leave an unspecified depth to the SDK adapter.
+        if max_depth is not None:
+            options.append(("max_depth", max_depth))
+        return cls(native, "qiskit", tuple(options))
 
     def bind(self, bindings):
         _require_mapping(bindings)
@@ -226,10 +224,10 @@ class QuantumProgram:
         source_options=None,
         optimize=False,
         optimization_options=None,
-        max_operations=100_000,
-        max_depth=64,
-        max_output_statements=100_000,
-        max_output_bytes=2_000_000,
+        max_operations=None,
+        max_depth=None,
+        max_output_statements=None,
+        max_output_bytes=None,
         portable=False,
     ):
         from .conversion import convert

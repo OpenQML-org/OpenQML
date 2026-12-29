@@ -159,7 +159,9 @@ explicit stacks. With no `max_depth` supplied, the built-in reader derives
 admission from the operation budget; export is bounded by operation, statement
 and byte budgets. Supply `max_depth` to impose a narrower application-specific
 constraint. Optional SDK frontends retain their own representability and import
-policies.
+policies. `QuantumProgram.convert` uses the same optional resource limits as
+the direct conversion API, and `QuantumProgram.from_qasm` preserves explicitly
+supplied depth limits without imposing a new depth during SDK capture.
 
 Supported nodes follow [Qiskit's typed classical-expression API](https://quantum.cloud.ibm.com/docs/en/api/qiskit/circuit_classical). Retaining structured control flow aligns with [structured quantum programs (September 2026)](https://arxiv.org/abs/2609.16171).
 

@@ -295,10 +295,15 @@ evaluate them with `EngineKind.IQP_FWHT`. CNOT ladders reduce to parity masks.
 Equal masks share one phase coefficient, including masks spanning several
 wires. A final linear CNOT frame is absorbed into the Pauli readouts.
 
-The two in-place Walsh–Hadamard transforms scale as `O(k 2**k)` in the width
-`k` of the active phase register. The router compares costs and checks this
-width and workspace against the configured statevector and memory budgets.
-The native Rust library builds complex phases in parallel on large registers.
+The simulator finds independent parity coordinates over GF(2). When the
+phase polynomial has rank `r` below its active width, it evaluates Pauli
+correlations using Walsh–Hadamard transforms on `2**r` entries instead of a
+full statevector. Each correlation requires at most `O(r 2**r)` arithmetic,
+plus the sparse parity and readout metadata. Full-rank polynomials retain
+the full Walsh state path. The router checks the actual parity workspace and
+metadata against the configured memory budget, and reports the active width
+and phase rank separately. The native Rust library builds complex phases
+in parallel on large workspaces.
 The transform is exact up to floating-point roundoff and has no MPS truncation
 error. See the [IQP contraction study](https://arxiv.org/abs/2612.32103).
 

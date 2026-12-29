@@ -1,3 +1,4 @@
+from itertools import product
 from types import SimpleNamespace
 
 import numpy as np
@@ -28,6 +29,7 @@ def test_iqp_fuses_parity_ladders_and_routes_wide_sparse_readout():
     assert report.engine_used is EngineKind.IQP_FWHT
     assert report.diagnostics["iqp_active_qubits"] == 4
     assert report.diagnostics["iqp_phase_terms"] == 1
+    assert report.diagnostics["iqp_phase_rank"] == 1
     assert report.value == pytest.approx(np.cos(1.0))
     assert report.certified_error_bound == 0
 
@@ -66,6 +68,51 @@ def test_iqp_linear_frame_partial_hadamards_and_budget(monkeypatch):
         )
     with pytest.raises(oq.ValidationError, match="feasible"):
         oq.auto_simulate(c.rx(0.2, 0), obs[0], config=config)
+
+
+def test_iqp_rank_one_parity_spans_multiple_machine_words():
+    width = 96
+    builder = oq.CircuitBuilder(width)
+    for wire in range(width):
+        builder.h(wire)
+    for wire in range(width - 1):
+        builder.cx(wire, width - 1)
+    builder.rz(0.71, width - 1)
+    for wire in reversed(range(width - 1)):
+        builder.cx(wire, width - 1)
+    for wire in range(width):
+        builder.h(wire)
+    circuit = builder.build()
+    report = oq.auto_simulate(
+        circuit,
+        oq.SparsePauliString(width, {width - 1: "Z"}),
+        config=RouterConfig(max_memory_mb=1),
+    )
+    assert report.engine_used is EngineKind.IQP_FWHT
+    assert report.diagnostics["iqp_phase_rank"] == 1
+    assert report.diagnostics["iqp_active_qubits"] == width
+    assert report.value == pytest.approx(np.cos(0.71), abs=1e-14)
+    assert report.certified_error_bound == 0
+
+
+def test_iqp_rank_reduction_with_nontrivial_linear_frame(monkeypatch):
+    circuit = oq.Circuit(4)
+    for wire in range(4):
+        circuit = circuit.h(wire)
+    circuit = circuit.rzz(0.7, 0, 1).rzz(0.4, 2, 3).cx(0, 2).cx(1, 3).rzz(0.2, 2, 3).cx(0, 3)
+    for wire in range(3):
+        circuit = circuit.h(wire)
+    queries = tuple(oq.PauliString("".join(word)) for word in product("IXYZ", repeat=4))
+    expected = oq.expectations(circuit, queries, backend="numpy")
+    config = RouterConfig(force_engine=EngineKind.IQP_FWHT)
+    report = oq.auto_simulate(circuit, queries, config=config)
+    assert report.diagnostics["iqp_phase_rank"] == 2
+    assert report.diagnostics["iqp_active_qubits"] == 4
+    np.testing.assert_allclose(report.value, expected, atol=2e-14)
+    monkeypatch.setattr(_rust, "iqp_phase_kernel", lambda: None)
+    fallback = oq.auto_simulate(circuit, queries, config=config)
+    assert fallback.diagnostics["iqp_phase_workers"] == 0
+    np.testing.assert_allclose(fallback.value, expected, atol=2e-14)
 
 
 def test_iqp_native_phase_vector():

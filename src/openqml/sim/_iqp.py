@@ -1,9 +1,9 @@
 """Exact Walsh evaluation of circuits with a diagonal phase polynomial."""
 
 import math
-import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -41,6 +41,47 @@ class _PhasePolynomial:
     def width(self):
         return len(self.bits)
 
+    @cached_property
+    def _rank_data(self):
+        # Keep independent reduced rows and encode each original parity in that basis.
+        basis, weights = {}, defaultdict(float)
+        for mask, angle in self.terms.items():
+            row, coordinate = mask, 0
+            while row:
+                pivot = row.bit_length() - 1
+                entry = basis.get(pivot)
+                if entry is None:
+                    bit = 1 << len(basis)
+                    basis[pivot] = (row, bit)
+                    coordinate ^= bit
+                    break
+                vector, bit = entry
+                row ^= vector
+                coordinate ^= bit
+            weights[coordinate] += angle
+        return basis, dict(weights)
+
+    @property
+    def rank(self):
+        return len(self._rank_data[0])
+
+    def _coordinate(self, mask):
+        basis = self._rank_data[0]
+        code = 0
+        while mask:
+            entry = basis.get(mask.bit_length() - 1)
+            if entry is None:
+                return None
+            row, bit = entry
+            mask ^= row
+            code ^= bit
+        return code
+
+    def metadata_bytes(self, term_count):
+        words = max(1, (self.width + 63) // 64)
+        entries = self.width + len(self.unpaired_hadamards) + len(self.terms) + self.rank
+        return (entries + term_count + 1) * (256 + 32 * words)
+
     def state(self):
         from ._rust import iqp_phases
         from .sparse_pauli import _fwht_inplace
@@ -60,8 +101,7 @@ class _PhasePolynomial:
         # contribute 1/sqrt(dim). This is the hypothetical full H readout.
         return _fwht_inplace(state, 2), workers
 
-    def _compact_observable(self, observable):
-        terms = []
+    def _compact_masks(self, observable):
         for term in _pauli_terms(observable):
             coefficient = term.coefficient
             x = z = 0
@@ -94,6 +134,11 @@ class _PhasePolynomial:
                 if ((x & z).bit_count() - (in_x & in_z).bit_count()) % 4 == 2:
                     coefficient = -coefficient
                 x, z = in_x, in_z
+            yield x, z, coefficient
+
+    def _compact_observable(self, observable):
+        terms = []
+        for x, z, coefficient in self._compact_masks(observable):
             word = "".join(
                 "IXZY"[((x >> bit) & 1) | (((z >> bit) & 1) << 1)]
                 for bit in reversed(range(self.width))
@@ -101,9 +146,51 @@ class _PhasePolynomial:
             terms.append(PauliString(word, coefficient))
         return terms[0] if len(terms) == 1 else Hamiltonian(tuple(terms))
 
+    def _rank_readouts(self, observables):
+        """Evaluate Pauli correlations in the independent parity coordinates."""
+        from ._rust import iqp_phases
+        from .sparse_pauli import _fwht_inplace
+
+        basis, weights = self._rank_data
+        size = 1 << self.rank
+        phases = np.zeros(size, dtype=np.float64)
+        for mask, angle in weights.items():
+            phases[mask] = angle
+        _fwht_inplace(phases, 0)
+        indices = np.arange(size, dtype=np.intp)
+        cache, workers, values = {}, 0, []
+        for observable in observables:
+            result = 0.0
+            for x, z, coefficient in self._compact_masks(observable):
+                if not coefficient:
+                    continue
+                coordinate = self._coordinate(x)
+                if coordinate is None:
+                    # Summing over the kernel of the parity map cancels this character.
+                    continue
+                shift = sum(bit for row, bit in basis.values() if (row & z).bit_count() & 1)
+                parity = (x & z).bit_count() % 4
+                key = coordinate, shift, parity
+                if key not in cache:
+                    # After final H, X and Z swap. The phase difference
+                    # is evaluated over the quotient of the binary input space.
+                    angles = phases - phases[indices ^ shift]
+                    vector, used = iqp_phases(angles)
+                    if vector is None:
+                        vector = np.exp(-1j * angles)
+                    workers = max(workers, used)
+                    _fwht_inplace(vector, 2)
+                    cache[key] = float(((-1j) ** parity * vector[coordinate]).real)
+                    del angles, vector
+                result += coefficient * cache[key]
+            values.append(float(result))
+        return tuple(values), workers
+
     def readouts(self, observables):
         from .dense import _expectations_from_state, _TensorOps
 
+        if self.rank < self.width:
+            return self._rank_readouts(observables)
         compact = tuple(self._compact_observable(observable) for observable in observables)
         state, workers = self.state()
         values = _expectations_from_state(state, compact, self.width, _TensorOps("numpy"))
@@ -143,8 +230,16 @@ def _phase_polynomial(circuit):
         return None
     bits, frame, hadamards = {}, {}, {}
     terms = defaultdict(float)
-    # Even before memory budgets, no executable work array can exceed Py_ssize_t.
-    addressable_width = (sys.maxsize // _BYTES_PER_AMPLITUDE).bit_length() - 1
+    from ..compute.kernel import resolve_memory_budget_bytes
+
+    # Recognize the parity structure under the metadata budget, independently
+    # of the addressability of a full state over the active wires.
+    metadata_budget = resolve_memory_budget_bytes()
+
+    def metadata_fits(width):
+        words = max(1, (width + 63) // 64)
+        return (width + len(terms) + len(hadamards) + 1) * (256 + 32 * words) <= metadata_budget
+
     for op in circuit.operations:
         name, wires = op.name, op.qubits
         if name in {"barrier", "id", "i"}:
@@ -155,6 +250,8 @@ def _phase_polynomial(circuit):
             if count > 2:
                 return None
             hadamards[wire] = count
+            if not metadata_fits(len(bits)):
+                return None
             continue
         if (name not in _PHASE_GATES and name != "cx") or any(
             hadamards.get(wire) != 1 for wire in wires
@@ -162,7 +259,7 @@ def _phase_polynomial(circuit):
             return None
         for wire in wires:
             if wire not in frame:
-                if len(bits) >= addressable_width:
+                if not metadata_fits(len(bits) + 1):
                     return None
                 bits[wire] = len(bits)
                 frame[wire] = 1 << bits[wire]
@@ -186,6 +283,8 @@ def _phase_polynomial(circuit):
             terms[first ^ second] -= phase
         else:
             terms[first] += _principal_angle(angle) / 2
+        if not metadata_fits(len(bits)):
+            return None
 
     if not terms:
         return None

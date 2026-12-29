@@ -167,6 +167,7 @@ class CircuitProfile:
     source_framework: str
     pauli_prop_compatible: bool = True
     iqp_active_qubits: int | None = None
+    iqp_phase_rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -463,7 +464,9 @@ def inspect_circuit(
     profile = _build_profile(feats, observable, noise_model, source_fw)
     polynomial = _iqp_candidate(circuit, profile)
     if polynomial is not None:
-        profile = replace(profile, iqp_active_qubits=polynomial.width)
+        profile = replace(
+            profile, iqp_active_qubits=polynomial.width, iqp_phase_rank=polynomial.rank
+        )
     return circuit, profile
 
 
@@ -632,7 +635,7 @@ class UnifiedSimRouter:
         )
 
     def estimate_all(
-        self, profile: CircuitProfile, *, circuit=None, observables=None
+        self, profile: CircuitProfile, *, circuit=None, observables=None, polynomial=None
     ) -> dict[EngineKind, ResourceEstimate]:
         from ..compute.kernel import get_compute_kernel
 
@@ -806,10 +809,23 @@ class UnifiedSimRouter:
         from ._iqp import _workspace_bytes
 
         iqp_n = profile.iqp_active_qubits
-        iqp_mb = math.inf if iqp_n is None else _pow2_scaled(_workspace_bytes(0) / mb, iqp_n)
+        rank = iqp_n if profile.iqp_phase_rank is None else profile.iqp_phase_rank
+        iqp_mb = math.inf if rank is None else _pow2_scaled(_workspace_bytes(0) / mb, rank)
+        iqp_work = math.inf if rank is None else _pow2_scaled(_estimate_float(3 * rank + 16), rank)
+        if polynomial is not None and observables:
+            term_count = sum(len(_pauli_terms(o)) for o in observables)
+            iqp_mb += polynomial.metadata_bytes(term_count) / mb
+            if rank < iqp_n:
+                # One real phase transform, then one correlation transform per
+                # readout term. Work scales with independent parity rank.
+                iqp_work = _pow2_scaled(
+                    _estimate_float(rank + term_count * (2 * rank + 16)), rank
+                ) + _estimate_float(len(polynomial.terms) * max(1, rank) + iqp_n * term_count)
+            else:
+                iqp_work += _pow2_scaled(_estimate_float(term_count * 4), rank)
         iqp_ok = (
-            iqp_n is not None
-            and (cfg.sv_max_qubits is None or iqp_n <= cfg.sv_max_qubits)
+            rank is not None
+            and (cfg.sv_max_qubits is None or rank <= cfg.sv_max_qubits)
             and iqp_mb <= memory_mb
             and noiseless
             and pure_unitary
@@ -818,11 +834,10 @@ class UnifiedSimRouter:
         out[EngineKind.IQP_FWHT] = ResourceEstimate(
             engine=EngineKind.IQP_FWHT,
             peak_memory_mb=iqp_mb if iqp_n is not None else 0.0,
-            estimated_flops=(
-                math.inf if iqp_n is None else _pow2_scaled(_estimate_float(3 * iqp_n + 16), iqp_n)
-            ),
+            estimated_flops=iqp_work,
             feasible=iqp_ok,
-            reason="" if iqp_ok else "requires a bound IQP phase layer within statevector budgets",
+            reason="" if iqp_ok else "requires a bound IQP phase layer within parity-space budgets",
+            params={"active_width": iqp_n, "phase_rank": rank},
         )
 
         return out
@@ -938,8 +953,12 @@ class UnifiedSimRouter:
         if self.config.force_engine in (None, EngineKind.IQP_FWHT):
             polynomial = _iqp_candidate(circuit, profile)
             if polynomial is not None:
-                profile = replace(profile, iqp_active_qubits=polynomial.width)
-        estimates = self.estimate_all(profile, circuit=circuit, observables=obs_tuple)
+                profile = replace(
+                    profile, iqp_active_qubits=polynomial.width, iqp_phase_rank=polynomial.rank
+                )
+        estimates = self.estimate_all(
+            profile, circuit=circuit, observables=obs_tuple, polynomial=polynomial
+        )
         chain = self.select_engine(profile, estimates)
 
         attempted: list[str] = []
@@ -1035,7 +1054,13 @@ class UnifiedSimRouter:
         real(circuit.global_phase.evaluate({}))
         width = polynomial.width
         term_count = sum(len(_pauli_terms(o)) for o in observables)
-        if _workspace_bytes(width) + term_count * (128 + width) > budget.max_bytes:
+        rank = polynomial.rank
+        available = min(sys.maxsize, budget.max_bytes - polynomial.metadata_bytes(term_count))
+        if (
+            available < 0
+            or rank >= max(1, available.bit_length())
+            or _workspace_bytes(rank) > available
+        ):
             raise ResourceError("IQP phase evaluation and readouts exceed the memory budget.")
         values, workers = polynomial.readouts(observables)
         return SimulationReport(
@@ -1046,6 +1071,7 @@ class UnifiedSimRouter:
             wall_time_ms=0.0,
             diagnostics={
                 "iqp_active_qubits": width,
+                "iqp_phase_rank": rank,
                 "iqp_phase_terms": len(polynomial.terms),
                 "iqp_phase_workers": workers,
             },

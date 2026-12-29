@@ -2,7 +2,15 @@
 
 import pytest
 
-from openqml import Circuit, ClassicalCondition, ConversionError, convert, plan_conversion, sample
+from openqml import (
+    Circuit,
+    ClassicalCondition,
+    ConversionError,
+    QuantumProgram,
+    convert,
+    plan_conversion,
+    sample,
+)
 from openqml.interop.adapters.openqasm import from_openqasm, to_openqasm
 
 
@@ -22,6 +30,7 @@ def test_deep_native_qasm_control_roundtrip_and_resource_admission():
     plan = plan_conversion(circuit, target="openqasm3")
     assert plan.compatible and plan.max_depth is None
     assert plan.export().value == text
+    assert QuantumProgram.capture(circuit).convert("openqasm3").value == text
     assert convert(source, target="ir", source_options={"parser": "builtin"}).value == circuit
     # Caller budgets still have teeth.
     with pytest.raises(ConversionError, match="max_depth"):
@@ -59,3 +68,14 @@ def test_wide_computed_index_dispatch_is_not_recursion_limited():
     invalid = from_openqasm(source.replace("idx[0]=1", "idx[1099]=1"))
     with pytest.raises(ValidationError, match="CLASSICAL_INDEX_RANGE"):
         sample(invalid, shots=1, classical_bits=(0,))
+
+
+def test_sdk_qasm_capture_keeps_unspecified_depth_and_explicit_budget_distinct():
+    pytest.importorskip("qiskit")
+    source = 'OPENQASM 2.0; include "qelib1.inc"; qreg q[1]; x q[0];'
+    captured = QuantumProgram.from_qasm(source, max_depth=None)
+    assert "max_depth" not in dict(captured.import_options)
+    assert captured.to_ir() == Circuit(1).x(0)
+    limited = QuantumProgram.from_qasm(source, max_depth=0)
+    assert dict(limited.import_options)["max_depth"] == 0
+    assert limited.to_ir() == Circuit(1).x(0)
