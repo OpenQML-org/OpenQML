@@ -153,6 +153,14 @@ The Qiskit frontend supports `Bool` and `Uint` classical expressions over declar
 
 A bit-vector compiler lowers predicates into reduced ordered binary decision diagrams (BDDs) and emits immutable equality decisions with shared branch bodies and zero scratch bits. Each predicate finishes evaluating before its selected body runs even if the body overwrites measured bits. `max_operations` and `max_depth` bound Boolean work and guard nesting before expansion. Signed and floating-point classical arithmetic require additional frontend support.
 
+The built-in OpenQASM reader and writer traverse nested control blocks, register
+width normalization, dynamic index dispatch and conversion diagnostics using
+explicit stacks. With no `max_depth` supplied, the built-in reader derives
+admission from the operation budget; export is bounded by operation, statement
+and byte budgets. Supply `max_depth` to impose a narrower application-specific
+constraint. Optional SDK frontends retain their own representability and import
+policies.
+
 Supported nodes follow [Qiskit's typed classical-expression API](https://quantum.cloud.ibm.com/docs/en/api/qiskit/circuit_classical). Retaining structured control flow aligns with [structured quantum programs (September 2026)](https://arxiv.org/abs/2609.16171).
 
 ## Runtime loops and addressed wires

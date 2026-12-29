@@ -28,3 +28,16 @@ def run_frames(function, *args):
 def run_generator_frames(root):
     """Run mutually recursive generator frames without Python recursion."""
     return _run(root, lambda child: child)
+
+
+def operation_path(parent, *suffix):
+    """Materialize a control location only when a caller needs the path.
+
+    Each parent is (previous, operation index, branch index), so retaining a
+    deep traversal stack takes linear space instead of copying every prefix.
+    """
+    reversed_path = list(reversed(suffix))
+    while parent is not None:
+        parent, index, branch = parent
+        reversed_path.extend((branch, index))
+    return tuple(reversed(reversed_path))

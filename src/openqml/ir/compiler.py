@@ -6,7 +6,7 @@ from math import atan2, cos, isfinite, pi, sin
 
 from ..errors import ConversionError, ValidationError, _require_mapping, conversion_error
 from ._buffer import OperationBuffer
-from ._traversal import run_frames
+from ._traversal import operation_path, run_frames
 from .core import (
     CHANNEL_GATES,
     GATES_V1,
@@ -482,7 +482,7 @@ def _check_circuit_limits(circuit, *, max_operations=None, max_depth=None):
             if pending is None:
                 pending = []
             for i, block in enumerate(op.blocks):
-                pending.append((block, (index, i), 1))
+                pending.append((block, (None, index, i), 1))
     if pending is None:
         return
     if max_depth is None:
@@ -496,7 +496,7 @@ def _check_circuit_limits(circuit, *, max_operations=None, max_depth=None):
             raise conversion_error(
                 "CONTROL_DEPTH_LIMIT",
                 "Circuit exceeds max_depth.",
-                _operation_location(prefix[:-1]),
+                _operation_location(operation_path(prefix)[:-1]),
             )
         b_ops = body.operations
         bn = len(b_ops)
@@ -504,15 +504,14 @@ def _check_circuit_limits(circuit, *, max_operations=None, max_depth=None):
             raise conversion_error(
                 "DECOMPOSITION_LIMIT",
                 "Circuit exceeds max_operations.",
-                _operation_location(prefix + (max_operations - count,)),
+                _operation_location(operation_path(prefix, max_operations - count)),
             )
         count += bn
         next_depth = depth + 1
         for index, op in enumerate(b_ops):
             if op.blocks:
-                path = prefix + (index,)
                 for i, block in enumerate(op.blocks):
-                    pending.append((block, path + (i,), next_depth))
+                    pending.append((block, (prefix, index, i), next_depth))
 
 
 def _fold_phase(

@@ -10,6 +10,7 @@ from dataclasses import replace
 
 from ...errors import ConversionError, ValidationError, conversion_error
 from ...ir._serialization import resolve_operation_limit, resolve_serialization_limit
+from ...ir._traversal import run_frames
 from ...ir.core import GATES_V3, UNITARY_GATES, Circuit, ClassicalCondition, Operation, integer
 from ...ir.parameters import Expression, expression, parameter_name
 from .._qasm import (
@@ -274,7 +275,7 @@ def from_openqasm(
     max_source_bytes=None,
     max_operations=None,
     max_register_bits=None,
-    max_depth=64,
+    max_depth=None,
 ) -> Circuit:
     max_source_bytes = (
         resolve_serialization_limit()
@@ -284,7 +285,13 @@ def from_openqasm(
     max_operations = resolve_operation_limit(max_operations)
     if max_register_bits is not None:
         integer(max_register_bits, "max_register_bits", 1)
-    integer(max_depth, "max_depth")
+    # Each nested control consumes work. The work budget is a derived upper
+    # bound on depth, not a fixed language/recursion limit.
+    max_depth = (
+        max_operations
+        if max_depth is None
+        else min(max_operations, integer(max_depth, "max_depth"))
+    )
     text = _clean_source_fast(text, max_source_bytes)
     statements = _statements(text)
     if not statements:
@@ -428,7 +435,7 @@ def from_openqasm(
                 nq or 1,
                 nc,
                 max_operations - work,
-                min(max_depth, 128) - len(stack),
+                max_depth - len(stack),
                 location,
             ),
             location,
@@ -821,7 +828,7 @@ def from_openqasm(
                 raise conversion_error(
                     "NO_QUBITS", "Declare qubits before control blocks.", location
                 )
-            if len(stack) >= min(max_depth, 128):
+            if len(stack) >= max_depth:
                 raise conversion_error(
                     "CONTROL_DEPTH_LIMIT", "Control nesting exceeds max_depth.", location
                 )
@@ -1263,7 +1270,10 @@ def from_openqasm(
             body_ops = []
             for op in body.operations:
                 if op.blocks:
-                    blocks = tuple(widths(block) for block in op.blocks)
+                    children = []
+                    for block in op.blocks:
+                        children.append((yield (block,)))
+                    blocks = tuple(children)
                     body_ops.append(
                         op
                         if all(a is b for a, b in zip(op.blocks, blocks, strict=True))
@@ -1283,7 +1293,7 @@ def from_openqasm(
     circuit = Circuit(
         nq,
         tuple(
-            replace(op, blocks=tuple(widths(b) for b in op.blocks)) if op.blocks else op
+            replace(op, blocks=tuple(run_frames(widths, b) for b in op.blocks)) if op.blocks else op
             for op in operations
         ),
         nc,
@@ -1448,10 +1458,10 @@ def _emit_qasm(
                     guard = " && ".join(parts)
                 keyword_str = "while" if name == "while_loop" else "if"
                 write(f"{indent}{keyword_str} ({guard}) {{")
-                emit_body(op.blocks[0], indent + "  ")
+                yield (op.blocks[0], indent + "  ")
                 if name == "if_else":
                     write(f"{indent}}} else {{")
-                    emit_body(op.blocks[1], indent + "  ")
+                    yield (op.blocks[1], indent + "  ")
                 write(f"{indent}}}")
                 continue
             if name == "measure":
@@ -1551,10 +1561,10 @@ def _emit_qasm(
 
     if repetitions != 1 and (circuit.operations or circuit.global_phase.constant):
         write(f"for int[64] openqml_iteration in [0:{repetitions - 1}] {{")
-        emit_body(circuit, indent="  ")
+        run_frames(emit_body, circuit, "  ")
         write("}")
     else:
-        emit_body(circuit)
+        run_frames(emit_body, circuit)
     return "\n".join(lines) + "\n" if collect else None
 
 
@@ -1572,7 +1582,7 @@ def _synthesize_matrices(circuit, *, max_operations, max_depth):
 
     def _rewrite(body, depth):
         nonlocal count
-        if depth > max_depth:
+        if max_depth is not None and depth > max_depth:
             raise conversion_error(
                 "CONTROL_FLOW_DEPTH",
                 f"Control-flow nesting exceeds max_depth={max_depth}.",
@@ -1607,8 +1617,10 @@ def _synthesize_matrices(circuit, *, max_operations, max_depth):
                         "Synthesized circuit exceeds max_operations.",
                     )
                 if op.blocks:
-                    new_blocks = tuple(_rewrite(blk, depth + 1) for blk in op.blocks)
-                    op = _dc_replace(op, blocks=new_blocks)
+                    new_blocks = []
+                    for blk in op.blocks:
+                        new_blocks.append((yield (blk, depth + 1)))
+                    op = _dc_replace(op, blocks=tuple(new_blocks))
                 new_ops.append(op)
         out_phase = (
             body.global_phase + added_phase if abs(added_phase) > 1e-12 else body.global_phase
@@ -1620,7 +1632,7 @@ def _synthesize_matrices(circuit, *, max_operations, max_depth):
             global_phase=out_phase,
         )
 
-    return _rewrite(circuit, 0)
+    return run_frames(_rewrite, circuit, 0)
 
 
 def _needs_qasm_decomposition(circuit, qasm_basis):
@@ -1642,15 +1654,22 @@ def to_openqasm(
     version=3,
     bindings=None,
     repetitions=1,
-    max_operations=100_000,
-    max_depth=64,
-    max_output_statements=100_000,
-    max_output_bytes=2_000_000,
+    max_operations=None,
+    max_depth=None,
+    max_output_statements=None,
+    max_output_bytes=None,
 ) -> str:
     if type(version) is not int or version not in {2, 3}:
         raise conversion_error("QASM_VERSION", "Only versions 2 and 3 are supported.")
     from ...ir.compiler import QASM_BASIS, _check_circuit_limits, _qasm_basis, decompose
 
+    max_operations = resolve_operation_limit(max_operations)
+    max_output_statements = resolve_operation_limit(max_output_statements)
+    max_output_bytes = (
+        resolve_serialization_limit()
+        if max_output_bytes is None
+        else integer(max_output_bytes, "max_output_bytes", 1)
+    )
     _check_circuit_limits(circuit, max_operations=max_operations, max_depth=max_depth)
     circuit = bound_for_export(circuit, bindings)
     repetitions = integer(repetitions, "repetitions", 1)

@@ -15,6 +15,7 @@ from ..errors import (
     conversion_error,
 )
 from ..ir._serialization import resolve_operation_limit, resolve_serialization_limit
+from ..ir._traversal import operation_path, run_frames
 from ..ir.compiler import _check_circuit_limits, _operation_location
 from ..ir.core import CHANNEL_GATES, UNITARY_GATES, Circuit, _require_circuit, integer
 from ._qasm import _QASM_KEYWORDS
@@ -230,7 +231,7 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
                         loc = (
                             f"operations[{idx}]"
                             if prefix is None
-                            else _operation_location(prefix + (idx,))
+                            else _operation_location(operation_path(prefix, idx))
                         )
                     return loc
 
@@ -321,12 +322,11 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
                             if target_bit > max_written:
                                 max_written = target_bit
             if op.blocks:
-                sub_prefix = (idx,) if prefix is None else prefix + (idx,)
                 cur_top = idx if top_index is None else top_index
                 for bi, blk in enumerate(op.blocks):
-                    _visit(blk.operations, sub_prefix + (bi,), cur_top)
+                    yield (blk.operations, (prefix, idx, bi), cur_top)
 
-    _visit(circuit.operations, None, None)
+    run_frames(_visit, circuit.operations, None, None)
 
     if is_cirq and circuit.num_clbits != (max_written + 1 if written_bits else 0):
         append(
@@ -471,7 +471,7 @@ def _scan_basis_and_notes(circuit: Circuit, target: str, cirq_basis, qasm_basis)
                     loc = (
                         f"operations[{idx}]"
                         if prefix is None
-                        else _operation_location(prefix + (idx,))
+                        else _operation_location(operation_path(prefix, idx))
                     )
                     decomp_notes.append(
                         Diagnostic(
@@ -482,11 +482,10 @@ def _scan_basis_and_notes(circuit: Circuit, target: str, cirq_basis, qasm_basis)
                         )
                     )
                 if op.blocks:
-                    sub_prefix = (idx,) if prefix is None else prefix + (idx,)
                     for bi, blk in enumerate(op.blocks):
-                        _visit_cirq(blk.operations, sub_prefix + (bi,))
+                        yield (blk.operations, (prefix, idx, bi))
 
-        _visit_cirq(circuit.operations, None)
+        run_frames(_visit_cirq, circuit.operations, None)
         return basis, tuple(decomp_notes), (), bool(decomp_notes)
 
     if target in _QASM_TARGETS:
@@ -501,18 +500,17 @@ def _scan_basis_and_notes(circuit: Circuit, target: str, cirq_basis, qasm_basis)
                     loc = (
                         f"operations[{idx}]"
                         if prefix is None
-                        else _operation_location(prefix + (idx,))
+                        else _operation_location(operation_path(prefix, idx))
                     )
                     is_multi = name == "unitary" and len(op.qubits) > 1
                     if is_multi:
                         has_multi_unitary = True
                     entries.append((name, loc, is_multi))
                 if op.blocks:
-                    sub_prefix = (idx,) if prefix is None else prefix + (idx,)
                     for bi, blk in enumerate(op.blocks):
-                        _visit_qasm(blk.operations, sub_prefix + (bi,))
+                        yield (blk.operations, (prefix, idx, bi))
 
-        _visit_qasm(circuit.operations, None)
+        run_frames(_visit_qasm, circuit.operations, None)
         if not entries:
             return qasm_basis, (), (), False
         if has_multi_unitary:
@@ -566,7 +564,7 @@ def diagnose(
     """Check representability without importing any optional framework."""
     _require_circuit(circuit)
     target = _format(target)
-    if max_depth is None and target in _SDK_TARGETS | _QASM_TARGETS:
+    if max_depth is None and target in _SDK_TARGETS:
         max_depth = 64
     diagnostics, _ = _diagnose_checked(
         circuit,
@@ -618,11 +616,7 @@ class ConversionPlan:
     portable: bool = False
 
     def __post_init__(self):
-        if (
-            self.max_depth is None
-            and not self.portable
-            and self.target_format in _SDK_TARGETS | _QASM_TARGETS
-        ):
+        if self.max_depth is None and not self.portable and self.target_format in _SDK_TARGETS:
             object.__setattr__(self, "max_depth", 64)
 
     @property
@@ -1094,10 +1088,7 @@ def _plan_conversion(
     if source is None:
         source = detect_framework(value)
     source, target = _format(source), _format(target)
-    if max_depth is None and (
-        source in _SDK_TARGETS | _QASM_TARGETS
-        or (not portable and target in _SDK_TARGETS | _QASM_TARGETS)
-    ):
+    if max_depth is None and (source in _SDK_TARGETS or (not portable and target in _SDK_TARGETS)):
         max_depth = 64
     if portable and target not in _TARGETS:
         raise ValidationError("Portable export requires a native target.")
@@ -1169,7 +1160,11 @@ def _plan_conversion(
             raise conversion_error(
                 "QASM_FRONTEND", "Custom includes require the qiskit or auto frontend."
             )
-        if "max_depth" in source_options:
+        if source_options.get("max_depth") is None:
+            # The native QASM parser derives depth from work; an SDK fallback
+            # must retain its own independent admission policy.
+            source_options.pop("max_depth", None)
+        else:
             integer(source_options["max_depth"], "max_depth")
         if source_options.get("max_matrix_qubits") is not None:
             integer(source_options["max_matrix_qubits"], "max_matrix_qubits", 1)

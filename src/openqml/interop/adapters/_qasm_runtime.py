@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from operator import eq, ge, gt, le, lt, ne
 
 from ...errors import conversion_error
+from ...ir._traversal import run_frames
 from ...ir.core import Circuit, ClassicalCondition
 from .._qasm import _UNSIGNED_LITERAL, decimal_integer, unsigned_literal
 from ._classical_predicate import _BDD, _BitVectors, decision_circuit
@@ -144,11 +145,9 @@ def addressed(groups, emit, nq, nc, limit, depth, location):
             )
         if level < len(bits):
             bit = bits[level]
-            return empty.if_else(
-                ClassicalCondition((bit,), 1),
-                visit(level + 1, ones | {bit}),
-                visit(level + 1, ones),
-            )
+            true = yield (level + 1, ones | {bit})
+            false = yield (level + 1, ones)
+            return empty.if_else(ClassicalCondition((bit,), 1), true, false)
         targets = []
         for group in groups:
             if isinstance(group, Address):
@@ -168,7 +167,7 @@ def addressed(groups, emit, nq, nc, limit, depth, location):
             ops.append(op)
         return Circuit(nq, tuple(ops), nc)
 
-    result = visit(0, frozenset())
+    result = run_frames(visit, 0, frozenset())
     if high:
         result = empty.if_else(ClassicalCondition(tuple(sorted(high)), 0), result, invalid)
     yield from result.operations
@@ -227,17 +226,21 @@ def _computed_dispatch(groups, emit, nq, nc, limit, depth, location):
         def child(root, branch):
             return bdd.nodes[root][branch] if root >= 2 and bdd.nodes[root][0] == top else root
 
-        low, high = (
-            visit(
-                child(valid, branch),
-                tuple(tuple(child(root, branch) for root in roots) for roots in selectors),
-                remaining - 1,
+        children = []
+        for branch in (1, 2):
+            children.append(
+                (
+                    yield (
+                        child(valid, branch),
+                        tuple(tuple(child(root, branch) for root in roots) for roots in selectors),
+                        remaining - 1,
+                    )
+                )
             )
-            for branch in (1, 2)
-        )
+        low, high = children
         return empty.if_else(ClassicalCondition((top,), 1), high, low)
 
-    yield from visit(valid, tuple(selectors), depth).operations
+    yield from run_frames(visit, valid, tuple(selectors), depth).operations
 
 
 @dataclass(frozen=True)
