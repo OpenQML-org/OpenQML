@@ -141,56 +141,6 @@ _GPU_DEGRADATION_MARKERS = (
     "allocator",
 )
 
-_STATIC_DECOMP_RULES = {
-    "id": (),
-    "u": ("p", "ry", "p"),
-    "h": ("u",),
-    "x": ("u",),
-    "y": ("u",),
-    "s": ("p",),
-    "sdg": ("p",),
-    "t": ("p",),
-    "tdg": ("p",),
-    "z": ("p",),
-    "sx": ("h", "s", "h"),
-    "sxdg": ("h", "sdg", "h"),
-    "rz": ("p",),
-    "p": ("rz",),
-    "rx": ("p", "ry", "p"),
-    "ry": ("p", "rx", "p"),
-    "swap": ("cx", "cx", "cx"),
-    "cx": ("h", "cz", "h"),
-    "cy": ("sdg", "cx", "s"),
-    "cz": ("h", "cx", "h"),
-    "ccx": (
-        "h",
-        "cx",
-        "tdg",
-        "cx",
-        "t",
-        "cx",
-        "tdg",
-        "cx",
-        "t",
-        "t",
-        "h",
-        "cx",
-        "t",
-        "tdg",
-        "cx",
-    ),
-    "rzz": ("cx", "rz", "cx"),
-    "rxx": ("h", "h", "cx", "rz", "cx", "h", "h"),
-    "ryy": ("sdg", "sdg", "h", "h", "cx", "rz", "cx", "h", "h", "s", "s"),
-    "cry": ("ry", "cx", "ry", "cx"),
-    "crz": ("rz", "cx", "rz", "cx"),
-    "crx": ("h", "crz", "h"),
-    "cp": ("p", "p", "cx", "p", "cx"),
-    "ch": ("cz", "cry"),
-    "cswap": ("cx", "ccx", "cx"),
-    "iswap": ("swap", "s", "s", "cz"),
-}
-_U_SHORTCUT_GATES = frozenset({"rx", "ry", "rz", "p"})
 _MAX_SUMMARY_CACHE = 4096
 
 _CIRCUIT_SUMMARY_CACHE: dict[int, tuple[weakref.ref, "_CircuitSummary"]] = {}
@@ -318,44 +268,36 @@ def _get_circuit_summary(circuit):
 
 @lru_cache(maxsize=256)
 def _basis_expansion_table(basis):
-    """Precompute exact expanded operation counts for every unitary gate under basis."""
-    from ..ir.core import UNITARY_GATES
+    """Derive cached basis counts from the actual semantically shared compiler."""
+    from ..ir.compiler import decompose
+    from ..ir.core import GATES, UNITARY_GATES, Circuit, Operation, Parameter
 
-    has_u = "u" in basis
-    has_unitary = "unitary" in basis
-
-    def expand(name, ancestors):
-        if name in basis:
-            return 1
-        if name == "unitary:1":
-            return 1 if has_unitary else expand("u", ancestors | {"unitary"})
-        if name == "unitary:multi":
-            return 1 if has_unitary else None
-        if name in ancestors:
-            return None
-        if has_u and name in _U_SHORTCUT_GATES:
-            children = ("u",)
-        else:
-            children = _STATIC_DECOMP_RULES.get(name)
-            if children is None:
+    def lower(operation):
+        circuit = Circuit(len(operation.qubits), (operation,))
+        try:
+            return len(decompose(circuit, basis=basis).operations)
+        except ConversionError as exc:
+            if all(d.code == "DECOMPOSITION_UNAVAILABLE" for d in exc.diagnostics):
                 return None
-        next_anc = ancestors | {name}
-        total = 0
-        for child in children:
-            sub = expand(child, next_anc)
-            if sub is None:
-                return None
-            total += sub
-        return total
+            # Resource failures must not poison a reusable structural cache.
+            raise
 
-    empty = frozenset()
     table = {}
-    for gate_name in UNITARY_GATES:
-        if gate_name == "unitary":
-            table["unitary:1"] = expand("unitary:1", empty)
-            table["unitary:multi"] = expand("unitary:multi", empty)
-        else:
-            table[gate_name] = expand(gate_name, empty)
+    for name in UNITARY_GATES:
+        if name == "unitary":
+            # Arbitrary one-wire matrices follow the compiler's U route;
+            # higher-dimensional matrices are only admitted natively.
+            table["unitary:1"] = (
+                1 if name in basis else lower(Operation("u", (0,), (0.1, 0.2, 0.3)))
+            )
+            table["unitary:multi"] = 1 if name in basis else None
+            continue
+        arity, count = GATES[name]
+        if name in basis:
+            table[name] = 1
+            continue
+        parameters = tuple(Parameter(f"basis_angle_{i}") for i in range(count))
+        table[name] = lower(Operation(name, tuple(range(arity)), parameters))
     return table
 
 
@@ -368,7 +310,12 @@ def _is_decomposable_fast(summary, basis, full_basis):
         return False
     if basis == full_basis:
         return True
-    table = _basis_expansion_table(basis)
+    try:
+        table = _basis_expansion_table(basis)
+    except ConversionError:
+        # A structural probe may exceed a very small workspace even when the
+        # actual circuit does not; defer to its normal compiler admission.
+        return False
     expanded = summary.non_unitary_count
     for gate_name, count in summary.unitary_counts:
         factor = table.get(gate_name)
@@ -448,33 +395,63 @@ def _dedupe_circuits(circuits):
     return tuple(unique)
 
 
-def _is_gpu_degradation_error(exc, *, _seen=None):
-    """Return True if exc, its cause chain, or a failed PendingBatch indicates GPU degradation."""
-    seen = set() if _seen is None else _seen
-    cur = exc
-    for _ in range(8):
-        if cur is None or id(cur) in seen:
-            break
-        seen.add(id(cur))
-        if isinstance(cur, (MemoryError, ResourceError, BackendUnavailableError)):
-            return True
-        if type(cur).__name__ in {"OutOfMemoryError", "AcceleratorError"}:
-            return True
-        if isinstance(cur, (RuntimeError, OSError)):
-            msg = str(cur).lower()
-            if any(marker in msg for marker in _GPU_DEGRADATION_MARKERS):
-                return True
-        pending = getattr(cur, "pending", None)
-        failures = getattr(pending, "failures", None)
-        if isinstance(failures, dict) and failures:
-            if all(_is_gpu_degradation_error(sub_exc, _seen=seen) for sub_exc in failures.values()):
-                return True
-        cur = (
-            cur.__cause__
-            if cur.__cause__ is not None or cur.__suppress_context__
-            else cur.__context__
-        )
-    return False
+def _is_gpu_degradation_error(exc):
+    """Inspect exception causes and batch failures without fixed depth or recursion."""
+    # Each frame resolves the direct classification, or the disjunction of
+    # its cause and the conjunction of its failed submitted jobs. Active
+    # objects detect malformed cyclic exception graphs; completed objects
+    # can be reused across sibling batch failures.
+    active = set()
+    resolved = {}
+    stack = [(exc, None)]
+    while stack:
+        cur, children = stack[-1]
+        key = id(cur)
+        if children is None:
+            if cur is None or key in resolved:
+                stack.pop()
+                continue
+            if (
+                isinstance(cur, (MemoryError, ResourceError, BackendUnavailableError))
+                or type(cur).__name__ in {"OutOfMemoryError", "AcceleratorError"}
+                or (
+                    isinstance(cur, (RuntimeError, OSError))
+                    and any(marker in str(cur).lower() for marker in _GPU_DEGRADATION_MARKERS)
+                )
+            ):
+                resolved[key] = True
+                stack.pop()
+                continue
+            active.add(key)
+            failures = getattr(getattr(cur, "pending", None), "failures", None)
+            cause = (
+                cur.__cause__
+                if cur.__cause__ is not None or cur.__suppress_context__
+                else cur.__context__
+            )
+            # Ignore cyclic edges conservatively. They cannot by themselves
+            # prove that a job should be moved to another device.
+            failures = tuple(failures.values()) if isinstance(failures, dict) else ()
+            failure_keys = tuple(
+                id(child) if child is not None and id(child) not in active else None
+                for child in failures
+            )
+            cause_key = id(cause) if cause is not None and id(cause) not in active else None
+            stack[-1] = (cur, (failure_keys, cause_key))
+            # Pending siblings become active only when their frame is visited;
+            # repeated objects can use their completed classification.
+            children = (*failures, cause)
+            for child in reversed(children):
+                if child is not None and id(child) not in active and id(child) not in resolved:
+                    stack.append((child, None))
+        else:
+            failure_keys, cause_key = children
+            resolved[key] = resolved.get(cause_key, False) or (
+                bool(failure_keys) and all(resolved.get(k, False) for k in failure_keys)
+            )
+            active.remove(key)
+            stack.pop()
+    return resolved.get(id(exc), False)
 
 
 def _release_gpu_memory():

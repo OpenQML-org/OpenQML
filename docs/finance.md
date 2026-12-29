@@ -43,6 +43,19 @@ The risk estimator can evaluate cumulative probabilities and excess loss through
 
 These formulations define the numerical problem rather than guaranteeing a speedup. Actual runtime and oracle cost depend on scenario representation and circuit depth plus readout budget and execution backend.
 
+### Jump-diffusion and variance swaps
+
+`QuantumJumpDiffusionPricer` and `QuantumVarianceSwapPricer` select the
+Poisson jump-count interval from the model's expected jump count and
+`tail_probability` (default `1e-12`), not a fixed maximum count. Grid
+probabilities are accumulated in memory-sized blocks using log-domain
+weights. If an explicitly supplied `max_jumps` excludes too much probability
+mass, pricing raises a resource error. The Merton analytical method accepts
+an explicit partial-sum limit for callers who need it and otherwise uses
+the probability-controlled support. IQAE confidence intervals describe
+the finite payoff grid; discretization and model-tail error are separate.
+
+
 ## Portfolio allocation and backtests
 
 Set risk aversion, the lower and upper asset weight bounds and the turnover penalty explicitly. Risk estimation requires a confidence level and a path count. `QuantAlphaSignal` takes `epochs` and `lr` from the caller. The [command-line example](../examples/quant_zero_physics.py) reads a return matrix and a separate configuration file.

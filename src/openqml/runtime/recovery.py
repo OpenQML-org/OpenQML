@@ -58,9 +58,7 @@ class RecoveryPolicy:
 
     def transient(self, error):
         seen = set()
-        for _ in range(8):
-            if error is None or id(error) in seen:
-                break
+        while error is not None and id(error) not in seen:
             seen.add(id(error))
             response = getattr(error, "response", None)
             status = next(

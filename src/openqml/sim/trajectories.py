@@ -17,8 +17,8 @@ from enum import Enum
 import numpy as np
 
 from .._math import as_ir_circuit
-from ..errors import ResourceError, ValidationError
-from ..ir.core import Circuit
+from ..errors import ResourceError, ValidationError, _as_tuple
+from ..ir.core import Circuit, integer
 from ..ir.observables import Hamiltonian, PauliString
 from .dense import (
     _apply_numpy,
@@ -28,6 +28,7 @@ from .dense import (
     _numpy_pauli_expectation,
     _TensorOps,
 )
+from .qinfo_bottleneck import _to_complex_array
 
 
 class ChannelKind(str, Enum):
@@ -79,17 +80,20 @@ class ChannelSpec:
             except (ValueError, TypeError) as exc:
                 raise ValidationError(f"Unsupported channel kind: {self.kind!r}") from exc
             object.__setattr__(self, "kind", coerced)
+        if not isinstance(self.use_unitary_dephasing, bool):
+            raise ValidationError("use_unitary_dephasing must be boolean.")
         if self.kind is ChannelKind.CUSTOM_KRAUS:
-            if not self.kraus_ops:
+            if self.kraus_ops is None:
                 raise ValidationError("CUSTOM_KRAUS requires non-empty kraus_ops.")
-            try:
-                converted = tuple(
-                    np.ascontiguousarray(k, dtype=np.complex128) for k in self.kraus_ops
-                )
-            except (TypeError, ValueError) as exc:
-                raise ValidationError(
-                    "All CUSTOM_KRAUS matrices must be valid complex numeric 2D arrays."
-                ) from exc
+            operators = _as_tuple(self.kraus_ops, "kraus_ops")
+            if not operators:
+                raise ValidationError("CUSTOM_KRAUS requires non-empty kraus_ops.")
+            # Copy and freeze validated operators so mutating the caller's
+            # buffers cannot silently invalidate the channel's completeness.
+            converted = tuple(
+                np.array(_to_complex_array(k, "Kraus operator"), order="C", copy=True)
+                for k in operators
+            )
             k0 = converted[0]
             if (
                 k0.ndim != 2
@@ -107,8 +111,10 @@ class ChannelSpec:
                         "All CUSTOM_KRAUS matrices must be finite with identical square shape."
                     )
             acc = sum(ka.conj().T @ ka for ka in converted)
-            if not np.allclose(acc, np.eye(dim, dtype=np.complex128), atol=1e-10):
+            if not np.allclose(acc, np.eye(dim, dtype=np.complex128), atol=1e-10, rtol=0):
                 raise ValidationError("Kraus operators violate completeness sum(K_k^dag K_k) = I.")
+            for ka in converted:
+                ka.setflags(write=False)
             object.__setattr__(self, "kraus_ops", converted)
         elif (
             isinstance(self.p, bool)
@@ -161,11 +167,12 @@ class ChannelSpec:
 
 @dataclass(frozen=True)
 class NoiseModel:
-    """Gate-triggered noise model applied after 1Q/2Q gates."""
+    """Gate-triggered noise model with defaults for arbitrary gate arities."""
 
     default_1q: tuple[ChannelSpec, ...] = ()
     default_2q: tuple[ChannelSpec, ...] = ()
     gate_overrides: Mapping[str, tuple[ChannelSpec, ...]] = field(default_factory=dict)
+    default_by_arity: Mapping[int, tuple[ChannelSpec, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         def _validate_channels(channels: object, label: str) -> tuple[ChannelSpec, ...]:
@@ -202,20 +209,33 @@ class NoiseModel:
                 )
             normalized[low] = _validate_channels(v, f"gate_overrides[{k!r}]")
         object.__setattr__(self, "gate_overrides", normalized)
+        if not isinstance(self.default_by_arity, Mapping):
+            raise ValidationError("default_by_arity must map positive gate arities to channels.")
+        defaults = {}
+        for arity, channels in self.default_by_arity.items():
+            n = integer(arity, "gate arity", 1)
+            defaults[n] = _validate_channels(channels, f"default_by_arity[{n}]")
+        object.__setattr__(self, "default_by_arity", defaults)
 
     @property
     def is_empty(self) -> bool:
-        return not (self.default_1q or self.default_2q or any(self.gate_overrides.values()))
+        return not (
+            self.default_by_arity.get(1, self.default_1q)
+            or self.default_by_arity.get(2, self.default_2q)
+            or any(channels for arity, channels in self.default_by_arity.items() if arity > 2)
+            or any(self.gate_overrides.values())
+        )
 
     def channels_for(self, gate_name: str, arity: int) -> tuple[ChannelSpec, ...]:
+        if not isinstance(gate_name, str) or not gate_name:
+            raise ValidationError("gate_name must be a nonempty string.")
+        arity = integer(arity, "gate arity", 1)
         key = gate_name.lower()
         if key in self.gate_overrides:
             return self.gate_overrides[key]
-        if arity == 1:
-            return self.default_1q
-        if arity == 2:
-            return self.default_2q
-        return ()
+        if arity in self.default_by_arity:
+            return self.default_by_arity[arity]
+        return self.default_1q if arity == 1 else self.default_2q if arity == 2 else ()
 
 
 @dataclass(frozen=True)
@@ -1733,184 +1753,6 @@ class QuantumTrajectoryPlan:
         if antithetic:
             return 0.5 * (raw[0::2] + raw[1::2])
         return raw
-
-    def _run_batch(
-        self,
-        group_seeds: Sequence[np.random.SeedSequence],
-        compiled_gates: list[tuple[str, tuple[int, ...], np.ndarray]],
-        observables: tuple[PauliString | Hamiltonian, ...],
-    ) -> np.ndarray:
-        schedule: list[tuple[_CompiledGate, tuple[_CompiledChannel, ...]]] = []
-        n_noise_steps = 0
-        for name, wires, mat in compiled_gates:
-            c_gate = _compile_gate(wires, mat)
-            compiled_channels: list[_CompiledChannel] = []
-            for ch in self.noise_model.channels_for(name, len(wires)):
-                for target_wires in self._resolve_channel_targets(ch, wires):
-                    compiled_channels.append(_compile_channel(ch, target_wires))
-                    n_noise_steps += 1
-            schedule.append((c_gate, tuple(compiled_channels)))
-        compiled_obs = _CompiledObservables(observables, self.n_qubits)
-        g = len(group_seeds)
-        b = (
-            1
-            if (self.config.antithetic and self.batch_size == 1 and g == 1)
-            else (2 * g if self.config.antithetic else g)
-        )
-        dim = 1 << self.n_qubits
-        return self._run_compiled_batch(
-            group_seeds,
-            schedule,
-            n_noise_steps,
-            compiled_obs,
-            np.empty((dim, b), dtype=np.complex128),
-            np.empty((dim, b), dtype=np.complex128),
-            np.empty((dim, b), dtype=np.float64),
-        )
-
-    @staticmethod
-    def _draw_uniforms(rngs: list[np.random.Generator], antithetic: bool) -> np.ndarray:
-        u = np.fromiter((r.random() for r in rngs), dtype=np.float64, count=len(rngs))
-        if not antithetic:
-            return u
-        out = np.empty(2 * len(rngs), dtype=np.float64)
-        out[0::2] = u
-        out[1::2] = np.nextafter(1.0, 0.0) - u
-        return out
-
-    def _apply_indexed_1q(
-        self, states: np.ndarray, idx: np.ndarray, wire: int, mat: np.ndarray
-    ) -> None:
-        sub = np.ascontiguousarray(states[idx])
-        states[idx] = _apply_numpy(sub, mat, (wire,), self.n_qubits)
-
-    def _apply_unitary_mixture(
-        self, states: np.ndarray, wires: tuple[int, ...], ch: ChannelSpec, u: np.ndarray
-    ) -> None:
-        p = ch.p
-        if p == 0.0:
-            return
-        if ch.kind is ChannelKind.PHASE_DAMPING:
-            p = 0.5 * (1.0 - math.sqrt(max(0.0, 1.0 - p)))
-            kind = ChannelKind.PHASE_FLIP
-        else:
-            kind = ch.kind
-
-        if kind in (ChannelKind.BIT_FLIP, ChannelKind.PHASE_FLIP, ChannelKind.BIT_PHASE_FLIP):
-            pauli = {
-                ChannelKind.BIT_FLIP: "X",
-                ChannelKind.PHASE_FLIP: "Z",
-                ChannelKind.BIT_PHASE_FLIP: "Y",
-            }[kind]
-            idx = np.flatnonzero(u < p)
-            if idx.size:
-                self._apply_indexed_1q(states, idx, wires[0], _PAULI_MATS[pauli])
-        elif kind is ChannelKind.DEPOLARIZING_1Q:
-            for k, pauli in enumerate(("X", "Y", "Z")):
-                lo, hi = (k * p) / 3.0, ((k + 1) * p) / 3.0
-                idx = np.flatnonzero((u >= lo) & (u < hi))
-                if idx.size:
-                    self._apply_indexed_1q(states, idx, wires[0], _PAULI_MATS[pauli])
-        elif kind is ChannelKind.DEPOLARIZING_2Q:
-            mask = u < p
-            if not np.any(mask):
-                return
-            choice = np.minimum((u[mask] / p * 15.0).astype(np.int64), 14)
-            active = np.flatnonzero(mask)
-            pa = _DEPOL2Q_PA[choice]
-            pb = _DEPOL2Q_PB[choice]
-            code_to_p = (None, "X", "Y", "Z")
-            for code in (1, 2, 3):
-                idx0 = active[pa == code]
-                if idx0.size:
-                    self._apply_indexed_1q(states, idx0, wires[0], _PAULI_MATS[code_to_p[code]])
-            for code in (1, 2, 3):
-                idx1 = active[pb == code]
-                if idx1.size:
-                    self._apply_indexed_1q(states, idx1, wires[1], _PAULI_MATS[code_to_p[code]])
-        else:
-            raise ValidationError(f"Unsupported unitary-mixture channel kind: {ch.kind!r}")
-
-    def _apply_non_unitary_kraus(
-        self, states: np.ndarray, wires: tuple[int, ...], ch: ChannelSpec, u: np.ndarray
-    ) -> None:
-        eps = self.config.norm_eps
-        if ch.kind is ChannelKind.AMPLITUDE_DAMPING:
-            q = wires[0]
-            gamma = ch.p
-            if gamma == 0.0:
-                return
-            view = states.reshape(states.shape[0], 1 << q, 2, 1 << (self.n_qubits - 1 - q))
-            p0_raw = np.sum(
-                view[:, :, 0, :].real * view[:, :, 0, :].real
-                + view[:, :, 0, :].imag * view[:, :, 0, :].imag,
-                axis=(1, 2),
-            )
-            p1_raw = np.sum(
-                view[:, :, 1, :].real * view[:, :, 1, :].real
-                + view[:, :, 1, :].imag * view[:, :, 1, :].imag,
-                axis=(1, 2),
-            )
-            p1_prob = np.clip(gamma * p1_raw / np.maximum(p0_raw + p1_raw, eps), 0.0, 1.0)
-            no_jump_norm_sq = p0_raw + (1.0 - gamma) * p1_raw
-            jump = (u < p1_prob) | ((no_jump_norm_sq <= eps) & (p1_raw > 0.0))
-            no_jump = ~jump
-            if np.any(jump):
-                idx = np.flatnonzero(jump)
-                scale = (1.0 / np.sqrt(np.maximum(p1_raw[idx], eps)))[:, None, None]
-                view[idx, :, 0, :] = view[idx, :, 1, :] * scale
-                view[idx, :, 1, :] = 0.0
-            if np.any(no_jump):
-                idx = np.flatnonzero(no_jump)
-                inv_sq_p0 = (1.0 / np.sqrt(np.maximum(no_jump_norm_sq[idx], eps)))[:, None, None]
-                view[idx, :, 0, :] *= inv_sq_p0
-                view[idx, :, 1, :] *= inv_sq_p0 * math.sqrt(max(0.0, 1.0 - gamma))
-            return
-
-        if ch.kind is ChannelKind.CUSTOM_KRAUS:
-            ops = ch.kraus_ops
-        elif ch.kind is ChannelKind.PHASE_DAMPING:
-            ops = (
-                np.diag([1.0, math.sqrt(max(0.0, 1.0 - ch.p))]).astype(np.complex128),
-                np.diag([0.0, math.sqrt(ch.p)]).astype(np.complex128),
-            )
-        else:
-            raise ValidationError(f"Unsupported non-unitary channel kind: {ch.kind!r}")
-        assert ops is not None
-        b = states.shape[0]
-        r = len(ops)
-        probs = np.empty((b, r), dtype=np.float64)
-        for k_idx, k_mat in enumerate(ops):
-            cand = _apply_numpy(
-                states, np.ascontiguousarray(k_mat, dtype=np.complex128), wires, self.n_qubits
-            )
-            probs[:, k_idx] = np.sum(cand.real * cand.real + cand.imag * cand.imag, axis=1)
-        probs = np.maximum(probs, 0.0)
-        probs /= np.maximum(probs.sum(axis=1, keepdims=True), eps)
-        has_pos = probs > 0.0
-        last_nz = np.where(
-            np.any(has_pos, axis=1),
-            r - 1 - np.argmax(has_pos[:, ::-1], axis=1),
-            0,
-        )
-        cdf = np.cumsum(probs, axis=1)
-        cdf[:, -1] = 1.0
-        chosen = np.minimum((u[:, None] >= cdf).sum(axis=1), last_nz)
-        for k_idx, k_mat in enumerate(ops):
-            idx = np.flatnonzero(chosen == k_idx)
-            if idx.size:
-                sub = np.ascontiguousarray(states[idx])
-                evolved = _apply_numpy(
-                    sub, np.ascontiguousarray(k_mat, dtype=np.complex128), wires, self.n_qubits
-                )
-                inv_norm = 1.0 / np.sqrt(np.maximum(probs[idx, k_idx], eps))[:, None]
-                states[idx] = evolved * inv_norm
-
-    def _renormalize_batch(self, states: np.ndarray) -> None:
-        norms = np.linalg.norm(states, axis=1, keepdims=True)
-        if np.any(norms < self.config.norm_eps):
-            raise FloatingPointError("Trajectory statevector norm collapsed below norm_eps.")
-        states /= norms
 
 
 __all__ = [

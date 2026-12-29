@@ -12,10 +12,17 @@ Implements methods in coherent multi-entity quantum world modeling:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.linalg import expm
+
+from ..compute.kernel import check_qubit_memory_budget, get_compute_kernel
+from ..errors import ValidationError, _as_tuple
+from ..ir.core import integer
+from ..ir.parameters import real
+from ..sim.qinfo_bottleneck import _pure_partial_trace, _to_complex_array
 
 _I2 = np.eye(2, dtype=np.complex128)
 _X = np.array([[0, 1], [1, 0]], dtype=np.complex128)
@@ -73,9 +80,9 @@ class QBPInferenceResult:
 
     iterations: int
     convergence_residual: float
-    max_marginal_trace_error: float
+    max_marginal_trace_error: float | None
     bethe_free_energy: float
-    exact_free_energy: float
+    exact_free_energy: float | None
     node_beliefs: list[np.ndarray]
 
 
@@ -89,36 +96,115 @@ def run_loopy_quantum_bp(
     damping: float,
     max_iter: int = 300,
     tol: float = 1e-12,
+    exact_diagnostics: bool = True,
+    max_memory_mb: float | None = None,
 ) -> QBPInferenceResult:
-    """Run damped Leifer-Poulin Quantum Belief Propagation and compare against exact Gibbs state."""
-    h_tot = np.zeros((2**n_nodes, 2**n_nodes), dtype=np.complex128)
-    for v, hv in enumerate(h_nodes):
-        ops = [_I2] * n_nodes
-        ops[v] = hv
-        h_tot += _kron_list(ops)
-    for (u, v), huv in zip(edges, h_edges, strict=False):
-        for p1 in (_I2, _X, _Y, _Z):
-            for p2 in (_I2, _X, _Y, _Z):
-                coeff = 0.25 * np.trace(np.kron(p1, p2) @ huv)
-                if abs(coeff) > 1e-14:
-                    ops = [_I2] * n_nodes
-                    ops[u], ops[v] = p1, p2
-                    h_tot += coeff * _kron_list(ops)
+    """Run damped quantum belief propagation on a simple qubit graph.
 
-    if not np.isfinite(beta) or beta <= 0.0:
-        raise ValueError("beta must be finite and > 0.")
+    Set exact_diagnostics=False to avoid the exponential exact Gibbs calculation;
+    exact_free_energy and max_marginal_trace_error are then None.
+    """
+    n_nodes = integer(n_nodes, "n_nodes", 1)
+    max_iter = integer(max_iter, "max_iter", 1)
+    beta, damping, tol = real(beta), real(damping), real(tol)
+    if beta <= 0 or not 0 <= damping < 1 or tol <= 0:
+        raise ValidationError("Require beta > 0, 0 <= damping < 1 and tol > 0.")
+    if not isinstance(exact_diagnostics, bool):
+        raise ValidationError("exact_diagnostics must be boolean.")
+    # A simple undirected graph is required: messages are indexed by directed
+    # endpoint pairs, so parallel edges or self-loops would overwrite messages.
+    edges = _as_tuple(edges, "edges", max_items=n_nodes * (n_nodes - 1) // 2)
+    h_nodes = _as_tuple(h_nodes, "h_nodes", max_items=n_nodes)
+    h_edges = _as_tuple(h_edges, "h_edges", max_items=len(edges))
+    if len(h_nodes) != n_nodes or len(h_edges) != len(edges):
+        raise ValidationError(
+            "Supply one node Hamiltonian per node and one edge Hamiltonian per edge."
+        )
+    pairs = []
+    seen = set()
+    for edge in edges:
+        pair = _as_tuple(edge, "edge", max_items=2)
+        if len(pair) != 2:
+            raise ValidationError("Every edge requires two node indices.")
+        u, v = (integer(q, "edge index") for q in pair)
+        key = tuple(sorted((u, v)))
+        if u >= n_nodes or v >= n_nodes or u == v or key in seen:
+            raise ValidationError(
+                "Edges must be distinct undirected pairs of valid, different nodes."
+            )
+        seen.add(key)
+        pairs.append((u, v))
+    edges = pairs
+
+    def _hamiltonians(items, dim, name):
+        matrices = []
+        for item in items:
+            matrix = _to_complex_array(item, name)
+            if (
+                matrix.shape != (dim, dim)
+                or not np.isfinite(matrix).all()
+                or not np.allclose(matrix, matrix.conj().T, atol=1e-12, rtol=1e-12)
+            ):
+                raise ValidationError(f"{name} must contain finite Hermitian {dim}x{dim} matrices.")
+            matrices.append(matrix)
+        return matrices
+
+    # The message path scales with graph size; exact dense Gibbs diagnostics
+    # are optional and admitted separately before allocating the Hamiltonian.
+    get_compute_kernel().admit(32 * n_nodes + 128 * len(edges), max_memory_mb)
+    if exact_diagnostics:
+        check_qubit_memory_budget(
+            n_nodes,
+            exponent_scale=2,
+            copies=16,
+            max_memory_mb=max_memory_mb,
+            label="Exact quantum belief propagation diagnostics",
+        )
+    h_nodes = _hamiltonians(h_nodes, 2, "h_nodes")
+    h_edges = _hamiltonians(h_edges, 4, "h_edges")
 
     def _shifted_boltzmann(mat: np.ndarray) -> tuple[np.ndarray, float]:
         herm = 0.5 * (mat + mat.conj().T)
-        e_min = float(np.min(np.linalg.eigvalsh(herm)))
-        shifted = herm - e_min * np.eye(herm.shape[0], dtype=np.complex128)
-        return expm(-beta * shifted), e_min
+        energies, vectors = np.linalg.eigh(herm)
+        e_min = float(energies[0])
+        with np.errstate(over="ignore", under="ignore"):
+            weights = np.exp(-beta * (energies - e_min))
+        return (vectors * weights) @ vectors.conj().T, e_min
 
-    rho_exact, e_tot_min = _shifted_boltzmann(h_tot)
-    z_exact = float(np.real(np.trace(rho_exact)))
-    rho_exact /= z_exact
-    f_exact = float(e_tot_min - np.log(z_exact) / beta)
-    exact_marginals = [_partial_trace_multi(rho_exact, [v], [2] * n_nodes) for v in range(n_nodes)]
+    f_exact = None
+    exact_marginals = None
+    if exact_diagnostics:
+        h_tot = np.zeros((2**n_nodes, 2**n_nodes), dtype=np.complex128)
+
+        def _embed(matrix, sites):
+            order = tuple(sites) + tuple(q for q in range(n_nodes) if q not in sites)
+            axes = tuple(order.index(q) for q in range(n_nodes))
+            padded = np.kron(matrix, np.eye(1 << (n_nodes - len(sites))))
+            return (
+                padded.reshape((2,) * (2 * n_nodes))
+                .transpose(axes + tuple(q + n_nodes for q in axes))
+                .reshape(h_tot.shape)
+            )
+
+        for v, hv in enumerate(h_nodes):
+            h_tot += _embed(hv, (v,))
+        for edge, huv in zip(edges, h_edges, strict=True):
+            h_tot += _embed(huv, edge)
+        rho_exact, e_tot_min = _shifted_boltzmann(h_tot)
+        z_exact = float(np.real(np.trace(rho_exact)))
+        rho_exact /= z_exact
+        f_exact = float(e_tot_min - np.log(z_exact) / beta)
+        exact_marginals = [
+            _partial_trace_multi(rho_exact, [v], [2] * n_nodes) for v in range(n_nodes)
+        ]
+
+    def _normalize(matrix):
+        tr = float(np.real(np.trace(matrix)))
+        if not np.isfinite(tr) or tr <= 0:
+            raise ValidationError(
+                "A belief has zero or nonfinite weight; reduce beta or inspect the Hamiltonians."
+            )
+        return matrix / tr
 
     phi_nodes = [_shifted_boltzmann(hv)[0] for hv in h_nodes]
     psi_edges = [_shifted_boltzmann(huv)[0] for huv in h_edges]
@@ -139,16 +225,16 @@ def run_loopy_quantum_bp(
                 cavity = phi_nodes[u].copy()
                 for k, _, _ in adj[u]:
                     if k != v:
-                        cavity = _circle_prod(cavity, msgs[(k, u)])
+                        cavity = _normalize(_circle_prod(cavity, msgs[(k, u)]))
                 psi_uv = psi_edges[e_idx]
                 if rev:
                     psi_uv = psi_uv.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
                 joint = _circle_prod(psi_uv, np.kron(cavity, _I2))
                 m_new = _partial_trace_multi(joint, [1], [2, 2])
                 m_new = 0.5 * (m_new + m_new.conj().T)
-                m_new /= float(np.real(np.trace(m_new)))
+                m_new = _normalize(m_new)
                 m_upd = (1.0 - damping) * m_new + damping * msgs[(u, v)]
-                m_upd /= float(np.real(np.trace(m_upd)))
+                m_upd = _normalize(m_upd)
                 new_msgs[(u, v)] = m_upd
                 max_diff = max(max_diff, float(np.linalg.norm(m_upd - msgs[(u, v)], "fro")))
         msgs = new_msgs
@@ -159,30 +245,37 @@ def run_loopy_quantum_bp(
     for v in range(n_nodes):
         b = phi_nodes[v].copy()
         for k, _, _ in adj[v]:
-            b = _circle_prod(b, msgs[(k, v)])
+            b = _normalize(_circle_prod(b, msgs[(k, v)]))
         b = 0.5 * (b + b.conj().T)
-        rho_nodes.append(b / float(np.real(np.trace(b))))
+        rho_nodes.append(_normalize(b))
 
     rho_edges: list[np.ndarray] = []
     for idx, (u, v) in enumerate(edges):
         cav_u = phi_nodes[u].copy()
         for k, _, _ in adj[u]:
             if k != v:
-                cav_u = _circle_prod(cav_u, msgs[(k, u)])
+                cav_u = _normalize(_circle_prod(cav_u, msgs[(k, u)]))
         cav_v = phi_nodes[v].copy()
         for k, _, _ in adj[v]:
             if k != u:
-                cav_v = _circle_prod(cav_v, msgs[(k, v)])
+                cav_v = _normalize(_circle_prod(cav_v, msgs[(k, v)]))
         b_uv = _circle_prod(psi_edges[idx], np.kron(cav_u, cav_v))
         b_uv = 0.5 * (b_uv + b_uv.conj().T)
-        rho_edges.append(b_uv / float(np.real(np.trace(b_uv))))
+        rho_edges.append(_normalize(b_uv))
 
     e_bethe = sum(float(np.real(np.trace(rho_nodes[v] @ h_nodes[v]))) for v in range(n_nodes))
     e_bethe += sum(float(np.real(np.trace(rho_edges[i] @ h_edges[i]))) for i in range(len(edges)))
     s_bethe = sum(_vn_entropy_nats(rho_edges[i]) for i in range(len(edges)))
     s_bethe -= sum((len(adj[v]) - 1) * _vn_entropy_nats(rho_nodes[v]) for v in range(n_nodes))
     f_bethe = float(e_bethe - s_bethe / beta)
-    max_td = max(_trace_distance(rho_nodes[v], exact_marginals[v]) for v in range(n_nodes))
+    max_td = (
+        None
+        if exact_marginals is None
+        else max(
+            _trace_distance(belief, exact)
+            for belief, exact in zip(rho_nodes, exact_marginals, strict=True)
+        )
+    )
 
     return QBPInferenceResult(
         iterations=iters,
@@ -204,53 +297,105 @@ class HyperbolicKnowledgeResult:
 
 
 class HolographicHyperbolicMERA:
-    """3-layer binary MERA isometric hierarchy mapping 1 root concept to 8 leaf entities."""
+    """Binary MERA isometric hierarchy with caller-selected depth and layer angles."""
 
     def __init__(
         self,
         *,
-        swaps: tuple[float, float],
-        isometries: tuple[tuple[float, float], tuple[float, float], tuple[float, float]],
+        swaps: Sequence[float],
+        isometries: Sequence[tuple[float, float]],
+        max_memory_mb: float | None = None,
     ) -> None:
-        def _iso(a: float, b: float) -> np.ndarray:
-            W = np.zeros((4, 2), dtype=np.complex128)
-            W[0, 0], W[3, 0] = np.cos(a), np.sin(a)
-            W[1, 1], W[2, 1] = np.cos(b), np.sin(b)
-            return W
+        isometries = _as_tuple(isometries, "isometries")
+        swaps = _as_tuple(swaps, "swaps")
+        if not isometries or len(swaps) != len(isometries) - 1:
+            raise ValidationError(
+                "Supply one isometry per layer and one swap between adjacent layers."
+            )
+        angles = []
+        for pair in isometries:
+            pair = _as_tuple(pair, "isometry angles", max_items=2)
+            if len(pair) != 2:
+                raise ValidationError("Each isometry needs two real angles.")
+            angles.append(tuple(map(real, pair)))
+        swaps = tuple(map(real, swaps))
+        self.num_leaves = 1 << len(isometries)
+        self.max_memory_mb = max_memory_mb
+        check_qubit_memory_budget(
+            self.num_leaves,
+            copies=12,
+            max_memory_mb=max_memory_mb,
+            label="Binary MERA isometry",
+        )
 
+        def _iso(a: float, b: float) -> np.ndarray:
+            w = np.zeros((4, 2), dtype=np.complex128)
+            w[0, 0], w[3, 0] = np.cos(a), np.sin(a)
+            w[1, 1], w[2, 1] = np.cos(b), np.sin(b)
+            return w.reshape(2, 2, 2)
+
+        # Apply each isometry and disentangler to its local axes. Do not
+        # construct the full square 2**num_leaves by 2**num_leaves operators.
         swap = np.array(
             [[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.complex128
         )
-        u1 = expm(-1j * swaps[0] * swap)
-        u0 = expm(-1j * swaps[1] * swap)
-        w2, w1, w0 = (_iso(*angles) for angles in isometries)
-        v_step2 = _kron_list([_I2, u1, _I2]) @ np.kron(w1, w1) @ w2
-        self.v_mera = _kron_list([_I2, u0, u0, u0, _I2]) @ _kron_list([w0, w0, w0, w0]) @ v_step2
+        tensor = _I2.copy()
+        width = 1
+        for layer, (a, b) in enumerate(angles):
+            iso = _iso(a, b)
+            for q in range(width):
+                pos = 2 * q
+                tensor = np.moveaxis(
+                    np.tensordot(iso, tensor, axes=(2, pos)), (0, 1), (pos, pos + 1)
+                )
+            width *= 2
+            if layer:
+                gate = expm(-1j * swaps[layer - 1] * swap).reshape(2, 2, 2, 2)
+                for pos in range(1, width - 1, 2):
+                    tensor = np.moveaxis(
+                        np.tensordot(gate, tensor, axes=((2, 3), (pos, pos + 1))),
+                        (0, 1),
+                        (pos, pos + 1),
+                    )
+        self.v_mera = tensor.reshape(-1, 2)
 
     def evaluate_hierarchy(self, psi_root: np.ndarray) -> HyperbolicKnowledgeResult:
+        check_qubit_memory_budget(
+            self.num_leaves,
+            copies=12,
+            max_memory_mb=self.max_memory_mb,
+            label="Binary MERA readout",
+        )
         iso_err = float(np.linalg.norm(self.v_mera.conj().T @ self.v_mera - _I2, "fro"))
-        psi_root = np.asarray(psi_root, dtype=np.complex128)
-        if (
-            psi_root.shape != (2,)
-            or not np.isfinite(psi_root).all()
-            or not np.linalg.norm(psi_root)
-        ):
-            raise ValueError("Supply a nonzero, finite one-qubit root state.")
+        psi_root = _to_complex_array(psi_root, "psi_root")
+        if psi_root.shape != (2,) or not np.isfinite(psi_root).all():
+            raise ValidationError("Supply a nonzero, finite one-qubit root state.")
+        # Scale before the norm to handle extremely small or large inputs.
+        scale = max(np.max(np.abs(psi_root.real)), np.max(np.abs(psi_root.imag)))
+        if not scale:
+            raise ValidationError("Supply a nonzero, finite one-qubit root state.")
+        psi_root = psi_root.real / scale + 1j * (psi_root.imag / scale)
         psi_root = psi_root / np.linalg.norm(psi_root)
         psi_leaf = self.v_mera @ psi_root
-        rho_leaf = np.outer(psi_leaf, psi_leaf.conj())
-        rho_rec = self.v_mera.conj().T @ rho_leaf @ self.v_mera
-        fidelity = float(np.real(np.vdot(psi_root, rho_rec @ psi_root)))
+        recovered = self.v_mera.conj().T @ psi_leaf
+        fidelity = float(abs(np.vdot(psi_root, recovered)) ** 2)
 
-        mi_by_dist: dict[int, list[float]] = {2: [], 4: [], 6: []}
-        for i in range(8):
-            for j in range(i + 1, 8):
+        # Use pure-state reduced matrices, not a full density matrix. Cache
+        # single-leaf entropies and derive all graph distances from the depth.
+        leaves = tuple(range(self.num_leaves))
+
+        def _reduce(keep):
+            rest = tuple(q for q in leaves if q not in keep)
+            return _pure_partial_trace(psi_leaf, self.num_leaves, keep, rest)
+
+        entropies = [_vn_entropy_nats(_reduce((q,))) for q in leaves]
+        mi_by_dist: dict[int, list[float]] = {}
+        for i in leaves:
+            for j in range(i + 1, self.num_leaves):
                 d_h = 2 * (i ^ j).bit_length()
-                rho_i = _partial_trace_multi(rho_leaf, [i], [2] * 8)
-                rho_j = _partial_trace_multi(rho_leaf, [j], [2] * 8)
-                rho_ij = _partial_trace_multi(rho_leaf, [i, j], [2] * 8)
-                mi_by_dist[d_h].append(
-                    _vn_entropy_nats(rho_i) + _vn_entropy_nats(rho_j) - _vn_entropy_nats(rho_ij)
+                rho_ij = _reduce((i, j))
+                mi_by_dist.setdefault(d_h, []).append(
+                    entropies[i] + entropies[j] - _vn_entropy_nats(rho_ij)
                 )
 
         return HyperbolicKnowledgeResult(
@@ -274,13 +419,22 @@ class QuantumCausalInferenceResult:
 
 
 def evaluate_quantum_do_calculus_and_ico(
-    *, confounder_visibility: float
+    *,
+    confounder_visibility: float,
+    baseline_angle: float = 0.35,
+    treatment_angle: float = 0.70,
+    confounder_angle: float = 1.40,
 ) -> QuantumCausalInferenceResult:
     """Evaluate confounded Quantum SCM do-interventions, twin-world counterfactuals, and ICO
     witness.
     """
     phi_plus = np.array([1.0, 0.0, 0.0, 1.0], dtype=np.complex128) / np.sqrt(2.0)
-    v = float(confounder_visibility)
+    v = real(confounder_visibility)
+    if not 0 <= v <= 1:
+        raise ValidationError("confounder_visibility must lie in [0, 1].")
+    baseline_angle, treatment_angle, confounder_angle = map(
+        real, (baseline_angle, treatment_angle, confounder_angle)
+    )
     rho_u = (
         v * np.outer(phi_plus, phi_plus.conj()) + (1.0 - v) * np.eye(4, dtype=np.complex128) / 4.0
     )
@@ -288,7 +442,12 @@ def evaluate_quantum_do_calculus_and_ico(
     u_struct = np.zeros((8, 8), dtype=np.complex128)
     for x_val in (0, 1):
         for u2_val in (0, 1):
-            r_mat = expm(-1j * (0.35 + 0.70 * x_val + 1.40 * u2_val) * _Y / 2.0)
+            r_mat = expm(
+                -1j
+                * (baseline_angle + treatment_angle * x_val + confounder_angle * u2_val)
+                * _Y
+                / 2.0
+            )
             for y_in in (0, 1):
                 for y_out in (0, 1):
                     u_struct[
@@ -319,7 +478,10 @@ def evaluate_quantum_do_calculus_and_ico(
     # Counterfactual twin-world abduction given actual evidence E = (X=0, Y=1)
     proj_e = _kron_list([_P0, _I2, _P1])
     unnorm_e = proj_e @ rho_xuy_obs @ proj_e
-    rho_u2_abd = _partial_trace_multi(unnorm_e, [1], [2, 2, 2]) / float(np.real(np.trace(unnorm_e)))
+    evidence_probability = float(np.real(np.trace(unnorm_e)))
+    if evidence_probability <= 0 or not np.isfinite(evidence_probability):
+        raise ValidationError("The conditioning evidence has zero or nonfinite probability.")
+    rho_u2_abd = _partial_trace_multi(unnorm_e, [1], [2, 2, 2]) / evidence_probability
     rho_y_cf = _do_intervene(1, rho_u2_abd)
 
     # Indefinite Causal Order Witness via Quantum Switch Process Matrix W_QS
