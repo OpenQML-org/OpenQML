@@ -222,6 +222,7 @@ def test_general_jax_and_flax_layers_default_to_configured_qpu(hardware):
 def test_cpu_topology_cache_is_shared_across_parameter_shift_rows(monkeypatch):
     import openqml.adaptive as adaptive
     from openqml.adaptive import AdaptiveBackend
+    from openqml.compute import kernel
 
     calls, original = [], adaptive.plan_execution
 
@@ -234,14 +235,19 @@ def test_cpu_topology_cache_is_shared_across_parameter_shift_rows(monkeypatch):
     circuit = oq.Circuit(2).ry(oq.Parameter("x"), 0).rzz(oq.Parameter("y"), 0, 1)
     obs = (oq.PauliString("XI"), oq.PauliString("ZI"))
     rows = [{"x": x, "y": x * 0.3} for x in np.linspace(-1, 1, 31)]
-    for _ in range(2):
+    for available in (2**31, 2**30, 3 * 2**30):
+        monkeypatch.setattr(kernel, "_available_memory", lambda available=available: available)
         result = oq.expectations_batch(circuit, obs, rows, backend=cpu)
         if not arrays_close(
             result, oq.expectations_batch(circuit, obs, rows, backend="numpy"), atol=2e-14
         ):
             pytest.fail("Numerical results differ.")
     if len(calls) != 1:
-        pytest.fail("Unexpected result.")
+        pytest.fail("Resource fluctuations must not invalidate an admissible topology.")
+    with pytest.raises(oq.ResourceError):
+        oq.expectations_batch(circuit, obs, rows[:2], backend=cpu, max_memory_mb=0.0001)
+    if len(calls) != 2:
+        pytest.fail("An inadmissible cached topology must be replanned.")
 
 
 def test_estimator_parameter_pubs_transpiles_once_and_caches_no_results():

@@ -1031,7 +1031,10 @@ def _build_execution_plan(
                     selected = "pauli"
                     candidates.append(
                         ExecutionCandidate(
-                            "pauli", True, "Bounded exact symbolic Pauli propagation completed."
+                            "pauli",
+                            True,
+                            "Bounded exact symbolic Pauli propagation completed.",
+                            pauli.working_bytes,
                         )
                     )
                 except (ConversionError, ResourceError) as error:
@@ -1414,6 +1417,29 @@ def plan_execution(
     )
 
 
+def _plan_fits_budget(plan, budget_mb, bindings, observations):
+    """A compiled topology can survive shifts in available memory.
+
+    Runtime chunks still use the current budget. A lowered ceiling must admit
+    the selected representation's fixed working set, not its original budget.
+    """
+    if plan.max_memory_mb == budget_mb:
+        return True
+    if not plan.supported:
+        return False
+    if budget_mb >= plan.max_memory_mb:
+        return True
+    candidate = next(
+        (c for c in plan.candidates if c.eligible and c.method == plan.selected_method), None
+    )
+    if candidate is None or candidate.working_bytes is None:
+        return False
+    required = candidate.working_bytes + 8 * len(bindings) + 64 * observations
+    if plan.selected_method == "pauli":
+        required = max(required, 128 * len(plan._pauli._nodes))
+    return required <= budget_mb * 2**20
+
+
 @dataclass(frozen=True)
 class AdaptiveBackend:
     """Numeric adaptive readouts through backend='auto'; no hidden approximation."""
@@ -1456,24 +1482,25 @@ class AdaptiveBackend:
             type(numpy_dev) is _LocalBackend and numpy_dev.capabilities.gates == UNITARY_GATES
         )
         for rows, prototype, bindings in parameter_batches(circuits, budget_mb):
-            key = (
-                prototype,
-                obs_tuple,
-                budget_mb,
-                options.max_qubits,
-                options.max_branches,
-            )
-            plan = self._cache.get(
-                key,
-                lambda prototype=prototype: plan_execution(
+            key = (prototype, obs_tuple, options.max_qubits, options.max_branches)
+
+            def compile_plan(prototype=prototype):
+                return plan_execution(
                     prototype,
-                    observables,
+                    obs_tuple,
                     max_memory_mb=budget_mb,
                     max_qubits=options.max_qubits,
                     max_branches=options.max_branches,
-                ),
-            )
+                )
+
+            plan = self._cache.get(key, compile_plan)
+            if not _plan_fits_budget(plan, budget_mb, bindings, n_obs):
+                # Preserve the original topology for later calls, but never
+                # bypass admission when another workspace is required.
+                plan = self._cache.get((*key, budget_mb), compile_plan)
             plan.raise_for_errors()
+            effective_budget = min(budget_mb, plan.max_memory_mb)
+            effective_bytes = int(effective_budget * 2**20)
             n_rows = len(rows)
             is_contiguous = n_rows > 0 and (rows[-1] - rows[0] + 1 == n_rows)
             row_offset = rows[0] if is_contiguous else 0
@@ -1569,8 +1596,15 @@ class AdaptiveBackend:
                 if per_row is not None:
                     per_row += 8 * len(bindings) + 64 * n_obs
                     if not profile.has_runtime_control:
-                        chunk = max(1, budget_bytes // (2 * per_row))
-                eval_fn = representation.evaluate if representation is not None else plan.evaluate
+                        chunk = max(1, effective_bytes // (2 * per_row))
+                # Direct executors execute with the current budget. Embedded
+                # static plans keep their compiled bounds; chunking is limited
+                # by both the live and compiled budgets.
+                eval_fn = (
+                    representation.evaluate
+                    if representation is not None
+                    else replace(plan, max_memory_mb=effective_budget).evaluate
+                )
                 if chunk >= n_rows:
                     result = eval_fn(bindings, batch_shape=(n_rows,))
                     if is_contiguous:
