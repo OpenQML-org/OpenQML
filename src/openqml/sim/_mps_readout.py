@@ -29,7 +29,12 @@ def sparse_readout_cone(circuit, observables, *, max_work, budget):
 
     if circuit.has_effects:
         raise ResourceError("MPS requires a unitary circuit.")
-    work = len(circuit.operations) + sum(len(op.qubits) for op in circuit.operations)
+    # Gate scanning and observable scanning are separate planning passes,
+    # like the later routing and contraction passes. Bound each pass in its
+    # own units rather than summing unlike phases; retained data still share
+    # one memory budget.
+    gate_work = len(circuit.operations) + sum(len(op.qubits) for op in circuit.operations)
+    observable_work = 0
     reserve = 512 * len(circuit.operations) + 64 * sum(len(op.qubits) for op in circuit.operations)
     for observable in observables:
         for term in _pauli_terms(observable):
@@ -38,9 +43,9 @@ def sparse_readout_cone(circuit, observables, *, max_work, budget):
             else:
                 size = len(term.paulis)
                 support = size - term.paulis.count("I")
-            work += 1 + size
+            observable_work += 1 + size
             reserve += 384 + 192 * support
-    if work > max_work or reserve > budget:
+    if max(gate_work, observable_work) > max_work or reserve > budget:
         raise ResourceError("Sparse MPS readout descriptions exceed the work or memory budget.")
 
     touched = set()

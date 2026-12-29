@@ -18,6 +18,7 @@ from ..compute.kernel import (
     compute_operation,
     get_compute_kernel,
     memory_budget,
+    resolve_branch_limit,
 )
 from ..errors import ResourceError, ValidationError, _require_mapping
 from ..ir.core import CHANNEL_GATES, UNITARY_GATES, _require_circuit, integer
@@ -38,9 +39,9 @@ def _resource_check(circuit, max_qubits, max_memory_mb, batch_size=1, branches=1
         )
 
 
-def _planning_limit(circuit, max_qubits, max_memory_mb, batch_size=1, max_branches=256):
+def _planning_limit(circuit, max_qubits, max_memory_mb, batch_size=1, max_branches=None):
     """Bound metadata enumeration by memory before allocating branch-key sets."""
-    integer(max_branches, "max_branches", 1)
+    max_branches = resolve_branch_limit(max_branches, max_memory_mb)
     _resource_check(circuit, max_qubits, max_memory_mb, batch_size)
     budget = get_compute_kernel()._prepare_budget(max_memory_mb)
     capacity = (budget.max_bytes // (64 * max(1, batch_size))) >> (2 * circuit.num_qubits)
@@ -1339,7 +1340,7 @@ def _simulate(
     max_qubits=None,
     max_memory_mb=None,
     batch_shape=None,
-    max_branches=256,
+    max_branches=None,
     max_loop_steps=100_000,
     retain_classical=False,
     classical_bits=None,
@@ -1348,7 +1349,7 @@ def _simulate(
 
     if max_memory_mb is None:
         max_memory_mb = memory_budget()
-    integer(max_branches, "max_branches", 1)
+    max_branches = resolve_branch_limit(max_branches, max_memory_mb)
     bindings = {} if bindings is None else bindings
     if set(bindings) != set(circuit.parameters):
         raise ValidationError(f"Expected exactly these parameter bindings: {circuit.parameters}.")
@@ -1428,7 +1429,7 @@ def density_matrix(
     max_qubits=None,
     max_memory_mb=None,
     batch_shape=None,
-    max_branches=256,
+    max_branches=None,
     max_loop_steps=100_000,
 ):
     """Final unconditional density, including measurements/reset/atomic classical branches.
@@ -1443,7 +1444,7 @@ def density_matrix(
         max_memory_mb = memory_budget()
     if bindings is not None:
         _require_mapping(bindings)
-    integer(max_branches, "max_branches", 1)
+    max_branches = resolve_branch_limit(max_branches, max_memory_mb)
     integer(max_loop_steps, "max_loop_steps", 1)
     if not isinstance(backend, str):
         from ..runtime.backends import get_backend
@@ -1785,7 +1786,7 @@ def execute_density(
     seed=None,
     max_qubits=None,
     max_memory_mb=None,
-    max_branches=256,
+    max_branches=None,
     max_loop_steps=100_000,
     classical_bits=None,
 ):

@@ -456,7 +456,8 @@ class CUDABackend:
 
                 return TensorNetworkPlan(prototype, observables, max_memory_mb=limit)
 
-        key = (prototype, tuple(observables), options.max_qubits, options.max_branches)
+        branch_key = options.max_branches if prototype.has_effects else None
+        key = (prototype, tuple(observables), options.max_qubits, branch_key)
         try:
             return self._cache.get((*key, bucket), lambda: compile_readout(bucket))
         except ResourceError:

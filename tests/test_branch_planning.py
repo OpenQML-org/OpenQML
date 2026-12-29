@@ -234,7 +234,7 @@ def test_count_branch_limits_remain_checked_before_state_allocation(monkeypatch)
 
     monkeypatch.setattr(np, "zeros", forbidden)
     with pytest.raises(ResourceError, match="branch"):
-        sample(c, 10)
+        sample(c, 10, max_branches=256)
 
 
 def test_zero_weight_branches_keep_noise_probability_derivatives_torch():
@@ -459,3 +459,44 @@ def test_deep_conditionals_do_not_pin_one_old_density_per_parent_frame():
     # contraction workspaces and Python metadata; this is not a hard RSS limit.
     if not (peak < 12 * rho.nbytes):
         pytest.fail("Unexpected result.")
+
+
+def test_default_branch_budget_admits_actual_history_and_keeps_explicit_limit():
+    from openqml.runtime.backends import ExecutionOptions
+
+    # Nine independent measured bits give 512 distinct classical records.
+    # The quantum state remains one qubit, so resources are small.
+    c = Circuit(1)
+    for bit in range(9):
+        c = c.h(0).measure(0, bit).reset(0)
+    plan = plan_density(c, retain_classical=True)
+    assert plan.output_branches == 2**9
+    assert ExecutionOptions(max_memory_mb=8).max_branches > 2**9
+    states, _, _ = _simulate(c, retain_classical=True, max_memory_mb=8)
+    assert len(states) == 2**9
+    np.testing.assert_allclose(
+        [np.trace(state.reshape(2, 2)).real for state in states.values()],
+        np.full(2**9, 2.0**-9),
+        atol=1e-14,
+    )
+    with pytest.raises(ResourceError, match="max_branches"):
+        plan_density(c, retain_classical=True, max_branches=256)
+    with pytest.raises(ResourceError, match="memory|branch"):
+        _simulate(c, retain_classical=True, max_memory_mb=0.01)
+
+
+def test_flat_record_cardinality_is_symbolic_for_arbitrary_width():
+    from openqml import Circuit
+    from openqml.sim.planning import plan_density
+
+    circuit = Circuit(1, num_clbits=100)
+    for bit in range(100):
+        circuit = circuit.h(0).measure(0, bit).reset(0)
+    count = 1 << 100
+    plan = plan_density(circuit, retain_classical=True, max_branches=count)
+    assert plan.peak_branches == count
+    assert plan.output_branches == count
+    projected = plan_density(circuit, classical_bits=(2, 51, 99), max_branches=8)
+    assert projected.peak_branches == projected.output_branches == 8
+    with pytest.raises(ResourceError, match="max_branches"):
+        plan_density(circuit, retain_classical=True, max_branches=count - 1)

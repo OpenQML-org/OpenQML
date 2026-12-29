@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from ..compute.kernel import get_compute_kernel
+from ..compute.kernel import get_compute_kernel, resolve_branch_limit
 from ..errors import ResourceError, ValidationError
 from ..ir._control import INDEX_RANGE_ERROR, RuntimeIndexError, control_program
 from ..ir.core import CHANNEL_GATES, integer
@@ -43,8 +43,8 @@ def run_control(
     shots=None,
     seed=None,
     max_qubits=None,
-    max_memory_mb=256,
-    max_branches=256,
+    max_memory_mb=None,
+    max_branches=None,
     max_loop_steps=100_000,
     retain_classical=False,
     classical_bits=None,
@@ -55,7 +55,7 @@ def run_control(
     from .density import _apply_channel, _conjugate
 
     limit = integer(max_loop_steps, "max_loop_steps", 1)
-    max_branches = integer(max_branches, "max_branches", 1)
+    max_branches = resolve_branch_limit(max_branches, max_memory_mb)
     if ops.backend != "numpy":
         raise ValidationError("Runtime control uses NumPy or a native control-flow sampler.")
     n = circuit.num_qubits

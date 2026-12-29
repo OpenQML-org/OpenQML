@@ -317,6 +317,25 @@ def tanner_decode(
     shots, checks = syndromes.shape
     if offsets.shape != (checks + 1,) or variables.ndim != 1 or prior.ndim != 1:
         raise ValidationError("Invalid packed Tanner graph dimensions.")
+    from ..compute.kernel import resolve_memory_budget_bytes
+
+    budget = resolve_memory_budget_bytes()
+    output_bytes = shots * (9 * prior.size + np.dtype(np.intp).itemsize + 1)
+    if output_bytes > budget:
+        raise ResourceError("Rust BP decoder outputs exceed available memory.")
+    # The native graph shares CSR storage, but each worker owns incoming and
+    # outgoing messages and (for sum-product) its local check scratch.
+    degrees = np.diff(offsets)
+    max_degree = int(degrees.max(initial=0))
+    worker_bytes = 16 * (variables.size + (max_degree if sum_product else 0))
+    available = budget - output_bytes
+    if worker_bytes > available:
+        raise ResourceError("Rust BP decoder messages exceed available memory.")
+    admitted_workers = min(shots, available // max(1, worker_bytes))
+    if workers:
+        admitted_workers = min(workers, admitted_workers)
+    # Passing zero would restore the unrestricted native CPU default.
+    workers = max(1, admitted_workers)
     hard = np.zeros((shots, prior.size), dtype=np.uint8)
     posterior = np.zeros((shots, prior.size))
     counts = np.zeros(shots, dtype=np.intp)
@@ -342,7 +361,7 @@ def tanner_decode(
     if status == 1:
         raise ValidationError("The Rust BP decoder received an invalid Tanner graph or syndrome.")
     if status:
-        raise ResourceError("Could not start the Rust BP decoder workers.")
+        raise ResourceError("Could not allocate or start the Rust BP decoder workers.")
     return hard, converged.view(np.bool_), counts, posterior
 
 

@@ -429,7 +429,7 @@ class TensorNetworkPlan:
     max_memory_mb: float | None = None
     max_work: int = 1_000_000
     max_operations: int = 100_000
-    max_slices: int = 64
+    max_slices: int | None = None
     max_flops: int = 1_000_000_000
     optimizer: str = "greedy"
     search_trials: int = 16
@@ -457,8 +457,10 @@ class TensorNetworkPlan:
             raise ValidationError("Circuit tensor contractions currently require unitary circuits.")
         if self.optimizer not in {"greedy", "portfolio", "cotengra"}:
             raise ValidationError("optimizer must be greedy, portfolio or cotengra.")
-        for name in ("max_work", "max_operations", "max_slices", "max_flops", "search_trials"):
+        for name in ("max_work", "max_operations", "max_flops", "search_trials"):
             integer(getattr(self, name), name, 1)
+        if self.max_slices is not None:
+            integer(self.max_slices, "max_slices", 1)
         budget = memory_budget(self.max_memory_mb)
         if budget <= 0:
             raise ValidationError("max_memory_mb must be positive.")
@@ -493,6 +495,8 @@ class TensorNetworkPlan:
         for c, desc, original in raw:
             sliced = []
             raw_storage = sum(1 << len(row) for row in original)
+            if 16 * raw_storage >= capacity:
+                raise ResourceError("Tensor input/slicing workspace exceeds the memory budget.")
             while True:
                 sliced_set = frozenset(sliced)
                 labels = (
@@ -522,8 +526,13 @@ class TensorNetworkPlan:
                 needed = 16 * (peak + raw_storage)
                 if needed <= capacity:
                     break
-                if (1 << (len(sliced) + 1)) > self.max_slices:
+                next_count = 1 << (len(sliced) + 1)
+                if self.max_slices is not None and next_count > self.max_slices:
                     raise ResourceError("No contraction path fits max_memory_mb within max_slices.")
+                # Every slice requires at least one evaluation. Avoid exploring
+                # slice sets which cannot fit the remaining computation budget.
+                if next_count > self.max_flops - total_flops:
+                    raise ResourceError("Tensor contraction/slicing exceeds max_flops.")
                 candidates = list(labels) + [s[-1] for s in steps]
                 if self.optimizer == "portfolio":
                     selected = slice_index(
@@ -544,7 +553,7 @@ class TensorNetworkPlan:
                 if selected is None:
                     raise ResourceError("Tensor input/slicing workspace exceeds the memory budget.")
                 sliced.append(selected)
-            total_flops += flops * (1 << len(sliced))
+            total_flops += max(1, flops) * (1 << len(sliced))
             if total_flops > self.max_flops:
                 raise ResourceError("Tensor contraction/slicing exceeds max_flops.")
             active.update(c.parameters)

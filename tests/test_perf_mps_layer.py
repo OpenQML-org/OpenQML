@@ -457,3 +457,67 @@ def test_multisite_scalar_gradient_and_quantum_metric():
         (projected.conj().T @ projected).real,
         atol=1e-8,
     )
+
+
+def test_scalar_costate_rank_is_not_capped_by_forward_bond():
+    """A low-rank state can have a high-rank observable costate."""
+    import openqml as oq
+
+    theta = Parameter("theta")
+    c = Circuit(14).ry(theta, 0)
+    for q in range(1, 14):
+        c = c.h(q)
+    terms = []
+    for mask in range(2, 67):
+        row = "".join("Z" if mask & (1 << q) else "I" for q in range(7))
+        terms.append(PauliString(row + row))
+    terms.append(PauliString("Z" + "I" * 13, 0.001))
+    _, grad, peak, _ = mps_adjoint_vjp(
+        c,
+        (Hamiltonian(terms),),
+        {"theta": np.pi / 2},
+        np.array([1.0]),
+        ("theta",),
+        max_bond_dimension=1,
+    )
+    assert peak == 1
+    np.testing.assert_allclose(grad, [-0.001], atol=2e-11)
+    # The default is also admitted from the available workspace.
+    y, grad, _, _ = oq.sim.mps_adjoint_vjp(
+        Circuit(1).ry(theta, 0),
+        (PauliString("Z"),),
+        {"theta": 0.4},
+        np.array([1.0]),
+        ("theta",),
+    )
+    np.testing.assert_allclose(y, [np.cos(0.4)], atol=1e-12)
+    np.testing.assert_allclose(grad, [-np.sin(0.4)], atol=1e-12)
+
+
+def test_scalar_differentiation_compacts_sparse_register_and_admits_workspace(monkeypatch):
+    import openqml as oq
+    from openqml.sim import _mps
+
+    width = 10**24
+    theta, other = Parameter("theta"), Parameter("other")
+    a, b, idle = width - 1, 18, 100
+    circuit = Circuit(width).ry(theta, a).cx(a, b).ry(other, idle)
+    binding = {"theta": 0.4, "other": 0.7}
+    obs = (oq.SparsePauliString(width, {b: "Z"}),)
+    y, grad, _, _ = mps_adjoint_vjp(circuit, obs, binding, np.array([1.0]), ("theta", "other"))
+    np.testing.assert_allclose(y, [np.cos(0.4)], atol=1e-12)
+    np.testing.assert_allclose(grad, [-np.sin(0.4), 0.0], atol=1e-12)
+    np.testing.assert_allclose(
+        _mps.mps_fubini_study_metric(circuit, binding, ("theta", "other")),
+        np.eye(2) * 0.25,
+        atol=1e-12,
+    )
+    monkeypatch.setattr(_mps, "resolve_memory_budget_bytes", lambda: 500)
+    with pytest.raises(oq.ResourceError, match="memory|workspace"):
+        mps_adjoint_vjp(
+            Circuit(20).ry(theta, 0),
+            (PauliString("Z" * 20),),
+            {"theta": 0.4},
+            np.array([1.0]),
+            ("theta",),
+        )

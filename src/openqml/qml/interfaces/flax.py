@@ -61,7 +61,7 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
     batch_chunk_size: int | None = None
     checkpoint_interval: int | str | None = None
     gradient_chunk_size: int = 64
-    max_branches: int = 256
+    max_branches: int | None = None
     optimize: bool = False
     optimization_options: object = None
     gradient_method: str = "auto"

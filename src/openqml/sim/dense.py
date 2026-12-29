@@ -2022,7 +2022,7 @@ def expectation(
     *,
     backend="auto",
     like=None,
-    max_branches=256,
+    max_branches=None,
     checkpoint_interval=None,
     **limits,
 ):
@@ -2034,7 +2034,12 @@ def expectation(
     checkpoint_interval = _checkpoint_interval(circuit, backend, checkpoint_interval)
     if checkpoint_interval is not None:
         limits["checkpoint_interval"] = checkpoint_interval
-    integer(max_branches, "max_branches", 1)
+    if max_branches is not None:
+        integer(max_branches, "max_branches", 1)
+    elif circuit.has_effects:
+        from ..compute.kernel import resolve_branch_limit
+
+        max_branches = resolve_branch_limit(None, limits.get("max_memory_mb"))
     if isinstance(backend, str) and (
         (circuit.has_effects and backend in {"numpy", "torch", "jax"})
         or (
@@ -2089,7 +2094,7 @@ def expectations(
     *,
     backend="auto",
     like=None,
-    max_branches=256,
+    max_branches=None,
     checkpoint_interval=None,
     batch_shape=None,
     fusion=True,
@@ -2107,7 +2112,12 @@ def expectations(
     checkpoint_interval = _checkpoint_interval(circuit, backend, checkpoint_interval)
     if checkpoint_interval is not None:
         limits["checkpoint_interval"] = checkpoint_interval
-    integer(max_branches, "max_branches", 1)
+    if max_branches is not None:
+        integer(max_branches, "max_branches", 1)
+    elif circuit.has_effects:
+        from ..compute.kernel import resolve_branch_limit
+
+        max_branches = resolve_branch_limit(None, limits.get("max_memory_mb"))
     integer(max_loop_steps, "max_loop_steps", 1)
     if type(fusion) is not bool:
         raise ValidationError("fusion must be a boolean.")
@@ -2368,7 +2378,7 @@ def execute(
     seed=None,
     max_qubits=None,
     max_memory_mb=None,
-    max_branches=256,
+    max_branches=None,
     max_loop_steps=100_000,
     classical_bits=None,
     like=None,
@@ -2404,7 +2414,7 @@ def _execute(
     seed=None,
     max_qubits=None,
     max_memory_mb=None,
-    max_branches=256,
+    max_branches=None,
     max_loop_steps=100_000,
     classical_bits=None,
     counts_only=False,
@@ -2424,6 +2434,7 @@ def _execute(
 
     options = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
     max_memory_mb = options.max_memory_mb
+    max_branches = options.max_branches
     if shots is not None or counts_only:
         shots = validate_shots(shots)
     classical_bits = validate_classical_bits(circuit, classical_bits)

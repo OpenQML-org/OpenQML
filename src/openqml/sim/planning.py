@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
+from ..compute.kernel import resolve_branch_limit
 from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 
@@ -79,21 +80,52 @@ def _cached_records(topology, retain_classical, classical_bits, max_branches):
         and retain_classical
         and (classical_bits is None or possible.issubset(classical_bits))
     ):
-        # Full-record key sets only grow; reject over-cap prefixes before snapshots.
-        _, possible = _full_record_preflight(topology, {frozenset()}, max_branches)
+        # Every unconditionally measured bit can take either value, even
+        # when later measurements overwrite it. Without classical stores,
+        # no branch can erase this set of possible full records.
+        unconditional = frozenset(
+            node[1] for node in topology if node is not None and node[0] == "measure"
+        )
+        if len(unconditional) >= max_branches.bit_length():
+            raise ResourceError("Final classical record count exceeds max_branches.")
+        # If all writes are unconditional, the full-record set is exactly
+        # their Cartesian product. Do not enumerate it just for preflight.
+        if unconditional != possible:
+            _, possible = _full_record_preflight(topology, {frozenset()}, max_branches)
     live = (
         (possible if classical_bits is None else frozenset(classical_bits) & possible)
         if retain_classical
         else frozenset()
     )
     records = _build_records(topology, live, possible)
+    if all(node is None or node[0] != "if_else" for node in topology):
+        # With no conditional control, live record support is exactly a
+        # Cartesian product: measurements introduce one free bit, stores
+        # fix it, and liveness eliminates it. Its cardinality is symbolic,
+        # regardless of the number or indices of recorded bits.
+        free = set()
+        peak = count = 1
+        for node, step in zip(topology, records.steps, strict=True):
+            if node is None:
+                continue
+            if node[0] == "measure":
+                free.add(node[1])
+            else:
+                free.discard(node[1])
+            free.intersection_update(step.live_after)
+            if len(free) >= max_branches.bit_length():
+                raise ResourceError("Live classical branch count exceeds max_branches.")
+            count = 1 << len(free)
+            peak = max(peak, count)
+        return replace(records, peak_branches=peak, output_branches=count)
     outputs, peak = _branch_plan(topology, {frozenset()}, max_branches, records)
     return replace(records, peak_branches=peak, output_branches=len(outputs))
 
 
-def _record_plan(circuit, retain_classical=False, classical_bits=None, max_branches=256):
+def _record_plan(circuit, retain_classical=False, classical_bits=None, max_branches=None):
     if circuit.has_runtime_control:
         raise ResourceError("Runtime loop liveness is determined during execution.")
+    max_branches = resolve_branch_limit(max_branches)
     topology = _topology(circuit)
     remaining, pending = 4096, [topology]
     while pending and remaining >= 0:
@@ -211,7 +243,7 @@ class DensityPlan:
             return math.inf
 
 
-def plan_density(circuit, *, retain_classical=False, classical_bits=None, max_branches=256):
+def plan_density(circuit, *, retain_classical=False, classical_bits=None, max_branches=None):
     """Plan density execution without allocating quantum states.
 
     retain_classical keeps final storage; classical_bits selects an ordered
@@ -219,7 +251,7 @@ def plan_density(circuit, *, retain_classical=False, classical_bits=None, max_br
     """
     if not isinstance(circuit, Circuit) or type(retain_classical) is not bool:
         raise ValidationError("Use a Circuit and boolean retain_classical.")
-    integer(max_branches, "max_branches", 1)
+    max_branches = resolve_branch_limit(max_branches)
     from ..runtime._validation import validate_classical_bits
 
     classical_bits = validate_classical_bits(circuit, classical_bits)

@@ -247,7 +247,7 @@ def shadow_estimate(
     max_work=5_000_000,
     max_qubits=None,
     max_memory_mb=256,
-    max_branches=256,
+    max_branches=None,
 ):
     """Use independent pilot-fitted block duals for unbiased Pauli readouts.
 
@@ -290,6 +290,7 @@ def shadow_estimate(
     if workspace > memory_budget(max_memory_mb) * 2**20:
         raise ResourceError("Shadow records/readouts exceed max_memory_mb.")
     options = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
+    max_branches = options.max_branches
     if max_qubits is not None and width > max_qubits:
         raise ResourceError("Shadow acquisition exceeds max_qubits.")
     streams = np.random.SeedSequence(seed).spawn(2)

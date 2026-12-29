@@ -499,7 +499,7 @@ def prepare_execution(
             circuit,
             observables,
             max_memory_mb=limits["max_memory_mb"],
-            max_branches=limits.get("max_branches", 256),
+            max_branches=limits.get("max_branches"),
         )
     if method in {"mps", "pauli-prop", "router"}:
         return _ScalableReadoutPlan(circuit, observables, method=method)

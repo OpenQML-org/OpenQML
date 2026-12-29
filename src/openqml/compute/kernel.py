@@ -1953,6 +1953,27 @@ def resolve_memory_budget_bytes(max_memory_mb: float | None = None) -> int:
     return available // 2
 
 
+def resolve_branch_limit(max_branches=None, max_memory_mb=None) -> int:
+    """Resolve the optional branch-count policy from working-memory capacity.
+
+    The estimate reserves bookkeeping space per live record. Executing
+    simulators still account for the actual state buffers and key storage.
+    """
+    if type(max_branches) is int:
+        if max_branches < 1:
+            raise ValidationError("max_branches must be an integer >= 1 or None.")
+        return max_branches
+    if max_branches is not None:
+        if (
+            isinstance(max_branches, bool)
+            or not isinstance(max_branches, Integral)
+            or max_branches < 1
+        ):
+            raise ValidationError("max_branches must be an integer >= 1 or None.")
+        return int(max_branches)
+    return max(1, resolve_memory_budget_bytes(max_memory_mb) // 256)
+
+
 def check_qubit_memory_budget(
     num_qubits: int,
     *,

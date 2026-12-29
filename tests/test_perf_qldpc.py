@@ -577,3 +577,94 @@ def test_osd_pair_candidates_stream_without_quadratic_index_arrays(monkeypatch):
     if not satisfied:
         pytest.fail("Syndrome was not satisfied")
     np.testing.assert_array_equal(correction, [0, 0, 1, 1])
+
+
+@pytest.mark.parametrize("method", ["min_sum", "sum_product"])
+def test_ragged_tanner_layout_and_memory_tiled_batch(method, monkeypatch):
+    from openqml.interop import qldpc
+
+    rng = np.random.default_rng(55)
+    matrix = np.zeros((24, 97), dtype=np.uint8)
+    for row in range(1, 23):
+        matrix[row, rng.choice(97, 1 + row % 5, replace=False)] = 1
+    matrix[-1] = 1
+    decoder = BPOSDDecoder(matrix, backend="python", bp_method=method, max_iter=7)
+    layout = decoder._numpy_layout
+    # Storage depends on actual incidences, not nodes * maximum degree.
+    assert sum(idx.size for _, idx in layout.checks) == matrix.sum()
+    assert sum(idx.size for _, idx in layout.variables) == matrix.sum()
+    assert len({idx.shape[1] for _, idx in layout.checks}) > 2
+    syndromes = (rng.integers(0, 2, size=(11, 97), dtype=np.uint8) @ matrix.T) & 1
+    prior = decoder._compute_channel_llrs(None, rng.uniform(0.01, 0.3, 97))
+    original = decoder._run_bp_batch(syndromes, prior)
+    edges = int(matrix.sum())
+    output_bytes = 11 * (9 * 97 + np.dtype(np.intp).itemsize + 1)
+    layout_bytes = 64 * (edges + 24 + 97)
+    per_shot = 128 * edges + 64 * (24 + 97)
+    # Exactly two admitted rows of work at a time.
+    monkeypatch.setattr(
+        qldpc, "resolve_memory_budget_bytes", lambda: output_bytes + layout_bytes + 2 * per_shot
+    )
+    tiled = decoder._run_bp_batch(syndromes, prior)
+    for expected, actual in zip(original, tiled, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    monkeypatch.setattr(qldpc, "resolve_memory_budget_bytes", lambda: output_bytes)
+    with pytest.raises(qldpc.ResourceError, match="workspace"):
+        decoder._run_bp_batch(syndromes, prior)
+
+
+def test_native_tanner_worker_count_is_admitted_from_message_storage(monkeypatch):
+    from openqml.compute import kernel as compute
+    from openqml.sim import _rust
+
+    native = _rust.tanner_kernel()
+    if native is None:
+        pytest.skip("The optional Rust library is unavailable.")
+    matrix = np.ones((2, 5), dtype=np.uint8)
+    decoder = BPOSDDecoder(matrix, backend="rust", bp_method="sum_product")
+    shots = 8
+    syndrome = np.zeros((shots, 2), dtype=np.uint8)
+    prior = np.ones(5)
+    output_bytes = shots * (9 * prior.size + np.dtype(np.intp).itemsize + 1)
+    worker_bytes = 16 * (decoder._num_edges + 5)
+    monkeypatch.setattr(
+        compute, "resolve_memory_budget_bytes", lambda: output_bytes + 2 * worker_bytes
+    )
+    seen = []
+
+    def record(inputs, outputs):
+        seen.append(inputs._obj.workers)
+        return native(inputs, outputs)
+
+    hard, converged, _, _ = _rust.tanner_decode(
+        record,
+        decoder._check_ptr,
+        decoder._edge_vars,
+        syndrome,
+        prior,
+        iterations=3,
+        workers=0,
+        scale=0.625,
+        sum_product=True,
+    )
+    assert seen == [2]
+    assert np.all(converged) and not np.any(hard)
+
+
+def test_css_irregular_high_degree_syndromes_use_actual_incidence_and_tiling(monkeypatch):
+    from openqml.interop import qldpc
+
+    matrix = np.zeros((75, 128), dtype=np.uint8)
+    matrix[0, :97] = 1
+    for row in range(2, 75):
+        matrix[row, (row, (row * 3) % 128)] = 1
+    code = CSSCode(matrix, np.zeros((1, matrix.shape[1]), dtype=np.uint8))
+    batch = np.random.default_rng(46).integers(0, 2, (17, matrix.shape[1]), dtype=np.uint8)
+    expected = (batch @ matrix.T) & 1
+    sparse, groups = qldpc._build_sparse_check_index(matrix)
+    assert sparse
+    assert sum(cols.size for _, cols in groups) == np.count_nonzero(matrix)
+    assert max(cols.shape[1] for _, cols in groups) == 97
+    monkeypatch.setattr(qldpc, "resolve_memory_budget_bytes", lambda: expected.size + 200)
+    np.testing.assert_array_equal(code.syndrome_x_batch(batch), expected)
+    np.testing.assert_array_equal(code.syndrome_x(batch[0]), expected[0])

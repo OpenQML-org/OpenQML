@@ -34,7 +34,7 @@ class QuantumFisherPlan:
     state_damping: float = 1e-4
     max_qubits: int | None = None
     max_memory_mb: float | None = None
-    max_branches: int = 256
+    max_branches: int | None = None
     max_work: int = 1_000_000
     _plans: tuple = field(init=False, repr=False)
     _native_workspace: int = field(init=False, repr=False)
@@ -51,7 +51,9 @@ class QuantumFisherPlan:
             integer(self.max_qubits, "max_qubits", 1)
             if self.circuit.num_qubits > self.max_qubits:
                 raise ResourceError("Density geometry exceeds the explicit max_qubits limit.")
-        integer(self.max_branches, "max_branches", 1)
+        from ..compute.kernel import resolve_branch_limit
+
+        object.__setattr__(self, "max_branches", resolve_branch_limit(self.max_branches, budget))
         integer(self.max_work, "max_work", 1)
         names = _names(self.parameters, self.circuit.parameters)
         work = 0

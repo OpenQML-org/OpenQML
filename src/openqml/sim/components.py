@@ -8,7 +8,7 @@ entangled input states and full-state outputs use their dedicated executors.
 from dataclasses import dataclass, field
 
 from ..autodiff._common import _observables
-from ..compute.kernel import memory_budget
+from ..compute.kernel import memory_budget, resolve_branch_limit
 from ..errors import ResourceError, ValidationError
 from ..ir._structure import split_circuit
 from ..ir.compiler import _check_circuit_limits
@@ -22,7 +22,7 @@ class ComponentPlan:
     observables: tuple
     max_qubits: int | None = None
     max_memory_mb: float = 256
-    max_branches: int = 256
+    max_branches: int | None = None
     max_work: int = 1_000_000
     max_operations: int = 100_000
     components: tuple = field(init=False, repr=False)
@@ -43,8 +43,10 @@ class ComponentPlan:
         _check_circuit_limits(self.circuit, max_operations=self.max_operations)
         if self.circuit.has_runtime_control:
             raise ResourceError("Runtime loops require joint density execution or sampling.")
-        for name in ("max_work", "max_branches"):
-            integer(getattr(self, name), name, 1)
+        integer(self.max_work, "max_work", 1)
+        object.__setattr__(
+            self, "max_branches", resolve_branch_limit(self.max_branches, self.max_memory_mb)
+        )
         if self.max_qubits is not None:
             integer(self.max_qubits, "max_qubits", 1)
             if self.circuit.num_qubits > self.max_qubits:

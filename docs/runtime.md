@@ -154,7 +154,7 @@ available. The decoder streams check-to-variable and variable-to-check
 messages over a CSR Tanner graph and reuses scratch space for each worker.
 `decode_batch` distributes independent syndromes across available CPU workers.
 Both `bp_method="min_sum"` and `bp_method="sum_product"` support irregular
-check degrees. The decoder runs ordered statistics decoding upon BP failure.
+check degrees. The NumPy fallback groups actual Tanner incidences by node degree without padding, and tiles syndromes by the available workspace. CSS syndrome evaluation uses the same degree-grouped layout when its gather cost is smaller than a packed GF(2) sweep. The decoder runs ordered statistics decoding upon BP failure.
 Set `workers=1` to cap the Rust sweeps at one worker, or select
 `backend="python"` to use the NumPy implementation.
 
@@ -182,7 +182,7 @@ OpenQML IR supports built-in noise channels alongside resets and classical feedb
 - `bit_flip(p, q)` and `phase_flip(p, q)`
 - `channel(kraus, *qubits)` (must be completely positive and trace preserving)
 
-Density execution propagates these channels directly. Aer and Cirq integrations also accept their native noise models.
+Density execution propagates these channels directly. The default classical record capacity follows the memory budget, including separate admission for quantum state buffers and sparse record keys. Set `max_branches` to impose an explicit record-count limit. Aer and Cirq integrations also accept their native noise models.
 
 ### Readout mitigation and zero-noise extrapolation
 

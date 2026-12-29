@@ -262,3 +262,21 @@ def test_depth_first_peak_matches_all_child_orders_and_slicing_uses_live_schedul
     chosen = slice_index(labels, steps, rows, 0, 16, lambda n: None)
     if cost(chosen) != min(cost(k) for row in labels for k in row):
         pytest.fail("Unexpected result.")
+
+
+def test_slicing_capacity_is_derived_from_memory_and_work_not_a_fixed_count():
+    c = circuit(0, n=10, depth=8)
+    obs = (q.PauliString("Z" * 10),)
+    whole = TensorNetworkPlan(c, obs, max_memory_mb=64, max_flops=10**12)
+    budget = (whole._metadata_bytes + 0.32 * (whole.working_bytes - whole._metadata_bytes)) / 2**20
+    plan = TensorNetworkPlan(c, obs, max_memory_mb=budget, max_flops=10**12)
+    slice_count = 1 << len(plan._graphs[0][4])
+    if not (slice_count > 64 and plan.working_bytes <= budget * 2**20):
+        pytest.fail("Expected the memory-constrained plan to use more than 64 slices.")
+    actual, report = plan.evaluate(return_report=True)
+    if not arrays_close(actual, q.expectations(c, obs, backend="numpy"), atol=2e-13):
+        pytest.fail("Numerical results differ.")
+    if report["slices_evaluated"] != slice_count:
+        pytest.fail("Not all slice assignments were evaluated.")
+    with pytest.raises(q.ResourceError, match="max_slices"):
+        TensorNetworkPlan(c, obs, max_memory_mb=budget, max_slices=64, max_flops=10**12)

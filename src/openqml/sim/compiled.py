@@ -4,9 +4,9 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from ..compute.kernel import get_compute_kernel
+from ..compute.kernel import get_compute_kernel, resolve_branch_limit
 from ..errors import ResourceError, ValidationError, _require_choice
-from ..ir.core import _require_circuit, integer
+from ..ir.core import _require_circuit
 from ..runtime._dependencies import load_dependency
 
 
@@ -19,7 +19,7 @@ def compile_circuit(
     transform=None,
     max_qubits=None,
     max_memory_mb=256,
-    max_branches=256,
+    max_branches=None,
     compiler=None,
     **options,
 ):
@@ -54,7 +54,7 @@ def compile_circuit(
     effectful = circuit.has_effects
     if observables == () or (observables is None and effectful):
         raise ValidationError("Effect circuits require nonempty expectation observables.")
-    integer(max_branches, "max_branches", 1)
+    max_branches = resolve_branch_limit(max_branches, max_memory_mb)
     _resource_check(circuit, max_qubits, max_memory_mb)
     names, kernel = circuit.parameters, get_compute_kernel()
     budget = kernel._prepare_budget(max_memory_mb)

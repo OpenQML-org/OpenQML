@@ -748,7 +748,7 @@ class ShiftPlan:
     backend: object = "auto"
     max_qubits: int | None = None
     max_memory_mb: float | None = None
-    max_branches: int = 256
+    max_branches: int | None = None
     seed: int | None = None
     coalesce: bool | None = None
     max_reuse_rows: int = 256
@@ -775,6 +775,7 @@ class ShiftPlan:
             self.max_qubits, self.max_memory_mb, self.seed, self.max_branches
         )
         object.__setattr__(self, "max_memory_mb", options.max_memory_mb)
+        object.__setattr__(self, "max_branches", options.max_branches)
         source = self.circuit
         if source.has_runtime_control and names:
             work = get_compute_kernel()._prepare_budget(self.max_memory_mb).max_bytes // 256
@@ -1921,7 +1922,7 @@ def finite_difference_jacobian(
     opt_dict = {
         "max_qubits": max_qubits,
         "max_memory_mb": max_memory_mb,
-        "max_branches": options.get("max_branches", 256),
+        "max_branches": options.get("max_branches"),
         "seed": options.get("seed"),
     }
 
@@ -2031,7 +2032,7 @@ def spsa_gradient(
     opt_dict = {
         "max_qubits": max_qubits,
         "max_memory_mb": max_memory_mb,
-        "max_branches": options.get("max_branches", 256),
+        "max_branches": options.get("max_branches"),
         "seed": options.get("seed"),
     }
 

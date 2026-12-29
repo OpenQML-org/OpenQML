@@ -180,14 +180,22 @@ impl Graph<'_> {
         (self.iterations, false)
     }
 
-    fn run(&self, syndromes: &[u8], outputs: Rows) {
+    fn run(&self, syndromes: &[u8], outputs: Rows) -> Result<(), i32> {
         let edges = self.variables.len();
         let width = if self.sum_product { self.max_degree } else { 0 };
+        // Native callers must receive a resource status rather than aborting
+        // the process when allocating an arbitrary Tanner graph workspace.
+        fn zeroed(len: usize) -> Result<Vec<f64>, i32> {
+            let mut data = Vec::new();
+            data.try_reserve_exact(len).map_err(|_| 2)?;
+            data.resize(len, 0.0);
+            Ok(data)
+        }
         let mut messages = Messages {
-            incoming: vec![0.0; edges],
-            outgoing: vec![0.0; edges],
-            prefixes: vec![0.0; width],
-            factors: vec![0.0; width],
+            incoming: zeroed(edges)?,
+            outgoing: zeroed(edges)?,
+            prefixes: zeroed(width)?,
+            factors: zeroed(width)?,
         };
         for (((syndrome, hard), posterior), (iterations, converged)) in syndromes
             .chunks_exact(self.offsets.len() - 1)
@@ -199,6 +207,7 @@ impl Graph<'_> {
             *iterations = count;
             *converged = u8::from(done);
         }
+        Ok(())
     }
 }
 
@@ -271,11 +280,12 @@ unsafe fn decode(input: &Input, output: &Output) -> Result<(), i32> {
     let min_rows = 8192_usize.div_ceil(input.edges.max(input.bits)).max(2);
     let workers = requested.min(input.shots.div_ceil(min_rows));
     if workers <= 1 {
-        graph.run(syndromes, rows);
-        return Ok(());
+        return graph.run(syndromes, rows);
     }
     let chunk = input.shots.div_ceil(workers);
     thread::scope(|scope| {
+        let mut handles = Vec::new();
+        handles.try_reserve_exact(workers).map_err(|_| 2)?;
         let chunks = rows
             .hard
             .chunks_mut(chunk * input.bits)
@@ -289,19 +299,24 @@ unsafe fn decode(input: &Input, output: &Output) -> Result<(), i32> {
             syndromes.chunks(chunk * input.checks).zip(chunks)
         {
             let graph = &graph;
-            thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    graph.run(
-                        syndromes,
-                        Rows {
-                            hard,
-                            posterior,
-                            iterations,
-                            converged,
-                        },
-                    );
-                })
-                .map_err(|_| 2)?;
+            handles.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        graph.run(
+                            syndromes,
+                            Rows {
+                                hard,
+                                posterior,
+                                iterations,
+                                converged,
+                            },
+                        )
+                    })
+                    .map_err(|_| 2)?,
+            );
+        }
+        for handle in handles {
+            handle.join().map_err(|_| 2)??;
         }
         Ok(())
     })

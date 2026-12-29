@@ -2045,15 +2045,95 @@ def _mps_apply_two_site_unnormalized(
     sites[b] = np.ascontiguousarray(rem).reshape(size, 2, right.shape[2])
 
 
+def _differential_resident(states):
+    """Count live tensor buffers once, including state-list bookkeeping."""
+    tensors = {id(t): t for row in states if row is not None for t in row}
+    return sum(t.nbytes + 256 for t in tensors.values())
+
+
+def _differential_admission(circuit, max_bond, tolerance, budget, *, record_tape):
+    if circuit.has_effects or circuit.has_runtime_control:
+        raise ResourceError("MPS differentiation requires a unitary circuit.")
+    if 256 * circuit.num_qubits + 512 * len(circuit.operations) > budget:
+        raise ResourceError("MPS differentiation bookkeeping exceeds available memory.")
+    # An omitted bond ceiling means retain all admitted ranks. A bond larger
+    # than budget / sizeof(complex128 site elements) cannot fit in any MPS.
+    limit = max(1, budget // 32) if max_bond is None else max_bond
+    profile, reason = _layout(
+        circuit,
+        limit,
+        math.inf,
+        truncate=max_bond is not None or tolerance is not None,
+        multisite=True,
+    )
+    if profile is None or not profile["analysis_complete"]:
+        raise ResourceError("MPS differentiation admission failed: " + reason)
+    tape = 0
+    if record_tape:
+        tape = 512 * (len(circuit.operations) + profile["routing_swaps"])
+        tape += sum(
+            16 * (1 << (2 * len(g.qubits))) for g in circuit.operations if g.name != "barrier"
+        )
+    if tape + profile["workspace_bytes"] > budget:
+        raise ResourceError("MPS differentiation workspace exceeds available memory.")
+    return limit, tape
+
+
+def _auxiliary_gate_rank(sites, wires, states, budget, reserve=0):
+    """Admit the actual local contraction and all its full-rank splits."""
+    start, end = min(wires), max(wires) + 1
+    arity = len(wires)
+    dim = 1 << arity
+    left, right = sites[start].shape[0], sites[end - 1].shape[-1]
+    largest = max(
+        left * (1 << span) * sites[start + span - 1].shape[-1] for span in range(1, arity + 1)
+    )
+    split_peak = 0
+    partial = 0
+    rank = 1
+    for cut in range(1, arity):
+        rows, cols = 2 * left, (1 << (arity - cut)) * right
+        size = min(rows, cols)
+        split_peak = max(split_peak, partial + 512 * rows * cols)
+        partial += 32 * left * size
+        rank = max(rank, size)
+        left = size
+    # Include overlap products, matrix and factorization workspace.
+    needed = max(512 * largest, split_peak) + 64 * dim * dim
+    if reserve + _differential_resident(states) + needed > budget:
+        raise ResourceError("Full-rank MPS derivative contraction exceeds available memory.")
+    return rank
+
+
+def _auxiliary_sum(a, b, states, budget, reserve, tolerance):
+    """Sum two derivative states at their actual bond dimensions."""
+    n = len(a)
+    if n == 1:
+        if reserve + _differential_resident(states) + a[0].nbytes > budget:
+            raise ResourceError("MPS derivative sum exceeds available memory.")
+        return [a[0] + b[0]]
+    # Direct-sum block dimensions, with the open boundary bonds unchanged.
+    shapes = [
+        (x.shape[0] + y.shape[0] if i else 1, x.shape[-1] + y.shape[-1] if i < n - 1 else 1)
+        for i, (x, y) in enumerate(zip(a, b, strict=True))
+    ]
+    payload = 32 * sum(left * right for left, right in shapes)
+    peak = max(1024 * left * right for left, right in shapes)
+    if reserve + _differential_resident(states) + 4 * payload + peak > budget:
+        raise ResourceError("Full-rank MPS derivative sum exceeds available memory.")
+    return _mps_compress(_mps_add(a, b), max(r for _, r in shapes), tolerance)
+
+
 def _build_costate_mps(
     psi_sites: list[np.ndarray],
     observables: tuple[PauliString | Hamiltonian, ...],
     cotangent: np.ndarray,
     wire_to_site: dict[int, int],
-    max_bond_costate: int,
+    budget: int,
+    reserve: int,
     tolerance: float | None,
 ) -> list[np.ndarray]:
-    """Construct |lambda> = sum_m c_m O_m |psi> with local-site grouping and SVD compression."""
+    """Construct the costate from grouped Pauli terms without a fixed auxiliary rank."""
     n = len(psi_sites)
     # Group identities, one-site matrices, and multi-site Pauli strings.
     id_coeff = 0.0 + 0.0j
@@ -2087,24 +2167,38 @@ def _build_costate_mps(
         if lam_sites is None:
             lam_sites = term_sites
         else:
-            lam_sites = _mps_add(lam_sites, term_sites)
-            if max(s.shape[2] for s in lam_sites) > max_bond_costate:
-                lam_sites = _mps_compress(lam_sites, max_bond_costate, tolerance)
+            lam_sites = _auxiliary_sum(
+                lam_sites,
+                term_sites,
+                (psi_sites, lam_sites, term_sites),
+                budget,
+                reserve,
+                tolerance,
+            )
+
+    def copy_state():
+        if (
+            reserve
+            + _differential_resident((psi_sites, lam_sites))
+            + _differential_resident((psi_sites,))
+        ) > budget:
+            raise ResourceError("MPS costate tensors exceed available memory.")
+        return [s.copy() for s in psi_sites]
 
     if id_coeff != 0.0:
-        t_sites = [s.copy() for s in psi_sites]
+        t_sites = copy_state()
         t_sites[0] = id_coeff * t_sites[0]
         _accumulate(t_sites)
 
     for site_idx, op2 in single_site_ops.items():
         if not np.any(op2):
             continue
-        t_sites = [s.copy() for s in psi_sites]
+        t_sites = copy_state()
         t_sites[site_idx] = _apply_1q_site(t_sites[site_idx], op2, in_place=True)
         _accumulate(t_sites)
 
     for w, active in multi_terms:
-        t_sites = [s.copy() for s in psi_sites]
+        t_sites = copy_state()
         t_sites[0] = w * t_sites[0]
         for site_idx, p_char in active:
             t_sites[site_idx] = _apply_1q_site(
@@ -2114,7 +2208,7 @@ def _build_costate_mps(
 
     if lam_sites is None:
         return [np.zeros((1, 2, 1), dtype=np.complex128) for _ in range(n)]
-    return _mps_compress(lam_sites, max_bond_costate, tolerance)
+    return lam_sites
 
 
 def _validate_mps_truncation_params(
@@ -2137,7 +2231,7 @@ def mps_adjoint_vjp(
     cotangent: np.ndarray,
     param_names: tuple[str, ...] | list[str],
     *,
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
     max_discarded_weight: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int, float]:
     """Reverse-mode adjoint VJP on Matrix Product States (exact without truncation).
@@ -2159,16 +2253,28 @@ def mps_adjoint_vjp(
         Certified truncation trace-distance bound from forward SVD truncations.
     """
     from ..autodiff.adjoint import _derivative_matrix
-    from ._mps_readout import projector_word, read_words, readout_word
+    from ._mps_readout import projector_word, read_words, readout_word, sparse_readout_cone
     from .batch import _observables
     from .dense import _FIXED, _gate_matrix, _TensorOps
 
     _require_circuit(circuit)
-    max_bond_dimension, tolerance = _validate_mps_truncation_params(
-        max_bond_dimension, max_discarded_weight
+    _, tolerance = _validate_mps_truncation_params(
+        1 if max_bond_dimension is None else max_bond_dimension, max_discarded_weight
     )
-    obs_tuple = _observables(observables, (circuit,), allow_sparse=True)
+    budget = resolve_memory_budget_bytes()
+    if circuit.has_effects or circuit.has_runtime_control:
+        raise ResourceError("MPS differentiation requires a unitary circuit.")
+    obs_tuple = _observables(observables, (circuit,), max_items=budget // 8, allow_sparse=True)
+    if any(isinstance(o, (SparseHamiltonian, SparsePauliString)) for o in obs_tuple):
+        circuit, obs_tuple, _, budget = sparse_readout_cone(
+            circuit, obs_tuple, max_work=budget // 8, budget=budget
+        )
+    max_bond_dimension, tape_reserve = _differential_admission(
+        circuit, max_bond_dimension, tolerance, budget, record_tape=True
+    )
     cot = np.asarray(cotangent, dtype=np.float64).reshape(-1)
+    if not np.isfinite(cot).all():
+        raise ValidationError("MPS cotangent must be finite.")
     if cot.shape[0] != len(obs_tuple):
         raise ValidationError(
             f"cotangent length ({cot.shape[0]}) must match observables length ({len(obs_tuple)})."
@@ -2257,9 +2363,8 @@ def mps_adjoint_vjp(
             words[proj] = None
         else:
             words.update((word, None) for t in row if t.coefficient and (word := readout_word(t)))
-    resident_bytes = sum(site.nbytes for site in psi_sites)
-    resident_bytes += sum(mat.nbytes for mat in {id(t[2]): t[2] for t in tape}.values())
-    workspace = resolve_memory_budget_bytes() - resident_bytes
+    resident_bytes = _differential_resident((psi_sites,))
+    workspace = budget - tape_reserve - resident_bytes
     if workspace <= 0:
         raise ResourceError("MPS adjoint readout exceeds available memory.")
     cache, _ = read_words(psi_sites, order, words, workspace)
@@ -2286,9 +2391,8 @@ def mps_adjoint_vjp(
         return values, grads, int(peak), trace_dist
 
     # 2. Construct co-state |lambda> = sum_m c_m O_m |psi>
-    max_bond_costate = max(2 * max_bond_dimension, 64)
     lam_sites = _build_costate_mps(
-        psi_sites, obs_tuple, cot, wire_to_site, max_bond_costate, tolerance
+        psi_sites, obs_tuple, cot, wire_to_site, budget, tape_reserve, tolerance
     )
 
     # 3. Single reverse adjoint pass with O(1) incremental left/right environment cache
@@ -2308,6 +2412,13 @@ def mps_adjoint_vjp(
         mat_dag = matrix.conj().T
         a = min(wires)
         b_stop = max(wires) + 1
+        env_bytes = sum(env.nbytes for env in (*left_envs, *right_envs) if env is not None)
+        _auxiliary_gate_rank(
+            psi_sites, wires, (psi_sites, lam_sites), budget, tape_reserve + env_bytes
+        )
+        _auxiliary_gate_rank(
+            lam_sites, wires, (psi_sites, lam_sites), budget, tape_reserve + env_bytes
+        )
         if gate is not None and deriv_entries:
             while valid_left < a:
                 b_s = lam_sites[valid_left]
@@ -2415,8 +2526,7 @@ def mps_adjoint_vjp(
                     valid_right = b_stop
             for _ in _gate_splits(psi_sites, wires, mat_dag, max_bond_dimension, tolerance):
                 pass
-            lam_will_truncate = _gate_rank_bound(lam_sites, wires) > max_bond_costate
-            if tolerance is not None or lam_will_truncate:
+            if tolerance is not None:
                 if lam_canonical:
                     lo_lam = min(lam_center, a)
                     hi_lam = max(lam_center + 1, b_stop)
@@ -2437,6 +2547,9 @@ def mps_adjoint_vjp(
                     lam_center = b
                 else:
                     lam_canonical = False
+            max_bond_costate = _auxiliary_gate_rank(
+                lam_sites, wires, (psi_sites, lam_sites), budget, tape_reserve + env_bytes
+            )
             _apply_unnormalized_gate(lam_sites, wires, mat_dag, max_bond_costate, tolerance)
 
     return values, grads, int(peak), trace_dist
@@ -2464,7 +2577,7 @@ def mps_fubini_study_metric(
     binding: dict[str, float],
     param_names: tuple[str, ...] | list[str],
     *,
-    max_bond_dimension: int = 32,
+    max_bond_dimension: int | None = None,
     max_discarded_weight: float | None = None,
 ) -> np.ndarray:
     """Fubini-Study metric tensor g_{ij} directly on Matrix Product States.
@@ -2481,15 +2594,40 @@ def mps_fubini_study_metric(
     from .dense import _FIXED, _gate_matrix, _TensorOps
 
     _require_circuit(circuit)
-    max_bond_dimension, tolerance = _validate_mps_truncation_params(
-        max_bond_dimension, max_discarded_weight
+    _, tolerance = _validate_mps_truncation_params(
+        1 if max_bond_dimension is None else max_bond_dimension, max_discarded_weight
     )
     pnames = tuple(str(p) for p in param_names)
     n_p = len(pnames)
     if n_p == 0:
         return np.zeros((0, 0), dtype=np.float64)
     p_index = {name: i for i, name in enumerate(pnames)}
-    max_bond_deriv = max(2 * max_bond_dimension, 64)
+    if circuit.has_effects or circuit.has_runtime_control:
+        raise ResourceError("MPS differentiation requires a unitary circuit.")
+    from ..ir._structure import remap_circuit
+
+    budget = resolve_memory_budget_bytes()
+    metric_bytes = 8 * n_p * n_p + 32 * n_p
+    if metric_bytes > budget:
+        raise ResourceError("MPS geometry matrix exceeds available memory.")
+    if 512 * len(circuit.operations) > budget - metric_bytes:
+        raise ResourceError("MPS geometry bookkeeping exceeds available memory.")
+    active = sorted(
+        {q for gate in circuit.operations if gate.name != "barrier" for q in gate.qubits}
+    )
+    if not active:
+        return np.zeros((n_p, n_p), dtype=np.float64)
+    if len(active) < circuit.num_qubits:
+        circuit = remap_circuit(
+            circuit,
+            {q: i for i, q in enumerate(active)},
+            {},
+            operations=(g for g in circuit.operations if g.name != "barrier"),
+        )
+    budget -= metric_bytes
+    max_bond_dimension, _ = _differential_admission(
+        circuit, max_bond_dimension, tolerance, budget, record_tape=False
+    )
 
     order = list(range(circuit.num_qubits))
     psi_sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in order]
@@ -2527,7 +2665,7 @@ def mps_fubini_study_metric(
                 cur[q] = _apply_1q_site(cur[q], matrix, in_place=True)
             else:
                 a_d, b_d = min(wires), max(wires)
-                if tolerance is not None or _gate_rank_bound(cur, wires) > max_bond_deriv:
+                if tolerance is not None:
                     if dpsi_canonical[idx_p]:
                         _move_center(cur, dpsi_center[idx_p], a_d)
                     else:
@@ -2540,6 +2678,7 @@ def mps_fubini_study_metric(
                         dpsi_center[idx_p] = b_d
                     else:
                         dpsi_canonical[idx_p] = False
+                max_bond_deriv = _auxiliary_gate_rank(cur, wires, (psi_sites, *dpsi), budget)
                 _apply_unnormalized_gate(cur, wires, matrix, max_bond_deriv, tolerance)
 
         # 2. Propagate |psi> forward by U_t
@@ -2572,6 +2711,13 @@ def mps_fubini_study_metric(
                 if p_slot not in slot_cache:
                     dU = _derivative_matrix(gate.name, eval_params, p_slot, matrix)
                     slot_cache[p_slot] = dU @ mat_dag
+                max_bond_deriv = _auxiliary_gate_rank(
+                    psi_sites,
+                    wires,
+                    (psi_sites, *dpsi),
+                    budget,
+                    reserve=_differential_resident((psi_sites,)),
+                )
                 delta = _mps_apply_local_op_copy(
                     psi_sites, wires, d_expr * slot_cache[p_slot], max_bond_deriv, tolerance
                 )
@@ -2579,8 +2725,8 @@ def mps_fubini_study_metric(
                     dpsi[p_idx] = delta
                     dpsi_canonical[p_idx] = False
                 else:
-                    dpsi[p_idx] = _mps_compress(
-                        _mps_add(dpsi[p_idx], delta), max_bond_deriv, tolerance
+                    dpsi[p_idx] = _auxiliary_sum(
+                        dpsi[p_idx], delta, (psi_sites, *dpsi, delta), budget, 0, tolerance
                     )
                     dpsi_canonical[p_idx] = False
 

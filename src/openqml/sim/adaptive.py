@@ -10,7 +10,12 @@ from threading import RLock
 import numpy as np
 
 from ..compute._cache import SingleFlightCache
-from ..compute.kernel import _available_memory, get_compute_kernel, memory_budget
+from ..compute.kernel import (
+    _available_memory,
+    get_compute_kernel,
+    memory_budget,
+    resolve_branch_limit,
+)
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES
 from ..ir._serialization import resolve_operation_limit
@@ -1273,7 +1278,7 @@ def plan_execution(
     method="auto",
     max_memory_mb=None,
     max_qubits=None,
-    max_branches=256,
+    max_branches=None,
     max_operations=None,
     max_work=1_000_000,
     max_pauli_terms=4096,
@@ -1302,7 +1307,8 @@ def plan_execution(
     integer(max_pauli_terms, "max_pauli_terms", 1)
     if max_bond_dimension is not None:
         max_bond_dimension = integer(max_bond_dimension, "max_bond_dimension", 1)
-    integer(max_branches, "max_branches", 1)
+    if max_branches is not None:
+        integer(max_branches, "max_branches", 1)
     if max_qubits is not None:
         integer(max_qubits, "max_qubits", 1)
 
@@ -1314,6 +1320,9 @@ def plan_execution(
     )
     if budget:
         budget = memory_budget(budget)
+        max_branches = resolve_branch_limit(max_branches, budget)
+    elif max_branches is None:
+        max_branches = 1  # Explicit width rejection; no branch execution occurs.
     # Match MPSBackend's workspace-derived bond admission, including when
     # the caller requests a stricter rank. An explicit width rejection needs
     # no memory query and does not execute.
@@ -1492,7 +1501,10 @@ class AdaptiveBackend:
             type(numpy_dev) is _LocalBackend and numpy_dev.capabilities.gates == UNITARY_GATES
         )
         for rows, prototype, bindings in parameter_batches(circuits, budget_mb):
-            key = (prototype, obs_tuple, options.max_qubits, options.max_branches)
+            # A unitary topology is independent of classical capacity.
+            # Do not invalidate its cache when automatic memory changes.
+            branch_key = options.max_branches if prototype.has_effects else None
+            key = (prototype, obs_tuple, options.max_qubits, branch_key)
 
             def compile_plan(prototype=prototype):
                 return plan_execution(

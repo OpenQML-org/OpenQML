@@ -75,7 +75,7 @@ class QuantumLayer(LayerSpecMixin):
         checkpoint_interval=None,
         gradient_chunk_size=64,
         gradient_method="auto",
-        max_branches=256,
+        max_branches=None,
         optimize=False,
         optimization_options=None,
         reduce_readout=False,
@@ -84,9 +84,10 @@ class QuantumLayer(LayerSpecMixin):
         planning_options=None,
         tensor_options=None,
     ):
+        from ...compute.kernel import resolve_branch_limit
         from ...ir.core import integer
 
-        integer(max_branches, "max_branches", 1)
+        max_branches = resolve_branch_limit(max_branches, max_memory_mb)
         self.source_circuit = circuit
         (
             self.input_parameters,

@@ -11,7 +11,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
-from ..compute.kernel import memory_budget
+from ..compute.kernel import memory_budget, resolve_branch_limit
 from ..errors import ResourceError, ValidationError
 from ..ir.core import UNITARY_GATES, Circuit, integer
 
@@ -91,7 +91,7 @@ class ExecutionOptions:
     max_qubits: int | None = None
     max_memory_mb: float | None = None
     seed: int | None = None
-    max_branches: int = 256
+    max_branches: int | None = None
 
     @classmethod
     def for_statevector(cls, max_memory_mb, *, batch_size=1, max_qubits=None, seed=None):
@@ -130,7 +130,9 @@ class ExecutionOptions:
         object.__setattr__(self, "max_memory_mb", memory_budget(self.max_memory_mb))
         if self.seed is not None:
             integer(self.seed, "seed")
-        integer(self.max_branches, "max_branches", 1)
+        object.__setattr__(
+            self, "max_branches", resolve_branch_limit(self.max_branches, self.max_memory_mb)
+        )
 
 
 @runtime_checkable

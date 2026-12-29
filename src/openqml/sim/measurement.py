@@ -936,7 +936,7 @@ def estimate(
     seed=None,
     max_qubits=None,
     max_memory_mb=256,
-    max_branches=256,
+    max_branches=None,
     shots_per_group=None,
     trim_measurements=True,
 ):
@@ -953,7 +953,7 @@ def estimate(
 
     if not isinstance(trim_measurements, bool):
         raise ValidationError("trim_measurements must be a boolean.")
-    ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
+    max_branches = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches).max_branches
     get_backend(backend)
     plan = measurement_plan(observables)
     allocation = plan.allocate(shots)
@@ -1091,7 +1091,7 @@ def estimate_adaptive(
     seed=None,
     max_qubits=None,
     max_memory_mb=256,
-    max_branches=256,
+    max_branches=None,
     trim_measurements=True,
 ):
     """Allocate production shots by pilot covariance (Neyman allocation).

@@ -103,16 +103,18 @@ def absorbing_instrument(
     *,
     complete_basis=False,
     max_qubits=None,
-    max_memory_mb=256,
-    max_branches=256,
+    max_memory_mb=None,
+    max_branches=None,
     retain_classical=False,
     classical_bits=None,
     charge=None,
 ):
     """Double the horizon of a finite Markov instrument and certify absorption."""
+    from ..compute.kernel import resolve_branch_limit
     from .dense import _gate_matrix
     from .density import _apply_channel, _conjugate
 
+    max_branches = resolve_branch_limit(max_branches, max_memory_mb)
     n = circuit.num_qubits
     if max_qubits is not None and n > integer(max_qubits, "max_qubits", 1):
         raise ResourceError("Runtime circuit exceeds max_qubits.")

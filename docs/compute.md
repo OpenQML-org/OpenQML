@@ -95,7 +95,7 @@ readout's own truncation report covers gate execution after preparation.
 
 ### Shared Pauli-word transfers
 
-For multiple Pauli words, the simulator compares independent full sweeps against a forward sweep with reusable right identity environments. The shared path stores only needed boundaries and contracts each interior exactly. `MPSReadout.readout_transfers` reports the exact count of one-site transfers executed. For all single-wire `Z` readouts on an `n`-site chain (`n > 2`), the shared path uses `3n - 2` transfers.
+For multiple Pauli words, the simulator compares independent full sweeps against a forward sweep with reusable right identity environments. The shared path stores only needed boundaries and contracts each interior exactly. Gate and observable scans are admitted as separate work phases, with shared resident-memory accounting. `MPSReadout.readout_transfers` reports the exact count of one-site transfers executed. For all single-wire `Z` readouts on an `n`-site chain (`n > 2`), the shared path uses `3n - 2` transfers.
 
 ### Schmidt truncation and error bounds
 

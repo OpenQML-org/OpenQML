@@ -331,7 +331,9 @@ def _verify_conversion(
     if max_qubits is not None:
         max_qubits = integer(max_qubits, "max_qubits", 1)
     max_work = integer(max_work, "max_work", 1)
-    max_branches = integer(max_branches, "max_branches", 1)
+    from ..compute.kernel import resolve_branch_limit
+
+    max_branches = resolve_branch_limit(max_branches, budget)
     chunk = integer(basis_chunk_size, "basis_chunk_size", 1)
     circuit = plan.circuit
     if max_qubits is not None and circuit.num_qubits > max_qubits:

@@ -728,7 +728,7 @@ class ConversionPlan:
         max_qubits=None,
         max_memory_mb=64,
         max_work=10_000_000,
-        max_branches=256,
+        max_branches=None,
         basis_chunk_size=16,
         source_options=None,
         mode="roundtrip",

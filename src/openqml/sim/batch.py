@@ -277,12 +277,13 @@ def expectations_batch(
     max_qubits=None,
     max_memory_mb=None,
     seed=None,
-    max_branches=256,
+    max_branches=None,
 ):
     from ..runtime._validation import invoke, validate_expectations
     from .dense import _expectations_from_state, _TensorOps
 
     options = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
+    max_branches = options.max_branches
     max_memory_mb = options.max_memory_mb
     if isinstance(circuits, Circuit) and not circuits.has_effects:
         is_numpy = isinstance(backend, str) and backend == "numpy"
@@ -417,7 +418,7 @@ def execute_batch(
     seed=None,
     max_qubits=None,
     max_memory_mb=None,
-    max_branches=256,
+    max_branches=None,
     max_loop_steps=100_000,
     classical_bits=None,
     like=None,
@@ -433,6 +434,7 @@ def execute_batch(
     from .dense import ExecutionResult, _validate_counts, execute
 
     options = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
+    max_branches = options.max_branches
     max_memory_mb = options.max_memory_mb
     max_loop_steps = integer(max_loop_steps, "max_loop_steps", 1)
     if shots is not None:
