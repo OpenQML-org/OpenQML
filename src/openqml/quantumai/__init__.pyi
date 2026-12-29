@@ -56,6 +56,7 @@ from .bures_qfim_eftqc import estimate_eftqc_resources as estimate_eftqc_resourc
 from .bures_qfim_eftqc import magic_sparsity_penalty as magic_sparsity_penalty
 from .channel_learner import ChannelFitReport as ChannelFitReport
 from .channel_learner import QuantumChannelLearner as QuantumChannelLearner
+from .channel_program import QuantumChannelFitReport as QuantumChannelFitReport
 from .channel_program import QuantumChannelProgram as QuantumChannelProgram
 from .channel_program import QuantumChannelStep as QuantumChannelStep
 from .channel_readout import QuantumChannelReadout as QuantumChannelReadout

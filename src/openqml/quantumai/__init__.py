@@ -10,6 +10,7 @@ _EXPORTS: dict[str, str] = {
     "ChannelFitReport": "channel_learner",
     "QuantumChannelReadout": "channel_readout",
     "QuantumChannelProgram": "channel_program",
+    "QuantumChannelFitReport": "channel_program",
     "QuantumChannelStep": "channel_program",
     "QuantumStateClassifier": "_classifier",
     "hardware_efficient_layer_spec": "_layers",

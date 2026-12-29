@@ -13,6 +13,7 @@
 | `QuantumStateTransducer` | Shared four-register quantum state | Supervised variable-length string transformations |
 | `FullQuantumAI` | Encoded MPS knowledge entries | Document and vector retrieval |
 | `QuantumStateClassifier` | Regularized Bures barycenters | Classification over statevectors, density matrices, or circuits |
+| `QuantumChannelProgram` | Trainable local CPTP network over named, variable-dimension registers | Learning and composing custom quantum processes |
 | `QuantumChannelReadout` | Pulled-back POVM through noise and Petz recovery | Calibrated joint measurement under channel noise |
 
 ## Train on your own data
@@ -81,6 +82,43 @@ def continue_training(path, read_rows, features, target, rows, iterations, desti
 The CPU path uses OpenQML's compiled transfer sweep where available, with NumPy for other shapes and source builds without a compiler. `backend="auto"` selects CUDA when PyTorch, Triton and an NVIDIA device with compute capability 8.0 or later are available. On Linux x86-64, install `openqml[gpu]` with a CUDA-enabled PyTorch build. `backend="cuda"` requires that path. `report.backend` identifies the training backend.
 
 The CUDA path groups examples by path length. OpenQML's Triton kernels contract the indexed complex matrices, accumulate gradients of shared amplitudes and compute class probabilities. SciPy optimization, polar decompositions and output MPS factorization run on the CPU. The position-aligned `QuantumStateTransducer` also accepts `backend="cuda"` in `fit` when `trace_preserving=True`. Its early output sites only depend on earlier input positions. Choose `QuantumChannelLearner` for targets that require the entire observation.
+
+### Custom quantum process learning
+
+Use `QuantumChannelProgram` for a process whose structure you supply. Each
+`QuantumChannelStep` consumes named registers and emits named registers with
+explicit dimensions. Its local Kraus matrices can change dimension, introduce
+a fresh register, discard a subsystem, or act on several registers jointly.
+Live registers that are not selected are retained.
+
+```python
+from openqml import QuantumChannelProgram
+
+
+def learn_process(registers, steps, pairs, *, trainable, iterations, memory_mb=None):
+    program = QuantumChannelProgram(registers, steps, max_memory_mb=memory_mb)
+    return program.fit_records(
+        pairs, trainable_steps=trainable, iterations=iterations, backend="auto"
+    )
+```
+
+Supply a callable returning the same paired input and target quantum states
+on every pass. States may be normalized vectors or density matrices. Select
+independent trainable stages by index, or map indices to shared labels to
+tie stages initialized with the same Kraus isometry. Other stages remain
+fixed. Training minimizes the mean half-squared Hilbert–Schmidt distance
+through local contractions, with trace preservation enforced by isometric
+updates. The returned program is independent of the original. Its
+`weight_state(step)` is the normalized Choi purification of the local weights.
+Use `evolve` to evaluate a new state and `pullback` to propagate an output
+observable through the learned network.
+
+The fit uses exact dense density matrices for the live registers. The memory
+budget controls batch size and whether intermediate states are retained or
+recomputed. It does not introduce a fixed register-count or channel-depth
+limit. Optimization is local, and sharing numerical isometry parameters does
+not imply the ability to reuse an unknown physical quantum state without
+disturbance.
 
 ### Memory recovery and retrodiction
 

@@ -422,3 +422,197 @@ def test_existing_discourse_channel_uses_ordered_general_executor():
         discourse_partial_trace(rho, [0, 0], [2, 3, 2])
     with pytest.raises(ValidationError, match="trace-preserving"):
         apply_local_kraus(rho, [np.eye(3) / 2], [1], [2, 3, 2])
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cpu", "cuda"])
+def test_channel_program_trains_shared_local_weights_and_fixed_rectangular_stage(backend):
+    if backend == "cpu":
+        pytest.importorskip("openqml.sim._cpu_kernels")
+    if backend == "cuda" and not pytest.importorskip("torch").cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    theta = 0.31
+    rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+    embedding = np.eye(3)[:, :2]
+
+    def make(weight):
+        return oq.QuantumChannelProgram(
+            {"a": 2, "b": 2},
+            [
+                oq.QuantumChannelStep(("a",), {"a": 2}, [weight]),
+                oq.QuantumChannelStep(("b",), {"b": 2}, [weight]),
+                oq.QuantumChannelStep(("b",), {"c": 3}, [embedding]),
+            ],
+            output_order=("c", "a"),
+        )
+
+    original, expected = make(np.eye(2)), make(rotation)
+    rng = np.random.default_rng(299)
+    states = rng.normal(size=(12, 4)) + 1j * rng.normal(size=(12, 4))
+    states /= np.linalg.norm(states, axis=1, keepdims=True)
+    targets = [expected.evolve(state, backend="numpy") for state in states]
+    trained, report = original.fit(
+        states,
+        targets,
+        trainable_steps={0: "local", 1: "local"},
+        iterations=100,
+        tolerance=1e-12,
+        batch_size=3,
+        backend=backend,
+    )
+    assert isinstance(report, oq.QuantumChannelFitReport)
+    assert report.trainable_groups == ((0, 1),)
+    assert report.samples == len(states)
+    assert report.loss_history[-1] < 1e-9
+    assert np.all(np.diff(report.loss_history) <= 1e-12)
+    np.testing.assert_allclose(trained.weight_state(0), trained.weight_state(1))
+    np.testing.assert_allclose(trained.weight_state(2), original.weight_state(2))
+    np.testing.assert_allclose(original.weight_state(0), np.eye(2).ravel() / np.sqrt(2))
+    np.testing.assert_allclose(trained.pullback(np.eye(6), backend=backend), np.eye(4), atol=1e-10)
+
+
+def test_channel_program_trains_rectangular_noisy_channel_with_spectator_register():
+    def damping(p):
+        return np.array(
+            [
+                [[1, 0], [0, np.sqrt(1 - p)], [0, 0]],
+                [[0, np.sqrt(p)], [0, 0], [0, 0]],
+            ]
+        )
+
+    def make(p, budget=None):
+        return oq.QuantumChannelProgram(
+            {"a": 2, "spectator": 3},
+            [oq.QuantumChannelStep(("a",), {"out": 3}, damping(p))],
+            output_order=("out", "spectator"),
+            max_memory_mb=budget,
+        )
+
+    rng = np.random.default_rng(12)
+    states = rng.normal(size=(9, 6)) + 1j * rng.normal(size=(9, 6))
+    states /= np.linalg.norm(states, axis=1, keepdims=True)
+    original, desired = make(0.1), make(0.48)
+    targets = [desired.evolve(state, backend="numpy") for state in states]
+    trained, report = original.fit_records(
+        lambda: zip(states, targets, strict=True),
+        backend="numpy",
+        iterations=120,
+        batch_size=2,
+        tolerance=1e-12,
+    )
+    assert report.loss_history[-1] < report.loss_history[0] * 1e-5
+    np.testing.assert_allclose(trained.pullback(np.eye(9), backend="numpy"), np.eye(6), atol=1e-10)
+    assert np.linalg.norm(trained.weight_state(0)) == pytest.approx(1.0)
+    with pytest.raises(ResourceError):
+        make(0.1, 0.006).fit(states, targets, backend="numpy")
+    with pytest.raises(ValidationError):
+        original.fit(states, targets[:-1], backend="numpy")
+    with pytest.raises(ValidationError):
+        original.fit(states, targets, backend="numpy", learning_rate=True)
+
+
+def test_channel_program_rejects_mutating_training_records_and_invalid_weight_groups():
+    model = oq.QuantumChannelProgram(
+        {"a": 2},
+        [
+            oq.QuantumChannelStep(("a",), {"a": 2}, [np.eye(2)]),
+            oq.QuantumChannelStep(("a",), {"b": 3}, [np.eye(3)[:, :2]]),
+        ],
+    )
+    a = np.array([1, 0])
+    b = np.array([np.sqrt(0.9), np.sqrt(0.1), 0])
+    with pytest.raises(ValidationError, match="same Kraus"):
+        model.fit([a], [b], trainable_steps={0: "share", 1: "share"}, backend="numpy")
+
+    calls = 0
+
+    def records():
+        nonlocal calls
+        calls += 1
+        yield a, b if calls == 1 else np.array([1, 0, 0])
+
+    with pytest.raises(ValidationError, match="changed"):
+        model.fit_records(records, trainable_steps=[0], backend="numpy")
+
+
+def test_channel_training_recomputation_matches_reverse_tape():
+    from openqml.quantumai._channel_training import _Training
+
+    def make(budget):
+        return oq.QuantumChannelProgram(
+            {"a": 2, "b": 8},
+            [oq.QuantumChannelStep(("a",), {"a": 2}, [np.eye(2)])] * 30,
+            max_memory_mb=budget,
+        )
+
+    source = np.eye(16, dtype=complex)[0]
+    target = 0.8 * source + 0.6j * np.eye(16)[8]
+
+    def records():
+        return [(source, target)]
+
+    groups = {i: "shared" for i in range(30)}
+    tape = _Training(make(4), records, groups, "numpy", None)
+    recompute = _Training(make(0.13), records, groups, "numpy", None)
+    assert tape.use_tape and not recompute.use_tape
+    a, ga = tape.objective(tape.weights, differentiate=True)
+    b, gb = recompute.objective(recompute.weights, differentiate=True)
+    assert a == pytest.approx(b)
+    np.testing.assert_allclose(ga, gb, atol=1e-12)
+
+
+def test_complex_rectangular_local_gradient_matches_directional_derivative():
+    from openqml.quantumai._channel_training import _apply, _local_gradient
+    from openqml.quantumai._native_dense import DenseQuantumKernels
+
+    rng = np.random.default_rng(236)
+
+    def complex_array(shape):
+        return rng.normal(size=shape) + 1j * rng.normal(size=shape)
+
+    q, _ = np.linalg.qr(complex_array((6, 2)))
+    operators = q.reshape(2, 3, 2)
+    program = oq.QuantumChannelProgram(
+        {"left": 3, "right": 2},
+        [oq.QuantumChannelStep(("right",), {"result": 3}, operators)],
+    )
+    node = program._nodes[0]
+    source = complex_array((3, 6, 6))
+    source = source @ source.conj().swapaxes(-1, -2)
+    source /= np.trace(source, axis1=-2, axis2=-1)[:, None, None]
+    effect = complex_array((3, 9, 9))
+    effect = effect + effect.conj().swapaxes(-1, -2)
+    direction = complex_array(operators.shape)
+    k = DenseQuantumKernels("numpy")
+    gradient = _local_gradient(k, node, source, effect, operators)
+
+    def objective(ops):
+        return np.vdot(effect, _apply(k, node, source, ops)).real
+
+    epsilon = 1e-6
+    finite = (
+        objective(operators + epsilon * direction) - objective(operators - epsilon * direction)
+    ) / (2 * epsilon)
+    np.testing.assert_allclose(np.vdot(gradient, direction).real, finite, rtol=1e-7, atol=1e-8)
+
+
+def test_trainable_channel_can_prepare_and_discard_registers():
+    phase = 0.4
+    initial = np.array([1, 0], complex)
+    target = np.array([np.cos(phase), 1j * np.sin(phase)])
+    program = oq.QuantumChannelProgram(
+        {"discard": 3},
+        [
+            oq.QuantumChannelStep(("discard",), {}, np.eye(3).reshape(3, 1, 3)),
+            oq.QuantumChannelStep((), {"prepared": 2}, initial.reshape(1, 2, 1)),
+        ],
+    )
+    model, report = program.fit(
+        np.eye(3),
+        [target] * 3,
+        trainable_steps=[1],
+        iterations=80,
+        backend="numpy",
+    )
+    assert report.loss_history[-1] < 1e-8
+    np.testing.assert_allclose(model.evolve(np.eye(3)[1]), _pure(target), atol=1e-4)
+    np.testing.assert_allclose(model.pullback(np.eye(2)), np.eye(3), atol=1e-10)

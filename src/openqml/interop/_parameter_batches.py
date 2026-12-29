@@ -8,6 +8,7 @@ import numpy as np
 from ..compute._cache import SingleFlightCache
 from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError
+from ..ir._traversal import run_frames
 from ..ir.core import UNITARY_GATES, integer
 from ..ir.parameters import Expression, Parameter, expression
 
@@ -56,7 +57,57 @@ def binding_matrix(bindings, names=None, *, rows=0):
     return matrix
 
 
-def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
+def _events(circuit):
+    """Preorder stream of blocks and operations; no nested path materialization."""
+    stack = [iter(((True, circuit),))]
+    while stack:
+        event = next(stack[-1], None)
+        if event is None:
+            stack.pop()
+            continue
+        body, item = event
+        yield event
+        if body:
+            stack.append((False, op) for op in item.operations)
+        elif item.blocks:
+            stack.append((True, block) for block in item.blocks)
+
+
+def _signature(circuit, preserve_phase):
+    parts = []
+    for body, item in _events(circuit):
+        if body:
+            parts.append(
+                (
+                    "body",
+                    item.num_qubits,
+                    item.num_clbits,
+                    len(item.operations),
+                    item.global_phase if parts and preserve_phase else None,
+                )
+            )
+        else:
+            parts.append(
+                (
+                    "op",
+                    item.name,
+                    item.qubits,
+                    item.clbits,
+                    item.matrix,
+                    item.kraus,
+                    item.condition,
+                    len(item.blocks),
+                    len(item.params) if item.name in UNITARY_GATES else item.params,
+                )
+            )
+    return tuple(parts)
+
+
+def _operations(circuit):
+    return (item for body, item in _events(circuit) if not body)
+
+
+def parameter_batches(circuits, max_memory_mb=None, *, preserve_phase=False):
     """Yield (original rows, symbolic prototype, occurrence-value arrays).
 
     Rotation occurrences, rather than source expressions, become independent
@@ -64,54 +115,38 @@ def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
     the structure key. Statevector callers retain the phase in a separate column.
     """
     circuits = tuple(circuits)
+    budget = memory_budget(max_memory_mb) * 2**20
     groups = {}
     for row, circuit in enumerate(circuits):
         if circuit.parameters:
             raise ValidationError("Parameter batches require fully bound circuits.")
-        signature = (
-            circuit.num_qubits,
-            circuit.num_clbits,
-            tuple(
-                (
-                    path,
-                    op.name,
-                    op.qubits,
-                    op.clbits,
-                    op.matrix,
-                    op.kraus,
-                    op.condition,
-                    tuple(child.global_phase for child in op.blocks) if preserve_phase else (),
-                    len(op.params) if op.name in UNITARY_GATES else op.params,
-                )
-                for path, op in circuit.walk_operations()
-            ),
-        )
-        if signature not in groups:
-            groups[signature] = []
-        groups[signature].append(row)
+        groups.setdefault(_signature(circuit, preserve_phase), []).append(row)
     for rows in groups.values():
         first = circuits[rows[0]]
-        controls = [
-            (path, j, f"_oq_{i:08d}_{j:04d}")
-            for i, (path, op) in enumerate(first.walk_operations())
+        names = tuple(
+            f"_oq_{i:08d}_{j:04d}"
+            for i, op in enumerate(_operations(first))
             if op.name in UNITARY_GATES
             for j in range(len(op.params))
-        ]
+        )
         phase = preserve_phase and any(circuits[row].global_phase.constant for row in rows)
-        columns = len(controls) + int(phase)
-        if 8 * len(rows) * columns > memory_budget(max_memory_mb) * 2**20:
+        columns = len(names) + int(phase)
+        if 8 * len(rows) * columns > budget:
             raise ResourceError("Batched parameter values exceed max_memory_mb.")
         values = np.empty((len(rows), columns), dtype=float)
-        for column, (path, j, _) in enumerate(controls):
-            for row, original in enumerate(rows):
-                values[row, column] = circuits[original].operation_at(path).params[j].constant
-        names = tuple(name for _, _, name in controls)
+        for row, original in enumerate(rows):
+            column = 0
+            for op in _operations(circuits[original]):
+                if op.name in UNITARY_GATES:
+                    for parameter in op.params:
+                        values[row, column] = parameter.constant
+                        column += 1
         occurrences = iter(names)
         if phase:
             names += ("_oq_phase",)
             values[:, -1] = [circuits[row].global_phase.constant for row in rows]
 
-        def prepare(block, global_phase=None, occurrences=occurrences):
+        def prepare(block, global_phase, occurrences=occurrences):
             operations = []
             for op in block.operations:
                 if op.name in UNITARY_GATES and op.params:
@@ -120,13 +155,12 @@ def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
                         params=tuple(expression(Parameter(next(occurrences))) for _ in op.params),
                     )
                 if op.blocks:
-                    op = replace(
-                        op,
-                        blocks=tuple(
-                            prepare(child, child.global_phase if preserve_phase else None)
-                            for child in op.blocks
-                        ),
-                    )
+                    children = []
+                    for child in op.blocks:
+                        children.append(
+                            (yield (child, child.global_phase if preserve_phase else None))
+                        )
+                    op = replace(op, blocks=tuple(children))
                 operations.append(op)
             return replace(
                 block,
@@ -135,7 +169,7 @@ def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
             )
 
         phase_expression = expression(Parameter("_oq_phase")) if phase else Expression()
-        yield tuple(rows), prepare(first, phase_expression), _Bindings(names, values)
+        yield tuple(rows), run_frames(prepare, first, phase_expression), _Bindings(names, values)
 
 
 class CircuitCache:

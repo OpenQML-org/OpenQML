@@ -17,6 +17,18 @@ from ._state_workspace import budget_bytes, require_bytes
 
 
 @dataclass(frozen=True, slots=True)
+class QuantumChannelFitReport:
+    """Mean half-squared Hilbert-Schmidt loss and the optimized stage groups."""
+
+    loss_history: tuple[float, ...]
+    samples: int
+    iterations: int
+    converged: bool
+    backend: str
+    trainable_groups: tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class QuantumChannelStep:
     """Consume ordered quantum registers and produce new ordered registers.
 
@@ -258,3 +270,62 @@ class QuantumChannelProgram:
         ):
             raise ValidationError("Expected Hermitian effects on the output registers.")
         return kernels.host(program.backward(kernels.array(values)))
+
+    def weight_state(self, step: int) -> np.ndarray:
+        """Return the normalized Choi purification of a local channel's weights.
+
+        Flattening follows the Kraus, output and input basis axes respectively.
+        The channel is trace preserving, so this state has unit norm.
+        """
+        index = integer(step, "step")
+        if index >= len(self._nodes):
+            raise ValidationError("Select an existing channel step.")
+        operators = self._nodes[index].operators
+        require_bytes(self._operator_bytes + operators.nbytes, self._budget, "Channel weight state")
+        return operators.ravel() / math.sqrt(operators.shape[-1])
+
+    def fit_records(
+        self,
+        records,
+        *,
+        trainable_steps=None,
+        iterations: int = 100,
+        learning_rate: float = 1.0,
+        tolerance: float = 1e-10,
+        batch_size: int | None = None,
+        backend: str = "auto",
+    ) -> tuple[QuantumChannelProgram, QuantumChannelFitReport]:
+        """Train user-defined local channels on paired input/target quantum states.
+
+        Records is a callable returning a fresh iterable in the same order.
+        A sequence of trainable step indices selects independent weights; a
+        mapping from step index to label ties identical initial isometries.
+        All stages train on the complex Stiefel manifold, preserving trace
+        and positivity at each accepted update. Returns a new program and
+        a loss history; the original process is not modified.
+        """
+        from ._channel_training import fit_program
+
+        return fit_program(
+            self,
+            records,
+            trainable_steps=trainable_steps,
+            iterations=iterations,
+            learning_rate=learning_rate,
+            tolerance=tolerance,
+            batch_size=batch_size,
+            backend=backend,
+        )
+
+    def fit(
+        self, states, targets, **options
+    ) -> tuple[QuantumChannelProgram, QuantumChannelFitReport]:
+        """Train on replayable statevector or density-matrix batches."""
+
+        def records():
+            try:
+                yield from zip(states, targets, strict=True)
+            except ValueError as exc:
+                raise ValidationError("Provide one target for every training state.") from exc
+
+        return self.fit_records(records, **options)

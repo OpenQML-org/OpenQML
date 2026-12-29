@@ -518,3 +518,38 @@ def test_physical_cuda_openqml_kernels_and_reversible_training(monkeypatch):
     if not (all(launches.values())):
         pytest.fail("Unexpected result.")
     _report(torch, "openqml-native-kernels", launches=launches, reversible_gradient=True)
+
+
+def test_parameter_batches_support_deep_block_topologies_without_path_lookup(monkeypatch):
+    from openqml.interop._parameter_batches import parameter_batches
+
+    def make(angle):
+        circuit = oq.Circuit(1).ry(angle, 0).with_global_phase(0.2)
+        for _ in range(1200):
+            circuit = oq.Circuit(1).if_else(oq.ClassicalCondition((0,), 0), circuit)
+        return circuit.with_global_phase(angle)
+
+    circuits = [make(0.31), make(-0.2)]
+    with monkeypatch.context() as scoped:
+
+        def reject(*args, **kwargs):
+            pytest.fail("Batch preparation must not perform repeated path lookups")
+
+        scoped.setattr(oq.Circuit, "operation_at", reject)
+        rows, prototype, bindings = next(parameter_batches(circuits, preserve_phase=True))
+    assert rows == (0, 1)
+    assert bindings.matrix.shape == (2, 2)
+    for i in rows:
+        assert prototype.bind({name: values[i] for name, values in bindings.items()}) == circuits[i]
+
+
+def test_parameter_batches_keep_empty_control_branch_structure_distinct():
+    from openqml.interop._parameter_batches import parameter_batches
+
+    condition = oq.ClassicalCondition((0,), 0)
+    single = oq.Circuit(1, num_clbits=3).if_else(condition, oq.Circuit(1).ry(0.1, 0))
+    double = oq.Circuit(1, num_clbits=3).if_else(
+        condition, oq.Circuit(1).ry(0.2, 0), oq.Circuit(1, num_clbits=3)
+    )
+    groups = list(parameter_batches([single, double]))
+    assert [rows for rows, _, _ in groups] == [(0,), (1,)]
