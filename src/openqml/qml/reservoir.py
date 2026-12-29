@@ -1,12 +1,4 @@
-"""Quantum Reservoir Computing (QRC) & Quantum Extreme Learning Machine (QELM).
-
-Implements:
-- `QuantumReservoirComputer`: Disordered transverse-field Ising quantum reservoir
-  with exact CPTP partial-trace input reset + leaky density-matrix evolution (n <= 10)
-  and Trotterized OpenQML `Circuit` projective-reset mode (n > 10), closed-form
-  Tikhonov/Ridge regression readout, effective memory capacity, and autoregressive
-  multi-step forecasting (`predict_autoregressive`).
-"""
+"""Disordered Ising quantum reservoir with resource-admitted state evolution."""
 
 from __future__ import annotations
 
@@ -17,9 +9,10 @@ from threading import RLock
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from ..errors import ValidationError
-from ..ir.core import Circuit
-from ..ir.observables import PauliString
+from ..compute.kernel import resolve_memory_budget_bytes
+from ..errors import NumericalError, ResourceError, ValidationError
+from ..ir.core import Circuit, integer
+from ..ir.observables import SparsePauliString
 from ..sim.dense import _evolve_unitary, _expectations_from_state, _TensorOps
 
 
@@ -38,15 +31,17 @@ class ReservoirConfig:
     trotter_steps: int = 4
     seed: int | None = None
     backend: str = "auto"
-    max_bond_dimension: int = 64
+    max_bond_dimension: int | None = None
+    max_memory_mb: float | None = None
+    memory_lags: int | None = None
 
     def __post_init__(self) -> None:
         if (
             isinstance(self.n_qubits, (bool, np.bool_))
             or not isinstance(self.n_qubits, (int, np.integer))
-            or int(self.n_qubits) < 2
+            or int(self.n_qubits) < 1
         ):
-            raise ValidationError(f"n_qubits must be an integer >= 2, got {self.n_qubits!r}.")
+            raise ValidationError(f"n_qubits must be an integer >= 1, got {self.n_qubits!r}.")
         if (
             isinstance(self.input_qubits, (bool, np.bool_))
             or not isinstance(self.input_qubits, (int, np.integer))
@@ -101,6 +96,14 @@ class ReservoirConfig:
             raise ValidationError(
                 f"trotter_steps must be an integer >= 1, got {self.trotter_steps!r}."
             )
+        if self.max_bond_dimension is not None:
+            integer(self.max_bond_dimension, "max_bond_dimension", 1)
+        if self.memory_lags is not None:
+            integer(self.memory_lags, "memory_lags", 1)
+        if self.backend not in {"auto", "dense", "density", "statevector", "mps", "pauli_prop"}:
+            raise ValidationError("Unknown reservoir backend.")
+        if self.max_memory_mb is not None:
+            resolve_memory_budget_bytes(self.max_memory_mb)
         if self.seed is not None and (
             isinstance(self.seed, (bool, np.bool_))
             or not isinstance(self.seed, (int, np.integer))
@@ -123,16 +126,6 @@ class ReservoirForecastResult:
     effective_memory_capacity: float
 
 
-def _pauli_op_on_qubit(
-    pauli: NDArray[np.complex128], qubit: int, n_qubits: int
-) -> NDArray[np.complex128]:
-    eye = np.eye(2, dtype=np.complex128)
-    op = np.array([[1.0 + 0.0j]], dtype=np.complex128)
-    for q in range(n_qubits):
-        op = np.kron(op, pauli if q == qubit else eye)
-    return op
-
-
 def _ry_matrix(theta: float) -> NDArray[np.complex128]:
     c, s = np.cos(0.5 * theta), np.sin(0.5 * theta)
     return np.array([[c, -s], [s, c]], dtype=np.complex128)
@@ -149,27 +142,13 @@ def _solve_ridge(
     Xc = X - x_mean
     Yc = Y - y_mean
 
-    _, svals, Vt = np.linalg.svd(Xc, full_matrices=False)
-    n_samples, n_features = Xc.shape
-
-    if alpha > 0.0 and n_samples >= n_features:
-        gram = Xc.T @ Xc
-        gram[np.diag_indices_from(gram)] += alpha
-        try:
-            L = np.linalg.cholesky(gram)
-            Z = np.linalg.solve(L, Xc.T @ Yc)
-            W = np.linalg.solve(L.T, Z)
-            return W, y_mean - x_mean @ W, svals
-        except np.linalg.LinAlgError:
-            pass
-
     U, svals, Vt = np.linalg.svd(Xc, full_matrices=False)
     if alpha == 0.0:
         tol = max(Xc.shape) * np.finfo(np.float64).eps * (float(svals[0]) if svals.size else 1.0)
         inv_filt = np.where(svals > tol, 1.0 / np.where(svals > tol, svals, 1.0), 0.0)
     else:
-        denom = svals**2 + alpha
-        inv_filt = np.where(denom > 0.0, svals / np.maximum(denom, 1e-30), 0.0)
+        scale = np.hypot(svals, np.sqrt(alpha))
+        inv_filt = (svals / scale) / scale
     W = (Vt.T * inv_filt) @ (U.T @ Yc)
     return W, y_mean - x_mean @ W, svals
 
@@ -194,9 +173,6 @@ def _regression_metrics(
 class QuantumReservoirComputer:
     """Quantum Reservoir Computing (QRC) & Quantum Extreme Learning Machine (QELM)."""
 
-    _EXACT_QUBIT_LIMIT = 10
-    _DENSE_SV_LIMIT = 16
-
     def __init__(
         self,
         n_qubits: int,
@@ -211,7 +187,9 @@ class QuantumReservoirComputer:
         trotter_steps: int,
         seed: int | None = None,
         backend: str = "auto",
-        max_bond_dimension: int,
+        max_bond_dimension: int | None = None,
+        max_memory_mb: float | None = None,
+        memory_lags: int | None = None,
     ) -> None:
         self.config = ReservoirConfig(
             n_qubits=n_qubits,
@@ -226,17 +204,44 @@ class QuantumReservoirComputer:
             seed=seed,
             backend=backend,
             max_bond_dimension=max_bond_dimension,
+            max_memory_mb=max_memory_mb,
+            memory_lags=memory_lags,
         )
         self._lock = RLock()
         self._rng = np.random.default_rng(seed)
-        if backend not in {"auto", "dense", "mps", "pauli_prop"}:
-            raise ValidationError(
-                f"backend must be 'auto', 'dense', 'mps', or 'pauli_prop'; got {backend!r}."
-            )
-        self._scalable_mode = backend in {"mps", "pauli_prop"} or (
-            backend == "auto" and n_qubits > self._DENSE_SV_LIMIT
+        budget = resolve_memory_budget_bytes(max_memory_mb)
+        n_features = 2 * n_qubits + (n_qubits * (n_qubits - 1) // 2 if include_pair_corrs else 0)
+        # Count feature descriptors, all site and coupling metadata and the
+        # Trotter tape before materializing any width-sized collections.
+        bookkeeping = 512 * n_features + 512 * n_qubits * (1 + 8 * trotter_steps)
+        if bookkeeping >= budget:
+            raise ResourceError("Reservoir feature and circuit bookkeeping exceed memory.")
+        available = budget - bookkeeping
+        # The eigensystem and a density step require a fixed number of D-by-D
+        # buffers, not an array per observable. Avoid constructing 2**n first.
+        density_fits = (
+            2 * n_qubits < available.bit_length() and 256 * (1 << (2 * n_qubits)) <= available
         )
-        self._exact_mode = (not self._scalable_mode) and (n_qubits <= self._EXACT_QUBIT_LIMIT)
+        state_fits = n_qubits < available.bit_length() and 128 * (1 << n_qubits) <= available
+        if backend == "auto":
+            selected = "density" if density_fits else "mps"
+        elif backend == "dense":
+            selected = "density" if density_fits else "statevector"
+        else:
+            selected = backend
+        if selected == "density" and not density_fits:
+            raise ResourceError("Reservoir density matrix and eigensystem exceed memory.")
+        if selected == "statevector" and not state_fits:
+            raise ResourceError("Reservoir statevector workspace exceeds memory.")
+        if selected == "pauli_prop" and input_qubits != n_qubits:
+            raise ValidationError(
+                "Pauli propagation cannot retain a projectively reset quantum memory; "
+                "use mps, density or statevector."
+            )
+        self.backend = selected
+        self._scalable_mode = selected in {"mps", "pauli_prop"}
+        self._exact_mode = selected == "density"
+        self._bookkeeping = bookkeeping
 
         self._couplings = coupling_strength * self._rng.uniform(0.5, 1.5, size=max(n_qubits - 1, 0))
         self._transverse = transverse_field * self._rng.uniform(0.5, 1.5, size=n_qubits)
@@ -251,10 +256,9 @@ class QuantumReservoirComputer:
             else []
         )
 
+        self._init_circuit_observables()
         if self._exact_mode:
             self._init_exact_operators()
-        else:
-            self._init_circuit_observables()
 
         self._W_out: NDArray[np.float64] | None = None
         self._intercept: NDArray[np.float64] | None = None
@@ -267,18 +271,22 @@ class QuantumReservoirComputer:
     def _init_exact_operators(self) -> None:
         n = self.config.n_qubits
         dim = 1 << n
-        X = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
-        Z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
-
-        Z_ops = [_pauli_op_on_qubit(Z, i, n) for i in range(n)]
-        X_ops = [_pauli_op_on_qubit(X, i, n) for i in range(n)]
-        ZZ_ops = [Z_ops[i] @ Z_ops[j] for i, j in self._pair_indices]
-
+        # Construct the Ising generator directly from basis coordinates.
+        # Retain only the evolution matrix, rather than a dense Pauli matrix
+        # for each single-site and pair observable.
+        indices = np.arange(dim, dtype=np.intp)
+        diagonal = np.zeros(dim, dtype=np.float64)
+        prev = None
         H = np.zeros((dim, dim), dtype=np.complex128)
-        for i in range(n - 1):
-            H += self._couplings[i] * (Z_ops[i] @ Z_ops[i + 1])
         for i in range(n):
-            H += self._transverse[i] * X_ops[i] + self._longitudinal[i] * Z_ops[i]
+            bit = 1 << (n - 1 - i)
+            signs = 1.0 - 2.0 * ((indices & bit) != 0)
+            diagonal += self._longitudinal[i] * signs
+            if prev is not None:
+                diagonal += self._couplings[i - 1] * prev * signs
+            prev = signs
+            H[indices, indices ^ bit] += self._transverse[i]
+        H[indices, indices] += diagonal
 
         evals, evecs = np.linalg.eigh(H)
         phases = np.exp(-1j * evals * self.config.dt)
@@ -286,31 +294,32 @@ class QuantumReservoirComputer:
         self._U_res_dag = self._U_res.conj().T
         self._U_res.setflags(write=False)
         self._U_res_dag.setflags(write=False)
-        self._obs_mats = tuple(Z_ops + X_ops + ZZ_ops)
-        for op in self._obs_mats:
-            op.setflags(write=False)
 
     def _init_circuit_observables(self) -> None:
         n = self.config.n_qubits
-        self._paulis: list[PauliString] = []
-        for i in range(n):
-            self._paulis.append(PauliString("I" * i + "Z" + "I" * (n - 1 - i)))
-        for i in range(n):
-            self._paulis.append(PauliString("I" * i + "X" + "I" * (n - 1 - i)))
-        for i, j in self._pair_indices:
-            chars = ["I"] * n
-            chars[i] = "Z"
-            chars[j] = "Z"
-            self._paulis.append(PauliString("".join(chars)))
+        self._paulis = [SparsePauliString(n, {i: "Z"}) for i in range(n)]
+        self._paulis.extend(SparsePauliString(n, {i: "X"}) for i in range(n))
+        self._paulis.extend(SparsePauliString(n, {i: "Z", j: "Z"}) for i, j in self._pair_indices)
         self._paulis_tuple = tuple(self._paulis)
         self._dense_ops = _TensorOps("numpy")
+
+    def _workspace(self):
+        budget = resolve_memory_budget_bytes(self.config.max_memory_mb) - self._bookkeeping
+        if budget <= 0:
+            raise ResourceError("Reservoir has no remaining working memory.")
+        return budget
+
+    def _initial_mps(self):
+        return [
+            np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in range(self.config.n_qubits)
+        ]
 
     def reset(self) -> None:
         """Reset reservoir state to |0...0>."""
         n = self.config.n_qubits
         with self._lock:
             if self._scalable_mode:
-                self._psi = np.empty(0, dtype=np.complex128)
+                self._psi = self._initial_mps() if self.backend == "mps" else None
                 self._phi_prev = np.zeros(len(self._paulis), dtype=np.float64)
             elif self._exact_mode:
                 dim = 1 << n
@@ -338,7 +347,8 @@ class QuantumReservoirComputer:
         if self._scalable_mode:
             phi_prev = np.zeros(len(self._paulis), dtype=np.float64)
             rng = np.random.default_rng(self.config.seed)
-            return {"psi": np.empty(0, dtype=np.complex128), "phi_prev": phi_prev, "rng": rng}
+            psi = self._initial_mps() if self.backend == "mps" else None
+            return {"psi": psi, "phi_prev": phi_prev, "rng": rng}
         dim = 1 << n
         if self._exact_mode:
             rho = np.zeros((dim, dim), dtype=np.complex128)
@@ -381,8 +391,12 @@ class QuantumReservoirComputer:
             raise FloatingPointError(f"Invalid density matrix trace: {tr}")
         rho_out = rho_next / tr
 
-        feats = np.array(
-            [np.real(np.einsum("ij,ji->", rho_out, op)) for op in self._obs_mats],
+        from ..sim.density import _expectations_from_density
+
+        feats = np.asarray(
+            _expectations_from_density(
+                rho_out, self._paulis_tuple, self.config.n_qubits, self._dense_ops
+            ),
             dtype=np.float64,
         )
         return rho_out, feats
@@ -400,61 +414,130 @@ class QuantumReservoirComputer:
             for i in range(0, n - 1, 2):
                 qc = qc.rzz(2.0 * float(self._couplings[i]) * (0.5 * step_dt), i, i + 1)
             for i in range(n):
-                qc = qc.rx(2.0 * float(self._transverse[i]) * step_dt, i)
-                qc = qc.rz(2.0 * float(self._longitudinal[i]) * step_dt, i)
+                # Exact exponential of the local transverse and longitudinal field.
+                x, z = float(self._transverse[i]), float(self._longitudinal[i])
+                rate = np.hypot(x, z)
+                if rate:
+                    angle = float(np.arctan2(x, z))
+                    qc = qc.ry(-angle, i).rz(2 * rate * step_dt, i).ry(angle, i)
             for i in range(0, n - 1, 2):
                 qc = qc.rzz(2.0 * float(self._couplings[i]) * (0.5 * step_dt), i, i + 1)
             for i in range(1, n - 1, 2):
                 qc = qc.rzz(2.0 * float(self._couplings[i]) * (0.5 * step_dt), i, i + 1)
         return qc
 
+    def _step_mps(self, previous, circuit, rng):
+        from ..sim._mps import (
+            _admit_mps_sites,
+            _apply_canonical_local,
+            _move_center,
+            _mps_live_bytes,
+            _routed,
+        )
+        from ..sim._mps_readout import read_words
+        from ..sim.dense import _FIXED, _gate_matrix
+
+        budget = self._workspace()
+        original = _admit_mps_sites(previous, budget)
+        budget -= original
+        sites = [np.array(site, copy=True) for site in previous]
+        for q in range(len(sites) - 1, 0, -1):
+            _move_center(sites, q, q - 1)
+        # Project and reset the input register one wire at a time. The
+        # conditional boundary is absorbed into the next memory tensor.
+        for q in range(self.config.input_qubits):
+            core = sites[q][0]
+            probabilities = np.sum(np.abs(core) ** 2, axis=-1)
+            norm = float(probabilities.sum())
+            if not np.isfinite(norm) or norm <= 0:
+                raise NumericalError("Reservoir MPS reset encountered zero or nonfinite norm.")
+            value = int(rng.choice(2, p=probabilities / norm))
+            boundary = core[value] / np.sqrt(probabilities[value])
+            sites[q] = np.array([[[1.0], [0.0]]], dtype=np.complex128)
+            if q + 1 < len(sites):
+                following = sites[q + 1]
+                sites[q + 1] = (boundary @ following.reshape(following.shape[0], -1)).reshape(
+                    1, 2, following.shape[-1]
+                )
+        center = min(self.config.input_qubits, len(sites) - 1)
+        order = list(range(len(sites)))
+        for gate, wires in _routed(circuit, order, multisite=True, restore_order=True):
+            matrix = (
+                _FIXED["swap"]
+                if gate is None
+                else _gate_matrix(
+                    gate.name,
+                    tuple(p.evaluate({}) for p in gate.params),
+                    self._dense_ops,
+                    gate.matrix,
+                )
+            )
+            center, _ = _apply_canonical_local(
+                sites, wires, matrix, center, self.config.max_bond_dimension, 1e-12, budget
+            )
+        workspace = budget - _mps_live_bytes(sites)
+        if workspace < 256 * max(s.shape[-1] ** 2 for s in sites):
+            raise ResourceError("Reservoir MPS readout workspace exceeds memory.")
+        words = [obs.sites for obs in self._paulis_tuple]
+        cache, _ = read_words(sites, order, words, workspace)
+        return sites, np.asarray([cache[word] for word in words], dtype=np.float64)
+
     def _step_circuit_with_state(
         self,
-        psi: NDArray[np.complex128],
+        psi: NDArray[np.complex128] | list[np.ndarray] | None,
         phi_prev: NDArray[np.float64],
         rng: np.random.Generator,
         u_t: NDArray[np.float64],
-    ) -> tuple[NDArray[np.complex128], NDArray[np.float64], NDArray[np.float64]]:
+    ) -> tuple[
+        NDArray[np.complex128] | list[np.ndarray] | None, NDArray[np.float64], NDArray[np.float64]
+    ]:
         if self._scalable_mode:
             qc = self._build_trotter_circuit(self._encode_angles(u_t))
-            if self.config.backend == "pauli_prop":
+            if self.backend == "pauli_prop":
                 from ..sim.pauli_prop import PauliPropagationPlan
 
-                raw_feats = np.array(
-                    [
-                        float(PauliPropagationPlan(qc, obs).run().expectation)
-                        for obs in self._paulis_tuple
-                    ],
-                    dtype=np.float64,
-                )
+                workspace = self._workspace()
+                # Every live Pauli term has a coefficient and packed wire
+                # words. Use the actual register and workspace, not weight 8.
+                per_term = 256 + 32 * ((self.config.n_qubits + 63) // 64)
+                capacity = workspace // per_term
+                if capacity < 1:
+                    raise ResourceError("Reservoir Pauli workspace exceeds memory.")
+                if 2 * self.config.n_qubits < capacity.bit_length():
+                    capacity = min(capacity, 1 << (2 * self.config.n_qubits))
+                results = [
+                    PauliPropagationPlan(
+                        qc,
+                        obs,
+                        tau=0.0,
+                        w_max=None,
+                        max_terms=capacity,
+                        max_memory_mb=workspace / 2**20,
+                    ).run()
+                    for obs in self._paulis_tuple
+                ]
+                if any(result.eps_trunc_op > 0.0 for result in results):
+                    raise ResourceError("Exact reservoir Pauli readout exceeds memory.")
+                raw_feats = np.asarray([result.expectation for result in results], dtype=np.float64)
+                psi_next = psi
             else:
-                from ..sim._mps import MPSBackend
-
-                mps = MPSBackend(max_bond_dimension=int(self.config.max_bond_dimension))
-                raw_feats = np.asarray(
-                    np.real(mps.readout(qc, self._paulis_tuple).values), dtype=np.float64
-                )
+                psi_next, raw_feats = self._step_mps(psi, qc, rng)
             alpha = self.config.leak_rate
             phi_next = (1.0 - alpha) * phi_prev + alpha * raw_feats
-            return psi, phi_next, phi_next.copy()
+            return psi_next, phi_next, phi_next.copy()
 
         n_in = self.config.input_qubits
-        n_mem = self.config.n_qubits - n_in
-        dim_in = 1 << n_in
-        dim_mem = 1 << n_mem
-
-        if n_mem > 0:
-            psi_mat = psi.reshape(dim_in, dim_mem)
-            probs = np.sum(np.abs(psi_mat) ** 2, axis=1)
-            probs = probs / max(float(np.sum(probs)), 1e-15)
-            outcome = int(rng.choice(dim_in, p=probs))
-            psi_mem = psi_mat[outcome]
-            psi_mem = psi_mem / max(float(np.linalg.norm(psi_mem)), 1e-15)
-            psi_reset = np.zeros(dim_in * dim_mem, dtype=np.complex128)
-            psi_reset[:dim_mem] = psi_mem
-        else:
-            psi_reset = np.zeros(dim_in, dtype=np.complex128)
-            psi_reset[0] = 1.0 + 0.0j
+        memory = psi
+        for _ in range(n_in):
+            branches = memory.reshape(2, -1)
+            probs = np.sum(np.abs(branches) ** 2, axis=1)
+            total = float(probs.sum())
+            if not np.isfinite(total) or total <= 0:
+                raise NumericalError("Reservoir statevector reset encountered invalid norm.")
+            outcome = int(rng.choice(2, p=probs / total))
+            memory = branches[outcome] / np.sqrt(probs[outcome])
+        psi_reset = np.zeros_like(psi)
+        psi_reset[: memory.size] = memory
 
         qc = self._build_trotter_circuit(self._encode_angles(u_t))
         psi_out = _evolve_unitary(
@@ -502,33 +585,42 @@ class QuantumReservoirComputer:
         Phi: NDArray[np.float64],
         u_eff: NDArray[np.float64],
     ) -> float:
-        u_scalar = u_eff[:, 0] if u_eff.ndim == 2 else u_eff
-        if float(np.var(u_scalar)) <= 1e-15:
+        u = u_eff.reshape(len(u_eff), -1)
+        informative = int(np.count_nonzero(np.var(u, axis=0) > 1e-15))
+        if not informative:
             return 0.0
         t_eff = Phi.shape[0]
-        k_max = min(20, t_eff // 3)
+        k_max = (
+            t_eff // 3
+            if self.config.memory_lags is None
+            else min(self.config.memory_lags, t_eff - 4)
+        )
         if k_max < 1:
             return 0.0
 
         mc = 0.0
         for k in range(1, k_max + 1):
             Phi_k = Phi[k:]
-            u_lag = u_scalar[:-k][:, None]
+            u_lag = u[:-k]
             n_k = Phi_k.shape[0]
             n_train = int(0.7 * n_k)
             if n_train < 2 or (n_k - n_train) < 2:
                 continue
             Phi_tr, Phi_te = Phi_k[:n_train], Phi_k[n_train:]
             u_tr, u_te = u_lag[:n_train], u_lag[n_train:]
-            if float(np.var(u_tr)) <= 1e-15 or float(np.var(u_te)) <= 1e-15:
+            active = (np.var(u_tr, axis=0) > 1e-15) & (np.var(u_te, axis=0) > 1e-15)
+            if not np.any(active):
                 continue
-            W_k, b_k, _ = _solve_ridge(Phi_tr, u_tr, self.config.ridge_alpha)
+            W_k, b_k, _ = _solve_ridge(Phi_tr, u_tr[:, active], self.config.ridge_alpha)
+            expected = u_te[:, active]
             pred_te = Phi_te @ W_k + b_k
-            if float(np.var(pred_te)) <= 1e-15:
-                continue
-            _, _, r2_k = _regression_metrics(u_te, pred_te)
-            mc += float(np.clip(r2_k, 0.0, 1.0))
-        return float(mc)
+            err = np.sum((expected - pred_te) ** 2, axis=0)
+            total = np.sum((expected - expected.mean(axis=0)) ** 2, axis=0)
+            scores = np.where(np.var(pred_te, axis=0) > 1e-15, 1 - err / total, 0.0)
+            mc += float(np.clip(scores, 0.0, 1.0).sum())
+        # Report mean lag capacity per informative channel. The scale is
+        # independent of how many input coordinates are supplied.
+        return float(mc / informative)
 
     def fit(
         self,
@@ -599,8 +691,23 @@ class QuantumReservoirComputer:
         washout = int(washout)
 
         local_state = self._make_initial_state()
-        Phi_all = np.vstack([self._step_local(local_state, X[t]) for t in range(X.shape[0])])
-        Phi = Phi_all[washout:]
+        n_rows = X.shape[0] - washout
+        n_features = len(self._paulis)
+        # Reserve the design matrix, centered copies, SVD factors and readout.
+        rank = min(n_rows, n_features)
+        fit_bytes = 8 * (
+            4 * n_rows * n_features
+            + 4 * rank * (n_rows + n_features)
+            + 4 * n_rows * Y.shape[1]
+            + 4 * n_features * Y.shape[1]
+        )
+        if fit_bytes > self._workspace():
+            raise ResourceError("Reservoir regression workspace exceeds memory.")
+        Phi = np.empty((n_rows, n_features), dtype=np.float64)
+        for t in range(X.shape[0]):
+            feats = self._step_local(local_state, X[t])
+            if t >= washout:
+                Phi[t - washout] = feats
         Y_eff = Y[washout:]
         X_eff = X[washout:]
 

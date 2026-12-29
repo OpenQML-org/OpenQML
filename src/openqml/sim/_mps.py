@@ -1,9 +1,11 @@
 """Routed matrix-product simulation with exact or canonical Schmidt readouts."""
 
 import math
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -2866,114 +2868,252 @@ def mps_fidelity(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray]) -> fl
     return float(min(1.0, max(0.0, (abs(ov) ** 2) / (na * nb))))
 
 
-def _hermitian_expm_4x4(h_mat: np.ndarray, factor: complex) -> np.ndarray:
-    """Exact matrix exponential exp(factor * H) for a 4x4 Hermitian bond Hamiltonian."""
+def _local_hermitian_spectrum(h_mat, arity):
     h_arr = np.asarray(h_mat, dtype=np.complex128)
-    if h_arr.shape != (4, 4):
+    dim = 1 << arity
+    if h_arr.shape != (dim, dim):
         raise ValidationError(
-            f"Each 2-site bond Hamiltonian must have shape (4, 4), got {h_arr.shape}."
+            f"Local Hamiltonian must have shape ({dim}, {dim}), got {h_arr.shape}."
         )
     if not np.all(np.isfinite(h_arr)):
-        raise ValidationError("Each 2-site bond Hamiltonian must contain only finite entries.")
+        raise ValidationError("Local Hamiltonian must contain only finite entries.")
     if not np.allclose(h_arr, h_arr.conj().T, atol=1e-10, rtol=1e-8):
-        raise ValidationError("Each 2-site bond Hamiltonian must be Hermitian.")
-    h_herm = 0.5 * (h_arr + h_arr.conj().T)
-    evals, evecs = np.linalg.eigh(h_herm)
-    phases = np.exp(factor * evals)
-    return (evecs * phases[None, :]) @ evecs.conj().T
+        raise ValidationError("Local Hamiltonian must be Hermitian.")
+    return np.linalg.eigh(0.5 * h_arr + 0.5 * h_arr.conj().T)
+
+
+def _hermitian_expm_4x4(h_mat: np.ndarray, factor: complex) -> np.ndarray:
+    """Compatibility helper for a two-wire Hermitian exponential."""
+    values, vectors = _local_hermitian_spectrum(h_mat, 2)
+    return (vectors * np.exp(factor * values)[None, :]) @ vectors.conj().T
+
+
+def _local_hamiltonian_terms(terms, n_sites, budget):
+    """Normalize legacy bond indices and general ordered wire tuples."""
+    if isinstance(terms, Mapping):
+        items = terms.items()
+    else:
+        if len(terms) != n_sites - 1:
+            raise ValidationError(f"Expected {n_sites - 1} nearest-neighbor bond Hamiltonians.")
+        items = enumerate(terms)
+    result = []
+    seen = set()
+    resident = 0
+    for key, matrix in items:
+        if isinstance(key, tuple):
+            wires = tuple(integer(q, "Hamiltonian wire", 0) for q in key)
+        else:
+            bond = integer(key, "Bond index", 0)
+            wires = (bond, bond + 1)
+        if not wires or len(set(wires)) != len(wires) or max(wires) >= n_sites:
+            raise ValidationError("Hamiltonian wires must be distinct and within the MPS.")
+        if wires in seen:
+            raise ValidationError("Duplicate ordered Hamiltonian wire tuple.")
+        seen.add(wires)
+        arity = len(wires)
+        if 2 * arity > max(0, budget).bit_length():
+            raise ResourceError("Local Hamiltonian matrix exceeds memory.")
+        dim = 1 << arity
+        resident += 16 * dim * dim + 256 * (1 + arity)
+        if resident + 256 * dim * dim > budget:
+            raise ResourceError("Local Hamiltonian eigensystem workspace exceeds memory.")
+        h = np.asarray(matrix, dtype=np.complex128)
+        if h.shape != (dim, dim):
+            raise ValidationError(f"Local Hamiltonian must have shape ({dim}, {dim}).")
+        result.append((wires, h))
+    return result
+
+
+def _mps_live_bytes(sites):
+    return sum(256 + 16 * math.prod(site.shape) for site in sites)
+
+
+def _admit_mps_sites(sites, budget):
+    if not sites:
+        raise ValidationError("MPS must have at least one site.")
+    shapes = [np.shape(core) for core in sites]
+    if (
+        any(len(shape) != 3 or shape[1] != 2 or min(shape) < 1 for shape in shapes)
+        or shapes[0][0] != 1
+        or shapes[-1][-1] != 1
+        or any(a[-1] != b[0] for a, b in zip(shapes, shapes[1:], strict=False))
+    ):
+        raise ValidationError("MPS cores must have compatible open-boundary qubit shapes.")
+    resident = sum(256 + 32 * a * b for a, _, b in shapes)
+    max_core = max(a * b for a, _, b in shapes)
+    if 2 * resident + 1024 * max_core > budget:
+        raise ResourceError("MPS input and canonicalization workspace exceed memory.")
+    if any(not np.isfinite(core).all() for core in sites):
+        raise ValidationError("MPS cores must be finite.")
+    return resident
+
+
+def _local_mps_gate_admission(sites, wires, budget):
+    """Bound the contraction and full-rank factorization from current core shapes."""
+    arity = len(wires)
+    start, end = min(wires), max(wires) + 1
+    left, right = sites[start].shape[0], sites[end - 1].shape[-1]
+    dim = 1 << arity
+    largest = max(
+        left * (1 << span) * sites[start + span - 1].shape[-1] for span in range(1, arity + 1)
+    )
+    if arity == 1:
+        needed = 128 * left * right + 256
+    else:
+        needed = 512 * largest + 64 * dim * dim
+        split_left = left
+        partial = 0
+        for remaining in range(arity - 1, 0, -1):
+            rows, cols = 2 * split_left, (1 << remaining) * right
+            rank = min(rows, cols)
+            needed = max(needed, partial + 512 * rows * cols + 64 * dim * dim)
+            partial += 32 * split_left * rank
+            split_left = rank
+    if _mps_live_bytes(sites) + needed > budget:
+        raise ResourceError("Local MPS contraction or factorization exceeds memory.")
+    return _gate_rank_bound(sites, wires) if arity > 1 else 1
+
+
+def _routed_mps_matrix_element(bra, ket, wires, matrix, workspace):
+    """Apply an arbitrary ordered local operator without changing the input MPS."""
+    from .dense import _FIXED
+
+    if workspace <= 0:
+        raise ResourceError("Krylov MPS matrix element exceeds memory.")
+    if max(wires) - min(wires) + 1 == len(wires):
+        # Existing adjacent kernels avoid copying the rest of the state.
+        _local_mps_gate_admission(ket, wires, workspace + _mps_live_bytes(ket))
+        return _mps_local_matrix_element(bra, ket, wires, matrix)
+    order = list(range(len(ket)))
+    plan = SimpleNamespace(operations=[SimpleNamespace(name="local", qubits=wires, matrix=matrix)])
+    out = list(ket)
+    for gate, local in _routed(plan, order, multisite=True, restore_order=True):
+        op = _FIXED["swap"] if gate is None else gate.matrix
+        # Count borrowed tensors conservatively as resident here.
+        rank = _local_mps_gate_admission(out, local, workspace)
+        if len(local) == 1:
+            out[local[0]] = _apply_1q_site(out[local[0]], op, in_place=False)
+        else:
+            _apply_unnormalized_gate(out, local, op, rank, None)
+    return _mps_inner_product(bra, out)
+
+
+def _apply_canonical_local(sites, wires, matrix, center, cap, tolerance, budget):
+    """Apply a contiguous operator to a normalized canonical MPS."""
+    _local_mps_gate_admission(sites, wires, budget)
+    a, b = min(wires), max(wires)
+    if a == b:
+        sites[a] = _apply_1q_site(sites[a], matrix, in_place=False)
+        return center, 0.0
+    # QR center movement may coexist with a dense local buffer of the
+    # largest current site; it cannot increase any intervening bond.
+    if _mps_live_bytes(sites) + 1024 * max(s.shape[0] * s.shape[2] for s in sites) > budget:
+        raise ResourceError("MPS canonical movement exceeds memory.")
+    _shift_center_to_pair(sites, center, a, b) if len(wires) == 2 else _move_center(
+        sites, center, a
+    )
+    rank = _local_mps_gate_admission(sites, wires, budget)
+    limit = rank if cap is None else min(cap, rank)
+    updates = _gate_splits(sites, wires, matrix, limit, tolerance)
+    return b, sum(float(loss) for loss, _ in updates)
 
 
 def mps_tebd_evolve(
     sites: list[np.ndarray],
-    bond_hamiltonians: dict[int, np.ndarray] | list[np.ndarray],
+    bond_hamiltonians: Mapping[int | tuple[int, ...], np.ndarray] | list[np.ndarray],
     *,
     dt: float,
     n_steps: int = 1,
-    max_bond_dimension: int = 64,
+    max_bond_dimension: int | None = None,
     max_discarded_weight: float | None = 1e-12,
     imaginary_time: bool = False,
+    max_memory_mb: float | None = None,
 ) -> tuple[list[np.ndarray], float]:
-    """2nd-order Suzuki-Trotter TEBD time evolution on an open-boundary MPS.
+    """Symmetric second-order local-Hamiltonian evolution of an open MPS.
 
-    Applies U(dt) = U_even(dt/2) U_odd(dt) U_even(dt/2) for ``n_steps`` using
-    canonical center movement and C99-accelerated 2-site gate contraction + SVD truncation.
-    When ``imaginary_time=True``, evolves by exp(-dt * H) and renormalizes after each step
-    (ground-state cooling).
-
-    Returns:
-        (evolved_sites, total_discarded_weight)
+    Integer keys denote legacy adjacent bonds; ordered tuples denote arbitrary
+    distinct wires, including single-site or nonadjacent multi-site terms.
+    Disjoint terms share a Trotter layer; routing restores original wire order.
+    An omitted rank ceiling retains every rank required by the truncation
+    tolerance, or raises if its actual working tensors cannot fit in memory.
+    Imaginary-time evolution returns a normalized state.
     """
     n_sites = len(sites)
-    if n_sites < 2:
-        raise ValidationError("mps_tebd_evolve requires at least 2 MPS sites.")
     n_steps = integer(n_steps, "n_steps", 1)
-    max_bond_dimension, tol = _validate_mps_truncation_params(
-        max_bond_dimension, max_discarded_weight
+    cap = (
+        None if max_bond_dimension is None else integer(max_bond_dimension, "max_bond_dimension", 1)
     )
+    _, tol = _validate_mps_truncation_params(1, max_discarded_weight)
     dt_val = real(dt)
-
-    if isinstance(bond_hamiltonians, dict):
-        bonds = {int(k): np.asarray(v, dtype=np.complex128) for k, v in bond_hamiltonians.items()}
-    else:
-        if len(bond_hamiltonians) != n_sites - 1:
-            raise ValidationError(
-                f"Expected {n_sites - 1} bond Hamiltonians for {n_sites} sites, "
-                f"got {len(bond_hamiltonians)}."
-            )
-        bonds = {i: np.asarray(h, dtype=np.complex128) for i, h in enumerate(bond_hamiltonians)}
-
-    for b_idx in bonds:
-        if b_idx < 0 or b_idx >= n_sites - 1:
-            raise ValidationError(f"Bond index {b_idx} out of range [0, {n_sites - 2}].")
-
-    factor_half: complex = (-0.5 * dt_val) if imaginary_time else (-0.5j * dt_val)
-    factor_full: complex = (-dt_val) if imaginary_time else (-1.0j * dt_val)
-
-    even_gates = {b: _hermitian_expm_4x4(h, factor_half) for b, h in bonds.items() if b % 2 == 0}
-    odd_gates = {b: _hermitian_expm_4x4(h, factor_full) for b, h in bonds.items() if b % 2 == 1}
+    budget = resolve_memory_budget_bytes(max_memory_mb)
+    original_bytes = _admit_mps_sites(sites, budget)
+    budget -= original_bytes
+    terms = _local_hamiltonian_terms(bond_hamiltonians, n_sites, budget)
+    # Greedy disjoint layers reduce to the ordinary even/odd schedule on a chain.
+    layers = []
+    supports = []
+    for wires, h in terms:
+        support = set(wires)
+        for i, occupied in enumerate(supports):
+            if support.isdisjoint(occupied):
+                layers[i].append((wires, h))
+                occupied.update(support)
+                break
+        else:
+            supports.append(support)
+            layers.append([(wires, h)])
+    if not layers:
+        return [np.array(s, dtype=np.complex128, copy=True) for s in sites], 0.0
+    storage = sum(3 * h.nbytes + 512 for _, h in terms)
+    if storage + original_bytes + 256 * max(h.size for _, h in terms) > budget:
+        raise ResourceError("TEBD local exponentials and state exceed memory.")
+    budget -= storage
+    schedule = []
+    for i, layer in enumerate(layers):
+        step = dt_val if i == len(layers) - 1 else 0.5 * dt_val
+        factor = -step if imaginary_time else -1j * step
+        block = []
+        for wires, h in layer:
+            values, vectors = _local_hermitian_spectrum(h, len(wires))
+            if imaginary_time:
+                # A scalar factor cancels under normalization and prevents overflow.
+                values = values - (values[0] if step >= 0 else values[-1])
+            matrix = (vectors * np.exp(factor * values)[None, :]) @ vectors.conj().T
+            block.append(SimpleNamespace(name="local", qubits=wires, matrix=matrix))
+        schedule.append(block)
+    operations = [op for block in schedule for op in block]
+    operations += [op for block in reversed(schedule[:-1]) for op in reversed(block)]
+    plan = SimpleNamespace(operations=operations)
+    from .dense import _FIXED
 
     work = [np.array(s, dtype=np.complex128, order="C", copy=True) for s in sites]
-    # Canonicalize to site 0 so truncation errors are exact in L2 norm
+    if cap is not None and any(max(s.shape[0], s.shape[2]) > cap for s in work):
+        raise ValidationError("Initial MPS bond exceeds the explicit max_bond_dimension.")
     for k in range(n_sites - 1, 0, -1):
         _move_center(work, k, k - 1)
-    center = 0
-    total_discarded = 0.0
-
-    even_keys = sorted(even_gates.keys())
-    odd_keys = sorted(odd_gates.keys())
-
-    def _renorm_center(c_idx: int) -> None:
-        nrm = float(np.linalg.norm(work[c_idx]))
-        if not np.isfinite(nrm) or nrm <= 0.0:
-            raise NumericalError("MPS imaginary-time TEBD state norm became non-finite or zero.")
-        work[c_idx] = work[c_idx] / nrm
-
+    center, total_discarded = 0, 0.0
+    if imaginary_time:
+        norm = np.linalg.norm(work[0])
+        if not np.isfinite(norm) or norm <= 0:
+            raise NumericalError("MPS state must have finite nonzero norm.")
+        work[0] /= norm
     for _ in range(n_steps):
-        # Half-step on even bonds (left-to-right)
-        for b in even_keys:
-            _shift_center_to_pair(work, center, b, b + 1)
-            center = b + 1
-            disc, _ = _two_site(work, (b, b + 1), even_gates[b], max_bond_dimension, tol)
-            total_discarded += float(disc)
+        order = list(range(n_sites))
+        for op, wires in _routed(plan, order, multisite=True, restore_order=True):
+            matrix = _FIXED["swap"] if op is None else op.matrix
+            if imaginary_time and len(wires) == 1:
+                if (
+                    _mps_live_bytes(work) + 1024 * max(s.shape[0] * s.shape[2] for s in work)
+                    > budget
+                ):
+                    raise ResourceError("MPS canonical movement exceeds memory.")
+                _move_center(work, center, wires[0])
+                center = wires[0]
+            center, loss = _apply_canonical_local(work, wires, matrix, center, cap, tol, budget)
+            total_discarded += loss
             if imaginary_time:
-                _renorm_center(center)
-        # Full-step on odd bonds (right-to-left; keep center on left site b to minimize QRs)
-        for b in reversed(odd_keys):
-            _shift_center_to_pair(work, center, b, b + 1)
-            center = b
-            disc, _ = _two_site(
-                work, (b, b + 1), odd_gates[b], max_bond_dimension, tol, center_left=True
-            )
-            total_discarded += float(disc)
-            if imaginary_time:
-                _renorm_center(center)
-        # Half-step on even bonds (left-to-right)
-        for b in even_keys:
-            _shift_center_to_pair(work, center, b, b + 1)
-            center = b + 1
-            disc, _ = _two_site(work, (b, b + 1), even_gates[b], max_bond_dimension, tol)
-            total_discarded += float(disc)
-            if imaginary_time:
-                _renorm_center(center)
-
+                norm = np.linalg.norm(work[center])
+                if not np.isfinite(norm) or norm <= 0:
+                    raise NumericalError("MPS imaginary-time state norm became non-finite or zero.")
+                work[center] /= norm
     return work, float(total_discarded)

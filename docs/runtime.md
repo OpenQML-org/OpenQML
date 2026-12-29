@@ -550,3 +550,13 @@ the floating-point compression ratio is infinite when it cannot be represented.
 batch chunks using the configured memory budget and the checkpoint segment
 length. It preserves the gradient's original row order and rejects requests
 that cannot fit even one row of working state.
+
+Local-Hamiltonian MPS evolution accepts a sequence of adjacent-bond matrices
+or a mapping from ordered wire tuples to Hermitian matrices. For example,
+`mps_tebd_evolve(sites, {(3, 0, 2): h_three, (1,): h_one}, dt=0.1)`
+uses the actual local dimensions and symmetric disjoint Trotter layers,
+routing nonadjacent wires and restoring logical order. No bond dimension is
+imposed by default. Truncation follows the requested discarded-weight
+tolerance; explicit bond and memory limits remain available. Imaginary-time
+evolution normalizes the state, and the returned loss accounts for routed
+splits, not the Trotter discretization error.

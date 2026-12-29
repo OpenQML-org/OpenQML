@@ -143,7 +143,7 @@ def test_quantum_walk_prices_martingale_payoff_shape_and_expiry():
         pytest.fail("Calls must be nonincreasing and convex in strike.")
     np.testing.assert_allclose(plan.prices(k, **{**args, "maturity": 0}), np.maximum(100 - k, 0))
     with pytest.raises(ResourceError):
-        QuantumWalkPricer(1_000_000).distribution(0.2)
+        QuantumWalkPricer(1_000_000, max_work=100_000_000).distribution(0.2)
 
 
 def test_quantum_walk_calibration_fits_generated_smile():
@@ -319,8 +319,8 @@ def test_quantum_walk_custom_coin_wavepacket_payoff_and_multistart():
     grid = np.arange(-16, 17, dtype=float)
     gauss = np.exp(-0.25 * grid**2)
     x_full, p_full = pricer.distribution(0.6, initial_state=gauss)
-    if len(x_full) != 33:
-        pytest.fail(f"Expected full support length 33, got {len(x_full)}")
+    if len(x_full) != 65:
+        pytest.fail(f"Expected expanded support length 65, got {len(x_full)}")
     np.testing.assert_allclose(p_full.sum(), 1.0, atol=1e-12)
 
     # Time-dependent 2x2 unitary coin

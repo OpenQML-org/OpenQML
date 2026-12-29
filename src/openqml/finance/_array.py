@@ -258,7 +258,7 @@ class Ops(RealOps):
         return p / total
 
 
-def admission(elements, max_memory_mb=256, *, work=0, max_work=1_000_000_000):
+def admission(elements, max_memory_mb=None, *, work=0, max_work=None):
     get_compute_kernel().admit(elements, max_memory_mb, work=work, max_work=max_work)
 
 

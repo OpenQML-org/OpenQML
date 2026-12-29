@@ -169,3 +169,15 @@ For shot-based portfolio candidates, `sample` and `solve` accept `backend="mps"`
 
 
 The discrete `QuantumOptimalExecutionPlanner` preserves the requested `lot_size`: `total_shares` must be a whole number of lots and the per-slice participation cap must permit full liquidation. It supports a single slice as well as multi-period schedules. The continuous warm start allocates integer lots in bulk and refines feasible exchanges until the objective no longer decreases under those exchanges. This is a local optimization, not a guarantee of the global discrete optimum or a quantum speedup.
+
+`CardinalityProblem.refine` searches feasible swaps in memory-sized tiles
+and stops when no improving swap is found (or at the caller's explicit
+`max_swaps` limit). The optional `max_work` is checked during the search.
+Each accepted swap must strictly improve the computed original objective.
+
+`QuantumWalkPricer.distribution` accepts a custom initial position wavepacket
+of any positive width, or four equally sized real/imaginary coin components.
+A width-`w` wavepacket has positions starting at `-(w // 2)` and evolves on
+the full `w + 2 * steps` reachable grid. A point-source default returns only
+the reachable parity. Memory and arithmetic work are admitted from this
+actual shape; custom `max_memory_mb` and `max_work` are optional.

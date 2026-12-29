@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from .._random import resolve_seed
-from ..errors import ValidationError
+from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 
 
@@ -2700,7 +2700,8 @@ class QuantumKrylovSubspaceSolver:
         krylov_dim: int = 6,
         dt: float = 0.25,
         svd_cutoff: float = 1e-8,
-        max_bond_dimension: int = 32,
+        max_bond_dimension: int | None = None,
+        max_memory_mb: float | None = None,
     ) -> None:
         self.krylov_dim = integer(krylov_dim, "krylov_dim", 2)
         if (
@@ -2719,7 +2720,12 @@ class QuantumKrylovSubspaceSolver:
             raise ValidationError(f"svd_cutoff must be positive and finite; got {svd_cutoff!r}.")
         self.dt = float(dt)
         self.svd_cutoff = float(svd_cutoff)
-        self.max_bond_dimension = integer(max_bond_dimension, "max_bond_dimension", 1)
+        self.max_bond_dimension = (
+            None
+            if max_bond_dimension is None
+            else integer(max_bond_dimension, "max_bond_dimension", 1)
+        )
+        self.max_memory_mb = max_memory_mb
 
     def _solve_generalized(
         self, H_sub: np.ndarray, S_sub: np.ndarray, backend: str
@@ -2780,27 +2786,53 @@ class QuantumKrylovSubspaceSolver:
     def solve_mps(
         self,
         init_sites: list[np.ndarray],
-        bond_hamiltonians: list[np.ndarray],
+        bond_hamiltonians: Mapping[int | tuple[int, ...], np.ndarray] | list[np.ndarray],
         *,
         trotter_steps_per_krylov: int = 4,
     ) -> KrylovSubspaceResult:
-        """Solve on arbitrary-qubit MPS using 2nd-order Suzuki-Trotter TEBD + C99 overlaps."""
-        from ..sim._mps import _mps_local_matrix_element, mps_inner_product, mps_tebd_evolve
+        """Solve with a general local Hamiltonian and a resource-admitted MPS basis."""
+        from ..compute.kernel import resolve_memory_budget_bytes
+        from ..sim._mps import (
+            _admit_mps_sites,
+            _local_hamiltonian_terms,
+            _mps_live_bytes,
+            _routed_mps_matrix_element,
+            mps_inner_product,
+            mps_tebd_evolve,
+        )
 
-        basis_mps: list[list[np.ndarray]] = [[s.copy() for s in init_sites]]
-        cur = [s.copy() for s in init_sites]
-        sub_dt = self.dt / max(int(trotter_steps_per_krylov), 1)
-        for _ in range(1, self.krylov_dim):
+        steps = integer(trotter_steps_per_krylov, "trotter_steps_per_krylov", 1)
+        K = self.krylov_dim
+        budget = resolve_memory_budget_bytes(self.max_memory_mb) - 256 * K * K
+        input_bytes = _admit_mps_sites(init_sites, budget)
+        terms = _local_hamiltonian_terms(bond_hamiltonians, len(init_sites), budget - input_bytes)
+        budget -= input_bytes + sum(h.nbytes + 256 for _, h in terms)
+        cur = [np.array(s, dtype=np.complex128, copy=True) for s in init_sites]
+        norm = math.sqrt(max(0.0, float(mps_inner_product(cur, cur).real)))
+        if not math.isfinite(norm) or norm <= 0:
+            raise ValidationError("Krylov initial state must have finite nonzero norm.")
+        cur[0] /= norm
+        basis_mps = [cur]
+        resident = _mps_live_bytes(cur)
+        sub_dt = self.dt / steps
+        term_map = dict(terms)
+        for _ in range(1, K):
+            available = budget - resident + _mps_live_bytes(cur)
+            if available <= 0:
+                raise ResourceError("Krylov MPS basis exceeds memory.")
             cur, _ = mps_tebd_evolve(
                 cur,
-                bond_hamiltonians,
+                term_map,
                 dt=sub_dt,
-                n_steps=max(int(trotter_steps_per_krylov), 1),
+                n_steps=steps,
                 max_bond_dimension=self.max_bond_dimension,
+                max_memory_mb=available / 2**20,
             )
             basis_mps.append(cur)
+            resident += _mps_live_bytes(cur)
+            if resident >= budget:
+                raise ResourceError("Krylov MPS basis exceeds memory.")
 
-        K = self.krylov_dim
         S_sub = np.zeros((K, K), dtype=np.complex128)
         H_sub = np.zeros((K, K), dtype=np.complex128)
         for i in range(K):
@@ -2808,11 +2840,12 @@ class QuantumKrylovSubspaceSolver:
                 ov = mps_inner_product(basis_mps[i], basis_mps[j])
                 S_sub[i, j] = ov
                 S_sub[j, i] = np.conj(ov)
-                h_ij = 0.0 + 0.0j
-                for b_idx, h_bond in enumerate(bond_hamiltonians):
-                    h_ij += _mps_local_matrix_element(
-                        basis_mps[i], basis_mps[j], (b_idx, b_idx + 1), h_bond
+                h_ij = sum(
+                    _routed_mps_matrix_element(
+                        basis_mps[i], basis_mps[j], wires, h, budget - resident
                     )
+                    for wires, h in terms
+                )
                 H_sub[i, j] = h_ij
                 H_sub[j, i] = np.conj(h_ij)
         return self._solve_generalized(H_sub, S_sub, backend="mps_tebd")

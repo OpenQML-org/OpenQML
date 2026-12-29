@@ -35,7 +35,7 @@ class PayoffOraclePlan:
     control_expectation: float | None = None
     control_coefficient: float = 1
     max_operations: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     _oracle: object = field(default=None, init=False, repr=False, compare=False)
     offset: float = field(init=False)
     scale: float = field(init=False)

@@ -46,34 +46,45 @@ def _parse_coin_matrix(ops, matrix):
 class QuantumWalkPricer:
     """Parameterized or custom-coin 1D quantum walk; NumPy, Torch and JAX."""
 
-    def __init__(self, steps=128, *, max_memory_mb=256, max_work=100_000_000):
+    def __init__(self, steps=128, *, max_memory_mb=None, max_work=None):
         self.steps = integer(steps, "steps", 1)
         self.max_memory_mb = max_memory_mb
-        self.max_work = integer(max_work, "max_work", 1)
+        self.max_work = None if max_work is None else integer(max_work, "max_work", 1)
+
+    @staticmethod
+    def _packet_width(initial_state):
+        if initial_state is None:
+            return 1
+        components = (
+            initial_state
+            if isinstance(initial_state, tuple) and len(initial_state) == 4
+            else (initial_state,)
+        )
+        shapes = [tuple(v.shape) if hasattr(v, "shape") else np.shape(v) for v in components]
+        if len(shapes[0]) != 1 or shapes[0][0] < 1 or any(shape != shapes[0] for shape in shapes):
+            raise ValidationError(
+                "Initial wavepacket must have nonempty, equally sized one-dimensional components."
+            )
+        return int(shapes[0][0])
 
     def _initial_wavepacket(self, ops, omega, phi, initial_state):
-        n = self.steps
-        size = 2 * n + 1
         xp = ops.xp
         if initial_state is None:
-            initial = ops.array(np.arange(-n, n + 1) == 0)
+            initial = ops.array([1.0])
             zero = initial * 0
-            ur = initial * xp.cos(omega / 2)
-            ui = zero
-            dr = initial * xp.sin(omega / 2) * xp.cos(phi)
-            di = initial * xp.sin(omega / 2) * xp.sin(phi)
-            return (ur, ui, dr, di), True
+            return (
+                initial * xp.cos(omega / 2),
+                zero,
+                initial * xp.sin(omega / 2) * xp.cos(phi),
+                initial * xp.sin(omega / 2) * xp.sin(phi),
+            ), True
         if isinstance(initial_state, tuple) and len(initial_state) == 4:
             comps = tuple(ops.real(v) for v in initial_state)
-            if any(c.shape != (size,) for c in comps):
-                raise ValidationError(f"initial_state components must have shape ({size},).")
             norm2 = ops.sum(sum(c * c for c in comps))
             norm2 = ops.check(norm2, norm2 > 0, "Initial wavepacket must have positive norm.")
             inv_norm = 1.0 / xp.sqrt(norm2)
             return tuple(c * inv_norm for c in comps), False
         pos_amp = ops.real(initial_state)
-        if pos_amp.shape != (size,):
-            raise ValidationError(f"initial_state position amplitudes must have shape ({size},).")
         norm2 = ops.sum(pos_amp * pos_amp)
         norm2 = ops.check(norm2, norm2 > 0, "Initial wavepacket must have positive norm.")
         pos_amp = pos_amp / xp.sqrt(norm2)
@@ -86,20 +97,26 @@ class QuantumWalkPricer:
 
     def _distribution(self, ops, theta, eta, omega, phi, *, initial_state=None, coin=None):
         n = self.steps
-        # Include conservative tape storage for native automatic differentiation.
+        width = self._packet_width(initial_state)
+        support = width + 2 * n
+        # Memory includes the entire reachable light cone, not a fixed box
+        # around zero which would discard amplitude from extended wavepackets.
         tape = n if ops.name != "numpy" else 1
         admission(
-            24 * (2 * n + 1) * tape,
+            24 * support * tape,
             self.max_memory_mb,
-            work=32 * n * (2 * n + 1),
+            work=32 * n * support,
             max_work=self.max_work,
         )
         theta, eta, omega, phi = (ops.real(x) for x in (theta, eta, omega, phi))
         if any(v.ndim != 0 for v in (theta, eta, omega, phi)):
             raise ValidationError("Quantum walk angles must be scalar.")
         xp = ops.xp
-        x = ops.array(np.arange(-n, n + 1))
+        left = -(width // 2) - n
+        x = ops.array(np.arange(left, left + support))
         state, fixed_parity = self._initial_wavepacket(ops, omega, phi, initial_state)
+        padding = ops.array(np.zeros(n, dtype=float))
+        state = tuple(ops.cat((padding, component, padding)) for component in state)
         zero_pad = ops.array([0.0])
 
         def shift(u_r, u_i, d_r, d_i):
@@ -164,7 +181,7 @@ class QuantumWalkPricer:
             p = sum(v[::2] ** 2 for v in state)
             return x[::2], ops.probabilities(p, n + 1)
         p = sum(v**2 for v in state)
-        return x, ops.probabilities(p, 2 * n + 1)
+        return x, ops.probabilities(p, support)
 
     @financial_precision
     def distribution(
@@ -177,7 +194,12 @@ class QuantumWalkPricer:
         initial_state=None,
         coin=None,
     ):
-        """Return reachable positions and Born probabilities without sampling."""
+        """Return Born probabilities on the complete reachable position support.
+
+        A custom initial wavepacket can have any positive length, centered
+        using positions starting at `-(width // 2)`. Its support expands by
+        one site on either end per step; the point source retains parity.
+        """
         extra = initial_state if isinstance(initial_state, tuple) else (initial_state,)
         ops = Ops(theta, eta, omega, phi, *extra)
         return self._distribution(

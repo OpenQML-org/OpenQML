@@ -275,3 +275,20 @@ Gradient norm diagnostics avoid overflow by using scaled reductions rather than 
 - PyTorch gradient clipping groups tensors by dtype for native foreach updates. Large finite gradients clip cleanly while nonfinite losses or gradients skip the optimizer step.
 
 Native natural-gradient CG normalizes its right-hand side and reports the recomputed residual in original gradient units without materializing a dense metric or copying arrays to the host. The scaled sum-of-squares algorithm matches [LAPACK safe scaling](https://www.netlib.org/lapack/explore-html/d8/d76/group__lassq.html).
+
+`QuantumReservoirComputer` chooses density-matrix evolution when its
+eigensystem and working buffers fit memory, otherwise a stateful projective
+MPS trajectory. Select `density`, `statevector`, or `mps` explicitly to control
+the state representation. Trajectory backends reset the input wires and
+retain the conditional memory state between observations; the trajectory
+readout leak is not identical to the deterministic density-matrix channel.
+The Pauli propagation backend supports full-input reset, but does not carry
+a conditional quantum memory. Its readout is exact or raises if the
+term workspace is insufficient. Memory capacity reports held-out lag
+prediction capacity averaged over informative input channels; specify
+`memory_lags` to control the horizon. The default horizon uses the available
+sample count.
+
+The MPS Krylov solver accepts the same ordered local Hamiltonian terms as
+TEBD, admits the retained basis by actual tensor storage, and projects
+nonadjacent terms without a fixed default bond ceiling.

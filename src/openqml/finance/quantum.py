@@ -220,34 +220,65 @@ class CardinalityProblem:
         x[order[: self.cardinality]] = 1
         return x
 
-    def refine(self, selection, *, max_swaps=32, max_work=100_000_000):
+    def refine(self, selection, *, max_swaps=None, max_work=None):
+        """Best-improvement feasible swaps, tiled by actual workspace.
+
+        With no explicit swap limit, continue until no strictly improving
+        feasible swap remains. A work limit is checked before each search.
+        """
         x = _bits(selection, self.num_assets)
-        self.cost(x)
-        count = integer(max_swaps, "max_swaps", 0)
-        work = self.num_assets**2 + count * self.cardinality * (self.num_assets - self.cardinality)
-        if work > integer(max_work, "max_work", 1):
-            raise ResourceError("Cardinality-preserving local refinement exceeds max_work.")
-        product = get_compute_kernel().matmul(self.matrix, x)
-        for _ in range(count):
+        current = self.cost(x)
+        count = None if max_swaps is None else integer(max_swaps, "max_swaps", 0)
+        limit = None if max_work is None else integer(max_work, "max_work", 1)
+        n = self.num_assets
+        budget = int(memory_budget(self.max_memory_mb) * 2**20)
+        available = budget - self.matrix.nbytes - self.linear.nbytes - 128 * n
+        capacity = available // 96
+        if count == 0 or self.cardinality in (0, n):
+            return SelectionResult(x, current)
+        if capacity < 1:
+            raise ResourceError("Cardinality swap workspace exceeds memory.")
+        work, completed = n * n, 0
+        while count is None or completed < count:
             held, absent = np.flatnonzero(x), np.flatnonzero(1 - x)
-            if not len(held) or not len(absent):
+            work += 2 * n * n + len(held) * len(absent)
+            if limit is not None and work > limit:
+                raise ResourceError("Cardinality-preserving local refinement exceeds max_work.")
+            product = get_compute_kernel().matmul(self.matrix, x)
+            col_tile = min(len(absent), max(1, capacity))
+            row_tile = max(1, capacity // col_tile)
+            best = (0.0, n, n)
+            for i0 in range(0, len(held), row_tile):
+                i = held[i0 : i0 + row_tile, None]
+                for j0 in range(0, len(absent), col_tile):
+                    j = absent[None, j0 : j0 + col_tile]
+                    delta = (
+                        2 * (product[j] - product[i])
+                        + self.matrix[i, i]
+                        + self.matrix[j, j]
+                        - 2 * self.matrix[i, j]
+                        + self.linear[j]
+                        - self.linear[i]
+                    )
+                    if not np.isfinite(delta).all():
+                        raise NumericalError("Portfolio swap cost exceeds finite precision.")
+                    row, column = np.unravel_index(np.argmin(delta), delta.shape)
+                    candidate = (float(delta[row, column]), int(i[row, 0]), int(j[0, column]))
+                    if candidate < best:
+                        best = candidate
+            if best[0] >= 0:
                 break
-            i, j = held[:, None], absent[None, :]
-            delta = (
-                2 * (product[j] - product[i])
-                + self.matrix[i, i]
-                + self.matrix[j, j]
-                - 2 * self.matrix[i, j]
-                + self.linear[j]
-                - self.linear[i]
-            )
-            row, column = np.unravel_index(np.argmin(delta), delta.shape)
-            if delta[row, column] >= 0:
-                break
-            old, new = held[row], absent[column]
+            _, old, new = best
             x[old], x[new] = 0, 1
-            product = product + self.matrix[:, new] - self.matrix[:, old]
-        return SelectionResult(x, self.cost(x))
+            updated = self.cost(x)
+            # A strict comparison of the actual objective prevents numerical
+            # cancellation from introducing cycles or worsening the incumbent.
+            if updated >= current:
+                x[old], x[new] = 1, 0
+                break
+            current = updated
+            completed += 1
+        return SelectionResult(x, current)
 
     def qaoa(self, **options):
         warnings.warn(
@@ -635,7 +666,7 @@ class CardinalityQAOAPlan:
         shots=1024,
         backend="auto",
         max_exact_states=4096,
-        max_swaps=32,
+        max_swaps=None,
         classical_selection=None,
         min_gain=0,
         **options,
@@ -650,7 +681,7 @@ class CardinalityQAOAPlan:
         problem = self.problem
         weights = _fixed(weights, (len(self.spec.weight_parameters),))
         exact = integer(max_exact_states, "max_exact_states")
-        swaps = integer(max_swaps, "max_swaps")
+        swaps = None if max_swaps is None else integer(max_swaps, "max_swaps")
         shots = integer(shots, "shots", 1)
         gain = real(min_gain)
         if gain < 0:
