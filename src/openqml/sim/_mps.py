@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from .._random import resolve_seed
-from ..compute.kernel import get_compute_kernel
+from ..compute.kernel import get_compute_kernel, resolve_memory_budget_bytes
 from ..errors import (
     BackendError,
     MissingDependencyError,
@@ -616,7 +616,27 @@ def _ordered_multisite_matrix(matrix, wires):
     return np.take(np.take(matrix, order, axis=-2), order, axis=-1)
 
 
-def _multi_site(sites, wires, matrix, max_bond, tolerance, *, cutoff=None):
+def _interval_tensor(sites, start, end):
+    """Contract a contiguous interval into (left bond, physical space, right bond)."""
+    left = sites[start].shape[0]
+    block = sites[start].reshape(2 * left, -1)
+    for site in sites[start + 1 : end]:
+        block = (block @ site.reshape(site.shape[0], -1)).reshape(
+            block.shape[0] * 2, site.shape[-1]
+        )
+    return block.reshape(left, 1 << (end - start), sites[end - 1].shape[-1])
+
+
+def _multisite_rank_bound(left, right, arity):
+    """Largest full rank of successive exact splits, using only boundary bonds."""
+    peak = 1
+    for remaining in range(arity - 1, 0, -1):
+        left = min(2 * left, (1 << remaining) * right)
+        peak = max(peak, left)
+    return peak
+
+
+def _multi_site(sites, wires, matrix, max_bond, tolerance, *, cutoff=None, normalize=True):
     """Apply a local gate without expanding the rest of the MPS register.
 
     Yield each split's Schmidt loss and retained rank, in left-to-right order.
@@ -625,12 +645,7 @@ def _multi_site(sites, wires, matrix, max_bond, tolerance, *, cutoff=None):
     end = start + arity
     left, right = sites[start].shape[0], sites[end - 1].shape[-1]
     matrix = _ordered_multisite_matrix(matrix, wires)
-    block = sites[start].reshape(2 * left, -1)
-    for site in sites[start + 1 : end]:
-        block = (block @ site.reshape(site.shape[0], -1)).reshape(
-            block.shape[0] * 2, site.shape[-1]
-        )
-    block = matrix @ block.reshape(left, 1 << arity, right)
+    block = matrix @ _interval_tensor(sites, start, end)
     for index in range(start, end - 1):
         rows = 2 * left
         block = block.reshape(rows, -1)
@@ -654,17 +669,43 @@ def _multi_site(sites, wires, matrix, max_bond, tolerance, *, cutoff=None):
             u, singular, vh = _svd_gesdd(block)
             tail = _schmidt_tail(singular)
             total = float(tail[-1])
-            if not math.isfinite(total) or total <= 0:
+            if not math.isfinite(total) or (normalize and total <= 0):
                 raise NumericalError("MPS multi-site factorization lost the state norm.")
             drop = 0 if current is None else int(tail.searchsorted(current * total, side="right"))
-            size = min(max_bond, max(1, len(singular) - drop))
-            loss = float(tail[len(singular) - size - 1] / total) if size < len(singular) else 0.0
+            size = min(max_bond, max(1, len(singular) - drop)) if total else 1
+            loss = (
+                float(tail[len(singular) - size - 1] / total)
+                if total and size < len(singular)
+                else 0.0
+            )
             u, kept = u[:, :size], singular[:size]
-            rem = (kept / np.linalg.norm(kept))[:, None] * vh[:size]
+            if normalize:
+                kept = kept / np.linalg.norm(kept)
+            rem = kept[:, None] * vh[:size]
         sites[index] = np.ascontiguousarray(u).reshape(left, 2, size)
         block, left = rem, size
         yield min(max(loss, 0.0), 1.0), size
     sites[end - 1] = np.ascontiguousarray(block).reshape(left, 2, right)
+
+
+def _gate_splits(sites, wires, matrix, max_bond, tolerance):
+    if len(wires) == 2:
+        return (_two_site(sites, wires, matrix, max_bond, tolerance),)
+    return _multi_site(sites, wires, matrix, max_bond, tolerance)
+
+
+def _gate_rank_bound(sites, wires):
+    return _multisite_rank_bound(
+        sites[min(wires)].shape[0], sites[max(wires)].shape[-1], len(wires)
+    )
+
+
+def _apply_unnormalized_gate(sites, wires, matrix, max_bond, tolerance):
+    if len(wires) == 2:
+        _mps_apply_two_site_unnormalized(sites, wires, matrix, max_bond, tolerance)
+    else:
+        for _ in _multi_site(sites, wires, matrix, max_bond, tolerance, normalize=False):
+            pass
 
 
 def _move_center(sites, center, target):
@@ -1811,6 +1852,15 @@ def _mps_local_matrix_element(
     op_matrix: np.ndarray,
 ) -> complex:
     """Compute <bra| O_{wires} |ket> without mutating bra_sites or ket_sites (C99-accelerated)."""
+    if len(wires) > 2:
+        if max(wires) - min(wires) + 1 != len(wires):
+            raise ValidationError("A local MPS operator requires a contiguous routed interval.")
+        rank = _gate_rank_bound(ket_sites, wires)
+        updated = list(ket_sites)
+        # Only the local sites are replaced; outside tensors are shared.
+        for _ in _multi_site(updated, wires, op_matrix, rank, None, normalize=False):
+            pass
+        return _mps_inner_product(bra_sites, updated)
     if (
         _MPS_LOCAL_EXP_C is not None
         and len(bra_sites) > 0
@@ -1908,7 +1958,7 @@ def _mps_compress(
             out[k] = np.ascontiguousarray(q.T).reshape(rk, phys, chi_r)
             out[k - 1] = (prv.reshape(-1, chi_l) @ r.T).reshape(prv.shape[0], phys, rk)
     # Left-to-right SVD truncation preserving norm (no renormalization!)
-    tol = 1e-14 if tolerance is None else float(tolerance)
+    tol = 0.0 if tolerance is None else float(tolerance)
     for k in range(n - 1):
         chi_l, phys, chi_r = out[k].shape
         mat = out[k].reshape(chi_l * phys, chi_r)
@@ -1985,7 +2035,7 @@ def _mps_apply_two_site_unnormalized(
         if total <= 0.0:
             size = 1
         else:
-            tol = 1e-14 if tolerance is None else float(tolerance)
+            tol = 0.0 if tolerance is None else float(tolerance)
             tail = np.cumsum(np.square(s[::-1]))
             drop = int(np.searchsorted(tail, tol * total, side="right"))
             size = min(max_bond, max(1, len(s) - drop))
@@ -2012,14 +2062,14 @@ def _build_costate_mps(
 
     for obs, c_val in zip(observables, cotangent, strict=False):
         c_f = complex(c_val)
-        if abs(c_f) <= 1e-15:
+        if c_f == 0.0:
             continue
-        terms = obs.terms if isinstance(obs, Hamiltonian) else (obs,)
+        terms = _pauli_terms(obs)
         for term in terms:
             w = c_f * complex(term.coefficient)
-            if abs(w) <= 1e-15:
+            if w == 0.0:
                 continue
-            active = tuple((wire_to_site[q], p) for q, p in enumerate(term.paulis) if p != "I")
+            active = tuple((wire_to_site[q], p) for q, p in _pauli_sites(term))
             if len(active) == 0:
                 id_coeff += w
             elif len(active) == 1:
@@ -2041,13 +2091,13 @@ def _build_costate_mps(
             if max(s.shape[2] for s in lam_sites) > max_bond_costate:
                 lam_sites = _mps_compress(lam_sites, max_bond_costate, tolerance)
 
-    if abs(id_coeff) > 1e-15:
+    if id_coeff != 0.0:
         t_sites = [s.copy() for s in psi_sites]
         t_sites[0] = id_coeff * t_sites[0]
         _accumulate(t_sites)
 
     for site_idx, op2 in single_site_ops.items():
-        if float(np.max(np.abs(op2))) <= 1e-15:
+        if not np.any(op2):
             continue
         t_sites = [s.copy() for s in psi_sites]
         t_sites[site_idx] = _apply_1q_site(t_sites[site_idx], op2, in_place=True)
@@ -2090,7 +2140,7 @@ def mps_adjoint_vjp(
     max_bond_dimension: int = 32,
     max_discarded_weight: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int, float]:
-    """Exact reverse-mode adjoint VJP on Matrix Product States in O(1) backward pass.
+    """Reverse-mode adjoint VJP on Matrix Product States (exact without truncation).
 
     Computes both the forward expectation values ``y_m = <psi| O_m |psi>`` and the
     exact vector-Jacobian product ``g_p = d/d(theta_p) sum_m c_m y_m`` for all
@@ -2102,14 +2152,14 @@ def mps_adjoint_vjp(
     values : np.ndarray of shape (M,)
         Forward expectation values for each observable.
     grads : np.ndarray of shape (P,)
-        Exact reverse-mode gradients w.r.t. ``param_names``.
+        Reverse-mode gradients w.r.t. ``param_names`` (approximate under truncation).
     peak_bond : int
         Maximum MPS bond dimension reached during forward simulation.
     trace_distance_bound : float
         Certified truncation trace-distance bound from forward SVD truncations.
     """
     from ..autodiff.adjoint import _derivative_matrix
-    from ._mps_readout import projector_word, read_words
+    from ._mps_readout import projector_word, read_words, readout_word
     from .batch import _observables
     from .dense import _FIXED, _gate_matrix, _TensorOps
 
@@ -2117,7 +2167,7 @@ def mps_adjoint_vjp(
     max_bond_dimension, tolerance = _validate_mps_truncation_params(
         max_bond_dimension, max_discarded_weight
     )
-    obs_tuple = _observables(observables, (circuit,))
+    obs_tuple = _observables(observables, (circuit,), allow_sparse=True)
     cot = np.asarray(cotangent, dtype=np.float64).reshape(-1)
     if cot.shape[0] != len(obs_tuple):
         raise ValidationError(
@@ -2143,7 +2193,7 @@ def mps_adjoint_vjp(
 
     canonical = True
     n_sites_fwd = len(psi_sites)
-    for gate, wires in _routed(circuit, order):
+    for gate, wires in _routed(circuit, order, multisite=True):
         if gate is None:
             matrix = _FIXED["swap"]
             eval_params: tuple[float, ...] = ()
@@ -2157,7 +2207,7 @@ def mps_adjoint_vjp(
                 for pname in expr_params:
                     if pname in p_index:
                         dval = float(expr.derivative(pname).evaluate(binding))
-                        if abs(dval) > 1e-15:
+                        if dval != 0.0:
                             d_list.append((p_slot, p_index[pname], dval))
             deriv_entries = tuple(d_list)
 
@@ -2167,10 +2217,8 @@ def mps_adjoint_vjp(
             q = wires[0]
             psi_sites[q] = _apply_1q_site(psi_sites[q], matrix, in_place=True)
         else:
-            a, b = sorted(wires)
-            will_truncate = (
-                min(2 * psi_sites[a].shape[0], 2 * psi_sites[b].shape[2]) > max_bond_dimension
-            )
+            a, b = min(wires), max(wires)
+            will_truncate = _gate_rank_bound(psi_sites, wires) > max_bond_dimension
             if tolerance is not None or will_truncate:
                 if canonical:
                     _move_center(psi_sites, center, a)
@@ -2183,23 +2231,38 @@ def mps_adjoint_vjp(
                 center = b
             else:
                 canonical = False
-            weight, size = _two_site(psi_sites, wires, matrix, max_bond_dimension, tolerance)
-            angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
-            peak = max(peak, size)
+            for weight, size in _gate_splits(
+                psi_sites, wires, matrix, max_bond_dimension, tolerance
+            ):
+                angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
+                peak = max(peak, size)
 
     # Read forward expectation values directly from final psi_sites
     wire_to_site = {wire: site for site, wire in enumerate(order)}
-    terms_by_output = tuple(o.terms if isinstance(o, Hamiltonian) else (o,) for o in obs_tuple)
+    if any(isinstance(o, (SparseHamiltonian, SparsePauliString)) for o in obs_tuple):
+        obs_tuple = tuple(
+            SparseHamiltonian(
+                tuple(
+                    SparsePauliString(circuit.num_qubits, _pauli_sites(term), term.coefficient)
+                    for term in _pauli_terms(o)
+                )
+            )
+            for o in obs_tuple
+        )
+    terms_by_output = tuple(map(_pauli_terms, obs_tuple))
     projectors = tuple(projector_word(row) for row in terms_by_output)
     words = {}
     for row, proj in zip(terms_by_output, projectors, strict=True):
         if proj is not None:
             words[proj] = None
         else:
-            words.update(
-                (t.paulis, None) for t in row if t.coefficient and t.paulis.count("I") < len(order)
-            )
-    cache, _ = read_words(psi_sites, order, words, 1 << 24)
+            words.update((word, None) for t in row if t.coefficient and (word := readout_word(t)))
+    resident_bytes = sum(site.nbytes for site in psi_sites)
+    resident_bytes += sum(mat.nbytes for mat in {id(t[2]): t[2] for t in tape}.values())
+    workspace = resolve_memory_budget_bytes() - resident_bytes
+    if workspace <= 0:
+        raise ResourceError("MPS adjoint readout exceeds available memory.")
+    cache, _ = read_words(psi_sites, order, words, workspace)
     val_list: list[float] = []
     for terms, proj in zip(terms_by_output, projectors, strict=True):
         if proj is not None:
@@ -2209,16 +2272,17 @@ def mps_adjoint_vjp(
         for term in terms:
             if not term.coefficient:
                 continue
-            if term.paulis.count("I") == len(order):
+            word = readout_word(term)
+            if not word:
                 v_acc += float(term.coefficient)
             else:
-                v_acc += float(term.coefficient) * float(cache[term.paulis])
+                v_acc += float(term.coefficient) * float(cache[word])
         val_list.append(v_acc)
     values = np.asarray(val_list, dtype=np.float64)
     trace_dist = float(math.sin(min(angle, math.pi / 2.0)))
 
     grads = np.zeros(len(pnames), dtype=np.float64)
-    if not pnames or float(np.max(np.abs(cot))) <= 1e-15:
+    if not pnames or not np.any(cot):
         return values, grads, int(peak), trace_dist
 
     # 2. Construct co-state |lambda> = sum_m c_m O_m |psi>
@@ -2283,7 +2347,7 @@ def mps_adjoint_vjp(
                     t1 = (l_env.T @ np.conj(b_s).reshape(bl, 2 * br)).reshape(kl * 2, br)
                     t2 = t1.T @ k_eff.reshape(kl * 2, kr)
                     overlap = complex(np.sum(t2 * r_env))
-                else:
+                elif len(wires) == 2:
                     mat_d = op_d
                     if wires[0] != a:
                         mat_d = mat_d.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
@@ -2299,6 +2363,17 @@ def mps_adjoint_vjp(
                     t1 = (l_env.T @ bra_blk).reshape(cl * 4, ar)
                     t2 = t1.T @ ket_op
                     overlap = complex(np.sum(t2 * r_env))
+                else:
+                    dim = 1 << len(wires)
+                    bra = _interval_tensor(lam_sites, a, b_stop)
+                    ket = _interval_tensor(psi_sites, a, b_stop)
+                    ket_op = (_ordered_multisite_matrix(op_d, wires) @ ket).reshape(
+                        -1, ket.shape[-1]
+                    )
+                    t1 = (l_env.T @ bra.conj().reshape(bra.shape[0], -1)).reshape(
+                        ket.shape[0] * dim, bra.shape[-1]
+                    )
+                    overlap = complex(np.sum((t1.T @ ket_op) * r_env))
                 grads[p_idx] += 2.0 * float(overlap.real) * d_expr
 
         # Uncompute both |psi> and |lambda> by U^\dagger and invalidate only touched sites
@@ -2311,10 +2386,8 @@ def mps_adjoint_vjp(
             if valid_right < q + 1:
                 valid_right = q + 1
         else:
-            b = a + 1
-            will_truncate = (
-                min(2 * psi_sites[a].shape[0], 2 * psi_sites[b].shape[2]) > max_bond_dimension
-            )
+            b = b_stop - 1
+            will_truncate = _gate_rank_bound(psi_sites, wires) > max_bond_dimension
             if tolerance is not None or will_truncate:
                 if canonical:
                     lo_mod = min(center, a)
@@ -2340,10 +2413,9 @@ def mps_adjoint_vjp(
                     valid_left = a
                 if valid_right < b_stop:
                     valid_right = b_stop
-            _two_site(psi_sites, wires, mat_dag, max_bond_dimension, tolerance)
-            lam_will_truncate = (
-                min(2 * lam_sites[a].shape[0], 2 * lam_sites[b].shape[2]) > max_bond_costate
-            )
+            for _ in _gate_splits(psi_sites, wires, mat_dag, max_bond_dimension, tolerance):
+                pass
+            lam_will_truncate = _gate_rank_bound(lam_sites, wires) > max_bond_costate
             if tolerance is not None or lam_will_truncate:
                 if lam_canonical:
                     lo_lam = min(lam_center, a)
@@ -2365,7 +2437,7 @@ def mps_adjoint_vjp(
                     lam_center = b
                 else:
                     lam_canonical = False
-            _mps_apply_two_site_unnormalized(lam_sites, wires, mat_dag, max_bond_costate, tolerance)
+            _apply_unnormalized_gate(lam_sites, wires, mat_dag, max_bond_costate, tolerance)
 
     return values, grads, int(peak), trace_dist
 
@@ -2377,13 +2449,13 @@ def _mps_apply_local_op_copy(
     max_bond: int,
     tolerance: float | None,
 ) -> list[np.ndarray]:
-    """Return a new unnormalized MPS obtained by applying a 1- or 2-site operator to sites."""
+    """Return a new unnormalized MPS obtained by applying a local operator to sites."""
     out = [s.copy() for s in sites]
     if len(wires) == 1:
         q = wires[0]
         out[q] = _apply_1q_site(out[q], op_matrix, in_place=True)
         return out
-    _mps_apply_two_site_unnormalized(out, wires, op_matrix, max_bond, tolerance)
+    _apply_unnormalized_gate(out, wires, op_matrix, max_bond, tolerance)
     return out
 
 
@@ -2395,7 +2467,9 @@ def mps_fubini_study_metric(
     max_bond_dimension: int = 32,
     max_discarded_weight: float | None = None,
 ) -> np.ndarray:
-    """Exact Fubini-Study metric tensor g_{ij} directly on Matrix Product States.
+    """Fubini-Study metric tensor g_{ij} directly on Matrix Product States.
+
+    Exact when no state or derivative bond truncation occurs.
 
     Computes ``g_{ij} = Re(<d_i psi | d_j psi> - <d_i psi | psi><psi | d_j psi>)``
     (with Quantum Fisher Information Matrix ``F = 4 * g``) in O(n * chi^3) memory,
@@ -2427,7 +2501,7 @@ def mps_fubini_study_metric(
     canonical = True
     n_sites = len(psi_sites)
 
-    for gate, wires in _routed(circuit, order):
+    for gate, wires in _routed(circuit, order, multisite=True):
         if gate is None:
             matrix = _FIXED["swap"]
             eval_params: tuple[float, ...] = ()
@@ -2440,7 +2514,7 @@ def mps_fubini_study_metric(
                 for pname in getattr(expr, "parameters", ()):
                     if pname in p_index:
                         dval = float(expr.derivative(pname).evaluate(binding))
-                        if abs(dval) > 1e-15:
+                        if dval != 0.0:
                             deriv_entries.append((p_slot, p_index[pname], dval))
 
         # 1. Propagate existing derivative MPS states forward by U_t
@@ -2452,11 +2526,8 @@ def mps_fubini_study_metric(
                 q = wires[0]
                 cur[q] = _apply_1q_site(cur[q], matrix, in_place=True)
             else:
-                a_d, b_d = sorted(wires)
-                if (
-                    tolerance is not None
-                    or min(2 * cur[a_d].shape[0], 2 * cur[b_d].shape[2]) > max_bond_deriv
-                ):
+                a_d, b_d = min(wires), max(wires)
+                if tolerance is not None or _gate_rank_bound(cur, wires) > max_bond_deriv:
                     if dpsi_canonical[idx_p]:
                         _move_center(cur, dpsi_center[idx_p], a_d)
                     else:
@@ -2469,17 +2540,15 @@ def mps_fubini_study_metric(
                         dpsi_center[idx_p] = b_d
                     else:
                         dpsi_canonical[idx_p] = False
-                _mps_apply_two_site_unnormalized(cur, wires, matrix, max_bond_deriv, tolerance)
+                _apply_unnormalized_gate(cur, wires, matrix, max_bond_deriv, tolerance)
 
         # 2. Propagate |psi> forward by U_t
         if len(wires) == 1:
             q = wires[0]
             psi_sites[q] = _apply_1q_site(psi_sites[q], matrix, in_place=True)
         else:
-            a, b = sorted(wires)
-            will_truncate = (
-                min(2 * psi_sites[a].shape[0], 2 * psi_sites[b].shape[2]) > max_bond_dimension
-            )
+            a, b = min(wires), max(wires)
+            will_truncate = _gate_rank_bound(psi_sites, wires) > max_bond_dimension
             if tolerance is not None or will_truncate:
                 if canonical:
                     _move_center(psi_sites, center, a)
@@ -2492,7 +2561,8 @@ def mps_fubini_study_metric(
                 center = b
             else:
                 canonical = False
-            _two_site(psi_sites, wires, matrix, max_bond_dimension, tolerance)
+            for _ in _gate_splits(psi_sites, wires, matrix, max_bond_dimension, tolerance):
+                pass
 
         # 3. Inject local derivative contributions D = (dU/dtheta) U^dagger |psi_{t+1}>
         if gate is not None and deriv_entries:

@@ -15,11 +15,12 @@ import contextvars
 import math
 from collections.abc import Callable, Sequence
 from functools import lru_cache
+from itertools import islice
 from typing import Any
 
 import numpy as np
 
-from ..compute.kernel import _torch_capturing
+from ..compute.kernel import _torch_capturing, resolve_memory_budget_bytes
 from ..errors import MissingDependencyError, NumericalError, ResourceError, ValidationError
 from ..ir.core import Circuit, CircuitBuilder
 from ..ir.observables import Hamiltonian, PauliString, _pauli_sites, _pauli_terms
@@ -285,10 +286,15 @@ def _b_two_site(
         size = max_bond
         s2 = np.square(singular)
         total_weight = np.sum(s2, axis=1)
-        if not np.all(np.isfinite(total_weight)) or np.any(total_weight <= 0.0):
+        if not np.all(np.isfinite(total_weight)) or (normalize and np.any(total_weight <= 0.0)):
             raise NumericalError("MPS SVD singular values collapsed to non-finite or zero norm.")
         tail_weight = np.sum(s2[:, size:], axis=1)
-        discarded = np.minimum(1.0, tail_weight / total_weight)
+        discarded = np.minimum(
+            1.0,
+            np.divide(
+                tail_weight, total_weight, out=np.zeros_like(total_weight), where=total_weight > 0
+            ),
+        )
         u = u_full[:, :, :size]
         kept = singular[:, :size]
         vh = vh_full[:, :size, :]
@@ -308,55 +314,87 @@ def _b_two_site(
     return discarded, size, truncated
 
 
-def _b_mps_add(a_sites: list[np.ndarray], b_sites: list[np.ndarray]) -> list[np.ndarray]:
-    n = len(a_sites)
-    if n == 1:
-        return [a_sites[0] + b_sites[0]]
-    b_sz = a_sites[0].shape[0]
-    out: list[np.ndarray] = []
-    for q in range(n):
-        sa, sb = a_sites[q], b_sites[q]
-        if q == 0:
-            out.append(np.concatenate([sa, sb], axis=3))
-        elif q == n - 1:
-            out.append(np.concatenate([sa, sb], axis=1))
-        else:
-            al, ar = sa.shape[1], sa.shape[3]
-            bl, br = sb.shape[1], sb.shape[3]
-            blk = np.zeros((b_sz, al + bl, 2, ar + br), dtype=np.complex128)
-            blk[:, :al, :, :ar] = sa
-            blk[:, al:, :, ar:] = sb
-            out.append(blk)
-    return out
+def _b_interval_tensor(sites, start, end):
+    batch, left, _, _ = sites[start].shape
+    block = sites[start].reshape(batch, 2 * left, -1)
+    for site in sites[start + 1 : end]:
+        block = (block @ site.reshape(batch, site.shape[1], -1)).reshape(
+            batch, block.shape[1] * 2, site.shape[-1]
+        )
+    return block.reshape(batch, left, 1 << (end - start), sites[end - 1].shape[-1])
 
 
-def _b_mps_compress(sites: list[np.ndarray], max_bond: int) -> list[np.ndarray]:
-    n = len(sites)
-    if n <= 1:
-        return sites
-    _b_move_center(sites, n - 1, 0)
-    b_sz = sites[0].shape[0]
-    for q in range(n - 1):
-        s = sites[q]
-        cl, cr = s.shape[1], s.shape[3]
-        if cr <= max_bond and cl * 2 >= cr:
-            q_mat, r_mat = np.linalg.qr(s.reshape(b_sz, cl * 2, cr), mode="reduced")
-            keep = q_mat.shape[2]
-            sites[q] = np.ascontiguousarray(q_mat).reshape(b_sz, cl, 2, keep)
-            nxt = sites[q + 1]
-            nr = nxt.shape[3]
-            sites[q + 1] = np.matmul(r_mat, nxt.reshape(b_sz, cr, 2 * nr)).reshape(
-                b_sz, keep, 2, nr
-            )
-        else:
-            u, sv, vh = np.linalg.svd(s.reshape(b_sz, cl * 2, cr), full_matrices=False)
-            keep = min(max_bond, sv.shape[1])
-            sites[q] = np.ascontiguousarray(u[:, :, :keep]).reshape(b_sz, cl, 2, keep)
-            svh = sv[:, :keep, None] * vh[:, :keep, :]
-            nxt = sites[q + 1]
-            nr = nxt.shape[3]
-            sites[q + 1] = np.matmul(svh, nxt.reshape(b_sz, cr, 2 * nr)).reshape(b_sz, keep, 2, nr)
-    return sites
+def _b_wide_gate(sites, wires, matrix, max_bond, *, normalize):
+    """Batched local contraction and unnormalized or normalized TT splitting."""
+    from ..sim._mps import _ordered_multisite_matrix
+
+    start, end = min(wires), max(wires) + 1
+    block = _b_interval_tensor(sites, start, end)
+    batch, left, _, right = block.shape
+    matrix = _ordered_multisite_matrix(matrix, wires)
+    block = (matrix[:, None] if matrix.ndim == 3 else matrix) @ block
+    lost = np.zeros(batch)
+    truncated = False
+    peak = 1
+    for index in range(start, end - 1):
+        rows = 2 * left
+        theta = block.reshape(batch, rows, -1)
+        columns = theta.shape[-1]
+        rank = min(rows, columns)
+        if not np.isfinite(theta).all():
+            raise NumericalError("MPS multi-site contraction produced nonfinite results.")
+        try:
+            if rank <= max_bond:
+                if rows <= columns:
+                    u = np.broadcast_to(np.eye(rank, dtype=theta.dtype), (batch, rank, rank))
+                    rem = theta
+                else:
+                    u, rem = np.linalg.qr(theta, mode="reduced")
+            else:
+                u, singular, vh = np.linalg.svd(theta, full_matrices=False)
+                power = singular**2
+                total = power.sum(axis=1)
+                if not np.isfinite(total).all() or (normalize and np.any(total <= 0)):
+                    raise NumericalError("MPS multi-site factorization lost the state norm.")
+                tail = power[:, max_bond:].sum(axis=1)
+                lost += np.minimum(
+                    1.0, np.divide(tail, total, out=np.zeros_like(total), where=total > 0)
+                )
+                rank = max_bond
+                kept = singular[:, :rank]
+                if normalize:
+                    kept /= np.linalg.norm(kept, axis=1, keepdims=True)
+                rem = kept[:, :, None] * vh[:, :rank]
+                u = u[:, :, :rank]
+                truncated = True
+        except np.linalg.LinAlgError as exc:
+            raise NumericalError("MPS multi-site decomposition did not converge.") from exc
+        sites[index] = np.array(u, copy=True, order="C").reshape(batch, left, 2, rank)
+        block, left = rem, rank
+        peak = max(peak, rank)
+    sites[end - 1] = np.ascontiguousarray(block).reshape(batch, left, 2, right)
+    return lost, peak, truncated
+
+
+def _b_apply_gate(sites, wires, matrix, max_bond, *, diag=None, normalize=True):
+    if len(wires) == 2:
+        return _b_two_site(sites, wires, matrix, max_bond, diag=diag, normalize=normalize)
+    return _b_wide_gate(sites, wires, matrix, max_bond, normalize=normalize)
+
+
+def _b_rank_bound(sites, wires):
+    from ..sim._mps import _multisite_rank_bound
+
+    return _multisite_rank_bound(
+        sites[min(wires)].shape[1], sites[max(wires)].shape[-1], len(wires)
+    )
+
+
+def _physical_word(term, positions):
+    word = _pauli_sites(term)
+    if positions is None:
+        return word
+    return tuple(sorted((positions[q], axis) for q, axis in word))
 
 
 def _b_gram_envs(
@@ -397,15 +435,19 @@ def _b_read_observables(
     obs_tuple: tuple[PauliString | Hamiltonian, ...],
     *,
     factor: float = 1.0,
+    wire_order=None,
 ) -> np.ndarray:
     """Evaluate ``factor * Re(<bra|O_m|ket>)`` for all observables using cached Gram
     environments.
     """
     n = len(ket_sites)
     b_sz = ket_sites[0].shape[0]
+    positions = None if wire_order is None else {wire: site for site, wire in enumerate(wire_order)}
     terms_by_out = tuple(
         tuple(
-            (_pauli_sites(term), term.coefficient) for term in _pauli_terms(obs) if term.coefficient
+            (_physical_word(term, positions), term.coefficient)
+            for term in _pauli_terms(obs)
+            if term.coefficient
         )
         for obs in obs_tuple
     )
@@ -451,6 +493,8 @@ def _compile_batched_tape(
     in_names: tuple[str, ...],
     w_names: tuple[str, ...],
     active_params: tuple[str, ...] | None = None,
+    *,
+    wire_order=None,
 ) -> list[tuple[object | None, tuple[int, ...], np.ndarray | None, np.ndarray | None, list]]:
     """Compile routed circuit gates into batched static/vectorized matrices and derivative specs."""
     from ..autodiff.adjoint import _derivative_matrix
@@ -468,7 +512,7 @@ def _compile_batched_tape(
     need_derivs = bool(p_index)
 
     ops = _TensorOps()
-    order = list(range(circuit.num_qubits))
+    order = list(range(circuit.num_qubits)) if wire_order is None else wire_order
     bindings_cache: list[dict[str, float]] | None = None
 
     def _get_bindings() -> list[dict[str, float]]:
@@ -485,7 +529,7 @@ def _compile_batched_tape(
     compiled: list[
         tuple[object | None, tuple[int, ...], np.ndarray | None, np.ndarray | None, list]
     ] = []
-    for gate, wires in _routed(circuit, order):
+    for gate, wires in _routed(circuit, order, multisite=True):
         if gate is None:
             compiled.append((None, wires, _FIXED["swap"], None, []))
             continue
@@ -518,7 +562,7 @@ def _compile_batched_tape(
                     for pname in getattr(expr, "parameters", ()):
                         if pname in p_index:
                             dval = float(expr.derivative(pname).evaluate(w_bind))
-                            if abs(dval) > 1e-15:
+                            if dval != 0.0:
                                 if p_slot not in slot_cache:
                                     if gate.name == "ry":
                                         slot_cache[p_slot] = (_GEN_RY, None)
@@ -610,18 +654,18 @@ def _compile_batched_tape(
                                 dtype=np.float64,
                                 count=b_sz,
                             )
-                            if np.any(np.abs(d_arr) > 1e-15):
+                            if np.any(d_arr != 0.0):
                                 derivs.append((p_index[pname], gen_m, gen_d, d_arr))
                         else:
                             dval = float(d_e.evaluate(w_bind))
-                            if abs(dval) > 1e-15:
+                            if dval != 0.0:
                                 derivs.append((p_index[pname], gen_m, gen_d, dval))
             compiled.append((gate, wires, mat_store, diag, derivs))
             continue
 
         # General fallback for nonlinear / multi-parameter input-dependent gates
         bds = _get_bindings()
-        dim = 2 if len(wires) == 1 else 4
+        dim = 1 << len(wires)
         mat_b = np.empty((b_sz, dim, dim), dtype=np.complex128)
         eval_params_list: list[tuple[float, ...]] = []
         for b in range(b_sz):
@@ -641,7 +685,7 @@ def _compile_batched_tape(
                             dtype=np.float64,
                             count=b_sz,
                         )
-                        if np.any(np.abs(d_arr) > 1e-15):
+                        if np.any(d_arr != 0.0):
                             if p_slot not in slot_ops:
                                 op_b = np.empty((b_sz, dim, dim), dtype=np.complex128)
                                 for b in range(b_sz):
@@ -676,12 +720,17 @@ def _batched_mps_forward_eval(
     missing = set(circuit.parameters) - (set(in_names) | set(w_names))
     if missing:
         raise ValidationError("Bind parameters before numeric MPS execution.")
-    profile, reason = _layout(circuit, max_bond_dimension, 1_000_000, truncate=False)
+    profile, reason = _layout(circuit, max_bond_dimension, math.inf, truncate=False, multisite=True)
     if profile is None or not profile["analysis_complete"]:
         raise ResourceError("MPS admission rejected the circuit: " + reason)
+    if b_sz * profile["workspace_bytes"] > resolve_memory_budget_bytes():
+        raise ResourceError("Batched MPS tensors exceed the available memory workspace.")
 
     n_q = circuit.num_qubits
-    compiled = _compile_batched_tape(circuit, x_2d, w_arr, in_names, w_names, active_params=None)
+    order = list(range(n_q))
+    compiled = _compile_batched_tape(
+        circuit, x_2d, w_arr, in_names, w_names, active_params=None, wire_order=order
+    )
 
     sites: list[np.ndarray] = []
     for _ in range(n_q):
@@ -698,24 +747,20 @@ def _batched_mps_forward_eval(
             else:
                 sites[q] = _b_apply_1q(sites[q], mat, in_place=True)
         else:
-            disc, _, _ = _b_two_site(
+            disc, _, _ = _b_apply_gate(
                 sites, wires, mat, max_bond_dimension, diag=diag, normalize=True
             )
             total_discarded += disc
 
-    out = _b_read_observables(sites, sites, obs_norm)
+    out = _b_read_observables(sites, sites, obs_norm, wire_order=order)
     if not np.all(np.isfinite(out)):
         raise ValidationError("MPS observable exceeds finite precision.")
     return out, float(np.max(total_discarded))
 
 
 def _b_tile_gate_param(arr: np.ndarray | None, k_costates: int) -> np.ndarray | None:
-    if (
-        arr is None
-        or arr.ndim == 1
-        or (arr.ndim == 2 and arr.shape[0] in (2, 4) and arr.shape[1] in (2, 4))
-    ):
-        return arr
+    if arr is None:
+        return None
     # Batched (B, ...) -> repeat along K axis to (K * B, ...)
     b_sz = arr.shape[0]
     return np.broadcast_to(arr[None], (k_costates,) + arr.shape).reshape(
@@ -749,10 +794,8 @@ def _b_run_forward_with_tape(
             else:
                 psi_sites[q] = _b_apply_1q(psi_sites[q], mat, in_place=True)
         else:
-            a, b = (wires[0], wires[1]) if wires[0] < wires[1] else (wires[1], wires[0])
-            will_trunc = (
-                min(2 * psi_sites[a].shape[1], 2 * psi_sites[b].shape[3]) > max_bond_dimension
-            )
+            a, b = min(wires), max(wires)
+            will_trunc = _b_rank_bound(psi_sites, wires) > max_bond_dimension
             if will_trunc:
                 if canonical:
                     _b_move_center(psi_sites, center, a)
@@ -765,7 +808,7 @@ def _b_run_forward_with_tape(
                 center = b
             else:
                 canonical = False
-            _b_two_site(psi_sites, wires, mat, max_bond_dimension, diag=diag, normalize=True)
+            _b_apply_gate(psi_sites, wires, mat, max_bond_dimension, diag=diag, normalize=True)
     return psi_sites, center, canonical, earliest_deriv_idx
 
 
@@ -846,7 +889,7 @@ def _b_reverse_adjoint_multi(
                     t2 = np.matmul(t1_t, k_eff.reshape(1, b_sz, kl * 2, kr))
                     ov = np.sum(t2 * r_env, axis=(2, 3)).real
                     on_overlap(p_idx, ov, d_expr)
-            else:
+            elif len(wires) == 2:
                 ka, kb = psi_sites[a], psi_sites[a + 1]
                 ba, bb = lam_sites[a], lam_sites[a + 1]
                 al, am, ar = ba.shape[1], ba.shape[3], bb.shape[3]
@@ -881,6 +924,34 @@ def _b_reverse_adjoint_multi(
                     ov = np.sum(t2 * r_env, axis=(2, 3)).real
                     on_overlap(p_idx, ov, d_expr)
 
+            else:
+                from ..sim._mps import _ordered_multisite_matrix
+
+                dim = 1 << len(wires)
+                ket = _b_interval_tensor(psi_sites, a, b_stop)
+                bra = _b_interval_tensor(lam_sites, a, b_stop)
+                cl, cr, al, ar = ket.shape[1], ket.shape[-1], bra.shape[1], bra.shape[-1]
+                bra_blk = bra.conj().reshape(k_costates, b_sz, al, dim * ar)
+                t1 = (
+                    np.matmul(l_env.transpose(0, 1, 3, 2), bra_blk)
+                    .reshape(k_costates, b_sz, cl * dim, ar)
+                    .transpose(0, 1, 3, 2)
+                )
+                for p_idx, op_m, op_d, d_expr in derivs:
+                    if op_d is not None:
+                        op_m = np.eye(dim) * op_d[..., None, :]
+                    derivative_matrix = _ordered_multisite_matrix(op_m, wires)
+                    ket_op = (
+                        (
+                            derivative_matrix[:, None]
+                            if derivative_matrix.ndim == 3
+                            else derivative_matrix
+                        )
+                        @ ket
+                    ).reshape(1, b_sz, cl * dim, cr)
+                    ov = np.sum(np.matmul(t1, ket_op) * r_env, axis=(2, 3)).real
+                    on_overlap(p_idx, ov, d_expr)
+
         if idx_g == earliest_deriv_idx:
             break
 
@@ -904,10 +975,8 @@ def _b_reverse_adjoint_multi(
             if valid_right < q + 1:
                 valid_right = q + 1
         else:
-            b = a + 1
-            will_trunc = (
-                min(2 * psi_sites[a].shape[1], 2 * psi_sites[b].shape[3]) > max_bond_dimension
-            )
+            b = b_stop - 1
+            will_trunc = _b_rank_bound(psi_sites, wires) > max_bond_dimension
             if will_trunc:
                 if canonical:
                     lo_mod = min(center, a)
@@ -946,38 +1015,41 @@ def _b_reverse_adjoint_multi(
                 mat_dag = np.conj(mat.T) if mat.ndim == 2 else np.conj(mat.transpose(0, 2, 1))
                 lam_diag = None
                 lam_mat = mat_dag if mat_dag.ndim == 2 else _b_tile_gate_param(mat_dag, k_costates)
-            _b_two_site(
+            _b_apply_gate(
                 psi_sites, wires, mat_dag, max_bond_dimension, diag=diag_dag, normalize=True
             )
 
-            lam_will_trunc = (
-                min(2 * lam_sites[a].shape[1], 2 * lam_sites[b].shape[3]) > max_bond_costate
-            )
+            lam_will_trunc = _b_rank_bound(lam_sites, wires) > max_bond_costate
             if lam_will_trunc:
                 _b_move_center(lam_sites, 0, a)
                 _b_move_center(lam_sites, n_sites - 1, a)
                 valid_left = 0
                 valid_right = n_sites
-            _b_two_site(lam_sites, wires, lam_mat, max_bond_costate, diag=lam_diag, normalize=False)
+            _b_apply_gate(
+                lam_sites, wires, lam_mat, max_bond_costate, diag=lam_diag, normalize=False
+            )
 
 
 def _b_collect_costate_terms(
     psi_sites: list[np.ndarray],
     obs_tuple: tuple[PauliString | Hamiltonian, ...],
     cot_2d: np.ndarray,
-) -> list[list[np.ndarray]]:
+    *,
+    wire_order=None,
+):
     """Collect grouped single-bond-dimension costate term MPSs without adding/inflating bonds."""
+    positions = None if wire_order is None else {wire: site for site, wire in enumerate(wire_order)}
     terms_by_out = tuple(map(_pauli_terms, obs_tuple))
     word_weights: dict[tuple, np.ndarray] = {}
     for m, row in enumerate(terms_by_out):
         c_m = cot_2d[:, m]
-        if not np.any(np.abs(c_m) > 1e-15):
+        if not np.any(c_m != 0.0):
             continue
         for t in row:
             tc = float(t.coefficient)
             if tc == 0.0:
                 continue
-            w = _pauli_sites(t)
+            w = _physical_word(t, positions)
             if w in word_weights:
                 word_weights[w] = word_weights[w] + tc * c_m
             else:
@@ -986,7 +1058,7 @@ def _b_collect_costate_terms(
     single_site_ops: dict[int, np.ndarray] = {}
     multi_site_terms: list[tuple[tuple, np.ndarray]] = []
     for word, w_vec in word_weights.items():
-        if not np.any(np.abs(w_vec) > 1e-15):
+        if not np.any(w_vec != 0.0):
             continue
         if len(word) <= 1:
             q, ch = word[0] if word else (0, "I")
@@ -998,20 +1070,87 @@ def _b_collect_costate_terms(
         else:
             multi_site_terms.append((word, w_vec))
 
-    term_mps_list: list[list[np.ndarray]] = []
     for q, op_b in single_site_ops.items():
-        sites_copy = [s.copy() for s in psi_sites]
+        sites_copy = list(psi_sites)
         sites_copy[q] = _b_apply_1q(sites_copy[q], op_b, in_place=False)
-        term_mps_list.append(sites_copy)
+        yield sites_copy
 
     for word, w_vec in multi_site_terms:
-        sites_copy = [s.copy() for s in psi_sites]
+        sites_copy = list(psi_sites)
         for q, ch in word:
             sites_copy[q] = _b_apply_pauli_1q(sites_copy[q], ch)
         first = word[0][0]
         sites_copy[first] = sites_copy[first] * w_vec[:, None, None, None]
-        term_mps_list.append(sites_copy)
-    return term_mps_list
+        yield sites_copy
+
+
+def _b_reverse_workspace(psi, compiled, cap):
+    """Upper bound on per-batch resident sites, overlap environments and local splits."""
+    batch = psi[0].shape[0]
+    ranks = [psi[0].shape[1], *(site.shape[-1] for site in psi)]
+    largest_ranks = ranks.copy()
+    payload = 32 * sum(a * b for a, b in zip(ranks[:-1], ranks[1:], strict=True))
+    peak = payload
+    for _, wires, _, _, _ in reversed(compiled):
+        if len(wires) < 2:
+            continue
+        a, b = min(wires), max(wires) + 1
+        dim = 1 << len(wires)
+        left, right = ranks[a], ranks[b]
+        largest = max(left * (1 << j) * ranks[a + j] for j in range(1, len(wires) + 1))
+        old_payload = 32 * sum(ranks[i] * ranks[i + 1] for i in range(a, b))
+        partial = 0
+        peak = max(peak, payload + 512 * largest + 64 * dim**2)
+        for cut in range(a + 1, b):
+            rows = 2 * ranks[cut - 1]
+            cols = (1 << (b - cut)) * right
+            rank = min(rows, cols, cap)
+            peak = max(peak, payload + partial + 512 * rows * cols + 64 * dim**2)
+            partial += 32 * ranks[cut - 1] * rank
+            ranks[cut] = rank
+            largest_ranks[cut] = max(largest_ranks[cut], rank)
+        new_payload = 32 * sum(ranks[i] * ranks[i + 1] for i in range(a, b))
+        peak = max(peak, payload + new_payload)
+        payload += new_payload - old_payload
+    environments = 64 * sum(rank**2 for rank in largest_ranks)
+    return batch * (peak + environments + 256 * len(psi)), max(largest_ranks)
+
+
+def _b_costate_resources(psi, compiled, forward_cap):
+    """Choose a rank capacity and independent-costate tile from available workspace."""
+    budget = resolve_memory_budget_bytes()
+    matrices = {}
+    for _, _, matrix, diag, derivs in compiled:
+        for value in (matrix, diag, *(v for d in derivs for v in d[1:])):
+            if isinstance(value, np.ndarray):
+                matrices[id(value)] = value.nbytes
+    psi_bytes, _ = _b_reverse_workspace(psi, compiled, forward_cap)
+    available = budget - sum(matrices.values()) - 2 * psi_bytes
+    minimum = max(site.shape[-1] for site in psi)
+    if available <= 0:
+        raise ResourceError("Batched MPS reverse workspace exceeds available memory.")
+    upper = max(minimum, math.isqrt(available // (256 * psi[0].shape[0])))
+    required, peak = _b_reverse_workspace(psi, compiled, upper)
+    if required <= available:
+        return max(minimum, peak), max(1, available // required)
+    low, high = minimum, upper
+    admitted = None
+    while low <= high:
+        cap = (low + high) // 2
+        needed, peak = _b_reverse_workspace(psi, compiled, cap)
+        if needed <= available:
+            admitted = max(minimum, peak), max(1, available // needed)
+            low = cap + 1
+        else:
+            high = cap - 1
+    if admitted is None:
+        raise ResourceError("Batched MPS costate tensors exceed available memory.")
+    return admitted
+
+
+def _b_tiles(iterator, size):
+    while chunk := list(islice(iterator, size)):
+        yield chunk
 
 
 def _batched_mps_vjp_eval(
@@ -1032,7 +1171,7 @@ def _batched_mps_vjp_eval(
     b_sz = x_2d.shape[0]
     gx_2d = np.zeros_like(x_2d)
     gw = np.zeros_like(w_arr)
-    if b_sz == 0 or not (need_x or need_w) or float(np.max(np.abs(go_2d))) <= 1e-15:
+    if b_sz == 0 or not (need_x or need_w) or not np.any(go_2d):
         return gx_2d, gw
 
     obs_norm = _observables(obs_tuple, (circuit,), allow_sparse=True)
@@ -1045,8 +1184,15 @@ def _batched_mps_vjp_eval(
         return gx_2d, gw
     n_in_act = len(in_names) if need_x else 0
 
+    order = list(range(circuit.num_qubits))
     compiled = _compile_batched_tape(
-        circuit, x_2d, w_arr, in_names, w_names, active_params=tuple(active_params)
+        circuit,
+        x_2d,
+        w_arr,
+        in_names,
+        w_names,
+        active_params=tuple(active_params),
+        wire_order=order,
     )
     n_sites = circuit.num_qubits
     psi_sites, center, canonical, earliest_deriv_idx = _b_run_forward_with_tape(
@@ -1055,52 +1201,32 @@ def _batched_mps_vjp_eval(
     if earliest_deriv_idx == len(compiled):
         return gx_2d, gw
 
-    max_bond_costate = max(2 * max_bond_dimension, 64)
-    term_mps_list = _b_collect_costate_terms(psi_sites, obs_norm, go_2d)
-    if not term_mps_list:
-        return gx_2d, gw
+    max_bond_costate, capacity = _b_costate_resources(psi_sites, compiled, max_bond_dimension)
+    terms = _b_collect_costate_terms(psi_sites, obs_norm, go_2d, wire_order=order)
+    for chunk in _b_tiles(terms, capacity):
+        k_costates = len(chunk)
+        lam_sites = [np.concatenate([t[q] for t in chunk], axis=0) for q in range(n_sites)]
+        psi_run = [site.copy() for site in psi_sites]
 
-    if len(term_mps_list) <= 8:
-        # Stack all K terms along batch axis: zero bond-dimension inflation, zero SVD compression
-        k_costates = len(term_mps_list)
-        lam_sites = [np.concatenate([t[q] for t in term_mps_list], axis=0) for q in range(n_sites)]
-    else:
-        while len(term_mps_list) > 1:
-            nxt_lvl: list[list[np.ndarray]] = []
-            i = 0
-            while i + 1 < len(term_mps_list):
-                nxt_lvl.append(
-                    _b_mps_compress(
-                        _b_mps_add(term_mps_list[i], term_mps_list[i + 1]), max_bond_costate
-                    )
-                )
-                i += 2
-            if i < len(term_mps_list):
-                nxt_lvl.append(term_mps_list[i])
-            term_mps_list = nxt_lvl
-        k_costates = 1
-        lam_sites = term_mps_list[0]
+        def _accum_vjp(p_idx: int, ov: np.ndarray, d_expr: float | np.ndarray) -> None:
+            contrib = 2.0 * np.sum(ov, axis=0) * d_expr
+            if need_x and p_idx < n_in_act:
+                gx_2d[:, p_idx] += contrib
+            else:
+                gw[p_idx - n_in_act] += float(np.sum(contrib))
 
-    def _accum_vjp(p_idx: int, ov: np.ndarray, d_expr: float | np.ndarray) -> None:
-        ov_sum = ov[0] if k_costates == 1 else np.sum(ov, axis=0)
-        contrib = 2.0 * ov_sum * d_expr
-        if need_x and p_idx < n_in_act:
-            gx_2d[:, p_idx] += contrib
-        else:
-            gw[p_idx - n_in_act] += float(np.sum(contrib))
-
-    _b_reverse_adjoint_multi(
-        psi_sites,
-        lam_sites,
-        k_costates,
-        compiled,
-        earliest_deriv_idx,
-        center,
-        canonical,
-        max_bond_dimension,
-        max_bond_costate,
-        _accum_vjp,
-    )
+        _b_reverse_adjoint_multi(
+            psi_run,
+            lam_sites,
+            k_costates,
+            compiled,
+            earliest_deriv_idx,
+            center,
+            canonical,
+            max_bond_dimension,
+            max_bond_costate,
+            _accum_vjp,
+        )
     return gx_2d, gw
 
 
@@ -1115,11 +1241,11 @@ def _batched_mps_jvp_eval(
     w_names: tuple[str, ...],
     max_bond_dimension: int,
 ) -> np.ndarray:
-    """Single-forward-pass multi-costate batched MPS JVP (exact even under truncation)."""
+    """Single-forward-pass multi-costate batched MPS JVP (exact when no truncation occurs)."""
     from ..sim.batch import _observables
 
     b_sz = x_2d.shape[0]
-    obs_norm = _observables(obs_tuple, (circuit,))
+    obs_norm = _observables(obs_tuple, (circuit,), allow_sparse=True)
     n_obs = len(obs_norm)
     out = np.zeros((b_sz, n_obs), dtype=np.float64)
     if b_sz == 0:
@@ -1127,12 +1253,13 @@ def _batched_mps_jvp_eval(
     all_params = in_names + w_names
     if not all_params:
         return out
-    if float(np.max(np.abs(dx_2d))) == 0.0 and float(np.max(np.abs(dw_arr))) == 0.0:
+    if not np.any(dx_2d) and not np.any(dw_arr):
         return out
 
     n_in = len(in_names)
+    order = list(range(circuit.num_qubits))
     compiled = _compile_batched_tape(
-        circuit, x_2d, w_arr, in_names, w_names, active_params=all_params
+        circuit, x_2d, w_arr, in_names, w_names, active_params=all_params, wire_order=order
     )
     n_sites = circuit.num_qubits
     psi_sites, center, canonical, earliest_deriv_idx = _b_run_forward_with_tape(
@@ -1141,29 +1268,21 @@ def _batched_mps_jvp_eval(
     if earliest_deriv_idx == len(compiled):
         return out
 
-    max_bond_costate = max(2 * max_bond_dimension, 64)
-    # Build per-observable costate term slices; map each slice k -> observable index m
-    slice_mps_list: list[list[np.ndarray]] = []
-    slice_to_obs: list[int] = []
-    ones_b = np.ones((b_sz, 1), dtype=np.float64)
-    for m in range(n_obs):
-        terms_m = _b_collect_costate_terms(psi_sites, (obs_norm[m],), ones_b)
-        for t in terms_m:
-            slice_mps_list.append(t)
-            slice_to_obs.append(m)
+    max_bond_costate, capacity = _b_costate_resources(psi_sites, compiled, max_bond_dimension)
 
-    if not slice_mps_list:
-        return out
+    def slices():
+        ones_b = np.ones((b_sz, 1), dtype=np.float64)
+        for m, observable in enumerate(obs_norm):
+            for term in _b_collect_costate_terms(
+                psi_sites, (observable,), ones_b, wire_order=order
+            ):
+                yield m, term
 
-    # Process in chunks of at most 12 costates at a time to keep memory bounded
-    chunk_limit = 12
-    for c_start in range(0, len(slice_mps_list), chunk_limit):
-        c_end = min(c_start + chunk_limit, len(slice_mps_list))
-        chunk = slice_mps_list[c_start:c_end]
-        obs_map = slice_to_obs[c_start:c_end]
+    for chunk in _b_tiles(slices(), capacity):
+        obs_map, states = zip(*chunk, strict=True)
         k_chunk = len(chunk)
-        lam_sites = [np.concatenate([t[q] for t in chunk], axis=0) for q in range(n_sites)]
-        psi_run = psi_sites if c_end == len(slice_mps_list) else [s.copy() for s in psi_sites]
+        lam_sites = [np.concatenate([term[q] for term in states], axis=0) for q in range(n_sites)]
+        psi_run = [site.copy() for site in psi_sites]
 
         def _accum_jvp(
             p_idx: int,
@@ -1243,7 +1362,7 @@ def _mps_jvp_single(
     """Exact forward-mode directional derivative J @ tangent for one MPS evaluation."""
     n_obs = len(observables)
     out = np.zeros(n_obs, dtype=np.float64)
-    if len(param_names) == 0 or float(np.linalg.norm(tangent)) == 0.0:
+    if len(param_names) == 0 or not np.any(tangent):
         return out
     for k in range(n_obs):
         cot = np.zeros(n_obs, dtype=np.float64)
@@ -1266,7 +1385,7 @@ def _mps_batch_vjp_np(
     need_x: bool = True,
     need_w: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Batched exact MPS adjoint VJP supporting 1D or 2D inputs."""
+    """Batched MPS adjoint VJP supporting 1D or 2D inputs."""
     x_arr = np.asarray(x_np, dtype=np.float64)
     w_arr = np.asarray(w_np, dtype=np.float64).reshape(-1)
     go_arr = np.asarray(go_np, dtype=np.float64)
@@ -1328,7 +1447,7 @@ def _mps_batch_jvp_np(
     max_bond_dimension: int,
     max_discarded_weight: float | None,
 ) -> np.ndarray:
-    """Batched exact MPS forward-mode JVP supporting 1D or 2D inputs."""
+    """Batched MPS forward-mode JVP supporting 1D or 2D inputs."""
     x_arr = np.asarray(x_np, dtype=np.float64)
     w_arr = np.asarray(w_np, dtype=np.float64).reshape(-1)
     squeeze = x_arr.ndim == 1
@@ -1357,8 +1476,7 @@ def _mps_batch_jvp_np(
             weight_parameters,
             max_bond_dimension,
         )
-        if res is not None:
-            return res[0] if squeeze else res
+        return res[0] if squeeze else res
     backend = MPSBackend(
         max_bond_dimension=max_bond_dimension,
         max_discarded_weight=max_discarded_weight,

@@ -481,3 +481,55 @@ def test_risk_qmc_uses_exact_requested_number_of_paths(n_paths, batches, monkeyp
     assert observed == [n_paths]
     assert np.isfinite(result.qmc_std_error)
     assert result.cvar >= result.var
+
+
+def test_execution_preserves_supplied_lot_size_and_accepts_single_slice():
+    config = dict(
+        total_shares=200.0,
+        num_slices=1,
+        lot_size=100.0,
+        max_slice_fraction=1.0,
+        horizon=1.0,
+        volatility=0.02,
+        permanent_impact=2.5e-7,
+        temporary_impact=2.5e-6,
+        bid_ask_spread=0.01,
+        risk_aversion=1e-6,
+    )
+    res = QuantumOptimalExecutionPlanner(**config).solve()
+    np.testing.assert_allclose(res.trade_schedule, [200.0])
+    with pytest.raises(ValidationError, match="integer multiple of lot_size"):
+        QuantumOptimalExecutionPlanner(**dict(config, total_shares=225.0)).solve()
+    with pytest.raises(ValidationError, match="num_slices"):
+        QuantumOptimalExecutionPlanner(**dict(config, num_slices=2.5))
+    with pytest.raises(ValidationError, match="finite"):
+        QuantumOptimalExecutionPlanner(**dict(config, volatility=float("nan")))
+
+
+def test_execution_bulk_lots_stops_at_pairwise_local_minimum():
+    planner = QuantumOptimalExecutionPlanner(
+        total_shares=200_000_000.0,
+        num_slices=5,
+        lot_size=1.0,
+        max_slice_fraction=0.25,
+        horizon=1.0,
+        volatility=0.8,
+        permanent_impact=1e-7,
+        temporary_impact=1e-6,
+        bid_ask_spread=0.0,
+        risk_aversion=0.3,
+    )
+    res = planner.solve()
+    trades = res.trade_schedule
+    np.testing.assert_allclose(trades.sum(), planner.total_shares)
+    np.testing.assert_array_equal(trades, np.round(trades))
+    assert np.all(trades <= planner.total_shares * planner.max_slice_fraction)
+    score = res.certainty_equivalent_cost
+    for i in range(len(trades)):
+        for j in range(len(trades)):
+            if i == j or trades[i] < 1 or trades[j] + 1 > planner.total_shares * 0.25:
+                continue
+            other = trades.copy()
+            other[i] -= 1
+            other[j] += 1
+            assert planner._evaluate_schedule(other)[5] >= score - 4 * np.spacing(score)

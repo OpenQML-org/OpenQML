@@ -20,6 +20,12 @@ The external bridge supports reverse-mode gradients with respect to inputs and w
 
 The `MPSBornMachine.sample` method uses the same right-canonical measurement kernel as the simulator, with `backend="auto"` and workload-based CPU threading by default. Its output remains an int8 binary array. Seeds select independent joint samples in row order; the sequence of draws differs from older column-by-column versions.
 
+## Matrix-product layer differentiation
+
+The CPU MPS training path uses the same logical wire mapping and variable-arity local contractions for forward expectations, adjoint VJP and directional JVP. Dense and sparse Pauli readouts retain the circuit's original wire order, including after nonlocal gates and logical SWAPs. Reverse-mode batches independent observable costates according to available memory rather than switching to a compressed sum at a fixed observable count. The scalar MPS Fubini-Study metric also supports routed multi-wire unitaries.
+
+Gradients and geometry agree with exact state evolution when no bond truncation occurs. A restricted bond or memory budget can make the result approximate; the reverse algorithm does not differentiate the truncation itself. Use the certified shifted-gradient interface below when explicit error bounds are required.
+
 ## Truncation bounds on decisions and gradients
 
 For unitary layers backed by truncated tensor networks, OpenQML can certify individual classification decisions and weight gradients.

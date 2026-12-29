@@ -76,9 +76,7 @@ def test_batched_forward_parity_all_entanglers(entangler: str) -> None:
     x = rng.uniform(-1.0, 1.0, size=(12, 4))
     w = rng.uniform(-0.4, 0.4, size=len(w_p))
 
-    y_batched, disc_batched = mps_layer_forward(
-        circ, obs, x, w, in_p, w_p, max_bond_dimension=16
-    )
+    y_batched, disc_batched = mps_layer_forward(circ, obs, x, w, in_p, w_p, max_bond_dimension=16)
     backend = MPSBackend(max_bond_dimension=16)
     w_bind = dict(zip(w_p, w, strict=True))
     y_ref = np.empty_like(y_batched)
@@ -198,9 +196,7 @@ def test_batched_vjp_and_jvp_exact_parity() -> None:
     for b in range(x.shape[0]):
         bd = dict(w_bind)
         bd.update(zip(in_p, x[b], strict=True))
-        dy_ref[b] = _mps_jvp_single(
-            circ, obs, bd, all_p, np.concatenate([dx[b], dw]), backend
-        )
+        dy_ref[b] = _mps_jvp_single(circ, obs, bd, all_p, np.concatenate([dx[b], dw]), backend)
     assert np.max(np.abs(dy_both - dy_ref)) < 1e-12
 
 
@@ -271,7 +267,12 @@ def test_torch_mps_layer_float64_float32_and_vmap_parity() -> None:
     obs = (PauliString("ZIIIII"), PauliString("IIIZII"))
 
     layer64 = MPSQuantumLayer(
-        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16, dtype=torch.float64
+        circ,
+        obs,
+        input_parameters=in_p,
+        weight_parameters=w_p,
+        max_bond_dimension=16,
+        dtype=torch.float64,
     )
     x64 = torch.tensor(rng.uniform(-0.8, 0.8, size=(8, 3)), dtype=torch.float64, requires_grad=True)
     y64 = layer64(x64)
@@ -283,7 +284,12 @@ def test_torch_mps_layer_float64_float32_and_vmap_parity() -> None:
 
     # Float32 parity against float64 reference
     layer32 = MPSQuantumLayer(
-        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16, dtype=torch.float32
+        circ,
+        obs,
+        input_parameters=in_p,
+        weight_parameters=w_p,
+        max_bond_dimension=16,
+        dtype=torch.float32,
     )
     with torch.no_grad():
         layer32.weights.copy_(layer64.weights.to(torch.float32))
@@ -293,7 +299,11 @@ def test_torch_mps_layer_float64_float32_and_vmap_parity() -> None:
     assert float(torch.max(torch.abs(y32.to(torch.float64) - y64.detach())).item()) < 1e-5
     assert float(torch.max(torch.abs(x32.grad.to(torch.float64) - x64.grad)).item()) < 1e-5
     assert (
-        float(torch.max(torch.abs(layer32.weights.grad.to(torch.float64) - layer64.weights.grad)).item())
+        float(
+            torch.max(
+                torch.abs(layer32.weights.grad.to(torch.float64) - layer64.weights.grad)
+            ).item()
+        )
         < 1e-5
     )
 
@@ -305,8 +315,12 @@ def test_jax_mps_layer_and_jvp_parity() -> None:
 
     circ, in_p, w_p = build_mps_brickwall_circuit(6, 1, 2, entangler="rzz")
     obs = (PauliString("ZIIIII"), PauliString("IIZIII"))
-    vjp_fn = jax_mps_layer(circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=8)
-    jvp_fn = jax_mps_jvp_layer(circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=8)
+    vjp_fn = jax_mps_layer(
+        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=8
+    )
+    jvp_fn = jax_mps_jvp_layer(
+        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=8
+    )
 
     x_np = np.array([[0.2, -0.3], [0.5, 0.1], [-0.4, 0.6]], dtype=np.float32)
     w_np = np.linspace(-0.2, 0.3, len(w_p), dtype=np.float32)
@@ -330,3 +344,116 @@ def test_jax_mps_layer_and_jvp_parity() -> None:
         circ, obs, x_np, w_np, np.asarray(tx), np.asarray(tw), in_p, w_p, 8, None
     )
     assert np.max(np.abs(np.asarray(dy_j, dtype=np.float64) - dy_ref)) < 1e-5
+
+
+@pytest.mark.parametrize("batch", [2, 4])
+def test_multisite_routed_training_with_independent_costate_tiles(batch, monkeypatch):
+    """Logical readout, shared parameters, and gradient results do not depend on tiling."""
+    import openqml as oq
+    from openqml.qml import mps_layer as ml
+
+    x, w = Parameter("x"), Parameter("w")
+    circ = (
+        Circuit(5)
+        .ry(x, 4)
+        .h(1)
+        .cx(4, 1)
+        .ccx(4, 1, 0)
+        .cswap(0, 4, 2)
+        .rzz(w * x, 0, 2)
+        .rz(w * x, 1)
+        .ry(w, 2)
+        .swap(1, 3)
+    )
+    obs = (
+        PauliString("ZIIII"),
+        oq.SparsePauliString(5, {2: "Z"}),
+        Hamiltonian(
+            [
+                PauliString("XXIII"),
+                PauliString("YIZII", 0.3),
+                PauliString("ZZIII", -0.7),
+                PauliString("IIIXI", 0.5),
+            ]
+        ),
+    )
+    xs = np.linspace(0.2, 0.7, batch)[:, None]
+    ws = np.array([0.67])
+    cot = np.arange(batch * 3, dtype=float).reshape(batch, 3) / 7
+    cot[0] = 0.0
+    dx = np.linspace(-0.2, 0.3, batch)[:, None]
+    dw = np.array([0.4])
+
+    def dense(a, b):
+        return np.asarray(
+            [oq.expectations(circ, obs, {"x": row[0], "w": b[0]}, backend="numpy") for row in a]
+        )
+
+    eps = 1e-6
+    expected = dense(xs, ws)
+    jx = (dense(xs + eps, ws) - dense(xs - eps, ws)) / (2 * eps)
+    jw = (dense(xs, ws + eps) - dense(xs, ws - eps)) / (2 * eps)
+    y, _ = mps_layer_forward(circ, obs, xs, ws, ("x",), ("w",), max_bond_dimension=16)
+    np.testing.assert_allclose(y, expected, atol=1e-12)
+
+    resources = ml._b_costate_resources
+    for tile in (1, 3):
+        monkeypatch.setattr(
+            ml, "_b_costate_resources", lambda *args, tile=tile: (resources(*args)[0], tile)
+        )
+        gx, gw = ml._batched_mps_vjp_eval(circ, obs, xs, ws, cot, ("x",), ("w",), 16, True, True)
+        jvp = ml._batched_mps_jvp_eval(circ, obs, xs, ws, dx, dw, ("x",), ("w",), 16)
+        np.testing.assert_allclose(gx[:, 0], np.sum(jx * cot, axis=1), atol=1e-8)
+        np.testing.assert_allclose(gw[0], np.sum(jw * cot), atol=1e-8)
+        np.testing.assert_allclose(jvp, dx * jx + dw * jw, atol=1e-8)
+
+    # Very small cotangents must not be silently replaced by zero.
+    gx, gw = ml._batched_mps_vjp_eval(
+        circ, obs, xs, ws, cot * 1e-18, ("x",), ("w",), 16, True, True
+    )
+    np.testing.assert_allclose(gx[:, 0] / 1e-18, np.sum(jx * cot, axis=1), atol=1e-8)
+    np.testing.assert_allclose(gw[0] / 1e-18, np.sum(jw * cot), atol=1e-8)
+
+
+def test_multisite_scalar_gradient_and_quantum_metric():
+    import openqml as oq
+    from openqml.sim._mps import mps_fubini_study_metric
+
+    x, w = Parameter("x"), Parameter("w")
+    rng = np.random.default_rng(21)
+    unitary, _ = np.linalg.qr(rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8)))
+    circ = Circuit(5).ry(x, 4).h(1).unitary(unitary, 4, 0, 2).cswap(2, 4, 1).ry(x * w, 2)
+    obs = (PauliString("IIZII"), oq.SparsePauliString(5, {0: "X", 2: "Y"}))
+    binding = {"x": 0.37, "w": 0.6}
+    cot = np.array([0.4, -0.7])
+    y, grad, _, _ = mps_adjoint_vjp(circ, obs, binding, cot, ("x", "w"), max_bond_dimension=16)
+    np.testing.assert_allclose(y, oq.expectations(circ, obs, binding, backend="numpy"), atol=1e-12)
+    state = oq.statevector(circ, binding, backend="numpy")
+    derivative, grad_ref = [], []
+    eps = 1e-6
+    for name in binding:
+        plus = dict(binding, **{name: binding[name] + eps})
+        minus = dict(binding, **{name: binding[name] - eps})
+        derivative.append(
+            (
+                oq.statevector(circ, plus, backend="numpy")
+                - oq.statevector(circ, minus, backend="numpy")
+            )
+            / (2 * eps)
+        )
+        grad_ref.append(
+            cot
+            @ (
+                oq.expectations(circ, obs, plus, backend="numpy")
+                - oq.expectations(circ, obs, minus, backend="numpy")
+            )
+            / (2 * eps)
+        )
+    d = np.column_stack(derivative)
+    projected = d - state[:, None] * (state.conj() @ d)
+    np.testing.assert_allclose(grad, grad_ref, atol=1e-8)
+    np.testing.assert_allclose(
+        mps_fubini_study_metric(circ, binding, ("x", "w"), max_bond_dimension=16),
+        (projected.conj().T @ projected).real,
+        atol=1e-8,
+    )

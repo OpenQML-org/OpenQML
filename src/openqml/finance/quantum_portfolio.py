@@ -14,6 +14,7 @@ import numpy as np
 from .._random import resolve_seed
 from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, integer
+from ..ir.parameters import real
 from .quantum import CardinalityProblem
 
 
@@ -1587,12 +1588,12 @@ class QuantumOptimalExecutionPlanner:
 
     Solves the institutional optimal execution objective
     ``min_{n_1,...,n_T} E[C(n)] + lambda * Var[C(n)]`` subject to ``sum_k n_k = X``,
-    ``0 <= n_k <= max_slice_shares``, and discrete lot quantization ``n_k in lot_size * Z_+``:
+    ``0 <= n_k <= max_slice_shares``, and discrete lot quantization ``n_k in lot_size * Z_+``.
+    The total must be an integer multiple of the requested lot size:
     - Computes the exact closed-form discrete-time Almgren-Chriss hyperbolic-sinh trajectory
       (Almgren & Chriss, J. Risk 2001) as the unconstrained continuous lower bound.
-    - Encodes discrete lot-quantized execution schedules into an exact quadratic Ising/QUBO
-      Hamiltonian and optimizes it via Warm-Start QAOA-inspired spectral relaxation +
-      constrained coordinate/swap refinement to guarantee exact full liquidation.
+    - Reports the binary QUBO encoding width and uses a continuous warm start with
+      constrained integer exchange refinement to guarantee full liquidation in whole lots.
     """
 
     def __init__(
@@ -1609,10 +1610,33 @@ class QuantumOptimalExecutionPlanner:
         lot_size: float,
         max_slice_fraction: float,
     ) -> None:
-        if total_shares <= 0.0 or num_slices < 2 or horizon <= 0.0:
-            raise ValidationError(
-                "total_shares > 0, num_slices >= 2, and horizon > 0 are required."
-            )
+        num_slices = integer(num_slices, "num_slices", 1)
+        (
+            total_shares,
+            horizon,
+            volatility,
+            permanent_impact,
+            temporary_impact,
+            bid_ask_spread,
+            risk_aversion,
+            lot_size,
+            max_slice_fraction,
+        ) = map(
+            real,
+            (
+                total_shares,
+                horizon,
+                volatility,
+                permanent_impact,
+                temporary_impact,
+                bid_ask_spread,
+                risk_aversion,
+                lot_size,
+                max_slice_fraction,
+            ),
+        )
+        if total_shares <= 0.0 or horizon <= 0.0:
+            raise ValidationError("total_shares and horizon must be positive.")
         if (
             volatility < 0.0
             or permanent_impact < 0.0
@@ -1656,7 +1680,6 @@ class QuantumOptimalExecutionPlanner:
         inv = np.empty(self.num_slices + 1, dtype=np.float64)
         inv[0] = self.total_shares
         inv[1:] = self.total_shares - np.cumsum(n)
-        # Permanent impact: 0.5 * gamma * X^2 + 0.5 * gamma * sum(n_k^2) ... exact Almgren-Chriss
         # Eq. (6):
         # E[C] = 0.5 * gamma * X^2 + epsilon * sum |n_k| + ((eta / tau) - 0.5 * gamma) * sum(n_k^2)
         perm_cost = 0.5 * self.gamma * (self.total_shares**2) - 0.5 * self.gamma * float(
@@ -1673,15 +1696,14 @@ class QuantumOptimalExecutionPlanner:
     def _continuous_almgren_chriss(self) -> tuple[np.ndarray, np.ndarray]:
         """Exact closed-form discrete-time Almgren-Chriss hyperbolic-sinh trajectory."""
         T = self.num_slices
-        eta_tilde = max(self.eta - 0.5 * self.gamma * self.tau, 1e-12)
+        eta_tilde = self.eta - 0.5 * self.gamma * self.tau
         kappa_tilde_sq = (self.risk_aversion * (self.volatility**2)) / eta_tilde
-        # Solve 2*(cosh(kappa*tau) - 1) = kappa_tilde_sq * tau^2
-        rhs = 0.5 * kappa_tilde_sq * (self.tau**2)
-        if rhs <= 1e-14:
+        # 2*asinh avoids cancellation in acosh(1 + x) near zero.
+        kappa_tau = 2.0 * math.asinh(0.5 * self.tau * math.sqrt(kappa_tilde_sq))
+        if kappa_tau == 0.0:
             # TWAP limit (risk-neutral)
             inv = np.linspace(self.total_shares, 0.0, T + 1, dtype=np.float64)
         else:
-            kappa_tau = math.acosh(1.0 + rhs)
             ks = np.arange(T + 1, dtype=np.float64)
             denom = -math.expm1(-2.0 * kappa_tau * T)
             inv = (
@@ -1700,18 +1722,27 @@ class QuantumOptimalExecutionPlanner:
         cont_trades, cont_inv = self._continuous_almgren_chriss()
         _, _, _, _, _, cont_ce = self._evaluate_schedule(cont_trades)
 
-        total_lots = int(round(self.total_shares / self.lot_size))
-        if total_lots < 1:
-            total_lots = 1
-        eff_lot = self.total_shares / float(total_lots)
-        max_lots_per_slice = int(math.floor(self.max_slice_fraction * total_lots + 1e-12))
+        ratio = self.total_shares / self.lot_size
+        if not math.isfinite(ratio) or ratio >= 2 ** (np.finfo(np.float64).nmant + 1):
+            raise ResourceError("Number of lots exceeds exact float64 integer resolution.")
+        total_lots = round(ratio)
+        if total_lots < 1 or not math.isclose(
+            ratio, total_lots, rel_tol=0.0, abs_tol=4 * math.ulp(ratio)
+        ):
+            raise ValidationError("total_shares must be an integer multiple of lot_size.")
+        eff_lot = self.lot_size
+        capacity = self.max_slice_fraction * total_lots
+        max_lots_per_slice = math.floor(
+            capacity if capacity.is_integer() else math.nextafter(capacity, math.inf)
+        )
+
         if self.num_slices * max_lots_per_slice < total_lots:
             raise ValidationError(
                 f"Infeasible discrete lot schedule: num_slices ({self.num_slices}) * "
                 f"max_lots_per_slice ({max_lots_per_slice}) < total_lots ({total_lots}) "
                 f"for max_slice_fraction={self.max_slice_fraction}."
             )
-        bits_per_slice = max(1, int(math.ceil(math.log2(max_lots_per_slice + 1))))
+        bits_per_slice = max_lots_per_slice.bit_length()
         num_qubits_qubo = self.num_slices * bits_per_slice
 
         # Warm-start from continuous Almgren-Chriss projection onto feasible lot simplex
@@ -1726,20 +1757,22 @@ class QuantumOptimalExecutionPlanner:
             if lots[idx] < max_lots_per_slice:
                 lots[idx] += 1
                 rem -= 1
+        # Bulk water filling: same capped round-robin allocation without one
+        # iteration per lot, including very large integer positions.
         while rem > 0:
-            for idx in range(self.num_slices):
-                if rem <= 0:
-                    break
-                if lots[idx] < max_lots_per_slice:
-                    lots[idx] += 1
-                    rem -= 1
-        while rem < 0:
-            for idx in range(self.num_slices - 1, -1, -1):
-                if rem >= 0:
-                    break
-                if lots[idx] > 0:
-                    lots[idx] -= 1
-                    rem += 1
+            vacant = np.flatnonzero(lots < max_lots_per_slice)
+            if vacant.size == 0:
+                raise ValidationError("No feasible discrete lot allocation.")
+            rounds = rem // vacant.size
+            if not rounds:
+                lots[vacant[:rem]] += 1
+                rem = 0
+            else:
+                increments = np.minimum(max_lots_per_slice - lots[vacant], rounds)
+                lots[vacant] += increments
+                rem -= int(increments.sum())
+        if rem < 0:
+            raise ValidationError("Numerically inconsistent discrete lot allocation.")
 
         # Improve the discrete objective one pairwise lot exchange at a time using O(1)
         # incremental delta updates on the quadratic impact + inventory variance objective.
@@ -1757,12 +1790,15 @@ class QuantumOptimalExecutionPlanner:
         pref = np.cumsum(inv_mid)
         j_idx = np.arange(T, dtype=np.float64)
 
+        # Stop at a pairwise local minimum, not a fixed number of sweeps.
+        # Compare the variable part of the objective (large constant costs
+        # do not determine whether an exchange improves the allocation).
+        score = c2 * float(trades @ trades) + cv * float(inv_mid @ inv_mid)
+        if not math.isfinite(score):
+            raise ValidationError("Discrete execution objective exceeds floating-point range.")
         improved = True
-        max_sweeps = 64
-        sweeps = 0
-        while improved and sweeps < max_sweeps:
+        while improved:
             improved = False
-            sweeps += 1
             for i in range(T):
                 if lots[i] <= 0:
                     continue
@@ -1784,21 +1820,34 @@ class QuantumOptimalExecutionPlanner:
                     valid = lots[j_start:] < max_lots_per_slice
                     if j_start <= i:
                         valid[i - j_start] = False
-                    cand_js = np.flatnonzero(valid & (delta_ce < -1e-12))
+                    cand_js = np.flatnonzero(valid & (delta_ce < 0.0))
                     if cand_js.size == 0:
                         break
                     j = j_start + int(cand_js[0])
-                    lots[i] -= 1
-                    lots[j] += 1
-                    trades[i] -= d
-                    trades[j] += d
-                    if i < j:
-                        inv_mid[i + 1 : j + 1] += d
-                    else:
-                        inv_mid[j + 1 : i + 1] -= d
+                    j_start = j + 1
+                    # The exchange objective is quadratic in the number of lots.
+                    # Minimize it on the actual feasible integer interval.
+                    quadratic = (2 * c2 + cv * abs(j - i)) * d2
+                    linear = float(delta_ce[int(cand_js[0])]) - quadratic
+                    limit = min(int(lots[i]), max_lots_per_slice - int(lots[j]))
+                    count = (
+                        max(1, round(min(limit, -linear / (2 * quadratic))))
+                        if quadratic > 0.0
+                        else 1
+                    )
+                    candidate = lots.copy()
+                    candidate[i] -= count
+                    candidate[j] += count
+                    new_trades = candidate.astype(np.float64) * d
+                    new_inv = np.empty_like(inv_mid)
+                    new_inv[0] = 0.0
+                    new_inv[1:] = self.total_shares - np.cumsum(new_trades[:-1])
+                    new_score = c2 * float(new_trades @ new_trades) + cv * float(new_inv @ new_inv)
+                    if new_score >= score:
+                        continue
+                    lots, trades, inv_mid, score = candidate, new_trades, new_inv, new_score
                     pref = np.cumsum(inv_mid)
                     improved = True
-                    j_start = j + 1
 
         best_trades = lots.astype(np.float64) * eff_lot
         best_metrics = self._evaluate_schedule(best_trades)
