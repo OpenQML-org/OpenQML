@@ -141,56 +141,6 @@ _GPU_DEGRADATION_MARKERS = (
     "allocator",
 )
 
-_STATIC_DECOMP_RULES = {
-    "id": (),
-    "u": ("p", "ry", "p"),
-    "h": ("u",),
-    "x": ("u",),
-    "y": ("u",),
-    "s": ("p",),
-    "sdg": ("p",),
-    "t": ("p",),
-    "tdg": ("p",),
-    "z": ("p",),
-    "sx": ("h", "s", "h"),
-    "sxdg": ("h", "sdg", "h"),
-    "rz": ("p",),
-    "p": ("rz",),
-    "rx": ("p", "ry", "p"),
-    "ry": ("p", "rx", "p"),
-    "swap": ("cx", "cx", "cx"),
-    "cx": ("h", "cz", "h"),
-    "cy": ("sdg", "cx", "s"),
-    "cz": ("h", "cx", "h"),
-    "ccx": (
-        "h",
-        "cx",
-        "tdg",
-        "cx",
-        "t",
-        "cx",
-        "tdg",
-        "cx",
-        "t",
-        "t",
-        "h",
-        "cx",
-        "t",
-        "tdg",
-        "cx",
-    ),
-    "rzz": ("cx", "rz", "cx"),
-    "rxx": ("h", "h", "cx", "rz", "cx", "h", "h"),
-    "ryy": ("sdg", "sdg", "h", "h", "cx", "rz", "cx", "h", "h", "s", "s"),
-    "cry": ("ry", "cx", "ry", "cx"),
-    "crz": ("rz", "cx", "rz", "cx"),
-    "crx": ("h", "crz", "h"),
-    "cp": ("p", "p", "cx", "p", "cx"),
-    "ch": ("cz", "cry"),
-    "cswap": ("cx", "ccx", "cx"),
-    "iswap": ("swap", "s", "s", "cz"),
-}
-_U_SHORTCUT_GATES = frozenset({"rx", "ry", "rz", "p"})
 _MAX_SUMMARY_CACHE = 4096
 
 _CIRCUIT_SUMMARY_CACHE: dict[int, tuple[weakref.ref, "_CircuitSummary"]] = {}
@@ -318,44 +268,36 @@ def _get_circuit_summary(circuit):
 
 @lru_cache(maxsize=256)
 def _basis_expansion_table(basis):
-    """Precompute exact expanded operation counts for every unitary gate under basis."""
-    from ..ir.core import UNITARY_GATES
+    """Derive cached basis counts from the actual semantically shared compiler."""
+    from ..ir.compiler import decompose
+    from ..ir.core import GATES, UNITARY_GATES, Circuit, Operation, Parameter
 
-    has_u = "u" in basis
-    has_unitary = "unitary" in basis
-
-    def expand(name, ancestors):
-        if name in basis:
-            return 1
-        if name == "unitary:1":
-            return 1 if has_unitary else expand("u", ancestors | {"unitary"})
-        if name == "unitary:multi":
-            return 1 if has_unitary else None
-        if name in ancestors:
-            return None
-        if has_u and name in _U_SHORTCUT_GATES:
-            children = ("u",)
-        else:
-            children = _STATIC_DECOMP_RULES.get(name)
-            if children is None:
+    def lower(operation):
+        circuit = Circuit(len(operation.qubits), (operation,))
+        try:
+            return len(decompose(circuit, basis=basis).operations)
+        except ConversionError as exc:
+            if all(d.code == "DECOMPOSITION_UNAVAILABLE" for d in exc.diagnostics):
                 return None
-        next_anc = ancestors | {name}
-        total = 0
-        for child in children:
-            sub = expand(child, next_anc)
-            if sub is None:
-                return None
-            total += sub
-        return total
+            # Resource failures must not poison a reusable structural cache.
+            raise
 
-    empty = frozenset()
     table = {}
-    for gate_name in UNITARY_GATES:
-        if gate_name == "unitary":
-            table["unitary:1"] = expand("unitary:1", empty)
-            table["unitary:multi"] = expand("unitary:multi", empty)
-        else:
-            table[gate_name] = expand(gate_name, empty)
+    for name in UNITARY_GATES:
+        if name == "unitary":
+            # Arbitrary one-wire matrices follow the compiler's U route;
+            # higher-dimensional matrices are only admitted natively.
+            table["unitary:1"] = (
+                1 if name in basis else lower(Operation("u", (0,), (0.1, 0.2, 0.3)))
+            )
+            table["unitary:multi"] = 1 if name in basis else None
+            continue
+        arity, count = GATES[name]
+        if name in basis:
+            table[name] = 1
+            continue
+        parameters = tuple(Parameter(f"basis_angle_{i}") for i in range(count))
+        table[name] = lower(Operation(name, tuple(range(arity)), parameters))
     return table
 
 
@@ -368,7 +310,12 @@ def _is_decomposable_fast(summary, basis, full_basis):
         return False
     if basis == full_basis:
         return True
-    table = _basis_expansion_table(basis)
+    try:
+        table = _basis_expansion_table(basis)
+    except ConversionError:
+        # A structural probe may exceed a very small workspace even when the
+        # actual circuit does not; defer to its normal compiler admission.
+        return False
     expanded = summary.non_unitary_count
     for gate_name, count in summary.unitary_counts:
         factor = table.get(gate_name)

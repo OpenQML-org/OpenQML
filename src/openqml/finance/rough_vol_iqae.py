@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from scipy import special
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, CircuitBuilder
@@ -242,16 +241,22 @@ def _norm_cdf_vec(x: np.ndarray) -> np.ndarray:
 
 def _regularized_incomplete_beta(x: float, a: float, b: float) -> float:
     """Regularized incomplete beta evaluated by SciPy."""
+    from scipy import special
+
     return float(special.betainc(a, b, min(1.0, max(0.0, x))))
 
 
 def _beta_ppf(q: float, a: float, b: float) -> float:
     """Inverse beta CDF without a fixed Newton iteration or absolute tail cutoff."""
+    from scipy import special
+
     return float(special.betaincinv(a, b, min(1.0, max(0.0, q))))
 
 
 def _beta_isf(q: float, a: float, b: float) -> float:
     """Inverse survival function, including probabilities below machine epsilon."""
+    from scipy import special
+
     inverse = getattr(special, "betainccinv", None)
     if inverse is not None:
         return float(inverse(a, b, q))

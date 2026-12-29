@@ -15,7 +15,11 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from ..errors import ConversionError, MissingDependencyError, conversion_error
-from ..ir._serialization import matrix_qubit_budget
+from ..ir._serialization import (
+    matrix_qubit_budget,
+    resolve_operation_limit,
+    resolve_serialization_limit,
+)
 from ..ir.core import integer
 
 _TWO_PI = 2.0 * math.pi
@@ -486,14 +490,14 @@ def _try_fast_flat_export(circuit, *, max_operations, max_depth, max_output_byte
     """Single-pass O(G + n) flat export for standard Qiskit circuits.
 
     Returns (text, work, features) on success, or None when the circuit needs
-    the general recursive lowering / QASM 3 exporter path.
+    the general structured lowering / QASM 3 exporter path.
     """
     if getattr(circuit, "calibrations", None):
         raise conversion_error(
             "HARDWARE_CALIBRATION_UNSUPPORTED",
             "Native calibration semantics cannot be exported.",
         )
-    if max_depth < 4:
+    if max_depth is not None and max_depth < 4:
         return None
     iter_vars = getattr(circuit, "iter_vars", None)
     if callable(iter_vars):
@@ -815,16 +819,17 @@ def _native_export(
 
     # Choose an exporter-only basis symbol that cannot collide with any source
     # register, parameter, instruction or classical variable name.
-    names, visited, features, work = set(), set(), set(), 0
-
-    def audit(body, depth):
-        nonlocal work
-        if depth > max_depth:
+    names, visited, features, work = set(), {}, set(), 0
+    pending = [(circuit, 0)]
+    while pending:
+        body, depth = pending.pop()
+        if max_depth is not None and depth > max_depth:
             raise conversion_error("PROGRAM_DEPTH", "Structured program exceeds max_depth.")
         body_id = id(body)
-        if body_id in visited:
-            return
-        visited.add(body_id)
+        seen_depth = visited.get(body_id)
+        if seen_depth is not None and (max_depth is None or seen_depth >= depth):
+            continue
+        visited[body_id] = depth
         if getattr(body, "calibrations", None):
             raise conversion_error(
                 "HARDWARE_CALIBRATION_UNSUPPORTED",
@@ -846,10 +851,8 @@ def _native_export(
             names.add(op_name)
             if op_name in _CONTROL_FLOW_OPS:
                 features.add(op_name)
-            for block in getattr(operation, "blocks", ()):
-                audit(block, depth + 1)
+            pending.extend((block, depth + 1) for block in getattr(operation, "blocks", ()))
 
-    audit(circuit, 0)
     marker = "_openqml_scoped_phase"
     while marker in names:
         marker += "_"
@@ -902,10 +905,10 @@ def _native_export(
             depth += len(labels)
             charge(len(labels))
             start = work
-            body = lower(block, depth)
+            body = yield (block, depth)
             charge((len(labels) - 1) * (work - start))
             arms.extend((bool(label) if bit_target else label, body) for label in labels)
-        branch = lower(default, depth) if default is not None else None
+        branch = (yield (default, depth)) if default is not None else None
         for label, body in reversed(arms):
             parent = body.copy_empty_like()
             wires = tuple(parent.clbits[index] for index in positions)
@@ -929,7 +932,7 @@ def _native_export(
         return branch
 
     def lower(body, depth):
-        if depth > max_depth:
+        if max_depth is not None and depth > max_depth:
             raise conversion_error("PROGRAM_DEPTH", "Gate/control lowering exceeds max_depth.")
         result = body.copy_empty_like()
         result.global_phase = 0
@@ -951,7 +954,7 @@ def _native_export(
                 and isinstance(operation, SwitchCaseOp)
                 and isinstance(operation.target, (ClassicalRegister, Clbit, expr.Expr))
             ):
-                branch = lower_switch(instruction, depth)
+                branch = yield from lower_switch(instruction, depth)
                 if branch is not None:
                     result.compose(
                         branch,
@@ -961,9 +964,10 @@ def _native_export(
                         inline_captures=True,
                     )
             elif blocks:
-                operation = operation.replace_blocks(
-                    tuple(lower(block, depth + 1) for block in blocks)
-                )
+                children = []
+                for block in blocks:
+                    children.append((yield (block, depth + 1)))
+                operation = operation.replace_blocks(tuple(children))
                 result.append(operation, instruction.qubits, instruction.clbits)
             elif isinstance(operation, GlobalPhaseGate):
                 emit_phase(operation.params[0])
@@ -983,7 +987,7 @@ def _native_export(
                     definition = annotated_definition(
                         operation,
                         max_operations=max_operations - work,
-                        max_depth=max_depth - depth,
+                        max_depth=None if max_depth is None else max_depth - depth,
                         max_matrix_qubits=max_matrix_qubits,
                         location=operation.name,
                     )
@@ -993,11 +997,30 @@ def _native_export(
                     raise conversion_error(
                         "OPAQUE_INSTRUCTION", f"No lossless definition for {operation.name!r}."
                     )
-                expanded = lower(definition, depth + 1)
+                expanded = yield (definition, depth + 1)
                 inline_expanded(result, expanded, instruction.qubits, instruction.clbits)
         return result
 
-    lowered = lower(circuit, 0)
+    # An explicit continuation stack avoids a Python call frame for each
+    # nested control body or custom gate definition.
+    frames = [(id(circuit), lower(circuit, 0))]
+    active = {id(circuit)}
+    lowered = None
+    while frames:
+        key, frame = frames[-1]
+        try:
+            child, depth = frame.send(lowered)
+        except StopIteration as done:
+            active.remove(key)
+            frames.pop()
+            lowered = done.value
+            continue
+        key = id(child)
+        if key in active:
+            raise conversion_error("PROGRAM_CYCLE", "Cyclic native circuit definition.")
+        active.add(key)
+        frames.append((key, lower(child, depth)))
+        lowered = None
     # SDKs currently discard Circuit.global_phase and emit invalid definitions
     # for zero-wire custom gates. An explicitly declared synthetic basis gate
     # avoids both issues. Rename only that generated token to QASM's primitive.
@@ -1309,15 +1332,10 @@ def _try_fast_parse_flat_qasm3(cleaned, *, max_operations, max_depth, max_matrix
 
     if not seen_header:
         return None
-    return QuantumProgram(
-        qc,
-        "qiskit",
-        (
-            ("max_operations", max_operations),
-            ("max_depth", max_depth),
-            ("max_matrix_qubits", max_matrix_qubits),
-        ),
-    )
+    options = [("max_operations", max_operations), ("max_matrix_qubits", max_matrix_qubits)]
+    if max_depth is not None:
+        options.append(("max_depth", max_depth))
+    return QuantumProgram(qc, "qiskit", tuple(options))
 
 
 def _import_structured_qasm(
@@ -1374,14 +1392,14 @@ def _import_structured_qasm(
         return res
 
     names, nodes, pending = set(), 0, [(tree, 0)]
-    max_ast_depth = max_depth + 16
+    max_ast_depth = None if max_depth is None else max_depth + 16
     max_ast_nodes = max_operations * 16
     while pending:
         node, depth = pending.pop()
         if not isinstance(node, ast.QASMNode):
             continue
         nodes += 1
-        if depth > max_ast_depth or nodes > max_ast_nodes:
+        if (max_ast_depth is not None and depth > max_ast_depth) or nodes > max_ast_nodes:
             raise conversion_error(
                 "PROGRAM_WORK_LIMIT", "OpenQASM syntax tree exceeds depth/work budget."
             )
@@ -1528,10 +1546,10 @@ def compile_program(
     source=None,
     bindings=None,
     strategy="auto",
-    max_operations=100_000,
-    max_depth=64,
-    max_source_bytes=2_000_000,
-    max_output_bytes=2_000_000,
+    max_operations=None,
+    max_depth=None,
+    max_source_bytes=None,
+    max_output_bytes=None,
     max_matrix_qubits=None,
 ):
     """Compile a captured program, retaining supported native dynamic structure.
@@ -1545,15 +1563,13 @@ def compile_program(
     from .conversion import _format, convert
     from .program import QuantumProgram, detect_framework
 
-    for name, value_ in (
-        ("max_operations", max_operations),
-        ("max_source_bytes", max_source_bytes),
-        ("max_output_bytes", max_output_bytes),
-    ):
-        integer(value_, name, 1)
+    max_operations = resolve_operation_limit(max_operations)
+    max_source_bytes = resolve_serialization_limit(max_source_bytes)
+    max_output_bytes = resolve_serialization_limit(max_output_bytes)
     if max_matrix_qubits is not None:
         max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits", 1)
-    integer(max_depth, "max_depth")
+    if max_depth is not None:
+        max_depth = integer(max_depth, "max_depth")
     if not isinstance(strategy, str) or strategy not in {"auto", "native", "ir"}:
         raise conversion_error("PROGRAM_STRATEGY", "strategy must be auto, native or ir.")
     captured, import_options = None, {}
@@ -1566,7 +1582,9 @@ def compile_program(
             max_operations,
             integer(import_options.get("max_operations", max_operations), "max_operations", 1),
         )
-        max_depth = min(max_depth, integer(import_options.get("max_depth", max_depth), "max_depth"))
+        if import_options.get("max_depth") is not None:
+            captured_depth = integer(import_options["max_depth"], "max_depth")
+            max_depth = captured_depth if max_depth is None else min(max_depth, captured_depth)
         if import_options.get("max_matrix_qubits") is not None:
             captured_width = integer(import_options["max_matrix_qubits"], "max_matrix_qubits", 1)
             max_matrix_qubits = (

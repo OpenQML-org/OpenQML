@@ -16,7 +16,8 @@ def annotated_definition(operation, *, max_operations, max_depth, max_matrix_qub
     )
     from qiskit.circuit.library import UnitaryGate
 
-    max_operations, max_depth = int(max_operations), int(max_depth)
+    max_operations = int(max_operations)
+    max_depth = None if max_depth is None else int(max_depth)
     spent = 0
 
     def charge(amount):
@@ -27,25 +28,31 @@ def annotated_definition(operation, *, max_operations, max_depth, max_matrix_qub
             )
         spent += amount
 
-    def resolve(value, depth):
-        if depth > max_depth:
-            raise conversion_error(
-                "EXPANSION_LIMIT", "Deferred modifiers exceed max_depth.", location
-            )
-        charge(1)
-        if not isinstance(value, AnnotatedOperation):
-            if not isinstance(value, Gate) or value.num_clbits:
+    def resolve(value):
+        chain, active = [], set()
+        while isinstance(value, AnnotatedOperation):
+            if max_depth is not None and len(chain) >= max_depth:
                 raise conversion_error(
-                    "ANNOTATED_UNITARY", "Deferred modifiers require a unitary gate.", location
+                    "EXPANSION_LIMIT", "Deferred modifiers exceed max_depth.", location
                 )
-            if isinstance(value, UnitaryGate):
-                check_matrix_width(value.num_qubits, max_matrix_qubits, location)
-            definition = getattr(value, "_definition", None)
-            cost = max(1, len(definition.data)) if definition is not None else 1
-            charge(cost)
-            return value, cost
-        result, cost = resolve(value.base_op, depth + 1)
-        for modifier in value.modifiers:
+            if id(value) in active:
+                raise conversion_error("PROGRAM_CYCLE", "Cyclic deferred gate.", location)
+            active.add(id(value))
+            charge(1)
+            chain.append(value.modifiers)
+            value = value.base_op
+        charge(1)
+        if not isinstance(value, Gate) or value.num_clbits:
+            raise conversion_error(
+                "ANNOTATED_UNITARY", "Deferred modifiers require a unitary gate.", location
+            )
+        if isinstance(value, UnitaryGate):
+            check_matrix_width(value.num_qubits, max_matrix_qubits, location)
+        definition = getattr(value, "_definition", None)
+        cost = max(1, len(definition.data)) if definition is not None else 1
+        charge(cost)
+        result = value
+        for modifier in (modifier for layer in reversed(chain) for modifier in layer):
             charge(1)
             if isinstance(modifier, InverseModifier):
                 result = result.inverse()
@@ -92,7 +99,7 @@ def annotated_definition(operation, *, max_operations, max_depth, max_matrix_qub
         return result, cost
 
     try:
-        gate, _ = resolve(operation, 0)
+        gate, _ = resolve(operation)
         circuit = QuantumCircuit(gate.num_qubits)
         circuit.append(gate, circuit.qubits)
         return circuit

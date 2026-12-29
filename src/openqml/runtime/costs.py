@@ -8,7 +8,6 @@ Predictions and observed wall times are deliberately separate.
 import hashlib
 import math
 import time
-from bisect import bisect_right
 from collections import Counter, OrderedDict, deque
 from dataclasses import asdict, dataclass
 from threading import RLock
@@ -1184,35 +1183,32 @@ def select_cost(costs, policy):
     else:
         ordered = sorted(eligible, key=values.__getitem__)
         frontier = []
-        sky_c = []
-        sky_e = []
+        # Coordinate-compressed Fenwick tree of prefix minimum errors.
+        # Unlike insertion into a sorted Python list, each range query and
+        # update is logarithmic even for a wide nondominated frontier.
+        coordinates = {
+            c: i for i, c in enumerate(sorted({value[1] for value in values.values()}), start=1)
+        }
+        tree = [math.inf] * (len(coordinates) + 1)
         n_ord = len(ordered)
         idx = 0
         while idx < n_ord:
-            first_i = ordered[idx]
-            triple = values[first_i]
+            triple = values[ordered[idx]]
             group_end = idx + 1
             while group_end < n_ord and values[ordered[group_end]] == triple:
                 group_end += 1
-            c_val = triple[1]
-            e_val = triple[2]
-            pos = bisect_right(sky_c, c_val)
-            if pos == 0 or sky_e[pos - 1] > e_val:
+            coordinate = coordinates[triple[1]]
+            error = triple[2]
+            pos, best = coordinate, math.inf
+            while pos:
+                best = min(best, tree[pos])
+                pos -= pos & -pos
+            if best > error:
                 frontier.extend(ordered[idx:group_end])
-                if pos > 0 and sky_c[pos - 1] == c_val:
-                    sky_e[pos - 1] = e_val
-                    start_prune = pos
-                else:
-                    sky_c.insert(pos, c_val)
-                    sky_e.insert(pos, e_val)
-                    start_prune = pos + 1
-                end_prune = start_prune
-                sky_len = len(sky_e)
-                while end_prune < sky_len and sky_e[end_prune] >= e_val:
-                    end_prune += 1
-                if end_prune > start_prune:
-                    del sky_c[start_prune:end_prune]
-                    del sky_e[start_prune:end_prune]
+                pos = coordinate
+                while pos < len(tree):
+                    tree[pos] = min(tree[pos], error)
+                    pos += pos & -pos
             idx = group_end
 
     w0, w1, w2 = policy.time_weight, policy.cost_weight, policy.error_weight

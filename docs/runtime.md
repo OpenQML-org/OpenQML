@@ -114,6 +114,12 @@ Key scheduling contracts:
 - **Adaptive wall-time tracking**: recent completed numeric calls refine future wall-time forecasts within the same topology class without submitting extra calibration jobs.
 - **Budget reservations**: `BudgetLedger` atomically reserves quoted spend before numeric submissions (failed runs keep their reservation and never auto-resubmit). These are forecast reservations rather than reconciled cloud invoices.
 
+Whole-network scheduling retains the nondominated partial schedules after
+each stage, merging identical time, cost and error forecasts. It uses the
+active memory budget rather than a fixed beam width. Pass `max_states` to
+require a smaller frontier; exceeding it raises a resource error rather
+than returning a potentially infeasible schedule.
+
 Scheduling draws on [Qonductor](https://arxiv.org/abs/2408.04312) and [Qurator](https://arxiv.org/abs/2604.05505) using direct finite Pareto enumeration with augmented Chebyshev scoring.
 
 ## Backend registration and memory limits

@@ -230,3 +230,38 @@ def test_auto_compiler_handles_runtime_addresses_with_io_limits():
         for limits in ({"max_source_bytes": 16}, {"max_output_bytes": 24}):
             with pytest.raises(oq.ConversionError, match="LIMIT"):
                 oq.compile_program(text, target="openqasm3", strategy=strategy, **limits)
+
+
+def test_native_compiler_deep_gate_definitions_use_explicit_continuations():
+    qiskit = pytest.importorskip("qiskit")
+    pytest.importorskip("openqasm3")
+    from qiskit.circuit import Gate
+    from qiskit.circuit.library import XGate
+
+    child = XGate()
+    for depth in range(1100):
+        parent = Gate(f"nested_gate_{depth}", 1, [])
+        definition = qiskit.QuantumCircuit(1)
+        definition.append(child, [0])
+        parent.definition = definition
+        child = parent
+    circuit = qiskit.QuantumCircuit(1)
+    circuit.append(child, [0])
+    result = oq.compile_program(circuit, target="openqasm3", strategy="native")
+    assert result.route == "native_openqasm3"
+    imported = oq.convert(result.value, target="ir", source_options={"parser": "builtin"}).value
+    assert oq.expectation(imported, oq.PauliString("Z")) == pytest.approx(-1)
+    with pytest.raises(oq.ConversionError, match="PROGRAM_DEPTH"):
+        oq.compile_program(circuit, target="openqasm3", strategy="native", max_depth=64)
+    with pytest.raises(oq.ConversionError, match="PROGRAM_WORK_LIMIT"):
+        oq.compile_program(circuit, target="openqasm3", strategy="native", max_operations=100)
+
+
+def test_portable_compile_program_preserves_deep_native_ir_budget():
+    source = "OPENQASM 3; qubit q; bit c; c=1;\n" + "if (c == true) {\n" * 180
+    source += "x q;\n" + "}\n" * 180
+    ir = oq.convert(source, target="ir", source_options={"parser": "builtin"}).value
+    result = oq.compile_program(ir, target="openqasm3", strategy="ir")
+    assert result.value.count("if (") == 180
+    with pytest.raises(oq.ConversionError, match="max_depth"):
+        oq.compile_program(ir, target="openqasm3", strategy="ir", max_depth=64)
