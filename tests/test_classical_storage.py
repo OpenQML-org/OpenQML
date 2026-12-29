@@ -275,3 +275,19 @@ def test_aer_reports_stored_classical_memory_without_a_source_measurement():
     circuit = oq.Circuit(1).h(0).classical_set(1, 1)
     if oq.sample(circuit, backend=oq.AerBackend(), shots=31) != {"01": 31}:
         pytest.fail("Unexpected result.")
+
+
+def test_storage_definite_assignment_supports_deep_control_tree():
+    qiskit, _, _ = _sdk()
+    from qiskit.circuit import IfElseOp
+
+    from openqml.interop.adapters._qiskit_storage import _Storage
+
+    body = qiskit.QuantumCircuit(1, 1)
+    body.x(0)
+    for _ in range(180):
+        parent = qiskit.QuantumCircuit(1, 1)
+        parent.append(IfElseOp((parent.clbits[0], 1), body), [0], [0], copy=False)
+        body = parent
+    if _Storage(body, 1000).bits != 1:
+        pytest.fail("Storage analysis changed the number of bits.")

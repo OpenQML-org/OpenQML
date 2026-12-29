@@ -747,7 +747,7 @@ class ShiftPlan:
     parameters: tuple | None = None
     backend: object = "auto"
     max_qubits: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_branches: int = 256
     seed: int | None = None
     coalesce: bool | None = None
@@ -771,11 +771,14 @@ class ShiftPlan:
         names = _names(self.parameters, symbols)
         obs = _observables(self.observables, self.circuit.num_qubits, label="Shift")
         size = integer(self.max_reuse_rows, "max_reuse_rows", 1)
-        ExecutionOptions(self.max_qubits, self.max_memory_mb, self.seed, self.max_branches)
+        options = ExecutionOptions(
+            self.max_qubits, self.max_memory_mb, self.seed, self.max_branches
+        )
+        object.__setattr__(self, "max_memory_mb", options.max_memory_mb)
         source = self.circuit
         if source.has_runtime_control and names:
             work = get_compute_kernel()._prepare_budget(self.max_memory_mb).max_bytes // 256
-            source = flatten_static_control(source, max_work=min(100_000, work))
+            source = flatten_static_control(source, max_work=work)
         tensor = isinstance(self.backend, str) and self.backend in {"torch", "jax"}
         backend = self.backend if tensor else get_backend(self.backend)
         if not tensor:

@@ -69,7 +69,7 @@ class QuantumLayer(LayerSpecMixin):
         observables=None,
         *,
         max_qubits=None,
-        max_memory_mb=256,
+        max_memory_mb=None,
         backend=None,
         batch_chunk_size=None,
         checkpoint_interval=None,

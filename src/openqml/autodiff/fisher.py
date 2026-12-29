@@ -33,7 +33,7 @@ class QuantumFisherPlan:
     parameters: tuple | None = None
     state_damping: float = 1e-4
     max_qubits: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_branches: int = 256
     max_work: int = 1_000_000
     _plans: tuple = field(init=False, repr=False)

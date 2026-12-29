@@ -179,7 +179,7 @@ class LayerSpec(_LayerJSON):
 
         return certify_class(self, bindings, **options)
 
-    def metric_plan(self, *, max_qubits=None, max_memory_mb=256):
+    def metric_plan(self, *, max_qubits=None, max_memory_mb=None):
         """Prepare pure-state geometry in this layer's ordered weight coordinates."""
         from ..autodiff.geometry import QuantumMetricPlan
 

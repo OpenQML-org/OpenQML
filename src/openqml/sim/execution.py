@@ -1601,7 +1601,7 @@ class ExpectationPlan:
     max_nodes: int = 10_000
     max_work: int = 100_000
     max_operations: int = 100_000
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_dense_batch: int = 32
     groups: tuple = field(init=False)
     dense_batches: tuple = field(init=False)

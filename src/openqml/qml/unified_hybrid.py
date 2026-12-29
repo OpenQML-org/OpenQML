@@ -23,6 +23,7 @@ import numpy as np
 
 from .._shape import circuit_dimensions
 from ..autodiff.adjoint import AdjointPlan
+from ..compute.kernel import memory_budget
 from ..errors import MissingDependencyError, ValidationError
 from ..ir.core import Circuit, Parameter
 from ..ir.observables import PauliString
@@ -172,7 +173,7 @@ class UnifiedHybridLayer:
         *,
         init_weights: np.ndarray | None = None,
         max_qubits: int | None = None,
-        max_memory_mb: float = 256.0,
+        max_memory_mb: float | None = None,
         seed: int | None = None,
     ) -> None:
         if not isinstance(circuit, Circuit):
@@ -194,7 +195,7 @@ class UnifiedHybridLayer:
         self.num_weights = len(self.weight_parameters)
         self.num_outputs = len(self.observables)
         self.max_qubits = max_qubits
-        self.max_memory_mb = float(max_memory_mb)
+        self.max_memory_mb = memory_budget(max_memory_mb)
 
         self.plan = _get_adjoint_plan(
             self.circuit,
@@ -235,7 +236,7 @@ class UnifiedHybridLayer:
         *,
         seed: int | None = None,
         max_qubits: int | None = None,
-        max_memory_mb: float = 256.0,
+        max_memory_mb: float | None = None,
     ) -> UnifiedHybridLayer:
         """Build a standard cached hybrid layer from pure ML dimensions `(dim, depth)`."""
         if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
@@ -749,7 +750,7 @@ class UniversalHybridConfig:
     task: str = "regression"
     use_residual: bool = True
     include_entangling_obs: bool = True
-    max_memory_mb: float = 256.0
+    max_memory_mb: float | None = None
     seed: int | None = None
 
     def __post_init__(self) -> None:

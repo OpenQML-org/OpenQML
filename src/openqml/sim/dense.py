@@ -1401,7 +1401,7 @@ def _evolve_unitary(
     checkpoint_interval,
     *,
     fusion=True,
-    max_memory_mb=256,
+    max_memory_mb=None,
 ):
     if checkpoint_interval == "adjoint":
         from ._reversible import evolve_reversible
@@ -1495,7 +1495,7 @@ def statevector(
     backend: str = "auto",
     like=None,
     max_qubits: int | None = None,
-    max_memory_mb: float = 256,
+    max_memory_mb: float | None = None,
     batch_shape=None,
     checkpoint_interval=None,
     fusion=True,
@@ -1508,6 +1508,8 @@ def statevector(
     to retain fewer activations. Set it to "adjoint" to reconstruct states by inverse gates.
     """
     _require_circuit(circuit)
+    if max_memory_mb is None:
+        max_memory_mb = memory_budget()
     if bindings is not None:
         _require_mapping(bindings)
     if type(fusion) is not bool:
@@ -1977,7 +1979,7 @@ def _native_sparse_readouts(
     max_branches,
     *,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
 ):
     """Use native differentiable factors only when even one dense row cannot fit."""
     bindings = {} if bindings is None else bindings
@@ -2183,7 +2185,7 @@ def expectations(
                 and numpy_dev.capabilities.gates == UNITARY_GATES
                 and all(op.name in UNITARY_GATES for op in circuit.operations)
             ):
-                budget = get_compute_kernel()._prepare_budget(limits.get("max_memory_mb", 256))
+                budget = get_compute_kernel()._prepare_budget(limits.get("max_memory_mb"))
                 bind_map = {} if bindings is None else bindings
                 is_batched = batch_shape is not None or any(np.ndim(v) for v in bind_map.values())
                 if not is_batched:
@@ -2234,7 +2236,7 @@ def expectations(
                         "Circuit parameter batch shapes cannot be broadcast together."
                     ) from exc
                 count = math.prod(shape)
-                budget = get_compute_kernel()._prepare_budget(limits.get("max_memory_mb", 256))
+                budget = get_compute_kernel()._prepare_budget(limits.get("max_memory_mb"))
                 if 8 * count * (len(bindings) + len(observables)) > budget.max_bytes:
                     raise ResourceError("Automatic readout batch exceeds max_memory_mb.")
                 if not count:
@@ -2365,7 +2367,7 @@ def execute(
     shots=None,
     seed=None,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
     max_branches=256,
     max_loop_steps=100_000,
     classical_bits=None,
@@ -2401,7 +2403,7 @@ def _execute(
     shots=None,
     seed=None,
     max_qubits=None,
-    max_memory_mb=256,
+    max_memory_mb=None,
     max_branches=256,
     max_loop_steps=100_000,
     classical_bits=None,
@@ -2421,6 +2423,7 @@ def _execute(
     from ..runtime.backends import ExecutionOptions, get_backend
 
     options = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
+    max_memory_mb = options.max_memory_mb
     if shots is not None or counts_only:
         shots = validate_shots(shots)
     classical_bits = validate_classical_bits(circuit, classical_bits)

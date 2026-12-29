@@ -11,6 +11,7 @@ from ._channel_validation import _check_identity, _density, _operators
 from ._classifier import QuantumStateClassifier
 from ._native_dense import adjoint, hermitian
 from ._state_workspace import budget_bytes, require_bytes
+from .channel_program import QuantumChannelProgram, QuantumChannelStep
 from .quantum_error_mitigation_petz_recovery import PetzBayesianRetrodictionEngine
 from .state_sequence import QuantumSequenceOutput
 
@@ -18,12 +19,21 @@ from .state_sequence import QuantumSequenceOutput
 class QuantumChannelReadout:
     """Joint Born readout learned from a fitted classifier's Bures prototypes.
 
-    Operators act in the order supplied. The Petz map uses the empirical
-    mixture of the training prototypes as its reference. The compiled effects
-    include both the forward channel and recovery, in the Heisenberg picture.
+    Use a QuantumChannelProgram for arbitrary local CPTP evolution, including
+    changes to the live register structure. The legacy unitaries/kraus arguments
+    describe a single register with all unitaries preceding one noise channel.
+    Recovery and compiled effects use the adjoint of the complete process without
+    expanding the Cartesian product of its Kraus families.
     """
 
-    def __init__(self, classifier: QuantumStateClassifier, *, unitaries, kraus):
+    def __init__(
+        self,
+        classifier: QuantumStateClassifier,
+        *,
+        unitaries=None,
+        kraus=None,
+        program: QuantumChannelProgram | None = None,
+    ):
         if not isinstance(classifier, QuantumStateClassifier) or not hasattr(
             classifier, "_centers"
         ):
@@ -31,58 +41,69 @@ class QuantumChannelReadout:
         k = self._kernels = classifier._kernels
         self.classes_ = classifier.classes_.copy()
         dim = self._dim = classifier._centers.shape[-1]
-        gates = _operators(unitaries, "unitaries", dim, square=True)
-        noise = _operators(kraus, "Kraus operators", dim, square=False)
-        out = self._out = noise.shape[-2]
         self._budget = budget_bytes(classifier.max_memory_mb)
-        self._workspace = 16 * (
-            (20 + 8 * len(self.classes_)) * max(out, dim) ** 2
-            + 8 * len(noise) * out * dim
-            + 3 * gates.size
-        )
-        require_bytes(self._workspace, self._budget, "Channel and joint measurement")
-        unitary = k.eye(dim)
-        for gate in gates:
-            u = k.array(gate)
-            _check_identity(
-                k.host(k.matmul(adjoint(u), u)), "Each evolution operator must be unitary."
+        if k.device is not None:
+            available, _ = k.xp.cuda.mem_get_info(k.device)
+            self._budget = min(self._budget, available)
+        if program is None:
+            if unitaries is None or kraus is None:
+                raise ValidationError(
+                    "Provide a channel program or both unitaries and Kraus operators."
+                )
+            gates = _operators(unitaries, "unitaries", dim, square=True)
+            noise = _operators(kraus, "Kraus operators", dim, square=False)
+            require_bytes(
+                3 * noise.nbytes + 64 * dim**2 + gates.nbytes, self._budget, "Legacy channel"
             )
-            unitary = k.matmul(u, unitary)
-        forward = self._forward = k.matmul(k.array(noise), unitary)
-        _check_identity(
-            k.host(k.matmul(adjoint(forward), forward).sum(axis=0)),
-            "Kraus operators must define a trace-preserving channel.",
-        )
+            unitary = k.eye(dim)
+            for gate in gates:
+                u = k.array(gate)
+                _check_identity(
+                    k.host(k.matmul(adjoint(u), u)), "Each evolution operator must be unitary."
+                )
+                unitary = k.matmul(u, unitary)
+            forward = k.host(k.matmul(k.array(noise), unitary))
+            program = QuantumChannelProgram(
+                {"state": dim},
+                [QuantumChannelStep(("state",), {"state": noise.shape[-2]}, forward)],
+                max_memory_mb=classifier.max_memory_mb,
+            )
+        elif unitaries is not None or kraus is not None:
+            raise ValidationError(
+                "Do not combine a channel program with the legacy channel arguments."
+            )
+        if not isinstance(program, QuantumChannelProgram) or program.input_dim != dim:
+            raise ValidationError(
+                "The channel program must match the classifier's input dimension."
+            )
+        out = self._out = program.output_dim
+        local_workspace = 16 * (20 + 8 * len(self.classes_)) * max(out, dim) ** 2
+        self._channel = program._bind(k, self._budget - local_workspace, len(self.classes_))
+        self._workspace = local_workspace + self._channel.workspace_bytes
+
         priors = k.array(classifier._priors[:, None, None])
         weighted = priors * classifier._centers
         sigma = self._sigma = hermitian(weighted.sum(axis=0))
-        output = k.kraus(sigma, forward)
+        output = self._channel.forward(sigma)
         roots = PetzBayesianRetrodictionEngine.herm_sqrt_inv
         tolerance = np.finfo(float).eps * max(dim, out)
         root, inv = roots(k.host(sigma), tol=tolerance)
         _, inv_out = roots(k.host(output), tol=tolerance)
+        self._root, self._inv_out = k.array(root), k.array(inv_out)
 
         # Square-root POVM. Allocate any unobserved subspace by the empirical prior.
         effects = k.sandwich(k.array(inv), weighted)
         self._effects = hermitian(effects + priors * (k.eye(dim) - effects.sum(axis=0)))
-        # Petz recovery on the support. The complement prepares sigma. Keeping
-        # that term factored avoids a product of the two support ranks in storage.
-        reverse = self._reverse = k.matmul(
-            k.matmul(k.array(root), adjoint(forward)), k.array(inv_out)
-        )
-        self._missing = hermitian(k.eye(out) - k.matmul(adjoint(reverse), reverse).sum(axis=0))
+        # R(X) = sqrt(sigma) E*(N^-1/2 X N^-1/2) sqrt(sigma),
+        # extended on the complement of N = E(sigma) by preparing sigma.
+        self._missing = hermitian(k.eye(out) - k.sandwich(self._inv_out, output))
         if np.linalg.eigvalsh(k.host(self._missing))[0] < -1e-8:
             raise NumericalError("Ill-conditioned Petz support.")
-
-        def pullback(operators, observables):
-            total = k.sandwich(adjoint(operators[0]), observables)
-            for op in operators[1:]:
-                total += k.sandwich(adjoint(op), observables)
-            return hermitian(total)
-
-        recovered = pullback(reverse, self._effects)
+        recovered = k.sandwich(
+            self._inv_out, self._channel.forward(k.sandwich(self._root, self._effects))
+        )
         recovered += k.born(sigma, self._effects).reshape(-1, 1, 1) * self._missing
-        self._compiled = pullback(forward, recovered)
+        self._compiled = self._channel.backward(recovered)
         for family in (self._effects, self._compiled):
             host = k.host(family)
             _check_identity(host.sum(axis=0), "Measurement effects must sum to the identity.")
@@ -104,16 +125,17 @@ class QuantumChannelReadout:
         return self._kernels.host(self._compiled).copy()
 
     def evolve(self, state) -> np.ndarray:
-        """Apply the ordered unitaries followed by the supplied CPTP noise."""
+        """Apply the entire ordered quantum process."""
         k = self._kernels
-        return k.host(k.kraus(k.array(_density(state, self._dim)), self._forward))
+        return k.host(self._channel.forward(k.array(_density(state, self._dim))))
 
     def recover(self, state) -> np.ndarray:
         """Retrodict an input density matrix with the trace-preserving Petz map."""
         k = self._kernels
         rho = k.array(_density(state, self._out))
         weight = k.born(rho, self._missing)[0, 0]
-        return k.host(hermitian(k.kraus(rho, self._reverse) + weight * self._sigma))
+        recovered = k.sandwich(self._root, self._channel.backward(k.sandwich(self._inv_out, rho)))
+        return k.host(hermitian(recovered + weight * self._sigma))
 
     def probabilities(self, state) -> np.ndarray:
         """Evaluate the composed channel and measurement in one Born contraction."""

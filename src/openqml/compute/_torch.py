@@ -8,8 +8,10 @@ from torch._dynamo.guards import install_guard
 from torch._dynamo.source import GlobalStateSource
 from torch._guards import TracingContext
 
+from ..errors import ResourceError
 from .kernel import (
     ComputeKernel,
+    _available_memory,
     _byte_budget,
     _ByteBudget,
     _current_kernel,
@@ -170,6 +172,14 @@ def _policy_snapshot():
 
 @torch._dynamo.assume_constant_result
 def _budget_snapshot(requested, cap):
+    if requested is None:
+        if cap is not None:
+            requested = cap
+        else:
+            available = _available_memory() // 2
+            if available < 1:
+                raise ResourceError("No automatic memory workspace is available.")
+            requested = available / 2**20
     requested = _positive(requested, "max_memory_mb")
     return tuple(_byte_budget(requested if cap is None else min(requested, cap)))
 
@@ -199,7 +209,12 @@ class _GraphKernel(ComputeKernel):
     def _source_id(self):
         return guarded_kernel_identity()
 
-    def _prepare_budget(self, requested=256):
+    def memory_budget(self, requested=None):
+        if requested is None:
+            return self._prepare_budget().memory_mb
+        return super().memory_budget(requested)
+
+    def _prepare_budget(self, requested=None):
         return _ByteBudget(*_budget_snapshot(requested, self._policy.max_memory_mb))
 
     def plan(self, namespace, key, build):

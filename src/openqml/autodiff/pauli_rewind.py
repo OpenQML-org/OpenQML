@@ -123,7 +123,7 @@ class PauliRewindPlan:
         *,
         max_terms: int = 100_000,
         max_work: int = 50_000_000,
-        max_memory_mb: float = 256,
+        max_memory_mb: float | None = None,
         max_operations: int = 100_000,
         backend: Literal["auto", "python", "rust"] = "auto",
         workers: int | None = None,

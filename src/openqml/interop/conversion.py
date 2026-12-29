@@ -14,6 +14,7 @@ from ..errors import (
     _require_mapping,
     conversion_error,
 )
+from ..ir._serialization import resolve_operation_limit, resolve_serialization_limit
 from ..ir.compiler import _check_circuit_limits, _operation_location
 from ..ir.core import CHANNEL_GATES, UNITARY_GATES, Circuit, _require_circuit, integer
 from ._qasm import _QASM_KEYWORDS
@@ -340,16 +341,27 @@ def _diagnose_checked(
     circuit: Circuit,
     target: str,
     *,
-    max_operations=100_000,
-    max_depth=64,
-    max_output_statements=100_000,
-    max_output_bytes=2_000_000,
+    max_operations=None,
+    max_depth=None,
+    max_output_statements=None,
+    max_output_bytes=None,
     already_checked_limits=False,
     already_bound=False,
     already_flattened=False,
     check_qasm_output=True,
     collect_json=False,
 ):
+    max_operations = resolve_operation_limit(max_operations)
+    max_output_statements = (
+        resolve_operation_limit()
+        if max_output_statements is None
+        else integer(max_output_statements, "max_output_statements", 1)
+    )
+    max_output_bytes = (
+        resolve_serialization_limit()
+        if max_output_bytes is None
+        else integer(max_output_bytes, "max_output_bytes", 1)
+    )
     if not already_checked_limits:
         try:
             _check_circuit_limits(circuit, max_operations=max_operations, max_depth=max_depth)
@@ -546,16 +558,16 @@ def diagnose(
     circuit: Circuit,
     target: str,
     *,
-    max_operations=100_000,
-    max_depth=64,
-    max_output_statements=100_000,
-    max_output_bytes=2_000_000,
+    max_operations=None,
+    max_depth=None,
+    max_output_statements=None,
+    max_output_bytes=None,
 ) -> tuple[Diagnostic, ...]:
     """Check representability without importing any optional framework."""
     _require_circuit(circuit)
     target = _format(target)
-    integer(max_output_statements, "max_output_statements", 1)
-    integer(max_output_bytes, "max_output_bytes", 1)
+    if max_depth is None and target in _SDK_TARGETS | _QASM_TARGETS:
+        max_depth = 64
     diagnostics, _ = _diagnose_checked(
         circuit,
         target,
@@ -599,11 +611,19 @@ class ConversionPlan:
     parameter_map: dict[str, str] = field(default_factory=dict)
     optimization: Any = None
     prepared_circuit: Circuit | None = field(default=None, repr=False)
-    max_operations: int = 100_000
-    max_depth: int = 64
-    max_output_statements: int = 100_000
-    max_output_bytes: int = 2_000_000
+    max_operations: int = field(default_factory=resolve_operation_limit)
+    max_depth: int | None = None
+    max_output_statements: int = field(default_factory=resolve_operation_limit)
+    max_output_bytes: int = field(default_factory=resolve_serialization_limit)
     portable: bool = False
+
+    def __post_init__(self):
+        if (
+            self.max_depth is None
+            and not self.portable
+            and self.target_format in _SDK_TARGETS | _QASM_TARGETS
+        ):
+            object.__setattr__(self, "max_depth", 64)
 
     @property
     def preparation_complete(self):
@@ -999,20 +1019,29 @@ def _plan_conversion(
     source_options=None,
     optimize=False,
     optimization_options=None,
-    max_operations=100_000,
-    max_depth=64,
-    max_output_statements=100_000,
-    max_output_bytes=2_000_000,
+    max_operations=None,
+    max_depth=None,
+    max_output_statements=None,
+    max_output_bytes=None,
     portable=False,
     _collect_output=False,
 ) -> ConversionPlan:
     from .portable import _TARGETS, PortableProgram
     from .program import QuantumProgram, detect_framework
 
-    max_operations = integer(max_operations, "max_operations", 1)
-    max_depth = integer(max_depth, "max_depth")
-    max_output_statements = integer(max_output_statements, "max_output_statements", 1)
-    max_output_bytes = integer(max_output_bytes, "max_output_bytes", 1)
+    max_operations = resolve_operation_limit(max_operations)
+    if max_depth is not None:
+        max_depth = integer(max_depth, "max_depth")
+    max_output_statements = (
+        resolve_operation_limit()
+        if max_output_statements is None
+        else integer(max_output_statements, "max_output_statements", 1)
+    )
+    max_output_bytes = (
+        resolve_serialization_limit()
+        if max_output_bytes is None
+        else integer(max_output_bytes, "max_output_bytes", 1)
+    )
     if type(optimize) is not bool:
         raise ValidationError("optimize must be a boolean.")
     if type(portable) is not bool:
@@ -1065,6 +1094,11 @@ def _plan_conversion(
     if source is None:
         source = detect_framework(value)
     source, target = _format(source), _format(target)
+    if max_depth is None and (
+        source in _SDK_TARGETS | _QASM_TARGETS
+        or (not portable and target in _SDK_TARGETS | _QASM_TARGETS)
+    ):
+        max_depth = 64
     if portable and target not in _TARGETS:
         raise ValidationError("Portable export requires a native target.")
     source_options = {} if source_options is None else dict(source_options)
@@ -1097,8 +1131,13 @@ def _plan_conversion(
             ("max_operations", max_operations, 1),
             ("max_depth", max_depth, 0),
         ):
-            source_options[name] = min(
-                integer(source_options.get(name, bound), name, minimum), bound
+            if bound is None:
+                if name in source_options and source_options[name] is not None:
+                    source_options[name] = integer(source_options[name], name, minimum)
+                continue
+            chosen = source_options.get(name)
+            source_options[name] = (
+                bound if chosen is None else min(integer(chosen, name, minimum), bound)
             )
     frontend_notes = ()
     program = None
@@ -1134,7 +1173,7 @@ def _plan_conversion(
             integer(source_options["max_depth"], "max_depth")
         if source_options.get("max_matrix_qubits") is not None:
             integer(source_options["max_matrix_qubits"], "max_matrix_qubits", 1)
-        if "max_include_depth" in source_options:
+        if source_options.get("max_include_depth") is not None:
             integer(source_options["max_include_depth"], "max_include_depth")
         if parser == "qiskit" or native_only:
             program = QuantumProgram.from_qasm(value, version=int(source[-1]), **source_options)
@@ -1432,10 +1471,10 @@ def plan_conversion(
     source_options=None,
     optimize=False,
     optimization_options=None,
-    max_operations=100_000,
-    max_depth=64,
-    max_output_statements=100_000,
-    max_output_bytes=2_000_000,
+    max_operations=None,
+    max_depth=None,
+    max_output_statements=None,
+    max_output_bytes=None,
     portable=False,
 ) -> ConversionPlan:
     """Import and prepare a conversion; report all known target incompatibilities."""
@@ -1465,10 +1504,10 @@ def convert(
     source_options=None,
     optimize=False,
     optimization_options=None,
-    max_operations=100_000,
-    max_depth=64,
-    max_output_statements=100_000,
-    max_output_bytes=2_000_000,
+    max_operations=None,
+    max_depth=None,
+    max_output_statements=None,
+    max_output_bytes=None,
     portable=False,
 ) -> ConversionResult:
     """Import -> prepare -> export, rejecting unsupported semantics explicitly."""

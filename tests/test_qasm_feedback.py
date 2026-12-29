@@ -401,3 +401,34 @@ def test_switch_rejects_duplicate_or_invalid_arms(arms):
             target="ir",
             source_options={"parser": "builtin"},
         )
+
+
+@pytest.mark.parametrize(
+    "clause,expected",
+    [
+        ("(" * 1200 + "!c" + ")" * 1200, "0"),
+        ("(" * 1200 + "c" + ")" * 1200, "1"),
+        (" && ".join(["c"] * 4100), "1"),
+    ],
+)
+def test_classical_expressions_use_work_budget_not_fixed_syntax_ceiling(clause, expected):
+    source = "OPENQASM 3; qubit q; bit c; c = 1; if (" + clause + ") {x q;} c=measure q;"
+    circuit = convert(source, target="ir", source_options={"parser": "builtin"}).value
+    if sample(circuit, 5) != {expected: 5}:
+        pytest.fail("Conditional computation changed.")
+
+
+def test_nested_custom_includes_use_source_budget_and_explicit_depth(tmp_path):
+    from openqml.interop._qasm import expand_includes
+
+    for i in range(150):
+        text = f'include "f{i + 1}.inc";' if i < 149 else "x q;"
+        (tmp_path / f"f{i}.inc").write_text(text, encoding="utf-8")
+    source = 'OPENQASM 3; qubit q; include "f0.inc";'
+    if "x q;" not in expand_includes(source, (tmp_path,), 3, 100_000, None):
+        pytest.fail("Nested include contents lost.")
+    with pytest.raises(ConversionError, match="INCLUDE_DEPTH_LIMIT"):
+        expand_includes(source, (tmp_path,), 3, 100_000, 16)
+    (tmp_path / "f149.inc").write_text('include "f0.inc";', encoding="utf-8")
+    with pytest.raises(ConversionError, match="INCLUDE_CYCLE"):
+        expand_includes(source, (tmp_path,), 3, 100_000, None)

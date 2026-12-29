@@ -89,7 +89,7 @@ class BackendCapabilities:
 @dataclass(frozen=True)
 class ExecutionOptions:
     max_qubits: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     seed: int | None = None
     max_branches: int = 256
 

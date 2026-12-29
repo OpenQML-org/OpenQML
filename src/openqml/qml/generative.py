@@ -25,7 +25,7 @@ class BornCircuitPlan:
     depth: int = 2
     reupload: bool = True
     max_operations: int | None = None
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     spec: LayerSpec = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -218,7 +218,7 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
 
 
 def shifted_tokens(
-    tokens, classes, *, backend="numpy", like=None, mask=None, reset_mask=None, max_memory_mb=256
+    tokens, classes, *, backend="numpy", like=None, mask=None, reset_mask=None, max_memory_mb=None
 ):
     classes = integer(classes, "classes", 2)
     ops = _TensorOps(backend, like)

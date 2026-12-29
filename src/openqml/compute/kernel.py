@@ -840,17 +840,24 @@ class ComputeKernel:
             byte_map = self._telemetry_bytes
             byte_map[op] = byte_map.get(op, 0) + nbytes
 
-    def memory_budget(self, requested):
-        requested = _positive(requested, "max_memory_mb")
+    def memory_budget(self, requested=None):
         cap = self.policy.max_memory_mb
+        if requested is None:
+            if cap is not None:
+                return cap
+            available = _available_memory() // 2
+            if available < 1:
+                raise ResourceError("No automatic memory workspace is available.")
+            return available / 2**20
+        requested = _positive(requested, "max_memory_mb")
         return requested if cap is None else min(requested, cap)
 
-    def _prepare_budget(self, requested=256):
+    def _prepare_budget(self, requested=None):
         if type(requested) in (int, float) and requested == 256:
             return self._default_budget
         return _byte_budget(self.memory_budget(requested))
 
-    def admit(self, elements, max_memory_mb=256, *, itemsize=16, work=0, max_work=None):
+    def admit(self, elements, max_memory_mb=None, *, itemsize=16, work=0, max_work=None):
         # Common eager/static dimensions need neither ABC dispatch nor repeated
         # float-to-byte conversion. Symbolic/native integers use the checked path.
         if (
@@ -1883,16 +1890,21 @@ def compute_operation(function):
     return call
 
 
-def memory_budget(requested):
+def memory_budget(requested=None):
     """Apply the shared ceiling to a caller's operation-specific workspace."""
     return get_compute_kernel().memory_budget(requested)
 
 
 def _available_memory():
-    """Host availability constrained by any applicable Linux cgroup limit."""
+    """Host availability constrained by any applicable OS resource limit."""
     import psutil
 
     available = int(psutil.virtual_memory().available)
+    return _cgroup_available_memory(available) if sys.platform.startswith("linux") else available
+
+
+def _cgroup_available_memory(available):
+    """Resolve inherited Linux cgroup limits independently of host discovery."""
     groups = [
         (Path("/sys/fs/cgroup"), "memory.max", "memory.current"),
         (Path("/sys/fs/cgroup/memory"), "memory.limit_in_bytes", "memory.usage_in_bytes"),

@@ -6,6 +6,7 @@ import ast
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import openqml.finance as finance
@@ -269,3 +270,55 @@ def test_clopper_pearson_extreme_tails_do_not_round_to_zero_or_one():
         pytest.fail("Inaccurate lower binomial tail.")
     if not math.isclose(betainc(70, 31, 1 - upper), alpha / 2, rel_tol=1e-9, abs_tol=0):
         pytest.fail("Inaccurate upper binomial tail.")
+
+
+def test_portfolio_accepts_user_defined_exposure_matrix_and_heterogeneous_bounds():
+    from scipy.optimize import LinearConstraint
+
+    from openqml.finance.dropin import QuantPortfolioOptimizer
+
+    opt = QuantPortfolioOptimizer(
+        risk_aversion=1.0, max_weight=1, min_weight=0, turnover_penalty=0.01
+    )
+    result = opt.optimize(
+        cov=np.eye(4) * 0.1,
+        expected_returns=[0.16, 0.02, 0.06, -0.09],
+        prev_weights=[0.4, 0.2, 0.3, 0.1],
+        asset_bounds=([-0.3, 0, 0, -0.4], [0.9, 0.65, 0.8, 0.4]),
+        linear_constraints=[
+            LinearConstraint([[1, 1, 0, 0], [1, 1, 1, 1]], [0.45, 1], [0.45, 1]),
+            LinearConstraint([[0, 0, 1, -1]], [0.6], [np.inf]),
+        ],
+    )
+    w = result.weights
+    if not (np.isclose(w.sum(), 1) and np.isclose(w[0] + w[1], 0.45) and w[2] - w[3] >= 0.6 - 1e-7):
+        pytest.fail("User exposure constraints were not preserved.")
+    if not w[3] < 0 or result.is_quantum_path:
+        pytest.fail("Custom bounded allocation or provenance is incorrect.")
+
+
+@pytest.mark.parametrize("search_budget", [100, 1])
+def test_mixed_portfolio_respects_cardinality_and_group_exposures(search_budget):
+    from scipy.optimize import LinearConstraint
+
+    from openqml.finance.dropin import QuantPortfolioOptimizer
+
+    opt = QuantPortfolioOptimizer(
+        risk_aversion=1,
+        max_weight=1,
+        min_weight=0,
+        turnover_penalty=0,
+        cardinality=2,
+        max_exact_states=search_budget,
+    )
+    constraints = LinearConstraint([[1, 1, 0, 0], [0, 0, 1, 1]], [0.4, 0.6], [0.4, 0.6])
+    result = opt.optimize(
+        cov=np.eye(4) * 0.1,
+        expected_returns=[0.12, 0.15, 0.02, 0.07],
+        asset_bounds=([0.1, 0.1, 0.1, 0.1], [0.9, 0.9, 0.9, 0.9]),
+        linear_constraints=constraints,
+    )
+    if not np.allclose(result.weights, [0, 0.4, 0, 0.6], atol=1e-7):
+        pytest.fail("Mixed allocation failed to find the feasible optimal support.")
+    with pytest.raises(ValidationError, match="No portfolio"):
+        opt.optimize(cov=np.eye(4), asset_bounds=(0.1, 0.3), linear_constraints=constraints)

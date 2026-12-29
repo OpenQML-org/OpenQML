@@ -55,8 +55,6 @@ _NATIVE_EXECUTION_MODES = frozenset(
 _READOUT_POOLING_MODES = frozenset({"none", "mean", "sum", "first", "pair-invariant"})
 _INPUT_LIFT_MODES = frozenset({"none", "graph-pairs"})
 _INITIALIZERS = frozenset({"normal", "zeros", "ones", "quantum"})
-_GRAPH_PAIR_OPS = frozenset({"pair-graph", "pointwise", "born"})
-_STREAMING_PREFIX_OPS = frozenset({"quantum-memory", "pointwise", "quantum-kan"})
 
 
 def _make_op(name: str, qubits: tuple[int, ...], params: tuple) -> Operation:
@@ -574,19 +572,16 @@ def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
 def _resolve_projection_plan(
     a: int, b: int, bond_dimension: int, max_memory_mb: float, projection_policy: str
 ):
-    plan = None
-    if projection_policy != "dense":
-        try:
-            plan = TensorTrainPlan.from_features(
-                a, b, bond_dimension=bond_dimension, max_memory_mb=max_memory_mb
-            )
-        except ResourceError:
-            if projection_policy == "tensor-train":
-                raise
-    if projection_policy == "auto" and plan is not None and plan.num_parameters >= a * b:
-        plan = None
-    if plan is None:
+    # Choose the model's parameter layout from its mathematical structure.
+    # Hardware memory may reject that layout, but never silently changes it.
+    if projection_policy == "dense" or (
+        projection_policy == "auto"
+        and TensorTrainPlan.parameter_count_for_features(a, b, bond_dimension) >= a * b
+    ):
         return None, ()
+    plan = TensorTrainPlan.from_features(
+        a, b, bond_dimension=bond_dimension, max_memory_mb=max_memory_mb
+    )
     power = math.prod(plan.ranks[1:-1]) ** (-1 / (2 * len(plan.core_shapes)))
     core_scales = tuple(power / math.sqrt(shape[1]) for shape in plan.core_shapes)
     return plan, core_scales
@@ -615,8 +610,19 @@ def _build_cell_init_plan(cell):
     return (src, dst, v_idx, v_val, vectorized_ok)
 
 
+def _parameter_admission_limit(max_parameters, max_memory_mb):
+    capacity = max(1, int(max_memory_mb * 2**20) // 8)
+    return (
+        capacity
+        if max_parameters is None
+        else min(capacity, integer(max_parameters, "max_parameters", 1))
+    )
+
+
 def _constructor_admission(depth, visible_qubits, options):
-    limit = integer(options.get("max_parameters", 1_000_000), "max_parameters", 1)
+    limit = _parameter_admission_limit(
+        options.get("max_parameters"), memory_budget(options.get("max_memory_mb"))
+    )
     hidden = integer(options.get("hidden_features", 32), "hidden_features", 1)
     if depth * (2 * hidden + 2) > limit or visible_qubits >= limit.bit_length():
         raise ResourceError("Requested model exceeds the parameter admission budget.")
@@ -800,14 +806,16 @@ class HybridArchitecture:
     expansion: int = 2
     bond_dimension: int = 4
     projection_policy: str = "auto"
-    max_parameters: int = 1_000_000
-    max_memory_mb: float = 256
+    max_parameters: int | None = None
+    max_memory_mb: float | None = None
     rematerialize: bool = True
     norm_epsilon: float = 1e-5
     operators: object = field(default_factory=OperatorSpec)
     readout_pooling: str = "none"
     input_lift: str = "none"
     native_execution: str = "auto"
+    block_inputs: tuple | None = None
+    block_merges: tuple | None = None
     parameters: tuple = field(init=False, repr=False)
     cells: tuple = field(init=False, repr=False)
     operator_specs: tuple = field(init=False, repr=False)
@@ -823,6 +831,10 @@ class HybridArchitecture:
     _proj_parameters: int = field(init=False, repr=False)
     _dense_proj_parameters: int = field(init=False, repr=False)
     _proj_reprs: MappingProxyType = field(init=False, repr=False)
+    _automatic_memory: bool = field(init=False, repr=False, compare=False)
+    _probability_output: bool = field(init=False, repr=False)
+    _topology: tuple = field(init=False, repr=False)
+    _merges: tuple = field(init=False, repr=False)
     _fingerprint_cache: str | None = field(default=None, init=False, repr=False)
     _cell_init_plans: dict = field(init=False, repr=False)
 
@@ -833,16 +845,17 @@ class HybridArchitecture:
         depth = integer(self.depth, "depth", 1)
         expansion = integer(self.expansion, "expansion", 1)
         bond_dim = integer(self.bond_dimension, "bond_dimension", 1)
-        max_params = integer(self.max_parameters, "max_parameters", 1)
+        max_mem = memory_budget(self.max_memory_mb)
+        _obj_setattr(self, "_automatic_memory", self.max_memory_mb is None)
+        max_params = _parameter_admission_limit(self.max_parameters, max_mem)
         _obj_setattr(self, "input_features", in_f)
         _obj_setattr(self, "output_features", out_f)
         _obj_setattr(self, "hidden_features", h)
         _obj_setattr(self, "depth", depth)
         _obj_setattr(self, "expansion", expansion)
         _obj_setattr(self, "bond_dimension", bond_dim)
-        _obj_setattr(self, "max_parameters", max_params)
-
-        max_mem = memory_budget(self.max_memory_mb)
+        if self.max_parameters is not None:
+            _obj_setattr(self, "max_parameters", integer(self.max_parameters, "max_parameters", 1))
         norm_eps = real(self.norm_epsilon)
         if max_mem <= 0 or norm_eps <= 0:
             raise ValidationError("Memory and normalization epsilon must be positive.")
@@ -863,14 +876,41 @@ class HybridArchitecture:
         if depth * (2 * h + 2) > max_params:
             raise ResourceError("Architecture depth exceeds the parameter admission budget.")
 
+        if self.block_inputs is None:
+            topology = tuple((i - 1,) for i in range(depth))
+        else:
+            try:
+                topology = tuple(tuple(row) for row in self.block_inputs)
+            except TypeError as exc:
+                raise ValidationError(
+                    "block_inputs must list each block's source indices."
+                ) from exc
+            if len(topology) != depth:
+                raise ValidationError("Provide one source-index tuple per block.")
+            checked = []
+            for i, row in enumerate(topology):
+                sources = tuple(integer(j, "block source", -1) for j in row)
+                if not sources or len(set(sources)) != len(sources) or any(j >= i for j in sources):
+                    raise ValidationError(
+                        "Block sources must be unique preceding blocks or -1 for the stem."
+                    )
+                checked.append(sources)
+            topology = tuple(checked)
+            _obj_setattr(self, "block_inputs", topology)
+        if self.block_merges is None:
+            merges = ("sum",) * depth
+        else:
+            merges = tuple(self.block_merges)
+            if len(merges) != depth or any(m not in {"sum", "mean", "concat"} for m in merges):
+                raise ValidationError("Provide a sum, mean or concat merge per block.")
+            _obj_setattr(self, "block_merges", merges)
+        _obj_setattr(self, "_topology", topology)
+        _obj_setattr(self, "_merges", merges)
+
         if isinstance(self.operators, OperatorSpec):
             operators = (self.operators,) * depth
             if self.operators.implementation.terminal and depth > 1:
                 raise ValidationError("A probability readout must be the final network operator.")
-            if self.input_lift == "graph-pairs" and self.operators.kind != "pair-graph":
-                raise ValidationError(
-                    "graph-pairs uses pair-graph first, then pair/pointwise blocks."
-                )
         else:
             operators = tuple(self.operators)
             if len(operators) != depth or any(not isinstance(o, OperatorSpec) for o in operators):
@@ -881,22 +921,22 @@ class HybridArchitecture:
                     raise ValidationError(
                         "A probability readout must be the final network operator."
                     )
-            if self.input_lift == "graph-pairs" and (
-                operators[0].kind != "pair-graph"
-                or any(o.kind not in _GRAPH_PAIR_OPS for o in operators)
+
+        for i, op in enumerate(operators):
+            if not op.implementation.supports_input_lift(
+                self.input_lift, entry=(-1 in topology[i] and i == 0)
             ):
                 raise ValidationError(
-                    "graph-pairs uses pair-graph first, then pair/pointwise blocks."
+                    f"Operator {op.kind!r} does not support input lift "
+                    f"{self.input_lift!r} at block {i}."
                 )
-
         _obj_setattr(self, "operators", operators)
         _obj_setattr(self, "operator_specs", operators)
         has_terminal = bool(operators[-1].implementation.terminal)
         if has_terminal:
-            if out_f != 1 << operators[-1].config["visible_qubits"]:
-                raise ValidationError("Probability output width must equal 2**visible_qubits.")
-            if self.readout_pooling not in {"none", "mean", "first"}:
-                raise ValidationError("Probability outputs support none, mean or first pooling.")
+            operators[-1].implementation.validate_output(
+                out_f, self.readout_pooling, operators[-1].config
+            )
 
         if isinstance(self.quantum, QuantumCellSpec):
             compiled = self.quantum.compile(max_memory_mb=max_mem)
@@ -1046,6 +1086,8 @@ class HybridArchitecture:
                 stateful_list.append(group)
             terminal = impl.terminal
             owner = "shared" if terminal else group
+            if merges[i] == "concat" and len(topology[i]) > 1:
+                projection(f"{group}_merge", len(topology[i]) * h, h, owner)
             parameter(f"{group}_norm_q", (h,), "norm", owner, "ones")
             if not terminal:
                 parameter(f"{group}_norm_ff", (h,), "norm", owner, "ones")
@@ -1056,14 +1098,7 @@ class HybridArchitecture:
             pair_info = pair_cache.get(pair_key)
             if pair_info is None:
                 spec = cell.to_spec()
-                impl.validate_cell(spec, operator.config)
-                if impl.native_state:
-                    from .channels import QuantumChannelPlan
-
-                    if not isinstance(cell, QuantumChannelPlan):
-                        raise ValidationError("A stateful quantum operator requires a memory cell.")
-                    if operator.kind == "born-memory":
-                        impl.validate_memory(cell, operator.config)
+                impl.validate_compiled_cell(cell, operator.config)
                 kernel_width = integer(
                     impl.input_width(h, operator.config), "kernel input width", 1
                 )
@@ -1108,8 +1143,7 @@ class HybridArchitecture:
             ):
                 parameter(f"{group}_{name}", shape, role, owner, initialization, scale)
 
-            settings = {"max_memory_mb": max_mem} if operator.kind == "born-memory" else {}
-            impl.declare(
+            impl.declare_with_resources(
                 h,
                 n_obs,
                 operator.config,
@@ -1117,7 +1151,7 @@ class HybridArchitecture:
                     f"{group}_{name}", a, b, owner
                 ),
                 declare_extra,
-                **settings,
+                max_memory_mb=max_mem,
             )
             if terminal:
                 continue
@@ -1144,6 +1178,11 @@ class HybridArchitecture:
         _obj_setattr(self, "projection_shapes", MappingProxyType(projection_shapes))
         _obj_setattr(self, "_by_name", MappingProxyType(by_name))
         _obj_setattr(self, "_has_terminal", has_terminal)
+        _obj_setattr(
+            self,
+            "_probability_output",
+            has_terminal and operators[-1].implementation.probability_output,
+        )
         _obj_setattr(self, "_stateful_blocks", frozenset(stateful_list))
         _obj_setattr(self, "_expected_shapes", expected_shapes)
         _obj_setattr(self, "_role_counts", MappingProxyType(role_counts))
@@ -1166,11 +1205,16 @@ class HybridArchitecture:
 
     def execution_indices(self, depth=None):
         depth = self.active(depth)
-        return (
+        indices = (
             tuple(range(min(depth, self.depth - 1))) + (self.depth - 1,)
             if self._has_terminal
             else tuple(range(depth))
         )
+        if self.block_inputs is not None:
+            selected = {-1, *indices}
+            if any(source not in selected for index in indices for source in self._topology[index]):
+                raise ValidationError("Active depth omits a required topology dependency.")
+        return indices
 
     @property
     def fingerprint(self):
@@ -1204,7 +1248,7 @@ class HybridArchitecture:
             "bond_dimension": self.bond_dimension,
             "projection_policy": self.projection_policy,
             "max_parameters": self.max_parameters,
-            "max_memory_mb": self.max_memory_mb,
+            "max_memory_mb": None if self._automatic_memory else self.max_memory_mb,
             "rematerialize": self.rematerialize,
             "norm_epsilon": self.norm_epsilon,
             "quantum": quantum_list,
@@ -1228,6 +1272,10 @@ class HybridArchitecture:
             value["input_lift"] = self.input_lift
         if self.native_execution != "auto":
             value["native_execution"] = self.native_execution
+        if self.block_inputs is not None:
+            value["block_inputs"] = [list(row) for row in self.block_inputs]
+        if self.block_merges is not None:
+            value["block_merges"] = list(self.block_merges)
         return value
 
     @classmethod
@@ -1409,7 +1457,7 @@ class HybridArchitecture:
             quantum, next_state = quantum
         if implementation.terminal:
             if quantum.shape != inputs.shape[:-1] + (self.output_features,):
-                raise ValidationError("Probability readout returned an invalid shape.")
+                raise ValidationError("Terminal operator returned an invalid shape.")
             return (quantum, next_state) if implementation.stateful else quantum
         if tuple(quantum.shape) != tuple(inputs.shape):
             raise ValidationError("A network operator must preserve its hidden feature shape.")
@@ -1498,7 +1546,38 @@ class HybridArchitecture:
             inputs = inputs.to(stem.dtype)
         value = ops.matmul(inputs, stem) + parameters["stem_bias"]
         value = self._masked(value, context, backend)
-        for index in self.execution_indices(depth):
+        indices = self.execution_indices(depth)
+        explicit = self.block_inputs is not None
+        if explicit:
+            uses = dict.fromkeys((-1, *indices), 0)
+            for index in indices:
+                for source in self._topology[index]:
+                    uses[source] += 1
+            live = {-1: value}
+        for index in indices:
+            if explicit:
+                sources = self._topology[index]
+                rows = tuple(live[j] for j in sources)
+                if len(rows) == 1:
+                    value = rows[0]
+                elif self._merges[index] == "concat":
+                    ops = _TensorOps(backend, rows[0])
+                    joined = (
+                        ops.xp.cat(rows, dim=-1)
+                        if backend == "torch"
+                        else ops.xp.concatenate(rows, axis=-1)
+                    )
+                    value = self._linear(f"block_{index}_merge", parameters, joined, backend)
+                else:
+                    value = rows[0]
+                    for row in rows[1:]:
+                        value = value + row
+                    if self._merges[index] == "mean":
+                        value = value / len(rows)
+                for source in sources:
+                    uses[source] -= 1
+                    if uses[source] == 0:
+                        del live[source]
             op_spec = self.operator_specs[index]
             op_spec.implementation.validate_metadata(metadata, op_spec.config)
             local_context = {**context, "_state": state.get(f"block_{index}")}
@@ -1509,6 +1588,8 @@ class HybridArchitecture:
             )
             if op_spec.implementation.stateful:
                 value, next_states[f"block_{index}"] = value
+            if explicit and uses[index]:
+                live[index] = value
         pooled = self.readout_pooling != "none" and value.ndim > 2
         if pooled:
             ops = _TensorOps(backend, value)
@@ -1529,7 +1610,7 @@ class HybridArchitecture:
                         else ops.xp.arange(flat.shape[0])
                     )
                     has_active = active.any(dim=1) if backend == "torch" else active.any(axis=1)
-                    fallback = (1 / flat.shape[-1]) if self._has_terminal else 0.0
+                    fallback = (1 / flat.shape[-1]) if self._probability_output else 0.0
                     value = ops.xp.where(has_active[..., None], flat[rows, first], fallback)
                 else:
                     value = flat[:, 0]
@@ -1543,7 +1624,7 @@ class HybridArchitecture:
                     )
                     active = denominator > 0
                     summed = summed / ops.xp.where(active, denominator, 1)
-                    if self._has_terminal:
+                    if self._probability_output:
                         summed = ops.xp.where(active, summed, 1 / value.shape[-1])
                 value = summed
         if not self._has_terminal:
@@ -1843,11 +1924,13 @@ class HybridArchitecture:
         )
 
     def validate_streaming_born(self):
-        if self.operator_specs[-1].kind != "born-memory" or any(
-            op.kind not in _STREAMING_PREFIX_OPS for op in self.operator_specs[:-1]
+        head = self.operator_specs[-1].implementation
+        if not (head.streaming_head and head.terminal and head.probability_output) or any(
+            not op.implementation.streaming_prefix for op in self.operator_specs[:-1]
         ):
             raise ValidationError(
-                "Streaming generation needs a Born-memory head and memory/pointwise/KAN prefix."
+                "Streaming generation requires a compatible probabilistic head "
+                "and stream-safe prefix operators."
             )
 
     @classmethod
@@ -1862,7 +1945,7 @@ class HybridArchitecture:
         quantum_depth=2,
         reupload=True,
         initial_mixing=0.1,
-        max_memory_mb=256,
+        max_memory_mb=None,
         **options,
     ):
         return cls(

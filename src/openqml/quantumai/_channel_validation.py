@@ -31,6 +31,10 @@ def _density(state, dim):
         return np.outer(value, value.conj()) / norm**2
     if value.shape != (dim, dim):
         raise ValidationError(f"Expected a vector or density matrix of dimension {dim}.")
+    if dim == 1:
+        if not np.allclose(value, [[1.0]], atol=1e-10, rtol=0):
+            raise ValidationError("The trivial register has unit trace.")
+        return np.ones((1, 1), dtype=np.complex128)
     return _validate_density_matrix(value)
 
 

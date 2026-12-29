@@ -366,7 +366,8 @@ def test_automatic_resource_capacity_inherits_nested_container_limits(monkeypatc
 
     import psutil
 
-    from openqml.compute.kernel import _available_memory, resolve_memory_budget_bytes
+    from openqml.compute import kernel
+    from openqml.compute.kernel import _cgroup_available_memory, resolve_memory_budget_bytes
     from openqml.ir._serialization import resolve_operation_limit
 
     gib = 2**30
@@ -379,15 +380,66 @@ def test_automatic_resource_capacity_inherits_nested_container_limits(monkeypatc
     }
 
     def read(path, *args, **kwargs):
-        if str(path) not in files:
-            raise FileNotFoundError(str(path))
-        return files[str(path)]
+        key = path.as_posix()
+        if key not in files:
+            raise FileNotFoundError(key)
+        return files[key]
 
     monkeypatch.setattr(Path, "read_text", read)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=100 * gib))
-    if _available_memory() != 3 * gib // 2:
+    if _cgroup_available_memory(100 * gib) != 3 * gib // 2:
         pytest.fail("Parent cgroup memory limit was ignored.")
+    monkeypatch.setattr(kernel, "_available_memory", lambda: _cgroup_available_memory(100 * gib))
     if resolve_memory_budget_bytes() != 3 * gib // 4:
         pytest.fail("Automatic budget did not follow container availability.")
     if resolve_operation_limit() <= 100_000 or resolve_operation_limit(25) != 25:
         pytest.fail("Operation capacity must follow resources or the caller's explicit limit.")
+
+
+def test_automatic_simulation_memory_is_shared_and_observes_available_ram(monkeypatch):
+    import openqml.compute.kernel as kernel
+    from openqml import Circuit, ExecutionOptions, estimate_resources, statevector
+    from openqml.sim import dense
+    from openqml.sim.router import RouterConfig
+
+    class ReachedAllocation(Exception):
+        pass
+
+    def allocation(*args, **kwargs):
+        raise ReachedAllocation
+
+    monkeypatch.setattr(dense, "_initial_state", allocation)
+    monkeypatch.setattr(kernel, "_available_memory", lambda: 2 * 2**30)
+    if ExecutionOptions().max_memory_mb != 1024 or RouterConfig().max_memory_mb != 1024:
+        pytest.fail("Automatic execution and router budgets diverge.")
+    if not estimate_resources(Circuit(23)).within_statevector_policy:
+        pytest.fail("The former fixed budget still rejects an admissible state.")
+    with pytest.raises(ReachedAllocation):
+        statevector(Circuit(23), backend="numpy")
+    monkeypatch.setattr(kernel, "_available_memory", lambda: 2**28)
+    if ExecutionOptions().max_memory_mb != 128:
+        pytest.fail("Available memory changes were not observed.")
+    with pytest.raises(oq.ResourceError):
+        statevector(Circuit(23), backend="numpy")
+    with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=64)):
+        if ExecutionOptions().max_memory_mb != 64:
+            pytest.fail("The configured policy was ignored.")
+
+
+def test_nonlinux_memory_discovery_does_not_read_linux_resource_paths(monkeypatch):
+    from types import SimpleNamespace
+
+    import psutil
+
+    from openqml.compute import kernel
+
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=123456))
+    with monkeypatch.context() as platform:
+        platform.setattr(kernel.sys, "platform", "win32")
+        platform.setattr(
+            kernel,
+            "_cgroup_available_memory",
+            lambda _: pytest.fail("Linux cgroup reader requested on Windows."),
+        )
+        if kernel._available_memory() != 123456:
+            pytest.fail("Host availability was not used on Windows.")

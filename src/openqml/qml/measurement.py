@@ -58,13 +58,14 @@ class QuantumPOVMPlan:
     outcomes: int = 2
     regularization: float = 0.01
     depolarization: float = 0.001
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
 
     def __post_init__(self):
         for name, minimum in (("memory_qubits", 1), ("outcomes", 2)):
             object.__setattr__(self, name, integer(getattr(self, name), name, minimum))
-        for name in ("regularization", "depolarization", "max_memory_mb"):
+        for name in ("regularization", "depolarization"):
             object.__setattr__(self, name, real(getattr(self, name)))
+        object.__setattr__(self, "max_memory_mb", memory_budget(self.max_memory_mb))
         if self.regularization <= 0 or not 0 <= self.depolarization < 1 or self.max_memory_mb <= 0:
             raise ValidationError("Invalid POVM regularization, depolarization or memory budget.")
         budget = get_compute_kernel()._prepare_budget(self.max_memory_mb).max_bytes

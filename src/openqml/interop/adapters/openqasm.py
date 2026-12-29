@@ -9,6 +9,7 @@ from collections import Counter, deque
 from dataclasses import replace
 
 from ...errors import ConversionError, ValidationError, conversion_error
+from ...ir._serialization import resolve_operation_limit, resolve_serialization_limit
 from ...ir.core import GATES_V3, UNITARY_GATES, Circuit, ClassicalCondition, Operation, integer
 from ...ir.parameters import Expression, expression, parameter_name
 from .._qasm import (
@@ -270,16 +271,17 @@ def from_openqasm(
     text: str,
     *,
     expected_version=None,
-    max_source_bytes=2_000_000,
-    max_operations=100_000,
+    max_source_bytes=None,
+    max_operations=None,
     max_register_bits=None,
     max_depth=64,
 ) -> Circuit:
-    for label, limit in (
-        ("max_source_bytes", max_source_bytes),
-        ("max_operations", max_operations),
-    ):
-        integer(limit, label, 1)
+    max_source_bytes = (
+        resolve_serialization_limit()
+        if max_source_bytes is None
+        else integer(max_source_bytes, "max_source_bytes", 1)
+    )
+    max_operations = resolve_operation_limit(max_operations)
     if max_register_bits is not None:
         integer(max_register_bits, "max_register_bits", 1)
     integer(max_depth, "max_depth")
@@ -507,9 +509,9 @@ def from_openqasm(
                 continue
             if expect_term and source[position] == "(":
                 depth += 1
-                if depth > 64:
+                if depth > max_operations:
                     raise conversion_error(
-                        "EXPRESSION_LIMIT", "Guard grouping exceeds 64 levels.", location
+                        "EXPRESSION_LIMIT", "Guard grouping exceeds its work budget.", location
                     )
                 position += 1
                 continue
@@ -558,14 +560,14 @@ def from_openqasm(
                     possible &= assignments[bit] == wanted
                 assignments[bit] = wanted
             terms += 1
-            if terms > min(max_operations, 4096):
+            if terms > max_operations:
                 raise conversion_error(
                     "EXPRESSION_LIMIT", "Guard exceeds its term budget.", location
                 )
             position, expect_term = match.end(), False
         if expect_term or depth:
             raise conversion_error("SYNTAX", "Incomplete conditional guard.", location)
-        if terms > min(max_operations, 4096):
+        if terms > max_operations:
             raise conversion_error("EXPRESSION_LIMIT", "Guard exceeds its term budget.", location)
         if not possible or not assignments:
             return possible

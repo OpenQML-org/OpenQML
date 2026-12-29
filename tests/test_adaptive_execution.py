@@ -192,9 +192,9 @@ def test_memory_derived_dense_capacity_has_no_fixed_twenty_wire_ceiling(monkeypa
         oq.statevector(oq.Circuit(24), max_memory_mb=1024)
     with pytest.raises(oq.ResourceError):
         oq.statevector(oq.Circuit(24), max_memory_mb=math.nextafter(1024, 0))
-    if not (oq.estimate_resources(oq.Circuit(22)).within_statevector_policy):
+    if not (oq.estimate_resources(oq.Circuit(22), max_memory_mb=256).within_statevector_policy):
         pytest.fail("Unexpected result.")
-    if oq.estimate_resources(oq.Circuit(23)).within_statevector_policy:
+    if oq.estimate_resources(oq.Circuit(23), max_memory_mb=256).within_statevector_policy:
         pytest.fail("Unexpected result.")
 
 

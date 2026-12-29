@@ -723,3 +723,100 @@ def test_physical_jax_gpu_keeps_native_gradients_without_torch_dispatch(monkeypa
         pytest.fail("Unexpected result.")
     if not (all(np.isfinite(value).all() for value in grads.values())):
         pytest.fail("Unexpected result.")
+
+
+@pytest.mark.parametrize("merge", ["sum", "mean", "concat"])
+def test_directed_computation_graph_fanout_fanin_roundtrip_and_gradients(merge):
+    p = plan(
+        q.OperatorSpec(),
+        depth=3,
+        block_inputs=((-1,), (-1,), (0, 1)),
+        block_merges=("sum", "sum", merge),
+    )
+    params = opened(p)
+    x = np.random.default_rng(35).normal(size=(2, 2)).astype("float32")
+    stem = x @ params["stem_weight"] + params["stem_bias"]
+    left, right = (p.block(i, params, stem) for i in (0, 1))
+    if merge == "concat":
+        merged = p._linear("block_2_merge", params, np.concatenate((left, right), axis=-1), "numpy")
+    else:
+        merged = left + right
+        if merge == "mean":
+            merged = merged / 2
+    expected = p.block(2, params, merged) @ params["readout_weight"] + params["readout_bias"]
+    if not arrays_close(p.evaluate(params, x), expected, atol=1e-6):
+        pytest.fail("DAG did not execute both independent branches.")
+    restored = q.HybridArchitecture.from_dict(p.to_dict())
+    if restored.fingerprint != p.fingerprint:
+        pytest.fail("DAG topology was not preserved.")
+    if not arrays_close(restored.evaluate(params, x), expected, atol=1e-6):
+        pytest.fail("DAG roundtrip changed output.")
+
+    torch = pytest.importorskip("torch")
+    native = {name: torch.tensor(value, requires_grad=True) for name, value in params.items()}
+    out = p.evaluate(native, torch.tensor(x), backend="torch")
+    if not arrays_close(out.detach().numpy(), expected, atol=2e-5):
+        pytest.fail("Torch DAG semantics differ.")
+    grads = torch.autograd.grad(
+        out.square().sum(), (native["block_0_quantum"], native["block_1_quantum"])
+    )
+    if any(not torch.isfinite(g).all() or torch.count_nonzero(g) == 0 for g in grads):
+        pytest.fail("A DAG branch lost its quantum gradient.")
+
+
+def test_custom_terminal_operator_has_own_output_contract_and_resource_declaration():
+    class CustomHead(q.NetworkOperator):
+        terminal = True
+        uses_decode = False
+
+        def validate(self, c):
+            if set(c) != {"output_features"}:
+                pytest.fail("Unexpected configuration.")
+
+        def validate_output(self, width, pooling, c):
+            if width != c["output_features"]:
+                raise q.ValidationError("Custom output width differs.")
+
+        def declare_with_resources(
+            self, hidden, readouts, c, projection, parameter, *, max_memory_mb
+        ):
+            if max_memory_mb <= 0:
+                pytest.fail("Missing resource budget.")
+            projection("head", readouts, c["output_features"])
+
+        def apply(self, ctx):
+            return ctx.project("head", ctx.kernel(ctx.inputs))
+
+    q.register_network_operator("tests.open_terminal", CustomHead())
+    head = q.OperatorSpec("tests.open_terminal", {"output_features": 3})
+    p = plan((q.OperatorSpec(), head), depth=2, output_features=3, block_inputs=((-1,), (0,)))
+    params = p.initial_parameters(12)
+    x = np.ones((2, 2), dtype="float32")
+    result = p.evaluate(params, x)
+    if result.shape != (2, 3) or not np.isfinite(result).all():
+        pytest.fail("Custom terminal incorrectly required Born configuration.")
+    if "visible_qubits" in head.config:
+        pytest.fail("Custom output unexpectedly uses a built-in schema.")
+    with pytest.raises(q.ValidationError, match="dependency"):
+        p.evaluate(params, x, active_depth=0)
+    with pytest.raises(q.ValidationError, match="preceding"):
+        plan(q.OperatorSpec(), depth=2, block_inputs=((1,), (0,)))
+
+
+def test_registered_pair_operator_is_not_rejected_by_builtin_name_whitelist():
+    class PairExtension(q.NetworkOperator):
+        input_lifts = ("graph-pairs",)
+
+    q.register_network_operator("tests.pair_extension", PairExtension())
+    p = plan(
+        (q.OperatorSpec.pair_graph(), q.OperatorSpec("tests.pair_extension")),
+        depth=2,
+        input_lift="graph-pairs",
+    )
+    data = {
+        "nodes": np.ones((1, 2, 2), dtype="float32"),
+        "edge_index": np.array([[[0, 1], [1, 0]]]),
+    }
+    result = p.evaluate(p.initial_parameters(19), data)
+    if result.shape != (1, 2, 2, 2) or not np.isfinite(result).all():
+        pytest.fail("Registered pair operator was not composed.")

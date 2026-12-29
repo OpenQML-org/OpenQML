@@ -12,9 +12,14 @@ Implements methods in non-autoregressive all-quantum NLP:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 
 import numpy as np
 from scipy.linalg import eigvalsh, sqrtm
+
+from ..errors import ValidationError
+from ..ir.core import integer
+from .channel_program import QuantumChannelProgram, QuantumChannelStep
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,15 +62,26 @@ def uhlmann_fidelity_states(rho: np.ndarray, sigma: np.ndarray) -> float:
     return float(np.clip(val * val, 0.0, 1.0))
 
 
+def _discourse_wires(dims, targets):
+    dimensions = tuple(integer(d, "wire dimension", 1) for d in dims)
+    indices = tuple(integer(i, "wire index", 0) for i in targets)
+    if len(set(indices)) != len(indices) or any(i >= len(dimensions) for i in indices):
+        raise ValidationError("Select distinct existing discourse wires.")
+    return dimensions, indices
+
+
 def discourse_partial_trace(rho: np.ndarray, keep: list[int], dims: list[int]) -> np.ndarray:
-    """Partial trace of an N-wire discourse density matrix keeping wires in `keep`."""
+    """Partial trace retaining the selected wires in the caller's order."""
+    dims, keep = _discourse_wires(dims, keep)
     n = len(dims)
-    keep_sorted = sorted(keep)
-    trace_out = [i for i in range(n) if i not in keep_sorted]
-    perm = keep_sorted + trace_out + [i + n for i in keep_sorted] + [i + n for i in trace_out]
+    trace_out = tuple(i for i in range(n) if i not in keep)
+    perm = keep + trace_out + tuple(i + n for i in keep + trace_out)
+    rho = np.asarray(rho)
+    if rho.shape != (prod(dims),) * 2:
+        raise ValidationError("Density shape does not match discourse wire dimensions.")
     t = np.transpose(rho.reshape(dims + dims), perm)
-    d_keep = int(np.prod([dims[i] for i in keep_sorted]))
-    d_tr = int(np.prod([dims[i] for i in trace_out])) if trace_out else 1
+    d_keep = prod(dims[i] for i in keep)
+    d_tr = prod(dims[i] for i in trace_out)
     return np.einsum("aibi->ab", t.reshape(d_keep, d_tr, d_keep, d_tr))
 
 
@@ -74,26 +90,19 @@ def apply_local_kraus(
     kraus_ops: list[np.ndarray],
     targets: list[int],
     dims: list[int],
+    *,
+    backend: str = "numpy",
+    max_memory_mb: float | None = None,
 ) -> np.ndarray:
-    """Apply a local CPTP channel to `targets` entity wires of an N-wire DisCoCirc state."""
-    n = len(dims)
-    others = [i for i in range(n) if i not in targets]
-    d_t = int(np.prod([dims[i] for i in targets]))
-    d_o = int(np.prod([dims[i] for i in others])) if others else 1
-    perm = targets + others
-    inv_perm = np.argsort(perm).tolist()
-    full_perm = perm + [i + n for i in perm]
-    full_inv = inv_perm + [i + n for i in inv_perm]
-
-    t = np.transpose(rho.reshape(dims + dims), full_perm).reshape(d_t, d_o, d_t, d_o)
-    out = np.zeros_like(t, dtype=np.complex128)
-    for K in kraus_ops:
-        K_c = np.asarray(K, dtype=np.complex128)
-        out += np.einsum("ac,cxdy,bd->axby", K_c, t, K_c.conj())
-    out_dims = [dims[i] for i in perm]
-    d_tot = int(np.prod(dims))
-    res = np.transpose(out.reshape(out_dims + out_dims), full_inv).reshape(d_tot, d_tot)
-    return 0.5 * (res + res.conj().T)
+    """Apply a local CPTP channel without changing the entity wire order."""
+    dims, targets = _discourse_wires(dims, targets)
+    registers = {str(i): d for i, d in enumerate(dims)}
+    selected = tuple(str(i) for i in targets)
+    step = QuantumChannelStep(selected, {name: registers[name] for name in selected}, kraus_ops)
+    program = QuantumChannelProgram(
+        registers, (step,), output_order=tuple(registers), max_memory_mb=max_memory_mb
+    )
+    return program.evolve(rho, backend=backend)
 
 
 def coreference_bind(
