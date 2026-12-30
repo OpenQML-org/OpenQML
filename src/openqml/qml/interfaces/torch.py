@@ -15,6 +15,7 @@ except ImportError as exc:
     ) from exc
 
 from ...errors import ValidationError
+from ...runtime.environment import _torch_autocast_dtype
 from ...sim.dense import _checkpoint_interval, expectations
 from ._spec import (
     LayerSpecMixin,
@@ -631,14 +632,12 @@ class QuantumConv2d(nn.Module):
         projected = self.projection(quantum.to(dtype=self.projection.weight.dtype)).reshape(
             inputs.shape[0], height * width, self.out_channels
         )
-        autocast_active = (
-            inputs.dtype != torch.float64
-            and inputs.device.type in {"cpu", "cuda"}
-            and torch.is_autocast_enabled(inputs.device.type)
+        autocast_dtype = (
+            _torch_autocast_dtype(torch, inputs.device.type)
+            if inputs.dtype != torch.float64
+            else None
         )
-        target_dtype = (
-            torch.get_autocast_dtype(inputs.device.type) if autocast_active else inputs.dtype
-        )
+        target_dtype = inputs.dtype if autocast_dtype is None else autocast_dtype
         return (
             projected.transpose(1, 2)
             .reshape(inputs.shape[0], self.out_channels, height, width)

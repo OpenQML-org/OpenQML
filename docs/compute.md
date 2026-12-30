@@ -305,21 +305,48 @@ topology = NodeTopologyConfig(
 The labels identify physical nodes, not devices; arbitrary nonnegative integer
 labels are normalized by first occurrence. All ranks must supply the same membership. With an initialized process
 group, pass the membership to `NodeTopologyConfig.from_process_group` to
-validate the group size. Only the total participating rank count must be a
-power of two.
+validate the group size. Physical node and rank counts need not be powers of two.
 For unequal node sizes, `ranks_per_node` is `None` and
 `node_rank_counts` reports the actual counts; the node-prefix
 `node_bits` and `local_rank_bits` are `None` when the rank layout
-cannot be represented by a uniform contiguous prefix. Rank sharding still
-uses `total_rank_bits`. Membership is supplied by the launcher or caller,
-not discovered by hostname.
+cannot be represented by a uniform contiguous prefix. Membership is supplied
+by the launcher or caller, not discovered by hostname.
 
-Gates that fit the local qubits use local execution or rank/local permutations. Wider gates use a block
-contraction over rank-space matrix rows: each rank receives one peer shard at
-a time, applies its local matrix block and accumulates the output, including
-when a rank holds only one amplitude. This avoids gathering the full state, but
-communication grows with the number of rank axes in the gate; explicitly dense
-gate matrices still require exponential matrix storage. Both the gate matrix
+The distributed rank executor separates binary state indices from the physical
+process count. A non-power-of-two group defaults to the next power of two in
+logical tiles, balanced across ranks. For unequal memory capacities, supply
+positive integer tile counts with a power-of-two sum:
+
+```python
+topology = NodeTopologyConfig.from_process_group(
+    rank_nodes=(0, 1, 1),
+    rank_tiles=(1, 2, 5),
+    dtype="complex64",
+)
+```
+
+This assigns 1/8, 2/8 and 5/8 of the state to ranks 0, 1 and 2 respectively.
+The caller selects these proportions; the library does not infer capacity
+weights from device names. The circuit must have at least `tile_bits` qubits.
+`tile_offsets` gives each rank's half-open logical tile interval; multiply by
+`2 ** (num_qubits - tile_bits)` to obtain its statevector element interval.
+`total_rank_bits` is `None` for tiled layouts. Equal binary layouts retain the
+original one-shard-per-rank path. `rank_state_bytes` reports the state allocation
+across ranks, while `memory_per_rank_bytes` describes the calling rank (rank
+zero in the local convenience launcher). For unequal shards, use
+`run_distributed_rank`, `expectation_distributed_rank` or `run_distributed`.
+The in-process NumPy shard simulator and its differentiation methods still
+require equal binary shards.
+
+Equal binary shards use local execution and rank/local permutations; wide gates
+use block contractions with XOR peer exchanges. Unequal shards use dyadic
+interval routing of logical tiles and batched matrix-block contractions; the
+total received tensor payload in one XOR round is at most the local shard.
+Pauli readout uses the same routing with factored phases. The unequal path keeps
+logical wire order rather than performing SWAP coalescing. Neither rank-local
+path gathers the full state. Communication grows with the number of sharded
+axes in a gate; explicitly dense gate matrices still require exponential
+matrix storage. Both the gate matrix
 and shard workspace are checked against the resource budget.
 
 The optional `max_qubits` limits the global circuit width. `max_memory_mb` is
@@ -352,9 +379,11 @@ cluster scheduler; real multi-host jobs must be launched externally.
 Its communication report uses the supplied topology as a model, not measured
 physical node placement.
 
-Arbitrary rank counts for **statevector** sharding, unequal state shard sizes,
-production cluster orchestration, mixed accelerator transports within one job,
-and broad hardware qualification remain future engineering work.
+Automatic capacity-based tile allocation, production cluster orchestration,
+mixed accelerator transports within one job, fault recovery and broad hardware
+qualification remain future engineering work. The unequal-shard path supports
+unitary circuits and exact Pauli readout, not distributed statevector
+differentiation.
 
 ## Distributed tensor-network execution
 

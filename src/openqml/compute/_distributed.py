@@ -19,7 +19,11 @@ from ..errors import BackendError, MissingDependencyError, ResourceError, Valida
 from ..ir.core import integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import real
-from ..runtime.environment import _distributed_rank_device, _distributed_transports
+from ..runtime.environment import (
+    _distributed_rank_device,
+    _distributed_transports,
+    _torch_autocast_dtype,
+)
 from ._contraction import TensorNetworkPlan
 from .kernel import compute_context, compute_operation, get_compute_kernel, memory_budget
 
@@ -771,7 +775,7 @@ class DistributedTensorPlan:
             raise ResourceError("Distributed batch exceeds the per-rank memory budget.")
 
         fingerprint = self._base_hasher.copy()
-        autocast = torch.is_autocast_enabled(device.type)
+        autocast_dtype = _torch_autocast_dtype(torch, device.type)
         fingerprint.update(
             repr(
                 (
@@ -780,7 +784,7 @@ class DistributedTensorPlan:
                     self.rematerialize,
                     torch.is_grad_enabled(),
                     torch.is_inference_mode_enabled(),
-                    torch.get_autocast_dtype(device.type) if autocast else None,
+                    autocast_dtype,
                 )
             ).encode()
         )

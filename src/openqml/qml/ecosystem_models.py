@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..errors import MissingDependencyError, ValidationError
+from ..runtime.environment import _torch_autocast_dtype
 
 __all__ = [
     "HybridLMConfig",
@@ -85,9 +86,8 @@ def _validate_real(
 
 def _target_output_dtype(torch: Any, x: Any) -> Any:
     dev_type = x.device.type
-    if dev_type in _AUTOCAST_DEVICE_TYPES and torch.is_autocast_enabled(dev_type):
-        return torch.get_autocast_dtype(dev_type)
-    return x.dtype
+    dtype = _torch_autocast_dtype(torch, dev_type) if dev_type in _AUTOCAST_DEVICE_TYPES else None
+    return x.dtype if dtype is None else dtype
 
 
 def _autocast_disabled(torch: Any, device_type: str) -> Any:
