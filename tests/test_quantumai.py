@@ -2980,3 +2980,52 @@ def test_dla_dimension_is_not_silently_truncated_and_is_scale_invariant():
     expected = np.kron(z, np.eye(2))
     if not np.array_equal(qai.z2_gauss_law_operators(1)[0], expected):
         pytest.fail("The repeated periodic link should cancel.")
+
+
+@pytest.mark.parametrize("rank_deficient", [False, True])
+def test_bures_geodesic_endpoint_and_metric_normalization(rank_deficient):
+    if rank_deficient:
+        rho = np.diag([1.0, 0.0])
+        sigma = np.diag([0.0, 1.0])
+    else:
+        rho = np.array([[0.7, 0.09j], [-0.09j, 0.3]])
+        sigma = np.array([[0.3, 0.12], [0.12, 0.7]])
+    np.testing.assert_allclose(qai.bures_wasserstein_geodesic(rho, sigma, 0).rho_t, rho, atol=2e-14)
+    np.testing.assert_allclose(
+        qai.bures_wasserstein_geodesic(rho, sigma, 1).rho_t, sigma, atol=2e-14
+    )
+    geo = qai.bures_wasserstein_geodesic(rho, sigma, 0.4)
+    delta = 1e-6
+    before = qai.bures_wasserstein_geodesic(rho, sigma, 0.4 - delta)
+    after = qai.bures_wasserstein_geodesic(rho, sigma, 0.4 + delta)
+    np.testing.assert_allclose(
+        geo.tangent_velocity, (after.rho_t - before.rho_t) / (2 * delta), atol=2e-9
+    )
+    from openqml.quantumai._density_metrics import bures_distance
+
+    assert geo.bures_distance_endpoints == pytest.approx(bures_distance(rho, sigma), abs=1e-13)
+    assert geo.bures_path_length == pytest.approx(2 * np.arcsin(geo.bures_distance_endpoints / 2))
+    if not rank_deficient:
+        sld = qai.compute_sld_qfim_and_uhlmann(geo.rho_t, geo.tangent_velocity[None])
+        assert geo.bures_velocity_norm**2 == pytest.approx(sld.qfim[0, 0] / 4, rel=1e-12)
+        assert qai.bures_metric_norm(geo.rho_t, geo.tangent_velocity) == pytest.approx(
+            geo.bures_velocity_norm
+        )
+    else:
+        assert geo.bures_path_length == pytest.approx(np.pi / 2)
+
+
+def test_sld_retains_small_positive_eigenvalues_and_rejects_invalid_tangents():
+    from openqml.errors import ValidationError
+
+    rho = np.diag([1.0, 1e-20])
+    derivative = np.diag([-1e-10, 1e-10])
+    geometry = qai.compute_sld_qfim_and_uhlmann(rho, derivative[None])
+    assert geometry.qfim[0, 0] == pytest.approx(1.0)
+    assert qai.bures_metric_norm(rho, derivative) == pytest.approx(0.5)
+    with pytest.raises(ValidationError, match="null-space"):
+        qai.bures_metric_norm(np.diag([1.0, 0.0]), derivative)
+    with pytest.raises(ValidationError, match="positive semidefinite"):
+        qai.bures_wasserstein_geodesic(np.diag([1.1, -0.1]), np.eye(2) / 2, 0.5)
+    with pytest.raises(ValidationError, match="Hermitian"):
+        qai.compute_sld_qfim_and_uhlmann(rho, np.array([[[0, 1], [0, 0]]]))

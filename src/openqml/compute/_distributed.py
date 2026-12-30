@@ -9,7 +9,9 @@ when their lower communication cost offsets duplicate local arithmetic.
 import hashlib
 import math
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from functools import lru_cache
 from operator import itemgetter
 
@@ -17,6 +19,7 @@ from ..errors import BackendError, MissingDependencyError, ResourceError, Valida
 from ..ir.core import integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import real
+from ..runtime.environment import _distributed_rank_device, _distributed_transports
 from ._contraction import TensorNetworkPlan
 from .kernel import compute_context, compute_operation, get_compute_kernel, memory_budget
 
@@ -437,6 +440,97 @@ def _plan_graph(graph, bits, hardware, budget, beam_width, max_layouts, charge, 
     return _materialize_schedule(best[2]), best[3], best[4], best[0]
 
 
+def _slice_partitions(graphs, weights):
+    """Partition the exact task range by estimated work, without expanding slices."""
+    tasks, work, costs = [0], [0], []
+    for graph in graphs:
+        count = 1 << len(graph[4])
+        cost = max(1, graph[6])
+        costs.append(cost)
+        tasks.append(tasks[-1] + count)
+        work.append(work[-1] + count * cost)
+    exact_weights = tuple(Fraction(weight) for weight in weights)
+    total_weight = sum(exact_weights)
+    boundaries, assigned = [0], []
+    accumulated = Fraction(0)
+    for weight in exact_weights[:-1]:
+        accumulated += weight
+        goal = work[-1] * accumulated / total_weight
+        graph = bisect_right(work, goal) - 1
+        if graph == len(costs):
+            boundaries.append(tasks[-1])
+        else:
+            relative = (goal - work[graph]) / costs[graph]
+            boundaries.append(tasks[graph] + int(relative + Fraction(1, 2)))
+    boundaries.append(tasks[-1])
+
+    def work_before(task):
+        graph = bisect_right(tasks, task) - 1
+        if graph == len(costs):
+            return work[-1]
+        return work[graph] + (task - tasks[graph]) * costs[graph]
+
+    for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True):
+        assigned.append(work_before(stop) - work_before(start))
+    return tuple(boundaries), tuple(assigned)
+
+
+def _mesh_rank(mesh):
+    rank = 0
+    for extent, coordinate in zip(mesh.mesh.shape, mesh.get_coordinate(), strict=True):
+        rank = rank * int(extent) + int(coordinate)
+    return rank
+
+
+@lru_cache(maxsize=1)
+def _slice_collectives():
+    import torch
+    import torch.distributed as dist
+
+    def _sum(value, groups):
+        result = value.contiguous().clone()
+        if result.numel():
+            for group in groups:
+                dist.all_reduce(result, op=dist.ReduceOp.SUM, group=group)
+        return result
+
+    class ReplicatedInputs(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, groups, *values):
+            ctx.groups = groups
+            ctx.save_for_backward(*values)
+            ctx.set_materialize_grads(False)
+            ctx.mark_non_differentiable(*(value for value in values if not value.requires_grad))
+            return tuple(values)
+
+        @staticmethod
+        def backward(ctx, *gradients):
+            result = []
+            for need, value, gradient in zip(
+                ctx.needs_input_grad[1:], ctx.saved_tensors, gradients, strict=True
+            ):
+                if not need:
+                    result.append(None)
+                    continue
+                if gradient is None:
+                    gradient = torch.zeros_like(value)
+                result.append(_sum(gradient, ctx.groups))
+            return (None, *result)
+
+    class ReplicatedOutput(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value, groups):
+            return _sum(value, groups)
+
+        @staticmethod
+        def backward(ctx, gradient):
+            # The output loss is replicated; summing its cotangent here would
+            # multiply every input gradient by the number of participating ranks.
+            return gradient, None
+
+    return ReplicatedInputs, ReplicatedOutput
+
+
 @dataclass(frozen=True, eq=False)
 class DistributedTensorPlan:
     circuit: object
@@ -449,6 +543,11 @@ class DistributedTensorPlan:
     max_layouts: int = 12
     tensor_options: object = field(default_factory=dict)
     rematerialize: bool = True
+    strategy: str = "auto"
+    rank_weights: tuple[float, ...] | None = None
+    _slice_boundaries: tuple = field(init=False, repr=False)
+    _slice_work: tuple = field(init=False, repr=False)
+    _automatic_memory: bool = field(init=False, repr=False)
     _plan: object = field(init=False, repr=False)
     _schedules: tuple = field(init=False, repr=False)
     _layout_digest: bytes = field(init=False, repr=False)
@@ -463,55 +562,114 @@ class DistributedTensorPlan:
 
     def __post_init__(self):
         size = integer(self.world_size, "world_size", 2)
-        if size & (size - 1):
+        if not isinstance(self.strategy, str) or self.strategy not in ("auto", "tensor", "slices"):
+            raise ValidationError("strategy must be auto, tensor or slices.")
+        binary = not (size & (size - 1))
+        strategy = (
+            ("tensor" if binary and self.rank_weights is None else "slices")
+            if self.strategy == "auto"
+            else self.strategy
+        )
+        if strategy == "tensor" and not binary:
             raise ValidationError("Binary-mode distribution requires a power-of-two world_size.")
+        if self.rank_weights is not None:
+            if strategy != "slices":
+                raise ValidationError("rank_weights require slice distribution.")
+            if not isinstance(self.rank_weights, (tuple, list)) or len(self.rank_weights) != size:
+                raise ValidationError("rank_weights must contain one positive rate per rank.")
+            weights = tuple(real(value) for value in self.rank_weights)
+            if any(value <= 0 for value in weights):
+                raise ValidationError("rank_weights must be positive.")
+        else:
+            weights = (1.0,) * size if strategy == "slices" else None
+        object.__setattr__(self, "strategy", strategy)
+        object.__setattr__(self, "rank_weights", weights)
         if not isinstance(self.interconnect, Interconnect):
             raise ValidationError("Provide calibrated Interconnect rates.")
         if type(self.rematerialize) is not bool:
             raise ValidationError("rematerialize must be a boolean.")
         for name in ("max_layout_work", "beam_width", "max_layouts"):
             integer(getattr(self, name), name, 1)
+        object.__setattr__(
+            self,
+            "_automatic_memory",
+            self.max_memory_mb is None and get_compute_kernel().policy.max_memory_mb is None,
+        )
         budget = memory_budget(self.max_memory_mb) * 2**20
         if budget <= 0:
             raise ValidationError("max_memory_mb must be positive.")
         object.__setattr__(self, "max_memory_mb", budget / 2**20)
         options = dict(self.tensor_options)
-        if {"max_memory_mb", "rematerialize"} & options.keys():
-            raise ValidationError("Use the distributed plan's memory/rematerialize arguments.")
-        total_mib = budget * size / 2**20
+        if {"max_memory_mb", "rematerialize", "_parallel_workers"} & options.keys():
+            raise ValidationError("Use the distributed plan's memory and execution arguments.")
+        total_mib = budget * (size if strategy == "tensor" else 1) / 2**20
         policy = replace(get_compute_kernel().policy, max_memory_mb=total_mib)
         observables = self.observables
         if isinstance(observables, (PauliString, Hamiltonian)):
             observables = (observables,)
         with compute_context(policy=policy):
-            plan = TensorNetworkPlan(self.circuit, observables, max_memory_mb=total_mib, **options)
+            plan = TensorNetworkPlan(
+                self.circuit,
+                observables,
+                max_memory_mb=total_mib,
+                _parallel_workers=size if strategy == "slices" else 1,
+                **options,
+            )
         available = budget - plan._metadata_bytes
         if available <= 0:
             raise ResourceError("Distributed descriptors exceed the per-rank memory budget.")
         work_state = [0, self.max_layout_work]
         bits = size.bit_length() - 1
         schedules, peak, traffic, seconds = [], 0, 0, 0.0
-        for graph in plan._graphs:
-            schedule, local, comm, elapsed = _plan_graph(
-                graph,
-                bits,
-                self.interconnect,
-                available,
-                self.beam_width,
-                self.max_layouts,
-                None,
-                _work_state=work_state,
+        boundaries, slice_work = (), ()
+        if strategy == "slices":
+            boundaries, slice_work = _slice_partitions(plan._graphs, weights)
+            peak = plan.working_bytes - plan._metadata_bytes
+            # Forward all-reduce payload, per unbatched readout. The actual
+            # backend may choose a different algorithm from this ring estimate.
+            payload = 8 * len(plan.observables)
+            traffic = 2 * (size - 1) * payload
+            seconds = max(
+                (
+                    flops / self.interconnect.compute_flops / weight
+                    for flops, weight in zip(slice_work, weights, strict=True)
+                    if flops
+                ),
+                default=0.0,
             )
-            schedules.append(schedule)
-            peak = max(peak, local)
-            slices = 1 << len(graph[4])
-            traffic += comm * slices
-            seconds += elapsed * slices
+            seconds += self.interconnect.collective_latency
+            seconds += traffic / size / self.interconnect.network_bandwidth
+        else:
+            for graph in plan._graphs:
+                schedule, local, comm, elapsed = _plan_graph(
+                    graph,
+                    bits,
+                    self.interconnect,
+                    available,
+                    self.beam_width,
+                    self.max_layouts,
+                    None,
+                    _work_state=work_state,
+                )
+                schedules.append(schedule)
+                peak = max(peak, local)
+                slices = 1 << len(graph[4])
+                traffic += comm * slices
+                seconds += elapsed * slices
         # Include contraction and slicing order, since equal circuits can use
         # different tensor options and consequently enter different collectives.
         layout_digest = hashlib.sha256(
             repr(
-                (plan.circuit, plan.observables, tuple(g[:5] for g in plan._graphs), schedules)
+                (
+                    plan.circuit,
+                    plan.observables,
+                    tuple(g[:5] for g in plan._graphs),
+                    schedules,
+                    strategy,
+                    size,
+                    boundaries,
+                    weights,
+                )
             ).encode()
         ).digest()
         for name, value in (
@@ -520,7 +678,9 @@ class DistributedTensorPlan:
             ("_layout_digest", layout_digest),
             ("_base_hasher", hashlib.sha256(layout_digest)),
             ("_circuit_params", frozenset(plan.circuit.parameters)),
-            ("_expected_mesh_shape", (2,) * bits),
+            ("_expected_mesh_shape", (2,) * bits if strategy == "tensor" else None),
+            ("_slice_boundaries", boundaries),
+            ("_slice_work", slice_work),
             ("_step_cache", {}),
             ("working_bytes_per_rank", plan._metadata_bytes + max(peak, 16)),
             ("estimated_communication_bytes", traffic),
@@ -532,8 +692,23 @@ class DistributedTensorPlan:
 
     def to_dict(self):
         return {
-            "representation": "exact_distributed_intermediate_tensors",
+            "representation": (
+                "exact_distributed_intermediate_tensors"
+                if self.strategy == "tensor"
+                else "exact_distributed_contraction_slices"
+            ),
+            "strategy": self.strategy,
             "world_size": self.world_size,
+            "task_counts": tuple(
+                stop - start
+                for start, stop in zip(
+                    self._slice_boundaries[:-1], self._slice_boundaries[1:], strict=True
+                )
+            )
+            if self.strategy == "slices"
+            else None,
+            "rank_weights": self.rank_weights,
+            "estimated_work_by_rank": self._slice_work if self.strategy == "slices" else None,
             "working_bytes_per_rank": self.working_bytes_per_rank,
             "estimated_communication_bytes": self.estimated_communication_bytes,
             "estimated_seconds": self.estimated_seconds,
@@ -551,13 +726,16 @@ class DistributedTensorPlan:
             "performance_evidence": "planning_estimates_only",
         }
 
-    def _prepare_call(self, bindings, mesh, device, like, batch_shape, torch):
+    def _prepare_call(self, bindings, mesh, device, like, batch_shape, torch, device_module=None):
         from ..sim.pauli import _prepare_bindings
 
-        if tuple(mesh.mesh.shape) != self._expected_mesh_shape:
-            raise ValidationError(
-                "DeviceMesh must have binary shape (2, ..., 2) matching world_size."
-            )
+        if self.strategy == "tensor":
+            if tuple(mesh.mesh.shape) != self._expected_mesh_shape:
+                raise ValidationError(
+                    "DeviceMesh must have binary shape (2, ..., 2) matching world_size."
+                )
+        elif mesh.size() != self.world_size or mesh.ndim < 1:
+            raise ValidationError("Slice DeviceMesh size must match world_size.")
         if (
             not isinstance(like, torch.Tensor)
             or like.dtype not in (torch.float32, torch.float64)
@@ -575,11 +753,20 @@ class DistributedTensorPlan:
         rows = max(1, math.prod(shape))
         metadata = self._plan._metadata_bytes
         io_bytes = 8 * (len(local) + len(self.observables))
+        if self.strategy == "slices":
+            # Local output and its reduction buffer must both fit.
+            io_bytes += 8 * len(self.observables)
         required = metadata + rows * (self.working_bytes_per_rank - metadata + io_bytes)
         available = memory_budget(self.max_memory_mb) * 2**20
-        if device.type == "cuda":
-            free, _ = torch.cuda.mem_get_info(device)
-            available = min(available, free)
+        if device_module is not None:
+            query = getattr(device_module, "mem_get_info", None)
+            if callable(query):
+                free, _ = query(device)
+                available = min(available, free)
+            elif self._automatic_memory and get_compute_kernel().policy.max_memory_mb is None:
+                raise ValidationError(
+                    "Specify max_memory_mb when the accelerator cannot report free memory."
+                )
         if required > available:
             raise ResourceError("Distributed batch exceeds the per-rank memory budget.")
 
@@ -630,7 +817,10 @@ class DistributedTensorPlan:
         try:
             import torch
             import torch.distributed as dist
-            from torch.distributed.tensor import DTensor, Replicate, Shard
+            from torch.distributed.device_mesh import DeviceMesh
+
+            if self.strategy == "tensor":
+                from torch.distributed.tensor import DTensor, Replicate, Shard
         except ImportError as exc:
             raise MissingDependencyError(
                 "Distributed contractions require PyTorch >= 2.5."
@@ -639,24 +829,14 @@ class DistributedTensorPlan:
             raise ValidationError(
                 "Initialize the torch process group before distributed evaluation."
             )
-        from torch.distributed.device_mesh import DeviceMesh
-
         if not isinstance(mesh, DeviceMesh) or mesh.get_coordinate() is None:
             raise ValidationError("The current rank must belong to the supplied DeviceMesh.")
-        if mesh.device_type not in {"cpu", "cuda"}:
-            raise ValidationError("Distributed contractions support CPU/Gloo or CUDA/NCCL.")
         groups = tuple(mesh.get_group(axis) for axis in range(mesh.ndim))
-        cuda = mesh.device_type == "cuda"
-        if cuda and (
-            not torch.cuda.is_available()
-            or any(
-                dist.get_backend(group) != "nccl"
-                and "cuda:nccl" not in dist.get_backend_config(group).split(",")
-                for group in groups
-            )
-        ):
-            raise ResourceError("CUDA distributed contractions require actual CUDA/NCCL.")
-        device = torch.device("cuda", torch.cuda.current_device()) if cuda else torch.device("cpu")
+        if not groups:
+            raise ValidationError("Distributed evaluation requires a nonempty DeviceMesh.")
+        device, device_module = _distributed_rank_device(torch, dist, groups[0], mesh.device_type)
+        for group in groups[1:]:
+            _distributed_rank_device(torch, dist, group, device)
         kernel = get_compute_kernel()
 
         # Even when local validation fails, every member enters the same
@@ -668,7 +848,7 @@ class DistributedTensorPlan:
             if type(return_report) is not bool:
                 raise ValidationError("return_report must be a boolean.")
             shape, items, digest = self._prepare_call(
-                bindings, mesh, device, like, batch_shape, torch
+                bindings, mesh, device, like, batch_shape, torch, device_module
             )
             digest = hashlib.sha256(digest + bytes([return_report])).digest()
             status = 0
@@ -698,9 +878,20 @@ class DistributedTensorPlan:
             raise ValidationError(
                 "Tensor ranks must use identical plans, bindings, batch shapes and execution modes."
             )
-        executor = _DTensorExecutor(self, mesh, DTensor, Replicate, Shard, torch)
+        rank = _mesh_rank(mesh)
+        executor = (
+            _DTensorExecutor(self, mesh, DTensor, Replicate, Shard, torch)
+            if self.strategy == "tensor"
+            else None
+        )
         keys = tuple(key for key, _ in items)
         values = tuple(value for _, value in items)
+        slice_range = None
+        if self.strategy == "slices":
+            slice_range = self._slice_boundaries[rank : rank + 2]
+            replicated_inputs, replicated_output = _slice_collectives()
+            if values and any(v.requires_grad for v in values):
+                values = replicated_inputs.apply(groups, *values)
 
         def forward(*arguments):
             with compute_context(kernel=kernel):
@@ -710,11 +901,15 @@ class DistributedTensorPlan:
                     like=like,
                     batch_shape=shape,
                     _executor=executor,
+                    _slice_range=slice_range,
+                    _include_identity=slice_range is None or rank == 0,
                 )
 
-        if return_report:
-            if cuda:
-                torch.cuda.synchronize(like.device)
+        synchronize = getattr(device_module, "synchronize", None)
+        measurable = device_module is None or callable(synchronize)
+        if return_report and measurable:
+            if callable(synchronize):
+                synchronize(device)
             start = time.perf_counter()
         if self.rematerialize and any(v.requires_grad for v in values):
             from torch.utils.checkpoint import checkpoint
@@ -723,6 +918,9 @@ class DistributedTensorPlan:
         else:
             result = forward(*values)
 
+        if self.strategy == "slices":
+            result = replicated_output.apply(result, groups)
+
         # DTensor layout transitions currently give reliable first-order
         # pullbacks, but rewrapping local matrix layouts does not preserve a
         # correct higher-order placement graph. Fail instead of returning a
@@ -730,21 +928,37 @@ class DistributedTensorPlan:
         result = _get_first_order_guard().apply(result)
         if not return_report:
             return result
-        if cuda:
-            torch.cuda.synchronize(like.device)
+        if callable(synchronize):
+            synchronize(device)
+        if device_module is None:
+            execution_kind, name = "cpu_correctness_only", "CPU"
+        else:
+            transports = tuple(
+                _distributed_transports(dist, group).get(device.type) for group in groups
+            )
+            execution_kind = (
+                "cuda_nccl"
+                if device.type == "cuda" and all(t == "nccl" for t in transports)
+                else f"{device.type}_registered_transport"
+            )
+            get_name = getattr(device_module, "get_device_name", None)
+            name = get_name(device) if callable(get_name) else None
+        peak = getattr(device_module, "max_memory_allocated", None)
         report = {
-            "execution_kind": "cuda_nccl" if cuda else "cpu_correctness_only",
-            "rank": sum(
-                bit << (mesh.ndim - 1 - axis) for axis, bit in enumerate(mesh.get_coordinate())
+            "execution_kind": execution_kind,
+            "accelerator_runtime": (
+                "rocm"
+                if device.type == "cuda" and getattr(torch.version, "hip", None)
+                else device.type
             ),
+            "rank": rank,
+            "local_tasks": None if slice_range is None else slice_range[1] - slice_range[0],
             "world_size": self.world_size,
             "device": str(like.device),
             "torch_version": torch.__version__,
-            "device_name": torch.cuda.get_device_name(like.device) if cuda else "CPU",
-            "wall_seconds": time.perf_counter() - start,
-            "process_peak_allocated_bytes": torch.cuda.max_memory_allocated(like.device)
-            if cuda
-            else None,
+            "device_name": name,
+            "wall_seconds": time.perf_counter() - start if measurable else None,
+            "process_peak_allocated_bytes": peak(device) if callable(peak) else None,
             "plan": self.to_dict(),
         }
         return result, report

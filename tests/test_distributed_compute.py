@@ -47,7 +47,7 @@ def test_communication_cost_changes_layouts_and_search_is_bounded():
     with pytest.raises(q.ResourceError, match="memory"):
         DistributedTensorPlan(c, obs, 4, hardware(), max_memory_mb=0.001)
     with pytest.raises(q.ValidationError, match="power-of-two"):
-        DistributedTensorPlan(c, obs, 3, hardware())
+        DistributedTensorPlan(c, obs, 3, hardware(), strategy="tensor")
 
 
 def test_distributed_plan_default_memory_respects_active_policy():
@@ -106,7 +106,8 @@ def _worker(rank, directory, size, cuda):
     )
     try:
         names = ("outer", "tensor") if size == 4 else ("tensor",)
-        mesh = init_device_mesh(device.type, (2,) * len(names), mesh_dim_names=names)
+        shape = (2, 2) if size == 4 else (size,)
+        mesh = init_device_mesh(device.type, shape, mesh_dim_names=names)
         c, obs = (
             circuit(),
             (
@@ -116,7 +117,10 @@ def _worker(rank, directory, size, cuda):
             ),
         )
         plan = DistributedTensorPlan(c, obs, size, hardware(), rematerialize=True)
-        if not (plan.to_dict()["distributed_contractions"] > 0):
+        if size == 3:
+            assert plan.strategy == "slices"
+            assert min(plan.to_dict()["task_counts"]) > 0
+        elif not (plan.to_dict()["distributed_contractions"] > 0):
             pytest.fail("Unexpected result.")
         like = torch.empty((), device=device, dtype=torch.float64)
         bindings = {
@@ -150,7 +154,7 @@ def _worker(rank, directory, size, cuda):
             for got, wanted in zip(mixed_gradients, reference, strict=True):
                 if not tensors_close(got, wanted, atol=2e-11, rtol=2e-11):
                     pytest.fail("Numerical results differ.")
-        if size == 2:
+        if size in {2, 3}:
             architecture = q.HybridArchitecture(
                 2,
                 1,
@@ -166,9 +170,9 @@ def _worker(rank, directory, size, cuda):
                 "torch",
                 backend="torch",
                 dtype=torch.float64,
-                device=device,
                 tensor_mesh=mesh,
-                interconnect=hardware(),
+                interconnect=(dict(vars(hardware())) if size == 3 else hardware()),
+                tensor_rank_weights=(1, 2, 3) if size == 3 else None,
             )
             with torch.no_grad():
                 for i in range(2):
@@ -251,7 +255,7 @@ def _worker(rank, directory, size, cuda):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux distributed correctness integration")
-@pytest.mark.parametrize("size", (2, 4))
+@pytest.mark.parametrize("size", (2, 3, 4))
 def test_real_gloo_tensor_distribution_and_gradients(tmp_path, size):
     torch = pytest.importorskip("torch")
     pytest.importorskip("torch.distributed.tensor")
@@ -276,3 +280,170 @@ def test_physical_multi_gpu_tensor_distribution_and_gradients(tmp_path):
         pytest.fail("Unexpected result.")
     if not (all(r["execution_kind"] == "cuda_nccl" for r in reports)):
         pytest.fail("Unexpected result.")
+
+
+@pytest.mark.parametrize("size", (3, 5, 6))
+def test_slice_plan_supports_nonbinary_ranks_and_weighted_work(size):
+    plan = DistributedTensorPlan(circuit(), (q.PauliString("XYZXZ"),), size, hardware())
+    report = plan.to_dict()
+    assert report["strategy"] == "slices"
+    assert len(report["task_counts"]) == size and min(report["task_counts"]) >= 1
+    assert sum(report["task_counts"]) == sum(1 << len(graph[4]) for graph in plan._plan._graphs)
+    weights = tuple(range(1, size + 1))
+    weighted = DistributedTensorPlan(
+        circuit(), (q.PauliString("XYZXZ"),), size, hardware(), rank_weights=weights
+    )
+    work = weighted.to_dict()["estimated_work_by_rank"]
+    assert work[-1] >= work[0]
+    assert sum(work) == sum(
+        (1 << len(graph[4])) * max(1, graph[6]) for graph in weighted._plan._graphs
+    )
+    with pytest.raises(q.ValidationError, match="rank_weights"):
+        DistributedTensorPlan(
+            circuit(), (q.PauliString("XYZXZ"),), size, hardware(), rank_weights=(1,)
+        )
+    with pytest.raises(q.ValidationError, match="positive"):
+        DistributedTensorPlan(
+            circuit(), (q.PauliString("XYZXZ"),), size, hardware(), rank_weights=(0,) * size
+        )
+    capped = DistributedTensorPlan(
+        circuit(), (q.PauliString("XYZXZ"),), size, hardware(), tensor_options={"max_slices": 1}
+    )
+    assert sum(capped.to_dict()["task_counts"]) == 1
+    assert capped.to_dict()["task_counts"].count(0) == size - 1
+
+
+@pytest.mark.parametrize(
+    "mesh_shape,rematerialize,max_slices",
+    [((3,), True, None), ((2, 3), False, None), ((3,), True, 1)],
+)
+def test_slice_collective_readouts_gradients_and_admission_without_network(
+    monkeypatch, mesh_shape, rematerialize, max_slices
+):
+    """Real tensor math and autograd with thread-rendezvous transport only."""
+    import itertools
+    import math
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+    import torch.distributed.device_mesh as dm
+
+    pytest.importorskip("torch.distributed.tensor")
+    pytest.importorskip("torch.utils.checkpoint")
+    pytest.importorskip("torch._dynamo")
+    size = math.prod(mesh_shape)
+    coordinates = list(itertools.product(*(range(n) for n in mesh_shape)))
+    states = {}
+    for coord in coordinates:
+        for axis, count in enumerate(mesh_shape):
+            key = axis, coord[:axis] + coord[axis + 1 :]
+            if key not in states:
+                states[key] = SimpleNamespace(
+                    barrier=threading.Barrier(count, timeout=25), inputs={}
+                )
+
+    class Mesh:
+        device_type = "cpu"
+        ndim = len(mesh_shape)
+
+        def __init__(self, rank):
+            self.rank = rank
+            self.mesh = torch.arange(size).reshape(mesh_shape)
+
+        def get_coordinate(self):
+            return coordinates[self.rank]
+
+        def get_group(self, axis):
+            coord = self.get_coordinate()
+            return (axis, coord[:axis] + coord[axis + 1 :]), coord[axis]
+
+        def size(self):
+            return size
+
+    def all_reduce(tensor, *, op, group):
+        key, member = group
+        state = states[key]
+        state.inputs[member] = tensor.detach().clone()
+        state.barrier.wait()
+        if member == 0:
+            values = torch.stack([state.inputs[i] for i in range(mesh_shape[key[0]])])
+            state.result = (
+                values.sum(dim=0) if op == dist.ReduceOp.SUM else values.max(dim=0).values
+            )
+        state.barrier.wait()
+        tensor.copy_(state.result)
+        state.barrier.wait()
+
+    monkeypatch.setattr(dm, "DeviceMesh", Mesh)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "gloo")
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    c = circuit()
+    obs = (
+        q.PauliString("XYZXZ"),
+        q.PauliString("IIIII"),
+        q.Hamiltonian((q.PauliString("ZZZZZ", 0.3), q.PauliString("IIIII", -0.4))),
+    )
+    plan = DistributedTensorPlan(
+        c,
+        obs,
+        size,
+        hardware(),
+        strategy="slices",
+        rematerialize=rematerialize,
+        rank_weights=tuple(range(1, size + 1)),
+        tensor_options={"max_slices": max_slices},
+    )
+    local_plan = TensorNetworkPlan(c, obs)
+
+    def evaluate(rank):
+        mesh = Mesh(rank)
+        like = torch.empty((), dtype=torch.float64)
+        bindings = {
+            "x": torch.tensor([[0.3], [-0.21]], dtype=torch.float64, requires_grad=True),
+            "w": torch.tensor(
+                [0.12, -0.25, 0.41], dtype=torch.float64, requires_grad=max_slices is None
+            ),
+        }
+        actual, report = plan.evaluate(bindings, mesh=mesh, like=like, return_report=True)
+        expected = local_plan.evaluate(bindings, backend="torch", like=like)
+        assert tensors_close(actual, expected, atol=2e-12, rtol=2e-12)
+        assert report["rank"] == rank
+        assert report["local_tasks"] == plan.to_dict()["task_counts"][rank]
+        trainable = tuple(value for value in bindings.values() if value.requires_grad)
+        got = torch.autograd.grad(actual.square().sum(), trainable)
+        want = torch.autograd.grad(expected.square().sum(), trainable)
+        for a, b in zip(got, want, strict=True):
+            assert tensors_close(a, b, atol=2e-11, rtol=2e-11)
+        wrong = dict(bindings)
+        if rank == 0:
+            wrong["w"] = wrong["w"] + 0.1
+        with pytest.raises(q.ValidationError, match="identical"):
+            plan.evaluate(wrong, mesh=mesh, like=like)
+        if len(mesh_shape) > 1:
+            empty = {
+                "x": torch.empty((0, 1), dtype=torch.float64, requires_grad=True),
+                "w": bindings["w"].detach().requires_grad_(),
+            }
+            result = plan.evaluate(empty, mesh=mesh, like=like)
+            assert result.shape == (0, 3, len(obs))
+            gradients = torch.autograd.grad(result.sum(), tuple(empty.values()))
+            assert gradients[0].numel() == 0
+            assert torch.count_nonzero(gradients[1]).item() == 0
+        identity = DistributedTensorPlan(
+            c, (q.PauliString("IIIII", 0.7),), size, hardware(), strategy="slices"
+        )
+        identity_result = identity.evaluate(bindings, mesh=mesh, like=like)
+        assert torch.allclose(identity_result, torch.full_like(identity_result, 0.7))
+        assert all(
+            torch.count_nonzero(g).item() == 0
+            for g in torch.autograd.grad(identity_result.sum(), trainable)
+        )
+        return actual.detach()
+
+    with ThreadPoolExecutor(max_workers=size) as pool:
+        values = list(pool.map(evaluate, range(size)))
+    assert all(tensors_close(value, values[0]) for value in values)

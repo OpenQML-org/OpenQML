@@ -55,6 +55,8 @@ OpenQML implements core GPU kernels in Triton 3.4 or later supporting both `comp
 - **Diagonal phase fusion**: merges up to 16 consecutive phase gates into one state pass with tiled device-side angle gradient reduction.
 - **Grouped Pauli readouts**: shares amplitude loads across up to 8 Pauli words with identical bit-flip masks and uses the Walsh transform for dense diagonal spectra.
 
+The device kernels use signed 64-bit address arithmetic before multiplying program indices, tensor strides, or sparse offsets. Sparse inputs are checked for valid pointer ranges and matching dimensions. Diagonal phase coefficients with a singleton wire axis are broadcast in the kernel without a state-sized staging allocation; overlapping read/write buffers are copied before in-place updates. Single-qubit Kraus execution accepts arbitrary nonempty operator lists using a bounded-code loop. Offline CUDA compilation and interpreter-based numerical tests complement, but do not replace, physical accelerator testing.
+
 Wider gates and higher-order derivatives fall back to native PyTorch tensor kernels (JAX uses XLA). Inspect active kernel candidates with `CUDABackend.execution_info()`. See [Triton supported devices](https://github.com/triton-lang/triton#compatibility).
 
 ### Batched GPU transfers and cuStateVec

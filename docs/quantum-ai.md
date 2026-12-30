@@ -17,6 +17,10 @@ We pioneered a research and development approach to native quantum AI in which t
 | `QuantumChannelProgram` | Trainable local CPTP network over named, variable-dimension registers | Learning and composing custom quantum processes |
 | `QuantumChannelReadout` | Pulled-back POVM through noise and Petz recovery | Calibrated joint measurement under channel noise |
 
+## Mixed-state geometry
+
+`compute_sld_qfim_and_uhlmann` retains positive eigenvalues by default and reports the local SLD quantum Fisher matrix and Bures metric (one quarter of the QFIM). A caller may explicitly truncate small eigenvalue sums using `eig_tol`; a nonzero tangent in a truly null spectral block has no finite SLD metric. `bures_metric_norm` uses the same convention. The trace-normalized `bures_wasserstein_geodesic` uses aligned purification factors, including rank-deficient endpoints, and reports both local speed and endpoint Bures chord distance together with the path length (Bures angle). Local metric information alone does not determine the separation of endpoints along an arbitrary noisy trajectory.
+
 ## Train on your own data
 
 Use the installed CLI with your own paths, field names, memory dimension and iteration budget. The shell variables below represent values you supply. Run `python -m openqml quantumai train --help` to see the arguments.

@@ -132,13 +132,45 @@ def _validate_device(condition, message):
         raise ValueError(message)
 
 
+def _integer_tensor(values, label):
+    values = torch.as_tensor(values)
+    if values.numel() and (
+        values.dtype == torch.bool or values.is_floating_point() or values.is_complex()
+    ):
+        raise ValueError(f"{label} must contain integers.")
+    result = values.to(dtype=torch.int64)
+    if values.dtype == getattr(torch, "uint64", None):
+        _validate_device((result >= 0).all(), f"{label} exceeds signed 64-bit range.")
+    return result
+
+
 def _index_vector(values, device, *, upper=None, label="indices", dtype=None):
-    vector = torch.as_tensor(values, dtype=torch.int64 if dtype is None else dtype).reshape(-1)
+    vector = _integer_tensor(values, label).reshape(-1)
     if upper and vector.numel():
         _validate_device(
             ((vector >= 0) & (vector < upper)).all(), f"{label} must lie in [0, {upper})."
         )
-    return vector.to(device=device, non_blocking=True).contiguous()
+    if dtype is not None and dtype != torch.int64:
+        limits = torch.iinfo(dtype)
+        _validate_device(
+            ((vector >= limits.min) & (vector <= limits.max)).all(),
+            f"{label} exceeds {dtype} range.",
+        )
+        vector = vector.to(dtype=dtype)
+    return _ensure_contiguous_resolved(vector.to(device=device, non_blocking=True))
+
+
+def _copy_if_overlapping(read, write):
+    # Both inputs have contiguous, resolved storage. Compare byte intervals
+    # rather than tensor identity (including separately wrapped buffer views).
+    if read.device != write.device or not read.numel() or not write.numel():
+        return read
+    start, target = read.data_ptr(), write.data_ptr()
+    if start < target + write.numel() * write.element_size() and target < (
+        start + read.numel() * read.element_size()
+    ):
+        return read.clone()
+    return read
 
 
 @lru_cache(maxsize=2048)
@@ -1246,8 +1278,8 @@ def launch_pauli_inner_product(bra, ket, flips, signs, y_mod4):
         )
     dim = ket.shape[-1]
     flips = _index_vector(flips, ket.device, upper=dim, label="flips")
-    signs = _index_vector(signs, ket.device)
-    y_mod4 = _index_vector(y_mod4, ket.device, dtype=torch.int32)
+    signs = _index_vector(signs, ket.device, upper=dim, label="signs")
+    y_mod4 = _index_vector(y_mod4, ket.device, label="y_mod4", dtype=torch.int32)
     if flips.numel() != signs.numel() or flips.numel() != y_mod4.numel():
         raise ValueError(
             f"flips, signs, and y_mod4 must have equal length, got ({flips.numel()}, "
@@ -1317,6 +1349,7 @@ def _apply_diagonal_phases_kernel(
     num_tiles,
     state_row_stride,
     diag_row_stride,
+    diag_col_stride,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -1326,7 +1359,7 @@ def _apply_diagonal_phases_kernel(
     active = idx < dim
 
     s_idx = 2 * (row * state_row_stride + idx)
-    d_idx = row * diag_row_stride + idx
+    d_idx = row * diag_row_stride + idx * diag_col_stride
 
     sr = tl.load(state_ptr + s_idx, active, 0.0)
     si = tl.load(state_ptr + s_idx + 1, active, 0.0)
@@ -1376,19 +1409,24 @@ def launch_diagonal_phases_(state, diag_phases):
     if diag_re.ndim == 0 or diag_re.shape[-1] not in (1, dim):
         raise ValueError(f"diag_phases last dimension must be {dim} or 1, got {diag_re.shape}.")
 
-    if diag_re.shape[-1] == 1:
-        diag_re = diag_re.expand(*diag_re.shape[:-1], dim)
-        diag_im = diag_im.expand(*diag_im.shape[:-1], dim)
-
-    diag_batch_numel = int(torch.Size(diag_re.shape[:-1]).numel()) if diag_re.ndim > 1 else 1
+    phase_dim = diag_re.shape[-1]
+    diag_col_stride = int(phase_dim != 1)
+    # Validate broadcasting even for singleton batches; only materialize the
+    # phase coefficients actually needed, not a full copy of the state width.
+    target = batch_shape + (phase_dim,)
+    if torch.broadcast_shapes(diag_re.shape, target) != target:
+        raise ValueError("Diagonal phase batch shape must broadcast to the state batch.")
+    diag_batch_numel = int(torch.Size(diag_re.shape[:-1]).numel())
     if diag_batch_numel == 1:
-        d_re = diag_re.reshape(dim).contiguous()
-        d_im = diag_im.reshape(dim).contiguous()
+        d_re = _ensure_contiguous_resolved(diag_re.reshape(phase_dim))
+        d_im = _ensure_contiguous_resolved(diag_im.reshape(phase_dim))
         diag_row_stride = 0
     else:
-        d_re = diag_re.expand(batch_shape + (dim,)).reshape(rows, dim).contiguous()
-        d_im = diag_im.expand(batch_shape + (dim,)).reshape(rows, dim).contiguous()
-        diag_row_stride = d_re.stride(0)
+        d_re = _ensure_contiguous_resolved(diag_re.expand(target).reshape(rows, phase_dim))
+        d_im = _ensure_contiguous_resolved(diag_im.expand(target).reshape(rows, phase_dim))
+        diag_row_stride = phase_dim
+    d_re = _copy_if_overlapping(d_re, state)
+    d_im = _copy_if_overlapping(d_im, state)
 
     block = 256
     num_tiles = triton.cdiv(dim, block)
@@ -1401,6 +1439,7 @@ def launch_diagonal_phases_(state, diag_phases):
             num_tiles,
             s2d.stride(0),
             diag_row_stride,
+            diag_col_stride,
             BLOCK=block,
             num_warps=4,
         )
@@ -1417,7 +1456,7 @@ def _density_kraus_1q_kernel(
     row_stride,
     bit_pos,
     bit_mask,
-    NUM_KRAUS: tl.constexpr,
+    num_kraus,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -1461,8 +1500,8 @@ def _density_kraus_1q_kernel(
     acc_r11 = tl.zeros((BLOCK,), dtype=rho_ptr.dtype.element_ty)
     acc_i11 = tl.zeros((BLOCK,), dtype=rho_ptr.dtype.element_ty)
 
-    for k in tl.static_range(NUM_KRAUS):
-        k_base = k * 8
+    for k in range(num_kraus):
+        k_base = k * tl.full((), 8, tl.int64)
         e00r = tl.load(kraus_ptr + k_base + 0)
         e00i = tl.load(kraus_ptr + k_base + 1)
         e01r = tl.load(kraus_ptr + k_base + 2)
@@ -1504,7 +1543,7 @@ def _density_kraus_1q_kernel(
 
 
 def launch_density_kraus_1q_(rho, kraus_ops, qubit, n_qubits):
-    """Apply a 1-qubit Kraus channel (K <= 4) in-place on batched density matrices (B, 2^n, 2^n)."""
+    """Apply a 1-qubit Kraus channel in-place on batched density matrices (B, 2^n, 2^n)."""
     if not _TRITON_READY:
         _ensure_triton()
     from contextlib import nullcontext
@@ -1540,13 +1579,13 @@ def launch_density_kraus_1q_(rho, kraus_ops, qubit, n_qubits):
     if k_tensor.ndim != 3 or k_tensor.shape[1:] != (2, 2):
         raise ValueError(f"kraus_ops must have shape (K, 2, 2), got {tuple(k_tensor.shape)}.")
     num_kraus = int(k_tensor.shape[0])
-    if not (1 <= num_kraus <= 4):
-        raise ValueError(f"Triton 1Q Kraus kernel supports 1 <= K <= 4, got K={num_kraus}.")
+    if num_kraus < 1:
+        raise ValueError("kraus_ops must contain at least one operator.")
 
     if rho.numel() == 0:
         return rho
 
-    k_tensor = k_tensor.resolve_conj().resolve_neg().contiguous()
+    k_tensor = _copy_if_overlapping(_ensure_contiguous_resolved(k_tensor), rho)
     batches = rho.shape[0]
     half_dim = dim >> 1
     total_pairs = half_dim * half_dim
@@ -1565,7 +1604,7 @@ def launch_density_kraus_1q_(rho, kraus_ops, qubit, n_qubits):
             rho.stride(1),
             bit_pos,
             bit_mask,
-            NUM_KRAUS=num_kraus,
+            num_kraus,
             BLOCK=block,
             num_warps=4,
         )
@@ -1625,9 +1664,9 @@ def launch_batched_expectation_z(state, z_masks):
     dim = state.shape[-1]
     batch_shape = state.shape[:-1]
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
-    masks_t = (
-        torch.as_tensor(z_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
-    )
+    if dim > 0 and (dim & (dim - 1)) != 0:
+        raise ValueError(f"State dimension must be a power of two, got {dim}.")
+    masks_t = _index_vector(z_masks, state.device, upper=dim, label="z_masks")
     num_masks = int(masks_t.numel())
     if rows == 0 or num_masks == 0 or dim == 0:
         return state.real.new_zeros(batch_shape + (num_masks,))
@@ -1869,7 +1908,7 @@ def launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4):
     batch_shape = state.shape[:-1]
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
     xm = _index_vector(x_masks, state.device, upper=dim, label="x_masks")
-    zm = _index_vector(z_masks, state.device)
+    zm = _index_vector(z_masks, state.device, upper=dim, label="z_masks")
     ym = _index_vector(y_mod4, state.device)
     if xm.numel() != zm.numel() or xm.numel() != ym.numel():
         raise ValueError(
@@ -2464,7 +2503,7 @@ def launch_pauli_commutator_gradient(chi, psi, x_masks, z_masks, y_mod4s):
 
     xm = _index_vector(x_masks, chi.device, upper=dim, label="x_masks and z_masks entries")
     zm = _index_vector(z_masks, chi.device, upper=dim, label="x_masks and z_masks entries")
-    ym = _index_vector(y_mod4s, chi.device, dtype=torch.int32)
+    ym = _index_vector(y_mod4s, chi.device, label="y_mod4s", dtype=torch.int32)
     n_ops = int(xm.shape[0])
     if zm.shape[0] != n_ops or ym.shape[0] != n_ops:
         raise ValueError("x_masks, z_masks, and y_mod4s must have equal length.")
@@ -2591,7 +2630,7 @@ def launch_density_pauli_expectation(rho, x_masks, z_masks, y_mod4s):
 
     xm = _index_vector(x_masks, rho.device, upper=dim, label="x_masks and z_masks entries")
     zm = _index_vector(z_masks, rho.device, upper=dim, label="x_masks and z_masks entries")
-    ym = _index_vector(y_mod4s, rho.device, dtype=torch.int32)
+    ym = _index_vector(y_mod4s, rho.device, label="y_mod4s", dtype=torch.int32)
     n_ops = int(xm.shape[0])
     if zm.shape[0] != n_ops or ym.shape[0] != n_ops:
         raise ValueError("x_masks, z_masks, and y_mod4s must have equal length.")
@@ -3989,10 +4028,13 @@ def _mps_transfer_step_kernel(
     BLOCK_C: tl.constexpr,
 ):
     """Compute one Pauli term coeff * A_s^H @ E @ A_t for MPS transfer matrix on GPU."""
-    c = tl.program_id(0)
-    cp_blk = tl.program_id(1)
+    c = tl.program_id(0).to(tl.int64)
+    cp_blk = tl.program_id(1).to(tl.int64)
     cp = cp_blk * BLOCK_C + tl.arange(0, BLOCK_C)
     mask = cp < chi_r
+
+    chi_l = chi_l.to(tl.int64)
+    chi_r = chi_r.to(tl.int64)
 
     acc_r = tl.zeros((BLOCK_C,), dtype=tl.float64)
     acc_i = tl.zeros((BLOCK_C,), dtype=tl.float64)
@@ -4054,9 +4096,13 @@ def launch_mps_transfer_left(env, site, pauli_code: int):
         raise TypeError("launch_mps_transfer_left requires torch.Tensor env and site.")
     if pauli_code not in _TRITON_PAULI_TERMS:
         raise ValueError(f"pauli_code must be in 0..5, got {pauli_code}.")
-    chi_l, _, chi_r = int(site.shape[0]), int(site.shape[1]), int(site.shape[2])
-    e_c = env.to(dtype=torch.complex128).contiguous()
-    s_c = site.to(dtype=torch.complex128).contiguous()
+    if site.ndim != 3 or site.shape[1] != 2 or min(site.shape) < 1:
+        raise ValueError("MPS site must have shape (left bond, 2, right bond).")
+    chi_l, _, chi_r = map(int, site.shape)
+    if env.shape != (chi_l, chi_l) or env.device != site.device:
+        raise ValueError("MPS environment must match the site bond and device.")
+    e_c = _ensure_contiguous_resolved(env.to(dtype=torch.complex128))
+    s_c = _ensure_contiguous_resolved(site.to(dtype=torch.complex128))
     er, ei = e_c.real.contiguous(), e_c.imag.contiguous()
     sr, si = s_c.real.contiguous(), s_c.imag.contiguous()
     or_t = torch.zeros((chi_r, chi_r), dtype=torch.float64, device=site.device)
@@ -4105,10 +4151,13 @@ def _mps_transfer_right_step_kernel(
     BLOCK_A: tl.constexpr,
 ):
     """Compute one Pauli term coeff * A_t @ E @ A_s^H for right MPS environment on GPU."""
-    a = tl.program_id(0)
-    ap_blk = tl.program_id(1)
+    a = tl.program_id(0).to(tl.int64)
+    ap_blk = tl.program_id(1).to(tl.int64)
     ap = ap_blk * BLOCK_A + tl.arange(0, BLOCK_A)
     mask = ap < chi_l
+
+    chi_l = chi_l.to(tl.int64)
+    chi_r = chi_r.to(tl.int64)
 
     acc_r = tl.zeros((BLOCK_A,), dtype=tl.float64)
     acc_i = tl.zeros((BLOCK_A,), dtype=tl.float64)
@@ -4158,9 +4207,13 @@ def launch_mps_transfer_right(env, site, pauli_code: int):
         raise TypeError("launch_mps_transfer_right requires torch.Tensor env and site.")
     if pauli_code not in _TRITON_PAULI_TERMS:
         raise ValueError(f"pauli_code must be in 0..5, got {pauli_code}.")
-    chi_l, _, chi_r = int(site.shape[0]), int(site.shape[1]), int(site.shape[2])
-    e_c = env.to(dtype=torch.complex128).contiguous()
-    s_c = site.to(dtype=torch.complex128).contiguous()
+    if site.ndim != 3 or site.shape[1] != 2 or min(site.shape) < 1:
+        raise ValueError("MPS site must have shape (left bond, 2, right bond).")
+    chi_l, _, chi_r = map(int, site.shape)
+    if env.shape != (chi_r, chi_r) or env.device != site.device:
+        raise ValueError("MPS environment must match the site bond and device.")
+    e_c = _ensure_contiguous_resolved(env.to(dtype=torch.complex128))
+    s_c = _ensure_contiguous_resolved(site.to(dtype=torch.complex128))
     er, ei = e_c.real.contiguous(), e_c.imag.contiguous()
     sr, si = s_c.real.contiguous(), s_c.imag.contiguous()
     or_t = torch.zeros((chi_l, chi_l), dtype=torch.float64, device=site.device)
@@ -4281,10 +4334,15 @@ def _mps_overlap_step_kernel(
     Fused GPU MPS overlap transfer E'[aR, bR] = sum_{s, aL, bL} conj(A[aL, s, aR]) * E[aL, bL] *
     B[bL, s, bR].
     """
-    a_r = tl.program_id(0)
-    br_blk = tl.program_id(1)
+    a_r = tl.program_id(0).to(tl.int64)
+    br_blk = tl.program_id(1).to(tl.int64)
     b_r = br_blk * BLOCK_BR + tl.arange(0, BLOCK_BR)
     mask = b_r < br
+
+    al = al.to(tl.int64)
+    ar = ar.to(tl.int64)
+    bl = bl.to(tl.int64)
+    br = br.to(tl.int64)
 
     acc_r = tl.zeros((BLOCK_BR,), dtype=tl.float64)
     acc_i = tl.zeros((BLOCK_BR,), dtype=tl.float64)
@@ -4326,15 +4384,28 @@ def launch_mps_overlap(sites_a, sites_b):
 
     if len(sites_a) == 0 or len(sites_a) != len(sites_b):
         raise ValueError("launch_mps_overlap requires two non-empty sequences of equal length.")
+    for chain in (sites_a, sites_b):
+        previous = 1
+        for site in chain:
+            if not isinstance(site, torch.Tensor):
+                raise TypeError("launch_mps_overlap requires torch.Tensor MPS sites.")
+            if (
+                site.ndim != 3
+                or site.shape[1] != 2
+                or site.shape[0] != previous
+                or site.shape[2] < 1
+            ):
+                raise ValueError("MPS sites must have compatible bonds and physical dimension two.")
+            previous = site.shape[2]
+        if previous != 1:
+            raise ValueError("MPS chains must have unit boundary bonds.")
     dev = sites_a[0].device
     er = torch.ones((1, 1), dtype=torch.float64, device=dev)
     ei = torch.zeros((1, 1), dtype=torch.float64, device=dev)
 
     for sa, sb in zip(sites_a, sites_b, strict=True):
-        if not isinstance(sa, torch.Tensor) or not isinstance(sb, torch.Tensor):
-            raise TypeError("launch_mps_overlap requires torch.Tensor MPS sites.")
-        a_c = sa.to(device=dev, dtype=torch.complex128).contiguous()
-        b_c = sb.to(device=dev, dtype=torch.complex128).contiguous()
+        a_c = _ensure_contiguous_resolved(sa.to(device=dev, dtype=torch.complex128))
+        b_c = _ensure_contiguous_resolved(sb.to(device=dev, dtype=torch.complex128))
         al, _, ar = int(a_c.shape[0]), int(a_c.shape[1]), int(a_c.shape[2])
         bl, _, br = int(b_c.shape[0]), int(b_c.shape[1]), int(b_c.shape[2])
         ar_t, ai_t = a_c.real.contiguous(), a_c.imag.contiguous()
@@ -4420,21 +4491,23 @@ def launch_mps_pauli_expectation_batch(sites, codes, starts, stops):
     if n_sites == 0:
         raise ValueError("launch_mps_pauli_expectation_batch requires at least 1 MPS site.")
     dev = sites[0].device
-    sites_c = [s.to(device=dev, dtype=torch.complex128).contiguous() for s in sites]
-    codes_t = (
-        codes if isinstance(codes, torch.Tensor) else torch.as_tensor(codes, dtype=torch.int32)
-    )
-    starts_t = (
-        starts if isinstance(starts, torch.Tensor) else torch.as_tensor(starts, dtype=torch.int32)
-    )
-    stops_t = (
-        stops if isinstance(stops, torch.Tensor) else torch.as_tensor(stops, dtype=torch.int32)
-    )
+    sites_c = [_ensure_contiguous_resolved(s.to(device=dev, dtype=torch.complex128)) for s in sites]
+    codes_t = _integer_tensor(codes, "MPS Pauli codes")
+    starts_t = _integer_tensor(starts, "MPS Pauli starts")
+    stops_t = _integer_tensor(stops, "MPS Pauli stops")
     if codes_t.is_cuda or starts_t.is_cuda or stops_t.is_cuda:
         return _resident_mps_pauli_readout(sites_c, codes_t, starts_t, stops_t)
-    codes_cpu = codes_t.to(device="cpu", dtype=torch.int32).tolist()
-    starts_cpu = starts_t.to(device="cpu", dtype=torch.int32).tolist()
-    stops_cpu = stops_t.to(device="cpu", dtype=torch.int32).tolist()
+    words = starts_t.numel()
+    if codes_t.shape != (words, n_sites) or starts_t.shape != (words,) or stops_t.shape != (words,):
+        raise ValueError("MPS Pauli metadata must supply one code per site and word.")
+    codes_cpu = codes_t.tolist()
+    starts_cpu = starts_t.tolist()
+    stops_cpu = stops_t.tolist()
+    for row, lo, hi in zip(codes_cpu, starts_cpu, stops_cpu, strict=True):
+        if not 0 <= lo <= hi <= n_sites:
+            raise ValueError("MPS Pauli start and stop indices are out of range.")
+        if any(not 0 <= code < 4 for code in row[lo:hi]):
+            raise ValueError("MPS Pauli codes are out of range.")
 
     n_words = len(starts_cpu)
     if n_words == 0:
@@ -4759,9 +4832,9 @@ def launch_shadow_pauli_expectation(bases, outcomes, p_off, p_q, p_ax):
     dev = bases.device if isinstance(bases, torch.Tensor) else torch.device("cpu")
     b_t = torch.as_tensor(bases, device=dev, dtype=torch.int8).contiguous()
     o_t = torch.as_tensor(outcomes, device=dev, dtype=torch.int8).contiguous()
-    off_t = torch.as_tensor(p_off, device=dev, dtype=torch.int32).contiguous()
-    q_t = torch.as_tensor(p_q, device=dev, dtype=torch.int32).contiguous()
-    ax_t = torch.as_tensor(p_ax, device=dev, dtype=torch.int8).contiguous()
+    off_t = _ensure_contiguous_resolved(_integer_tensor(p_off, "Pauli offsets").to(dev))
+    q_t = _ensure_contiguous_resolved(_integer_tensor(p_q, "Pauli wires").to(dev))
+    ax_t = _ensure_contiguous_resolved(_integer_tensor(p_ax, "Pauli axes").to(dev))
     if b_t.ndim != 2 or o_t.shape != b_t.shape:
         raise ValueError(
             f"bases and outcomes must be 2D tensors with matching shape, got "
@@ -4772,6 +4845,14 @@ def launch_shadow_pauli_expectation(bases, outcomes, p_off, p_q, p_ax):
     S, N = int(b_t.shape[0]), int(b_t.shape[1])
     if S < 1:
         raise ValueError("launch_shadow_pauli_expectation requires at least one snapshot (S >= 1).")
+    if q_t.ndim != 1 or ax_t.shape != q_t.shape:
+        raise ValueError("Pauli wires and axes must be matching one-dimensional vectors.")
+    _validate_device(
+        (off_t[0] == 0) & (off_t[-1] == q_t.numel()) & (off_t[1:] >= off_t[:-1]).all(),
+        "Pauli offsets must start at zero, be nondecreasing and end at metadata length.",
+    )
+    _validate_device(((q_t >= 0) & (q_t < N)).all(), "Pauli wires are out of bounds.")
+    _validate_device(((ax_t >= 0) & (ax_t < 3)).all(), "Pauli axes are out of bounds.")
     M = int(off_t.shape[0]) - 1
     out = torch.empty(M, dtype=torch.float64, device=dev)
     if M == 0:
@@ -5331,20 +5412,33 @@ def _csr_complex_spmv_kernel(
 
 def launch_csr_complex_spmv(indptr, indices, data, x_vec):
     """GPU Triton sparse-CSR real-or-complex matrix times complex128-vector product."""
+    _ensure_torch()
+    dev = x_vec.device if isinstance(x_vec, torch.Tensor) else torch.device("cpu")
+    ip = _integer_tensor(indptr, "CSR row pointers")
+    ix = _integer_tensor(indices, "CSR column indices")
+    raw_d = torch.as_tensor(data, device=dev)
+    xv = _ensure_contiguous_resolved(torch.as_tensor(x_vec, device=dev, dtype=torch.complex128))
+    if ip.ndim != 1 or ix.ndim != 1 or raw_d.ndim != 1 or xv.ndim != 1:
+        raise ValueError("CSR pointers, indices, data and vector must be one-dimensional.")
+    nnz = ix.numel()
+    if ip.numel() < 1 or raw_d.numel() != nnz:
+        raise ValueError("CSR requires at least one row pointer and matching indices/data lengths.")
+    _validate_device(
+        (ip[0] == 0) & (ip[-1] == nnz) & (ip[1:] >= ip[:-1]).all(),
+        "CSR row pointers must start at zero, be nondecreasing and end at nnz.",
+    )
+    _validate_device(((ix >= 0) & (ix < xv.numel())).all(), "CSR column indices are out of bounds.")
+    ip = _ensure_contiguous_resolved(ip.to(device=dev))
+    ix = _ensure_contiguous_resolved(ix.to(device=dev))
     if not _TRITON_READY:
         _ensure_triton()
-    dev = x_vec.device if isinstance(x_vec, torch.Tensor) else torch.device("cpu")
-    ip = torch.as_tensor(indptr, device=dev, dtype=torch.int32).contiguous()
-    ix = torch.as_tensor(indices, device=dev, dtype=torch.int32).contiguous()
-    raw_d = torch.as_tensor(data, device=dev)
     if raw_d.is_complex():
-        dc = raw_d.to(dtype=torch.complex128).contiguous()
+        dc = _ensure_contiguous_resolved(raw_d.to(dtype=torch.complex128))
         dr = dc.real.contiguous()
         di = dc.imag.contiguous()
     else:
-        dr = raw_d.to(dtype=torch.float64).contiguous()
+        dr = _ensure_contiguous_resolved(raw_d.to(dtype=torch.float64))
         di = torch.zeros_like(dr)
-    xv = torch.as_tensor(x_vec, device=dev, dtype=torch.complex128).contiguous()
     n_rows = int(ip.shape[0] - 1)
     yr = torch.empty((n_rows,), device=dev, dtype=torch.float64)
     yi = torch.empty((n_rows,), device=dev, dtype=torch.float64)

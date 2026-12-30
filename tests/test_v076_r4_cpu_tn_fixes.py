@@ -62,15 +62,30 @@ def test_multinode_distributed_valid_circuit_matches_dense() -> None:
     assert np.allclose(sv_dist, sv_ref, atol=1e-12)
 
 
-def test_multinode_distributed_small_shards():
+@pytest.mark.parametrize(
+    "topology",
+    [
+        NodeTopologyConfig(n_nodes=2, ranks_per_node=2),
+        NodeTopologyConfig(rank_nodes=(0, 1, 0, 0)),
+    ],
+)
+def test_multinode_distributed_small_shards(topology):
     """The rank permutation must also work when local_qubits < rank_bits."""
     pytest.importorskip("torch")
     c = Circuit(3).h(0).rx(0.23, 1).ry(-0.7, 2).rz(0.4, 0).h(1)
-    mn = MultiNodeStateSimulator(NodeTopologyConfig(n_nodes=2, ranks_per_node=2))
+    mn = MultiNodeStateSimulator(topology)
     shards, report = mn.run_distributed(c, backend="gloo")
     np.testing.assert_allclose(np.asarray(shards).reshape(-1), dense.statevector(c), atol=1e-12)
     assert report.memory_per_rank_bytes == 2 * np.dtype("complex128").itemsize
     assert report.exchange_stats.inter_node_bytes > 0
+    assert report.node_rank_counts == topology.node_rank_counts
+    readout, readout_report = mn.run_distributed(Circuit(2), observables="XI", backend="gloo")
+    assert readout == pytest.approx(0.0)
+    nodes = topology.rank_nodes or (0, 0, 1, 1)
+    same = sum(nodes[r] == nodes[r ^ 2] for r in range(4))
+    # One shard exchange plus modeled scalar reduce/broadcast.
+    assert readout_report.exchange_stats.intra_node_bytes == 16 * (same + 4 - topology.n_nodes)
+    assert readout_report.exchange_stats.inter_node_bytes == 16 * (4 - same + topology.n_nodes - 1)
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 from collections import Counter
 from contextlib import contextmanager
@@ -15,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
 from functools import lru_cache, wraps
 from numbers import Integral, Real
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import RLock
 from typing import NamedTuple
 
@@ -1903,39 +1904,94 @@ def _available_memory():
     return _cgroup_available_memory(available) if sys.platform.startswith("linux") else available
 
 
+@lru_cache(maxsize=8)
+def _cgroup_mounts(mountinfo):
+    # mountinfo paths can contain escaped spaces, tabs, newlines and backslashes.
+    def path(value):
+        return PurePosixPath(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value))
+
+    mounts = {"v1": [], "v2": []}
+    for line in mountinfo.splitlines():
+        before, sep, after = line.partition(" - ")
+        fields, filesystem = before.split(), after.split()
+        if not sep or len(fields) < 5 or len(filesystem) < 3:
+            continue
+        kind = (
+            "v2"
+            if filesystem[0] == "cgroup2"
+            else "v1"
+            if filesystem[0] == "cgroup" and "memory" in filesystem[2].split(",")
+            else None
+        )
+        if kind is not None:
+            root, mount = path(fields[3]), path(fields[4])
+            if root.is_absolute() and mount.is_absolute():
+                mounts[kind].append((root, mount))
+    # Older/restricted environments can hide mountinfo. Only then fall back
+    # to the conventional paths for a hierarchy.
+    for kind, mount in (("v2", "/sys/fs/cgroup"), ("v1", "/sys/fs/cgroup/memory")):
+        if not mounts[kind]:
+            mounts[kind].append((PurePosixPath("/"), PurePosixPath(mount)))
+    return tuple((kind, tuple(entries)) for kind, entries in mounts.items())
+
+
 def _cgroup_available_memory(available):
-    """Resolve inherited Linux cgroup limits independently of host discovery."""
-    groups = [
-        (Path("/sys/fs/cgroup"), "memory.max", "memory.current"),
-        (Path("/sys/fs/cgroup/memory"), "memory.limit_in_bytes", "memory.usage_in_bytes"),
-    ]
+    """Resolve inherited memory limits at their actual Linux cgroup mounts."""
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text()
+    except OSError:
+        mountinfo = ""
+    mounts = _cgroup_mounts(mountinfo)
+    members = {"v1": [], "v2": []}
     try:
         for line in Path("/proc/self/cgroup").read_text().splitlines():
-            _, controllers, relative = line.split(":", 2)
-            if not controllers:
-                root, limit, used = groups[0]
-            elif "memory" in controllers.split(","):
-                root, limit, used = groups[1]
-            else:
+            fields = line.split(":", 2)
+            if len(fields) != 3:
                 continue
-            group = root / relative.lstrip("/")
-            # A nested cgroup inherits every ancestor's memory constraint.
-            for parent in (group, *group.parents):
-                if parent == root:
-                    break
-                if root not in parent.parents:
-                    break
-                groups.append((parent, limit, used))
-    except (OSError, ValueError):
+            _, controllers, raw = fields
+            relative = PurePosixPath(raw)
+            if not relative.is_absolute() or ".." in relative.parts:
+                continue
+            if not controllers:
+                members["v2"].append(relative)
+            elif "memory" in controllers.split(","):
+                members["v1"].append(relative)
+    except OSError:
         pass
-    for directory, limit_name, used_name in groups:
+
+    checks = set()
+    for kind, entries in mounts:
+        names = (
+            ("memory.max", "memory.current")
+            if kind == "v2"
+            else ("memory.limit_in_bytes", "memory.usage_in_bytes")
+        )
+        if not members[kind]:
+            for root, mount in entries:
+                if root == PurePosixPath("/") or len(entries) == 1:
+                    checks.add((mount, *names))
+        for member in members[kind]:
+            matching = [(root, mount) for root, mount in entries if member.is_relative_to(root)]
+            # A cgroup namespace can expose membership relative to its own
+            # root even when mountinfo reports a host-side subtree.
+            for root, mount in matching or entries:
+                offset = member.relative_to(root) if matching else member.relative_to("/")
+                group = mount / offset
+                for parent in (group, *group.parents):
+                    if not parent.is_relative_to(mount):
+                        break
+                    checks.add((parent, *names))
+                    if parent == mount:
+                        break
+    for directory, limit_name, used_name in checks:
+        directory = Path(directory.as_posix())
         try:
             limit = int((directory / limit_name).read_text().strip())
             used = int((directory / used_name).read_text().strip())
         except (OSError, ValueError):
             continue
         # cgroup v1 reports enormous sentinel values for unlimited memory.
-        if 0 < limit < 1 << 60:
+        if 0 <= limit < 1 << 60 and used >= 0:
             available = min(available, max(0, limit - used))
     return available
 

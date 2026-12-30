@@ -9,11 +9,12 @@ from threading import RLock
 import torch
 from torch import nn
 
-from ...compute._distributed import DistributedTensorPlan
+from ...compute._distributed import DistributedTensorPlan, Interconnect
 from ...compute._norms import global_norm
 from ...compute.kernel import _torch_checkpointing
 from ...errors import ValidationError
 from ...runtime.backends import get_backend
+from ...runtime.environment import _distributed_rank_device
 from ...runtime.scheduler import CostAwareBackend, PriorityBackend
 from ..architecture import HybridArchitecture
 from ..execution import (
@@ -49,6 +50,7 @@ class _QuantumExecution:
         device=None,
         mesh=None,
         interconnect=None,
+        rank_weights=None,
     ):
         from .torch import QuantumLayer
 
@@ -97,6 +99,12 @@ class _QuantumExecution:
                 interconnect,
                 max_memory_mb=architecture.max_memory_mb,
                 rematerialize=False,
+                strategy=(
+                    "tensor"
+                    if rank_weights is None and all(n == 2 for n in mesh.mesh.shape)
+                    else "slices"
+                ),
+                rank_weights=rank_weights,
             )
             self.mesh, self.layer = mesh, None
         else:
@@ -180,6 +188,7 @@ class HybridNetwork(nn.Module):
         backend=None,
         tensor_mesh=None,
         interconnect=None,
+        tensor_rank_weights=None,
     ):
         super().__init__()
         if not isinstance(architecture, HybridArchitecture):
@@ -187,9 +196,53 @@ class HybridNetwork(nn.Module):
         dtype = torch.get_default_dtype() if dtype is None else dtype
         if dtype not in {torch.float16, torch.bfloat16, torch.float32, torch.float64}:
             raise ValidationError("Hybrid model weights require a supported real floating dtype.")
-        device = torch.device(
-            ("cuda" if torch.cuda.is_available() else "cpu") if device is None else device
-        )
+        runtime = get_backend("auto") if backend is None or backend == "auto" else backend
+        if tensor_mesh is not None:
+            if isinstance(runtime, CostAwareBackend) and (
+                runtime.ledger is not None
+                or runtime.policy.require_profiles
+                or any(
+                    getattr(runtime.policy, name) is not None
+                    for name in ("max_cost", "max_seconds", "max_rmse")
+                )
+            ):
+                raise ValidationError(
+                    "Pinned tensor meshes require caller-owned distributed cost accounting; "
+                    "single-device automatic budget profiles cannot describe this execution."
+                )
+            if isinstance(interconnect, Mapping):
+                try:
+                    interconnect = Interconnect(**dict(interconnect))
+                except TypeError as exc:
+                    raise ValidationError("Supply the four calibrated interconnect rates.") from exc
+            if not isinstance(interconnect, Interconnect):
+                raise ValidationError(
+                    "Tensor-parallel construction requires calibrated interconnect rates."
+                )
+            import torch.distributed as dist
+            from torch.distributed.device_mesh import DeviceMesh
+
+            if (
+                not isinstance(tensor_mesh, DeviceMesh)
+                or not dist.is_initialized()
+                or tensor_mesh.get_coordinate() is None
+                or not tensor_mesh.ndim
+            ):
+                raise ValidationError("The current rank must belong to an initialized tensor mesh.")
+            if device is not None and torch.device(device).type != tensor_mesh.device_type:
+                raise ValidationError("Parameter device type must match the tensor mesh.")
+            groups = tuple(tensor_mesh.get_group(axis) for axis in range(tensor_mesh.ndim))
+            device, _ = _distributed_rank_device(
+                torch, dist, groups[0], tensor_mesh.device_type if device is None else device
+            )
+            for group in groups[1:]:
+                _distributed_rank_device(torch, dist, group, device)
+        else:
+            if tensor_rank_weights is not None:
+                raise ValidationError("tensor_rank_weights require an initialized tensor mesh.")
+            device = torch.device(
+                ("cuda" if torch.cuda.is_available() else "cpu") if device is None else device
+            )
         self.architecture = architecture
         self.values = nn.ParameterDict(
             {
@@ -206,25 +259,9 @@ class HybridNetwork(nn.Module):
         )
         depth = architecture.active(active_depth)
         device = next(iter(self.values.values())).device
-        self.runtime = get_backend("auto") if backend is None or backend == "auto" else backend
+        self.runtime = runtime
         self.tensor_mesh, self.interconnect = tensor_mesh, interconnect
         if tensor_mesh is not None:
-            if isinstance(self.runtime, CostAwareBackend) and (
-                self.runtime.ledger is not None
-                or self.runtime.policy.require_profiles
-                or any(
-                    getattr(self.runtime.policy, name) is not None
-                    for name in ("max_cost", "max_seconds", "max_rmse")
-                )
-            ):
-                raise ValidationError(
-                    "Pinned tensor meshes require caller-owned distributed cost accounting; "
-                    "single-device automatic budget profiles cannot describe this execution."
-                )
-            if interconnect is None:
-                raise ValidationError(
-                    "Tensor-parallel construction requires calibrated interconnect rates."
-                )
             import torch.distributed as dist
 
             coordinate = tensor_mesh.get_coordinate()
@@ -244,6 +281,7 @@ class HybridNetwork(nn.Module):
                 device=device,
                 mesh=tensor_mesh,
                 interconnect=interconnect,
+                rank_weights=tensor_rank_weights,
             )
             for i in range(architecture.depth)
         )

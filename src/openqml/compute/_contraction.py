@@ -435,6 +435,7 @@ class TensorNetworkPlan:
     search_trials: int = 16
     rematerialize: bool = False
     reuse_intermediates: bool = False
+    _parallel_workers: int = field(default=1, repr=False)
     _graphs: tuple = field(init=False, repr=False)
     _routes: tuple = field(init=False, repr=False)
     _metadata_bytes: int = field(init=False, repr=False)
@@ -461,6 +462,7 @@ class TensorNetworkPlan:
             integer(getattr(self, name), name, 1)
         if self.max_slices is not None:
             integer(self.max_slices, "max_slices", 1)
+        integer(self._parallel_workers, "parallel_workers", 1)
         budget = memory_budget(self.max_memory_mb)
         if budget <= 0:
             raise ValidationError("max_memory_mb must be positive.")
@@ -492,6 +494,7 @@ class TensorNetworkPlan:
         if capacity <= 0:
             raise ResourceError("Tensor contraction descriptors exceed max_memory_mb.")
         graphs, active, maximum, total_flops = [], set(), 1, 0
+        target_slices = max(1, (self._parallel_workers + len(raw) - 1) // max(1, len(raw)))
         for c, desc, original in raw:
             sliced = []
             raw_storage = sum(1 << len(row) for row in original)
@@ -524,11 +527,18 @@ class TensorNetworkPlan:
                     steps = depth_first(labels, steps, _step)
                 peak, flops, largest = _profile(labels, steps)
                 needed = 16 * (peak + raw_storage)
-                if needed <= capacity:
+                fits = needed <= capacity
+                if fits and (1 << len(sliced)) >= target_slices:
                     break
                 next_count = 1 << (len(sliced) + 1)
                 if self.max_slices is not None and next_count > self.max_slices:
+                    if fits:
+                        break
                     raise ResourceError("No contraction path fits max_memory_mb within max_slices.")
+                # Optional parallel slicing must not consume the mandatory
+                # arithmetic budget on the assumption that slicing reduces work.
+                if fits and max(1, flops) * next_count > self.max_flops - total_flops:
+                    break
                 # Every slice requires at least one evaluation. Avoid exploring
                 # slice sets which cannot fit the remaining computation budget.
                 if next_count > self.max_flops - total_flops:
@@ -551,6 +561,8 @@ class TensorNetworkPlan:
                         default=None,
                     )
                 if selected is None:
+                    if fits:
+                        break
                     raise ResourceError("Tensor input/slicing workspace exceeds the memory budget.")
                 sliced.append(selected)
             total_flops += max(1, flops) * (1 << len(sliced))
@@ -833,6 +845,8 @@ class TensorNetworkPlan:
         batch_shape=None,
         _executor=None,
         _statistics=None,
+        _slice_range=None,
+        _include_identity=True,
     ):
         from ..sim.dense import _I, _X, _Y, _Z, _gate_matrix
 
@@ -865,9 +879,21 @@ class TensorNetworkPlan:
             else None
         )
         readouts = []
+        slice_offset = 0
         for graph_index, (desc, original, labels, steps, sliced, _, _, _) in enumerate(
             self._graphs
         ):
+            count = 1 << len(sliced)
+            if _slice_range is None:
+                start, stop = 0, count
+            else:
+                start = max(0, _slice_range[0] - slice_offset)
+                stop = min(count, _slice_range[1] - slice_offset)
+                if start >= stop:
+                    slice_offset += count
+                    readouts.append(zero)
+                    continue
+            slice_offset += count
             # Gate tensors are pure functions of this call's bindings. Reuse
             # ket tensors for their conjugates and across all exact slices.
             gates, raw = {}, []
@@ -892,7 +918,7 @@ class TensorNetworkPlan:
             total = zero
             program = self._programs[graph_index]
             flat_program = self._flat_programs[graph_index]
-            for assignment in range(1 << len(sliced)):
+            for assignment in range(start, stop):
                 if _statistics is not None:
                     _statistics["slices_evaluated"] += 1
                 if reuse is not None:
@@ -922,7 +948,11 @@ class TensorNetworkPlan:
         for route in self._routes:
             result = zero
             for coefficient, index in route:
-                result = result + coefficient * (1 if index is None else readouts[index])
+                if index is None:
+                    if _include_identity:
+                        result = result + coefficient
+                else:
+                    result = result + coefficient * readouts[index]
             outputs.append(result)
         if _statistics is not None and reuse is not None:
             _statistics["cache_peak_bytes"] = reuse.peak_bytes

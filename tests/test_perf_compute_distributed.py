@@ -136,9 +136,7 @@ def test_lazy_imports_clean_subprocess():
     )
     env = dict(os.environ)
     src_path = str(Path(__file__).resolve().parent.parent / "src")
-    env["PYTHONPATH"] = src_path + (
-        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
-    )
+    env["PYTHONPATH"] = src_path + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True,
@@ -263,7 +261,7 @@ def test_plan_validation_guards():
     c = _make_circuit(4, layers=2)
     obs = (q.PauliString("XYZX"),)
     with pytest.raises(q.ValidationError, match="power-of-two"):
-        DistributedTensorPlan(c, obs, 3, _hw())
+        DistributedTensorPlan(c, obs, 3, _hw(), strategy="tensor")
     with pytest.raises(q.ValidationError, match="Interconnect"):
         DistributedTensorPlan(c, obs, 2, object())
     with pytest.raises(q.ValidationError, match="boolean"):

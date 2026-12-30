@@ -75,6 +75,97 @@ def _package_installed(name: str) -> bool:
         return False
 
 
+def _distributed_transports(dist, group):
+    """Device types registered on a real process group, not guessed from packages."""
+    backend = str(dist.get_backend(group)).lower()
+    if backend == "nccl":
+        return {"cuda": backend}
+    if backend == "fake":
+        return {}
+    getter = getattr(dist, "get_backend_config", None)
+    if getter is None:
+        if backend == "gloo":
+            return {"cpu": backend}
+        raise ValidationError("This process group does not expose its device transports.")
+    config = getter(group)
+    return {
+        kind: name
+        for kind, name in (
+            entry.strip().split(":", 1) for entry in config.split(",") if ":" in entry
+        )
+        if name != "fake"
+    }
+
+
+def _distributed_rank_device(torch, dist, group, requested):
+    """Bind to a real device supported by the initialized process group."""
+    owner = group if group is not None else dist.group.WORLD
+    bound = getattr(owner, "bound_device_id", None)
+    explicit = None if requested is None else torch.device(requested)
+    # Gloo with a CPU selection is also supported on Torch versions that
+    # do not expose a composite backend configuration.
+    if str(dist.get_backend(group)).lower() == "gloo" and (
+        (explicit is None and (bound is None or bound.type == "cpu"))
+        or (explicit is not None and explicit.type == "cpu")
+    ):
+        backends = {"cpu": "gloo"}
+    else:
+        backends = _distributed_transports(dist, group)
+    if explicit is None:
+        if bound is not None:
+            device = torch.device(bound)
+        elif "cpu" in backends:
+            device = torch.device("cpu")
+        elif len(backends) == 1:
+            device = torch.device(next(iter(backends)))
+        else:
+            raise ValidationError("Specify a device supported by the initialized process group.")
+    else:
+        device = explicit
+        if device.index is None and bound is not None and bound.type == device.type:
+            device = bound
+    if device.type not in backends:
+        raise ValidationError(f"The process group has no real transport for {device.type!r}.")
+    if device.type == "cpu":
+        if bound is not None and bound.type != "cpu":
+            raise ValidationError(
+                "The requested device does not match the process group's bound device."
+            )
+        return torch.device("cpu"), None
+
+    get_module = getattr(torch, "get_device_module", None)
+    try:
+        module = (
+            get_module(device.type) if get_module is not None else getattr(torch, device.type, None)
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise ValidationError(f"No device module is registered for {device.type!r}.") from exc
+    required = ("is_available", "device_count", "current_device", "set_device")
+    if module is None or not all(callable(getattr(module, attr, None)) for attr in required):
+        raise ValidationError(f"{device.type!r} has no process-local accelerator device interface.")
+    if not module.is_available():
+        raise ValidationError(f"No actual {device.type!r} accelerator is available.")
+    count = module.device_count()
+    if device.index is None:
+        local_rank = os.environ.get("LOCAL_RANK") if requested is None else None
+        try:
+            index = int(local_rank) if local_rank is not None else module.current_device()
+        except ValueError as exc:
+            raise ValidationError("LOCAL_RANK must be an integer.") from exc
+        if index < 0:
+            raise ValidationError("LOCAL_RANK or current device index must be nonnegative.")
+        index = 0 if count == 1 and local_rank is not None else index
+        device = torch.device(device.type, index)
+    if not 0 <= device.index < count:
+        raise ValidationError(f"The selected {device.type!r} device is not visible to this rank.")
+    if bound is not None and device != bound:
+        raise ValidationError(
+            "The requested device does not match the process group's bound device."
+        )
+    module.set_device(device)
+    return device, module
+
+
 def _detect_gpu_hint() -> tuple[bool, str]:
     """Lightweight GPU presence check without eagerly importing torch or jax."""
     torch_mod = sys.modules.get("torch")

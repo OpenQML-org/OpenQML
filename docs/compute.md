@@ -286,12 +286,35 @@ if __name__ == "__main__":
     main()
 ```
 
-The discovery method uses `LOCAL_WORLD_SIZE` for the default group (as supplied
-by torchrun). If your launcher does not expose this variable, or you use a
-subgroup, pass `ranks_per_node` explicitly. The topology assumes uniform nodes
-and node-contiguous group rank ordering. Both node count and ranks per node
-must be powers of two for the binary sharding scheme. Gates that fit the local
-qubits use local execution or rank/local permutations. Wider gates use a block
+Without an explicit topology the simulator uses one node and one rank; it does
+not invent a cluster. For uniform, node-contiguous world groups the discovery method uses
+`LOCAL_WORLD_SIZE` (as supplied by torchrun). For nonuniform nodes, subgroups
+or launchers with noncontiguous ranks, supply the actual physical membership in
+process-group rank order. For example, an eight-rank group with three nodes
+of sizes 3, 3 and 2 can use:
+
+```python
+from openqml.sim.multi_node import NodeTopologyConfig
+
+topology = NodeTopologyConfig(
+    rank_nodes=(0, 1, 0, 2, 1, 2, 0, 1),
+    dtype="complex64",
+)
+```
+
+The labels identify physical nodes, not devices; arbitrary nonnegative integer
+labels are normalized by first occurrence. All ranks must supply the same membership. With an initialized process
+group, pass the membership to `NodeTopologyConfig.from_process_group` to
+validate the group size. Only the total participating rank count must be a
+power of two.
+For unequal node sizes, `ranks_per_node` is `None` and
+`node_rank_counts` reports the actual counts; the node-prefix
+`node_bits` and `local_rank_bits` are `None` when the rank layout
+cannot be represented by a uniform contiguous prefix. Rank sharding still
+uses `total_rank_bits`. Membership is supplied by the launcher or caller,
+not discovered by hostname.
+
+Gates that fit the local qubits use local execution or rank/local permutations. Wider gates use a block
 contraction over rank-space matrix rows: each rank receives one peer shard at
 a time, applies its local matrix block and accumulates the output, including
 when a rank holds only one amplitude. This avoids gathering the full state, but
@@ -303,20 +326,80 @@ The optional `max_qubits` limits the global circuit width. `max_memory_mb` is
 a modeled workspace limit: for local NumPy execution it applies to the complete
 state, while distributed ranks admit their local state, gate matrices and communication
 buffers. This is not a bound on total process RSS or accelerator allocator
-overhead. Communication reports count modeled intra- and inter-node payload
-bytes, excluding protocol overhead; bandwidth-based latency remains an estimate.
+overhead. Communication reports classify directed shard and Pauli readout
+transfers using the configured physical membership. Scalar collective
+communication is modeled as hierarchical reductions (and broadcasts for
+all-reduce); protocol overhead and admission traffic are excluded.
+Bandwidth-based latency is an estimate, not measured network time. Supply
+calibrated `bandwidth_intra_gbps` and `bandwidth_inter_gbps` to enable
+it; `estimated_comm_ms` is `None` if a used fabric has no supplied rate.
+With an uneven topology one exchange can use both fabrics.
+
+The rank-local path binds to the process group's actual registered device
+transport, using a bound device when present and selecting a visible accelerator
+via `LOCAL_RANK` or its current device. An explicit `device` can select a
+transport in a multi-backend group. Free memory is queried when the device module
+provides it; otherwise an explicit `max_memory_mb` is required for accelerators.
+All ranks must select devices compatible with the same communication path and
+support the required complex tensor and collective operations. CPU/Gloo and
+CUDA/NCCL are established execution paths; other registered accelerator
+transports are not hardware-qualified by this interface.
+
 Rank admission checks and input agreement can reject invalid jobs collectively,
 but do not provide recovery after process, network or hardware failures.
 The convenience launcher starts processes on a single machine and is not a
 cluster scheduler; real multi-host jobs must be launched externally.
+Its communication report uses the supplied topology as a model, not measured
+physical node placement.
 
-Production cluster orchestration, heterogeneous-node layouts, arbitrary
-rank counts, and broad multi-vendor accelerator qualification remain future
-engineering work.
+Arbitrary rank counts for **statevector** sharding, unequal state shard sizes,
+production cluster orchestration, mixed accelerator transports within one job,
+and broad hardware qualification remain future engineering work.
 
+## Distributed tensor-network execution
 
-Distributed tensor contraction plans derive their default per-rank memory
-budget from the active compute policy or available host memory, rather than
-a fixed capacity. Explicit limits remain available, and CUDA evaluation also
-checks free device memory before entering the contraction collectives. These
-limits model forward workspaces, not allocator reserves or all backward tapes.
+The distributed contraction engine supports two exact execution strategies:
+
+- **Tensor-mode distribution:** a binary DeviceMesh with a power-of-two rank
+  count distributes intermediate tensor modes and uses placement-aware GEMMs.
+- **Slice distribution:** any participating rank count (at least two) and
+  rectangular DeviceMesh shape can distribute independent contraction tasks.
+  The planner partitions the complete set of graph/index assignments without
+  materializing a task list. It uses existing exact index slicing, adding
+  slices toward the available parallelism when allowed by the work, memory,
+  and slice limits. No slice is truncated or discarded.
+
+For a PyTorch hybrid network, the actual mesh shape selects the strategy:
+binary axes use mode distribution; other shapes use slice distribution.
+Optional `tensor_rank_weights` (one positive relative throughput per rank
+in row-major mesh-coordinate order) select weighted slice distribution even
+on binary meshes. Work is allocated using estimated contraction FLOPs.
+For example, a three-rank mesh may use weights `(1.0, 2.0, 1.5)` when
+calibrated measurements support those ratios. The weights are scheduling
+inputs, not hardware detection or performance guarantees. Work is reported by
+rank; a job with insufficient independent tasks may legitimately leave
+some ranks without contractions.
+
+Slices are evaluated with rank-local tensors and combined with one
+readout reduction across the mesh axes. For replicated training inputs and
+identical losses, each rank receives the full first-order gradient: output
+cotangents are not summed twice, and input gradients are reduced once across
+slice workers. Higher-order derivatives and nonreplicated losses are not
+supported by the distributed path. Use a separate data-parallel group for
+data-parallel training.
+
+The distributed contraction engine and statevector simulator share device
+binding to the process group's registered real transports. DeviceMesh
+placement determines where hybrid model parameters are initialized. For
+memory admission, the active compute policy or available host memory
+(including inherited limits from the actual mounted Linux cgroup hierarchies)
+supplies the default; explicit per-rank limits remain available. Accelerator
+free memory is checked when the device module exposes it. On devices
+without that query, supply an explicit workspace budget. These checks
+model forward workspaces, not allocator reserves or backward tapes.
+
+Slice distribution does not shard an individual intermediate tensor across
+slice workers; every assigned slice must fit its local rank's budget.
+Current multi-vendor transports require hardware qualification. Initialization,
+launch, topology consistency, and failure recovery are the caller's or
+cluster scheduler's responsibility.

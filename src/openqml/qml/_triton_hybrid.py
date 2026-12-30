@@ -241,8 +241,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_R: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ):
-        pid_r = tl.program_id(0)
-        pid_p = tl.program_id(1)
+        pid_r = tl.program_id(0).to(tl.int64)
+        pid_p = tl.program_id(1).to(tl.int64)
 
         r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
         p_offs = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -291,8 +291,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_R: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ):
-        pid_r = tl.program_id(0)
-        pid_p = tl.program_id(1)
+        pid_r = tl.program_id(0).to(tl.int64)
+        pid_p = tl.program_id(1).to(tl.int64)
 
         r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
         p_offs = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -357,8 +357,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         HAS_H0_IM: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        pid_b = tl.program_id(0)
-        pid_d = tl.program_id(1)
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
 
         d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
         d_mask = d_offs < d_state
@@ -384,8 +384,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         h_base = pid_b * stride_hb + d_offs
 
         for t in range(seq_len):
-            u_idx = u_base + t * stride_ut
-            h_idx = h_base + t * stride_ht
+            u_idx = u_base + t * stride_ut.to(tl.int64)
+            h_idx = h_base + t * stride_ht.to(tl.int64)
 
             u_re = tl.load(u_re_ptr + u_idx, mask=d_mask, other=0.0).to(tl.float32)
             if HAS_U_IM:
@@ -426,8 +426,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         HAS_H0_IM: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        pid_b = tl.program_id(0)
-        pid_d = tl.program_id(1)
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
 
         d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
         d_mask = d_offs < d_state
@@ -443,7 +443,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         base = pid_b * stride_b + d_offs
 
         for t_rev in range(seq_len):
-            t = seq_len - 1 - t_rev
+            t = seq_len.to(tl.int64) - 1 - t_rev
             idx = base + t * stride_t
 
             gh_re = tl.load(gh_re_ptr + idx, mask=d_mask, other=0.0).to(tl.float32)
@@ -516,8 +516,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        pid_bh = tl.program_id(0)
-        pid_m = tl.program_id(1)
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_m = tl.program_id(1).to(tl.int64)
 
         q_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         d_offs = tl.arange(0, BLOCK_D)
@@ -540,7 +540,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         k_end = tl.minimum(seq_k, (pid_m + 1) * BLOCK_M) if CAUSAL else seq_k
 
         for start_n in range(0, k_end, BLOCK_N):
-            k_offs = start_n + tl.arange(0, BLOCK_N)
+            k_offs = start_n + tl.arange(0, BLOCK_N).to(tl.int64)
             k_mask = k_offs < seq_k
 
             k_ptrs = k_ptr + k_base + k_offs[:, None] * stride_k_t + d_offs[None, :]
@@ -592,7 +592,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         EVEN_Q_BLOCK: tl.constexpr,
         BLOCK_BYTES: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         byte_offs = pid * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
         byte_mask = byte_offs < n_bytes
 
@@ -641,21 +641,23 @@ def _get_triton_kernels() -> dict[str, Any]:
         SINGLE_BLOCK: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        row_idx = tl.program_id(0)
-        x_row_ptr = x_ptr + row_idx * stride_x_row
-        out_row_ptr = out_ptr + row_idx * stride_out_row
+        row_idx = tl.program_id(0).to(tl.int64)
+        x_row_ptr = x_ptr + row_idx * stride_x_row.to(tl.int64)
+        out_row_ptr = out_ptr + row_idx * stride_out_row.to(tl.int64)
 
         if SINGLE_BLOCK:
             cols = tl.arange(0, BLOCK_D)
             mask = cols < n_cols
             h = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
             if HAS_RESIDUAL:
-                res = tl.load(res_ptr + row_idx * stride_res_row + cols, mask=mask, other=0.0).to(
-                    tl.float32
-                )
+                res = tl.load(
+                    res_ptr + row_idx * stride_res_row.to(tl.int64) + cols, mask=mask, other=0.0
+                ).to(tl.float32)
                 h = h + res
             if STORE_RESIDUAL:
-                tl.store(res_out_ptr + row_idx * stride_res_out_row + cols, h, mask=mask)
+                tl.store(
+                    res_out_ptr + row_idx * stride_res_out_row.to(tl.int64) + cols, h, mask=mask
+                )
             mean_sq = tl.sum(h * h, axis=0) / n_cols
             rstd = tl.rsqrt(mean_sq + eps)
             tl.store(rstd_ptr + row_idx, rstd)
@@ -665,32 +667,38 @@ def _get_triton_kernels() -> dict[str, Any]:
         else:
             sum_sq = tl.zeros((BLOCK_D,), dtype=tl.float32)
             for col_start in range(0, n_cols, BLOCK_D):
-                cols = col_start + tl.arange(0, BLOCK_D)
+                cols = col_start + tl.arange(0, BLOCK_D).to(tl.int64)
                 mask = cols < n_cols
                 h = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
                 if HAS_RESIDUAL:
                     res = tl.load(
-                        res_ptr + row_idx * stride_res_row + cols, mask=mask, other=0.0
+                        res_ptr + row_idx * stride_res_row.to(tl.int64) + cols, mask=mask, other=0.0
                     ).to(tl.float32)
                     h = h + res
                 if STORE_RESIDUAL:
-                    tl.store(res_out_ptr + row_idx * stride_res_out_row + cols, h, mask=mask)
+                    tl.store(
+                        res_out_ptr + row_idx * stride_res_out_row.to(tl.int64) + cols, h, mask=mask
+                    )
                 sum_sq += h * h
             mean_sq = tl.sum(sum_sq, axis=0) / n_cols
             rstd = tl.rsqrt(mean_sq + eps)
             tl.store(rstd_ptr + row_idx, rstd)
             for col_start in range(0, n_cols, BLOCK_D):
-                cols = col_start + tl.arange(0, BLOCK_D)
+                cols = col_start + tl.arange(0, BLOCK_D).to(tl.int64)
                 mask = cols < n_cols
                 if STORE_RESIDUAL:
                     h = tl.load(
-                        res_out_ptr + row_idx * stride_res_out_row + cols, mask=mask, other=0.0
+                        res_out_ptr + row_idx * stride_res_out_row.to(tl.int64) + cols,
+                        mask=mask,
+                        other=0.0,
                     ).to(tl.float32)
                 else:
                     h = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
                     if HAS_RESIDUAL:
                         res = tl.load(
-                            res_ptr + row_idx * stride_res_row + cols, mask=mask, other=0.0
+                            res_ptr + row_idx * stride_res_row.to(tl.int64) + cols,
+                            mask=mask,
+                            other=0.0,
                         ).to(tl.float32)
                         h = h + res
                 w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -717,7 +725,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         SINGLE_BLOCK: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
 
         if SINGLE_BLOCK:
             cols = tl.arange(0, BLOCK_D)
@@ -726,12 +734,12 @@ def _get_triton_kernels() -> dict[str, Any]:
             dw_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
             for row_idx in range(pid, n_rows, num_progs):
-                x = tl.load(x_ptr + row_idx * stride_x_row + cols, mask=mask, other=0.0).to(
-                    tl.float32
-                )
-                dy = tl.load(dy_ptr + row_idx * stride_dy_row + cols, mask=mask, other=0.0).to(
-                    tl.float32
-                )
+                x = tl.load(
+                    x_ptr + row_idx * stride_x_row.to(tl.int64) + cols, mask=mask, other=0.0
+                ).to(tl.float32)
+                dy = tl.load(
+                    dy_ptr + row_idx * stride_dy_row.to(tl.int64) + cols, mask=mask, other=0.0
+                ).to(tl.float32)
                 rstd = tl.load(rstd_ptr + row_idx).to(tl.float32)
 
                 x_hat = x * rstd
@@ -740,11 +748,13 @@ def _get_triton_kernels() -> dict[str, Any]:
                 dx = rstd * (wdy - x_hat * c)
                 if HAS_DH_OUT:
                     dh_out = tl.load(
-                        dh_out_ptr + row_idx * stride_dh_out_row + cols, mask=mask, other=0.0
+                        dh_out_ptr + row_idx * stride_dh_out_row.to(tl.int64) + cols,
+                        mask=mask,
+                        other=0.0,
                     ).to(tl.float32)
                     dx = dx + dh_out
 
-                tl.store(dx_ptr + row_idx * stride_dx_row + cols, dx, mask=mask)
+                tl.store(dx_ptr + row_idx * stride_dx_row.to(tl.int64) + cols, dx, mask=mask)
                 dw_acc += dy * x_hat
 
             tl.store(dw_partial_ptr + pid * n_cols + cols, dw_acc, mask=mask)
@@ -753,38 +763,38 @@ def _get_triton_kernels() -> dict[str, Any]:
                 rstd = tl.load(rstd_ptr + row_idx).to(tl.float32)
                 c_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
                 for col_start in range(0, n_cols, BLOCK_D):
-                    cols = col_start + tl.arange(0, BLOCK_D)
+                    cols = col_start + tl.arange(0, BLOCK_D).to(tl.int64)
                     mask = cols < n_cols
-                    x = tl.load(x_ptr + row_idx * stride_x_row + cols, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    dy = tl.load(dy_ptr + row_idx * stride_dy_row + cols, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
+                    x = tl.load(
+                        x_ptr + row_idx * stride_x_row.to(tl.int64) + cols, mask=mask, other=0.0
+                    ).to(tl.float32)
+                    dy = tl.load(
+                        dy_ptr + row_idx * stride_dy_row.to(tl.int64) + cols, mask=mask, other=0.0
+                    ).to(tl.float32)
                     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
                     c_acc += dy * w * (x * rstd)
                 c = tl.sum(c_acc, axis=0) / n_cols
 
                 for col_start in range(0, n_cols, BLOCK_D):
-                    cols = col_start + tl.arange(0, BLOCK_D)
+                    cols = col_start + tl.arange(0, BLOCK_D).to(tl.int64)
                     mask = cols < n_cols
-                    x = tl.load(x_ptr + row_idx * stride_x_row + cols, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    dy = tl.load(dy_ptr + row_idx * stride_dy_row + cols, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
+                    x = tl.load(
+                        x_ptr + row_idx * stride_x_row.to(tl.int64) + cols, mask=mask, other=0.0
+                    ).to(tl.float32)
+                    dy = tl.load(
+                        dy_ptr + row_idx * stride_dy_row.to(tl.int64) + cols, mask=mask, other=0.0
+                    ).to(tl.float32)
                     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
                     x_hat = x * rstd
                     dx = rstd * (dy * w - x_hat * c)
                     if HAS_DH_OUT:
                         dh_out = tl.load(
-                            dh_out_ptr + row_idx * stride_dh_out_row + cols,
+                            dh_out_ptr + row_idx * stride_dh_out_row.to(tl.int64) + cols,
                             mask=mask,
                             other=0.0,
                         ).to(tl.float32)
                         dx = dx + dh_out
-                    tl.store(dx_ptr + row_idx * stride_dx_row + cols, dx, mask=mask)
+                    tl.store(dx_ptr + row_idx * stride_dx_row.to(tl.int64) + cols, dx, mask=mask)
                     dw_prev = tl.load(dw_partial_ptr + pid * n_cols + cols, mask=mask, other=0.0)
                     tl.store(dw_partial_ptr + pid * n_cols + cols, dw_prev + dy * x_hat, mask=mask)
 
@@ -809,8 +819,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
 
         m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -823,7 +833,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         n_offs_i64 = n_offs.to(tl.int64)
 
         for k_start in range(0, k_in, BLOCK_K):
-            k_offs = k_start + tl.arange(0, BLOCK_K)
+            k_offs = k_start + tl.arange(0, BLOCK_K).to(tl.int64)
             k_mask = k_offs < k_in
 
             x_ptrs = x_ptr + m_offs[:, None] * stride_xm + k_offs[None, :] * stride_xk
@@ -872,8 +882,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        pid_m = tl.program_id(0)
-        pid_k = tl.program_id(1)
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_k = tl.program_id(1).to(tl.int64)
 
         m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -886,7 +896,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         k_offs_i64 = k_offs.to(tl.int64)
 
         for n_start in range(0, n_out, BLOCK_N):
-            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < n_out
 
             dy_ptrs = dy_ptr + m_offs[:, None] * stride_dym + n_offs[None, :] * stride_dyn
@@ -920,7 +930,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         numel,
         BLOCK_SIZE: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offs < numel
 
@@ -942,7 +952,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         COMPUTE_DUP: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offs < numel
 
@@ -974,8 +984,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_R: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ):
-        pid_r = tl.program_id(0)
-        pid_p = tl.program_id(1)
+        pid_r = tl.program_id(0).to(tl.int64)
+        pid_p = tl.program_id(1).to(tl.int64)
 
         r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
         p_offs = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -1030,8 +1040,8 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_R: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ):
-        pid_r = tl.program_id(0)
-        pid_p = tl.program_id(1)
+        pid_r = tl.program_id(0).to(tl.int64)
+        pid_p = tl.program_id(1).to(tl.int64)
 
         r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
         p_offs = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -1114,7 +1124,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_K: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
-        pid_bh = tl.program_id(0)
+        pid_bh = tl.program_id(0).to(tl.int64)
 
         t_local = tl.arange(0, BLOCK_T)
         k_offs = tl.arange(0, BLOCK_K)
@@ -1136,7 +1146,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         z_state = tl.zeros((BLOCK_K,), dtype=tl.float32)
 
         for c_idx in range(n_chunks):
-            c_start = c_idx * BLOCK_T
+            c_start = c_idx * tl.full((), BLOCK_T, tl.int64)
             t_offs = c_start + t_local
             t_mask = t_offs < seq_len
             tk_mask = t_mask[:, None] & k_mask[None, :]
@@ -1144,11 +1154,14 @@ def _get_triton_kernels() -> dict[str, Any]:
 
             if STORE_STATES:
                 s_ptrs = (
-                    s_base + c_idx * stride_s_c + k_offs[:, None] * stride_s_k + v_offs[None, :]
+                    s_base
+                    + c_idx * stride_s_c.to(tl.int64)
+                    + k_offs[:, None].to(tl.int64) * stride_s_k
+                    + v_offs[None, :]
                 )
                 tl.store(s_ptrs, s_state, mask=kv_mask)
                 if NORMALIZE:
-                    z_ptrs = z_base + c_idx * stride_z_c + k_offs
+                    z_ptrs = z_base + c_idx * stride_z_c.to(tl.int64) + k_offs
                     tl.store(z_ptrs, z_state, mask=k_mask)
 
             q_c = tl.load(
@@ -1240,7 +1253,7 @@ def _get_triton_kernels() -> dict[str, Any]:
         BLOCK_K: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
-        pid_bh = tl.program_id(0)
+        pid_bh = tl.program_id(0).to(tl.int64)
 
         t_local = tl.arange(0, BLOCK_T)
         k_offs = tl.arange(0, BLOCK_K)
@@ -1267,7 +1280,7 @@ def _get_triton_kernels() -> dict[str, Any]:
 
         for c_rev in range(n_chunks):
             c_idx = n_chunks - 1 - c_rev
-            c_start = c_idx * BLOCK_T
+            c_start = c_idx * tl.full((), BLOCK_T, tl.int64)
             t_offs = c_start + t_local
             t_mask = t_offs < seq_len
             tk_mask = t_mask[:, None] & k_mask[None, :]
@@ -1295,7 +1308,10 @@ def _get_triton_kernels() -> dict[str, Any]:
             ).to(tl.float32)
 
             s_c = tl.load(
-                s_base + c_idx * stride_s_c + k_offs[:, None] * stride_s_k + v_offs[None, :],
+                s_base
+                + c_idx * stride_s_c.to(tl.int64)
+                + k_offs[:, None].to(tl.int64) * stride_s_k
+                + v_offs[None, :],
                 mask=kv_mask,
                 other=0.0,
             ).to(tl.float32)
@@ -1310,9 +1326,9 @@ def _get_triton_kernels() -> dict[str, Any]:
                 inv_den = tl.where(t_mask, 1.0 / den_c, 0.0)
                 g_num = do_c * inv_den[:, None]
                 g_den = -tl.sum(do_c * out_c, axis=1) * inv_den
-                z_c = tl.load(z_base + c_idx * stride_z_c + k_offs, mask=k_mask, other=0.0).to(
-                    tl.float32
-                )
+                z_c = tl.load(
+                    z_base + c_idx * stride_z_c.to(tl.int64) + k_offs, mask=k_mask, other=0.0
+                ).to(tl.float32)
             else:
                 g_num = do_c
                 g_den = tl.zeros((BLOCK_T,), dtype=tl.float32)

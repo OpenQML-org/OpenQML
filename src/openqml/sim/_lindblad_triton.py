@@ -44,7 +44,7 @@ def _sample_csr(
     BLOCK: tl.constexpr,
     CUDA: tl.constexpr,
 ):
-    block = tl.program_id(0)
+    block = tl.program_id(0).to(tl.int64)
     lane = block * BLOCK + tl.arange(0, BLOCK)
     valid = lane < count
     clock = tl.where(valid, tl.load(parameters), 0.0).to(tl.float64)
