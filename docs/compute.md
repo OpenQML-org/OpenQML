@@ -342,6 +342,17 @@ zero in the local convenience launcher). For unequal shards, use
 The in-process NumPy shard simulator and its differentiation methods still
 require equal binary shards.
 
+Enable `overlap_communication=True` in the topology on every rank to
+pipeline rank-local gate contraction. The default remains serial.
+The executor posts one next XOR exchange before contracting the current
+matrix block, for both equal and unequal state shards. Two receive slots
+are admitted when needed; the byte counts and order of numerical accumulation
+are unchanged. The serial schedule uses a smaller workspace. This is a transport-independent
+request pipeline; actual overlap depends on the process-group backend,
+hardware, and gate structure. It does not require NVSHMEM and does not
+imply a measured multi-GPU speedup. Layout permutations and Pauli readout
+still use their existing communication schedules.
+
 Equal binary shards use local execution and rank/local permutations; wide gates
 use block contractions with XOR peer exchanges. Unequal shards use dyadic
 interval routing of logical tiles and batched matrix-block contractions; the

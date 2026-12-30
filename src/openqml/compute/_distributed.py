@@ -23,6 +23,7 @@ from ..runtime.environment import (
     _distributed_rank_device,
     _distributed_transports,
     _torch_autocast_dtype,
+    _torch_free_device_memory,
 )
 from ._contraction import TensorNetworkPlan
 from .kernel import compute_context, compute_operation, get_compute_kernel, memory_budget
@@ -763,9 +764,8 @@ class DistributedTensorPlan:
         required = metadata + rows * (self.working_bytes_per_rank - metadata + io_bytes)
         available = memory_budget(self.max_memory_mb) * 2**20
         if device_module is not None:
-            query = getattr(device_module, "mem_get_info", None)
-            if callable(query):
-                free, _ = query(device)
+            free = _torch_free_device_memory(torch, device, device_module)
+            if free is not None:
                 available = min(available, free)
             elif self._automatic_memory and get_compute_kernel().policy.max_memory_mb is None:
                 raise ValidationError(
