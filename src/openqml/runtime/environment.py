@@ -99,6 +99,23 @@ def _torch_autocast_dtype(torch, device_type: str):
     return query_dtype()
 
 
+def _torch_free_device_memory(torch, device, module=None):
+    """Return real device-local free bytes, or None when not exposed."""
+    device = torch.device(device)
+    if device.type == "cpu":
+        return None
+    if module is None:
+        getter = getattr(torch, "get_device_module", None)
+        module = getter(device.type) if getter is not None else getattr(torch, device.type, None)
+    query = getattr(module, "mem_get_info", None)
+    if not callable(query):
+        return None
+    free, total = query(device)
+    if not 0 <= free <= total:
+        raise ValidationError("The device returned invalid memory capacity.")
+    return int(free)
+
+
 def _distributed_transports(dist, group):
     """Device types registered on a real process group, not guessed from packages."""
     backend = str(dist.get_backend(group)).lower()

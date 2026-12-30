@@ -118,10 +118,7 @@ class _Training:
         self.k = DenseQuantumKernels(backend)
         self.groups = _groups(program, specification)
         self.index = {i: group for group, stages in enumerate(self.groups) for i in stages}
-        available = program._budget
-        if self.k.device is not None:
-            free, _ = self.k.xp.cuda.mem_get_info(self.k.device)
-            available = min(available, free)
+        available = self.k.memory_limit(program._budget)
         # Include original/candidate weights, gradients, SVD factors, host
         # state validation, fixed local operators, and forward/reverse buffers.
         fixed = 16 * program._operator_bytes

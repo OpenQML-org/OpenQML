@@ -708,6 +708,7 @@ class QuantPortfolioOptimizer:
         prev_weights: Any = None,
         asset_bounds=None,
         linear_constraints=None,
+        net_exposure=1.0,
     ) -> PortfolioAllocation:
         """Optimize portfolio weights with optional per-asset and linear exposure bounds.
 
@@ -715,7 +716,13 @@ class QuantPortfolioOptimizer:
         or scalars. linear_constraints accepts scipy.optimize.LinearConstraint
         objects with one column per asset. With cardinality, asset bounds apply to
         selected assets; use exposure constraints for mandatory positions.
+        net_exposure sets a scalar sum of weights, a (lower, upper) interval,
+        or None to omit the budget row. The default retains a fully invested
+        portfolio; the constraint is net exposure, not gross leverage.
         """
+        from ._portfolio_constraints import normalize_net_exposure
+
+        exposure = normalize_net_exposure(net_exposure)
         n_sources = sum(x is not None for x in (returns, cov, prices))
         if n_sources != 1:
             raise ValidationError("Supply exactly one of returns, prices, or cov.")
@@ -768,7 +775,8 @@ class QuantPortfolioOptimizer:
                     )
 
         if prev_weights is None:
-            w_prev = np.full(n, 1.0 / n, dtype=np.float64)
+            prior_net = 0.0 if exposure is None else float(np.clip(1.0, *exposure))
+            w_prev = np.full(n, prior_net / n, dtype=np.float64)
         else:
             raw_pw = np.asarray(prev_weights)
             if raw_pw.dtype == np.bool_ or np.iscomplexobj(raw_pw):
@@ -777,7 +785,9 @@ class QuantPortfolioOptimizer:
             if w_prev.shape != (n,) or not np.all(np.isfinite(w_prev)):
                 raise ValidationError(f"prev_weights must be a finite vector of length {n}.")
 
-        structured = asset_bounds is not None or linear_constraints is not None
+        structured = (
+            asset_bounds is not None or linear_constraints is not None or exposure != (1.0, 1.0)
+        )
         if self.cardinality is not None and not structured:
             k = self.cardinality
             if k > n:
@@ -821,6 +831,7 @@ class QuantPortfolioOptimizer:
                 default_bounds=(self.min_weight, self.max_weight),
                 asset_bounds=asset_bounds,
                 constraints=linear_constraints,
+                net_exposure=exposure,
                 candidate_mu=candidate,
             )
         elif self.mode == "continuous" or (self.mode == "auto" and self.cardinality is None):
@@ -904,7 +915,8 @@ class QuantPortfolioOptimizer:
             # Exact Gaussian CVaR_95 = -mu + sigma * phi(z_0.95) / 0.05
             cvar_95 = -exp_ret + vol * 2.0627128075074274
         sharpe = (exp_ret / vol) * math.sqrt(252.0) if vol > 1e-12 else 0.0
-        eff_n = 1.0 / max(float(np.dot(w, w)), 1e-12)
+        gross = float(np.abs(w).sum())
+        eff_n = 0.0 if gross == 0.0 else 1.0 / float(np.dot(w / gross, w / gross))
 
         return PortfolioAllocation(
             weights=w,

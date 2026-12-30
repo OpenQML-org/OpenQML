@@ -318,7 +318,9 @@ logical tiles, balanced across ranks. For unequal memory capacities, supply
 positive integer tile counts with a power-of-two sum:
 
 ```python
-topology = NodeTopologyConfig.from_process_group(
+from openqml.sim.multi_node import NodeTopologyConfig
+
+topology = NodeTopologyConfig(
     rank_nodes=(0, 1, 1),
     rank_tiles=(1, 2, 5),
     dtype="complex64",
@@ -326,6 +328,8 @@ topology = NodeTopologyConfig.from_process_group(
 ```
 
 This assigns 1/8, 2/8 and 5/8 of the state to ranks 0, 1 and 2 respectively.
+Inside an initialized three-rank process group, pass the same arguments to
+`NodeTopologyConfig.from_process_group` to validate the membership against the group.
 The caller selects these proportions; the library does not infer capacity
 weights from device names. The circuit must have at least `tile_bits` qubits.
 `tile_offsets` gives each rank's half-open logical tile interval; multiply by

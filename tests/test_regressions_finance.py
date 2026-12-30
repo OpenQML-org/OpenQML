@@ -364,3 +364,48 @@ def test_jump_mixture_adapts_support_without_uniform_fallback(monkeypatch):
     np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-14)
     with pytest.raises(ResourceError, match="max_jumps"):
         qg._jump_mixture_bins(edges, 0, 0.04, 1000, 0, 0, 30, 1e-12)
+
+
+@pytest.mark.parametrize("exposure", [0.0, (0.3, 0.7), 1.4, None, -0.4])
+def test_portfolio_net_exposure_is_independent_of_gross_holdings(exposure):
+    from openqml.finance.dropin import QuantPortfolioOptimizer
+
+    optimizer = QuantPortfolioOptimizer(
+        risk_aversion=1, min_weight=0, max_weight=1, turnover_penalty=0
+    )
+    result = optimizer.optimize(
+        cov=np.eye(4),
+        expected_returns=[0.5, 0.3, -0.2, -0.4],
+        asset_bounds=(-1, 1),
+        net_exposure=exposure,
+    )
+    net = result.weights.sum()
+    if isinstance(exposure, tuple):
+        assert exposure[0] - 1e-7 <= net <= exposure[1] + 1e-7
+    elif exposure is not None:
+        assert net == pytest.approx(exposure, abs=1e-7)
+    else:
+        assert net != pytest.approx(1.0)
+    gross = np.abs(result.weights)
+    assert result.effective_n == pytest.approx(gross.sum() ** 2 / (gross @ gross))
+
+
+def test_pde_discretization_uses_stencil_minimum_and_validates_relaxation():
+    for space, time in [(3, 1), (17, 23)]:
+        solver = AmericanBarrierPDESolver(n_space=space, n_time=time)
+        for result in (
+            solver.price_american(100, 100, 0.04, 0.2, 1.0),
+            solver.price_down_and_out_call(100, 100, 80, 0.04, 0.2, 1.0),
+        ):
+            assert np.isfinite([result.price, result.delta, result.gamma, result.theta]).all()
+    for kwargs in (
+        dict(n_space=2),
+        dict(n_space=3.5),
+        dict(n_time=0),
+        dict(n_time=True),
+        dict(omega=0.0),
+        dict(omega=2.0),
+        dict(omega=float("nan")),
+    ):
+        with pytest.raises(ValidationError):
+            AmericanBarrierPDESolver(**kwargs)

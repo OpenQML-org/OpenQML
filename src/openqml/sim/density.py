@@ -1341,7 +1341,7 @@ def _simulate(
     max_memory_mb=None,
     batch_shape=None,
     max_branches=None,
-    max_loop_steps=100_000,
+    max_loop_steps=None,
     retain_classical=False,
     classical_bits=None,
 ):
@@ -1430,7 +1430,7 @@ def density_matrix(
     max_memory_mb=None,
     batch_shape=None,
     max_branches=None,
-    max_loop_steps=100_000,
+    max_loop_steps=None,
 ):
     """Final unconditional density, including measurements/reset/atomic classical branches.
 
@@ -1445,7 +1445,8 @@ def density_matrix(
     if bindings is not None:
         _require_mapping(bindings)
     max_branches = resolve_branch_limit(max_branches, max_memory_mb)
-    integer(max_loop_steps, "max_loop_steps", 1)
+    if max_loop_steps is not None:
+        integer(max_loop_steps, "max_loop_steps", 1)
     if not isinstance(backend, str):
         from ..runtime.backends import get_backend
 
@@ -1537,7 +1538,7 @@ def density_matrix(
                     else native_execute()
                 )
                 return result.detach().cpu().numpy() if is_cuda else result
-        if max_loop_steps != 100_000 and circuit.has_runtime_control:
+        if max_loop_steps is not None and circuit.has_runtime_control:
             raise ValidationError("max_loop_steps applies to local NumPy execution.")
         if like is not None or batch_shape is not None:
             raise ValidationError(
@@ -1787,7 +1788,7 @@ def execute_density(
     max_qubits=None,
     max_memory_mb=None,
     max_branches=None,
-    max_loop_steps=100_000,
+    max_loop_steps=None,
     classical_bits=None,
 ):
     from ..runtime._validation import validate_classical_bits, validate_shots

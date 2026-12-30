@@ -166,11 +166,25 @@ check degrees. The NumPy fallback groups actual Tanner incidences by node degree
 Set `workers=1` to cap the Rust sweeps at one worker, or select
 `backend="python"` to use the NumPy implementation.
 
+To use memory-assisted relay sweeps, supply `relay_memory` as either a
+sequence of per-leg strengths or an array of shape `(legs, faults)`.
+`relay_iterations` sets each leg's iteration budget (each defaults to
+`max_iter` when omitted); `relay_solutions` sets the number of syndrome-valid candidates to
+collect before stopping. Each leg resets Tanner edge messages to the channel
+prior while passing the previous marginal vector to the memory-bias update.
+The decoder selects the valid candidate of least original prior cost; if
+none is found, ordered statistics decoding remains available. The update
+follows the memory-assisted BP construction in
+[Relay-BP](https://arxiv.org/abs/2506.01779). Strength schedules and stopping
+budgets belong to the caller, not to a particular code family. The default
+without a schedule retains ordinary BP.
+
 For independent binary faults with known logical effects, supply
 `logical_observables=L` alongside the detector matrix `H`. Both matrices
 must have one column per fault (for a CSS X-error decoder, use `code.hz`
 and `code.lz`, respectively). The decoder merges columns only when both
-their detector and logical effects are identical. The parity prior is
+their detector and logical effects are identical (and, in relay mode,
+when their memory schedules agree). The parity prior is
 computed from the original independent fault probabilities, and the
 reduced Tanner graph is passed to the same Rust or NumPy BP kernel.
 Results retain the original fault dimension; the correction is a

@@ -4857,11 +4857,13 @@ class AmericanBarrierPDESolver:
     """
 
     def __init__(self, *, n_space: int = 200, n_time: int = 200, omega: float = 1.25) -> None:
-        if n_space < 40 or n_time < 40:
-            raise ValidationError("n_space and n_time must be >= 40.")
-        self.n_space = int(n_space)
-        self.n_time = int(n_time)
-        self.omega = float(omega)
+        # Cubic interpolation and centered Greek stencils need four grid nodes.
+        # Temporal resolution is a caller-selected discretization parameter.
+        self.n_space = integer(n_space, "n_space", 3)
+        self.n_time = integer(n_time, "n_time", 1)
+        self.omega = _validate_finite(omega, "omega")
+        if not 0.0 < self.omega < 2.0:
+            raise ValidationError("omega must be in (0, 2) for projected SOR.")
 
     @staticmethod
     def _bsm_euro(

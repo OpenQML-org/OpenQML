@@ -218,6 +218,15 @@ class _TannerInput(Structure):
     ]
 
 
+class _TannerRelay(Structure):
+    _fields_ = [
+        ("strengths", c_void_p),
+        ("iterations", c_void_p),
+        ("legs", c_size_t),
+        ("solutions", c_size_t),
+    ]
+
+
 class _TannerOutput(Structure):
     _fields_ = [(field, c_void_p) for field in ("hard", "posterior", "iterations", "converged")]
 
@@ -307,8 +316,28 @@ def tanner_kernel():
     return _entrypoint("openqml_qldpc_bp", [POINTER(_TannerInput), POINTER(_TannerOutput)])
 
 
+@lru_cache(maxsize=1)
+def tanner_relay_kernel():
+    return _entrypoint(
+        "openqml_qldpc_relay",
+        [POINTER(_TannerInput), POINTER(_TannerOutput), POINTER(_TannerRelay)],
+    )
+
+
 def tanner_decode(
-    kernel, offsets, variables, syndromes, prior, *, iterations, workers, scale, sum_product
+    kernel,
+    offsets,
+    variables,
+    syndromes,
+    prior,
+    *,
+    iterations,
+    workers,
+    scale,
+    sum_product,
+    relay_memory=None,
+    relay_iterations=None,
+    relay_solutions=1,
 ):
     offsets = _native_array(offsets, np.intp)
     variables = _native_array(variables, np.intp)
@@ -321,6 +350,23 @@ def tanner_decode(
 
     budget = resolve_memory_budget_bytes()
     output_bytes = shots * (9 * prior.size + np.dtype(np.intp).itemsize + 1)
+    relay = None
+    if relay_memory is not None:
+        relay_memory = _native_array(relay_memory, np.float64)
+        relay_iterations = _native_array(relay_iterations, np.intp)
+        if (
+            relay_memory.ndim != 2
+            or relay_memory.shape[1] != prior.size
+            or relay_iterations.shape != (relay_memory.shape[0],)
+        ):
+            raise ValidationError("Invalid packed relay schedule.")
+        relay = _TannerRelay(
+            relay_memory.ctypes.data,
+            relay_iterations.ctypes.data,
+            relay_memory.shape[0],
+            relay_solutions,
+        )
+        budget -= relay_memory.nbytes + relay_iterations.nbytes
     if output_bytes > budget:
         raise ResourceError("Rust BP decoder outputs exceed available memory.")
     # The native graph shares CSR storage, but each worker owns incoming and
@@ -328,6 +374,8 @@ def tanner_decode(
     degrees = np.diff(offsets)
     max_degree = int(degrees.max(initial=0))
     worker_bytes = 16 * (variables.size + (max_degree if sum_product else 0))
+    if relay is not None:
+        worker_bytes += 9 * prior.size
     available = budget - output_bytes
     if worker_bytes > available:
         raise ResourceError("Rust BP decoder messages exceed available memory.")
@@ -357,9 +405,15 @@ def tanner_decode(
     outputs = _TannerOutput(
         hard.ctypes.data, posterior.ctypes.data, counts.ctypes.data, converged.ctypes.data
     )
-    status = kernel(byref(inputs), byref(outputs))
+    status = (
+        kernel(byref(inputs), byref(outputs))
+        if relay is None
+        else kernel(byref(inputs), byref(outputs), byref(relay))
+    )
     if status == 1:
         raise ValidationError("The Rust BP decoder received an invalid Tanner graph or syndrome.")
+    if status == 3:
+        raise NumericalError("Nonfinite marginal in the Rust BP decoder.")
     if status:
         raise ResourceError("Could not allocate or start the Rust BP decoder workers.")
     return hard, converged.view(np.bool_), counts, posterior

@@ -2074,7 +2074,9 @@ def expectation(
                 max_branches=max_branches,
                 **limits,
             )[..., 0]
-    integer(limits.pop("max_loop_steps", 100_000), "max_loop_steps", 1)
+    loop_limit = limits.pop("max_loop_steps", None)
+    if loop_limit is not None:
+        integer(loop_limit, "max_loop_steps", 1)
     state = statevector(circuit, bindings, backend=backend, like=like, **limits)
     tensor_backend = (
         backend if isinstance(backend, str) and backend in {"torch", "jax"} else "numpy"
@@ -2098,7 +2100,7 @@ def expectations(
     checkpoint_interval=None,
     batch_shape=None,
     fusion=True,
-    max_loop_steps=100_000,
+    max_loop_steps=None,
     **limits,
 ):
     _require_circuit(circuit)
@@ -2118,11 +2120,12 @@ def expectations(
         from ..compute.kernel import resolve_branch_limit
 
         max_branches = resolve_branch_limit(None, limits.get("max_memory_mb"))
-    integer(max_loop_steps, "max_loop_steps", 1)
+    if max_loop_steps is not None:
+        integer(max_loop_steps, "max_loop_steps", 1)
     if type(fusion) is not bool:
         raise ValidationError("fusion must be a boolean.")
     native = isinstance(backend, str) and backend in {"numpy", "torch", "jax"}
-    local_controls = not fusion or max_loop_steps != 100_000
+    local_controls = not fusion or (circuit.has_runtime_control and max_loop_steps is not None)
     if not native:
         from ..runtime.backends import get_backend
         from ..runtime.scheduler import PriorityBackend
@@ -2379,7 +2382,7 @@ def execute(
     max_qubits=None,
     max_memory_mb=None,
     max_branches=None,
-    max_loop_steps=100_000,
+    max_loop_steps=None,
     classical_bits=None,
     like=None,
 ) -> ExecutionResult:
@@ -2415,7 +2418,7 @@ def _execute(
     max_qubits=None,
     max_memory_mb=None,
     max_branches=None,
-    max_loop_steps=100_000,
+    max_loop_steps=None,
     classical_bits=None,
     counts_only=False,
     like=None,
@@ -2443,7 +2446,8 @@ def _execute(
     if circuit.has_measurements and shots is None:
         raise ValidationError("Set shots for a measured circuit.")
     if circuit.has_effects and isinstance(backend, str) and backend in {"torch", "jax"}:
-        integer(max_loop_steps, "max_loop_steps", 1)
+        if max_loop_steps is not None:
+            integer(max_loop_steps, "max_loop_steps", 1)
         from ._absorption import execute_tensor_control
 
         return execute_tensor_control(
@@ -2480,7 +2484,8 @@ def _execute(
     local = adaptive or (type(device) is _LocalBackend and device.name == "numpy")
     if max_qubits is not None and bound.num_qubits > max_qubits:
         raise ResourceError("Circuit exceeds the requested qubit limit.")
-    integer(max_loop_steps, "max_loop_steps", 1)
+    if max_loop_steps is not None:
+        integer(max_loop_steps, "max_loop_steps", 1)
     if bound.has_runtime_control and local:
         from ._runtime_control import run_control
         from .density import execute_density
@@ -2508,7 +2513,7 @@ def _execute(
             classical_bits=classical_bits,
         )
         return ExecutionResult("numpy", None, None, counts, classical_bits=classical_bits)
-    if bound.has_runtime_control and max_loop_steps != 100_000:
+    if bound.has_runtime_control and max_loop_steps is not None:
         raise ValidationError("max_loop_steps applies to local NumPy execution.")
     if stabilizer and shots is None:
         raise ValidationError(

@@ -5143,3 +5143,28 @@ def test_frontier_fwht_walsh_kvn_ssvi_dupire_and_pec_twirling() -> None:
     assert pec.max_unbiasedness_error < 1e-12
     assert abs(pec.quasi_prob_sum - 1.0) < 1e-12
     assert pec.sampling_overhead_gamma > 1.0
+
+
+def test_cutting_budget_allows_five_cross_partition_gates_without_global_state(monkeypatch):
+    from openqml.errors import ResourceError, ValidationError
+    from openqml.interop import hybrid_bridge
+
+    qasm = 'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\n' + (
+        "cx q[0], q[1];\n" * 5
+    )
+    bridge = hybrid_bridge.UniversalHybridBridge(qasm, oq.PauliString("ZZ"), backend="dense")
+    with pytest.raises(ResourceError, match="max_subcircuit_pairs"):
+        bridge.cut_and_evaluate([], partition_a=[0], max_subcircuit_pairs=6**5 - 1)
+    with pytest.raises(ValidationError, match="repeated"):
+        bridge.cut_and_evaluate([], partition_a=[0, 0])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Full-state verification must not run when disabled.")
+
+    monkeypatch.setattr(hybrid_bridge, "expectation", forbidden)
+    result = bridge.cut_and_evaluate([], partition_a=[0], verify=False, max_subcircuit_pairs=6**5)
+    assert result["num_cuts"] == 5
+    assert result["num_subcircuit_pairs"] == 6**5
+    assert result["exact_value"] is None
+    assert result["abs_error"] is None
+    assert result["reconstructed_value"] == pytest.approx(1.0, abs=1e-12)

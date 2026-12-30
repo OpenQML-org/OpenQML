@@ -17,7 +17,7 @@ from functools import cached_property
 import numpy as np
 
 from ..compute.kernel import resolve_memory_budget_bytes
-from ..errors import BackendError, ResourceError, ValidationError
+from ..errors import BackendError, NumericalError, ResourceError, ValidationError
 from ..ir.core import Circuit, Operation
 from ..sim import _rust
 
@@ -995,6 +995,14 @@ class BPOSDDecoder:
     This preserves their joint distribution for independent binary faults.
     The correction and posterior are lifted back to the original fault space.
     Without logical information no degeneracy is assumed.
+
+    Optional relay_memory is a sequence of scalar strengths (one per leg)
+    or a (legs, faults) array of disordered strengths. Each leg updates its
+    channel bias using the previous marginal (DMem-BP), resets edge messages
+    and passes final marginals forward. relay_iterations specifies the limits
+    per leg (default max_iter); relay_solutions controls how many successful
+    legs are sought before selecting the lowest original channel cost.
+    OSD remains the fallback if no leg finds a valid correction.
     """
 
     def __init__(
@@ -1010,6 +1018,9 @@ class BPOSDDecoder:
         backend: str = "auto",
         workers: int | None = None,
         logical_observables: Sequence[Sequence[int]] | np.ndarray | None = None,
+        relay_memory: Sequence[float] | np.ndarray | None = None,
+        relay_iterations: Sequence[int] | None = None,
+        relay_solutions: int = 1,
     ) -> None:
         h_arr = _validate_binary_matrix(h_matrix, "h_matrix")
         max_iter_i = _validate_positive_int(max_iter, "max_iter", minimum=1)
@@ -1017,8 +1028,9 @@ class BPOSDDecoder:
         thread_limit = 0 if workers is None else _validate_positive_int(workers, "workers")
         if backend not in ("auto", "rust", "python"):
             raise ValidationError("backend must be 'auto', 'rust', or 'python'.")
-        if backend == "rust" and _rust.tanner_kernel() is None:
-            raise BackendError("The Rust BP decoder is unavailable.")
+        native_kernel = _rust.tanner_kernel if relay_memory is None else _rust.tanner_relay_kernel
+        if backend == "rust" and native_kernel() is None:
+            raise BackendError("The requested Rust BP decoder is unavailable.")
         if max(max_iter_i, thread_limit) > np.iinfo(np.intp).max:
             raise ValidationError("max_iter and workers must fit a platform integer.")
 
@@ -1055,6 +1067,54 @@ class BPOSDDecoder:
         self._osd_method: str = osd_method
         self._backend = backend
         self._workers = thread_limit
+        self._relay_memory = None
+        self._relay_iterations = None
+        self._relay_solutions = _validate_positive_int(relay_solutions, "relay_solutions")
+        if relay_memory is None:
+            if relay_iterations is not None or self._relay_solutions != 1:
+                raise ValidationError("relay_iterations and relay_solutions require relay_memory.")
+        else:
+            try:
+                raw = np.asarray(relay_memory)
+                if raw.dtype.kind not in "iuf" or raw.ndim not in (1, 2) or not raw.shape[0]:
+                    raise ValueError
+                if raw.ndim == 2 and raw.shape[1] != self._n:
+                    raise ValueError
+                strengths = raw.astype(np.float64, copy=False)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValidationError(
+                    "relay_memory must be a nonempty real vector or (legs, faults) matrix."
+                ) from exc
+            if not np.isfinite(strengths).all():
+                raise ValidationError("relay_memory strengths must be finite.")
+            legs = strengths.shape[0]
+            if self._relay_solutions > legs:
+                raise ValidationError("relay_solutions cannot exceed the number of relay legs.")
+            if legs * self._n * 8 > resolve_memory_budget_bytes():
+                raise ResourceError("Relay memory schedule exceeds available memory.")
+            self._relay_memory = np.array(
+                np.broadcast_to(strengths[:, None], (legs, self._n))
+                if strengths.ndim == 1
+                else strengths,
+                copy=True,
+                order="C",
+            )
+            if relay_iterations is None:
+                limits = (max_iter_i,) * legs
+            else:
+                try:
+                    limits = tuple(
+                        _validate_positive_int(v, "relay_iterations") for v in relay_iterations
+                    )
+                except TypeError as exc:
+                    raise ValidationError(
+                        "relay_iterations must be a sequence of integers."
+                    ) from exc
+                if len(limits) != legs:
+                    raise ValidationError("relay_iterations must have one limit per leg.")
+            if sum(limits) > np.iinfo(np.intp).max:
+                raise ValidationError("Total relay iterations must fit a platform integer.")
+            self._relay_iterations = np.asarray(limits, dtype=np.intp)
 
         # Precompute flat CSR / edge-list Tanner graph structure once per decoder
         edge_checks, edge_vars = np.nonzero(h_arr)
@@ -1080,6 +1140,17 @@ class BPOSDDecoder:
             if logical.shape[1] != self._n:
                 raise ValidationError("logical_observables must have one column per fault.")
             groups = _equivalent_fault_groups(h_arr, logical)
+            if self._relay_memory is not None:
+                # Distinct memory schedules are part of the decoding graph's
+                # parameters. Only merge equivalent faults with equal schedules.
+                compatible = []
+                for group in groups:
+                    partitions = {}
+                    for i in group:
+                        key = tuple(self._relay_memory[:, i])
+                        partitions.setdefault(key, []).append(i)
+                    compatible.extend(np.asarray(g, dtype=np.intp) for g in partitions.values())
+                groups = tuple(compatible)
             if len(groups) < self._n:
                 representatives = np.array([group[0] for group in groups], dtype=np.intp)
                 self._fault_groups = groups
@@ -1094,6 +1165,13 @@ class BPOSDDecoder:
                     osd_method=osd_method,
                     backend=backend,
                     workers=workers,
+                    relay_memory=(
+                        None
+                        if self._relay_memory is None
+                        else self._relay_memory[:, representatives]
+                    ),
+                    relay_iterations=self._relay_iterations,
+                    relay_solutions=self._relay_solutions,
                 )
 
     def _reduce_prior(self, prior: np.ndarray) -> tuple[np.ndarray, dict[int, _FaultParity]]:
@@ -1158,12 +1236,19 @@ class BPOSDDecoder:
     def backend(self) -> str:
         """Active CPU backend for the BP sweeps."""
         requested = getattr(self, "_backend", "auto")
-        return "rust" if requested != "python" and _rust.tanner_kernel() is not None else "python"
+        kernel = (
+            _rust.tanner_kernel
+            if getattr(self, "_relay_memory", None) is None
+            else _rust.tanner_relay_kernel
+        )
+        return "rust" if requested != "python" and kernel() is not None else "python"
 
     def _native_bp(self, syndromes, prior):
         if self.backend == "rust":
+            memory = getattr(self, "_relay_memory", None)
+            kernel = _rust.tanner_kernel() if memory is None else _rust.tanner_relay_kernel()
             return _rust.tanner_decode(
-                _rust.tanner_kernel(),
+                kernel,
                 self._check_ptr,
                 self._edge_vars,
                 syndromes,
@@ -1172,6 +1257,9 @@ class BPOSDDecoder:
                 workers=getattr(self, "_workers", 0),
                 scale=self._ms_scaling_factor,
                 sum_product=self._bp_method == "sum_product",
+                relay_memory=memory,
+                relay_iterations=getattr(self, "_relay_iterations", None),
+                relay_solutions=getattr(self, "_relay_solutions", 1),
             )
         return None
 
@@ -1248,21 +1336,84 @@ class BPOSDDecoder:
         syndromes: np.ndarray,
         prior_llr: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Admit outputs and stream degree-grouped active syndrome tiles."""
-        batch_size = syndromes.shape[0]
-        n, m, edges = self._n, self._m, self._num_edges
-        if batch_size:
+        """Dispatch one bounded BP decode or a configured relay ensemble."""
+        if syndromes.shape[0]:
             native = self._native_bp(syndromes, prior_llr)
             if native is not None:
                 return native
+        if getattr(self, "_relay_memory", None) is None or not self._num_edges:
+            return self._run_bp_leg(syndromes, prior_llr)
+        return self._run_relay_python(syndromes, prior_llr)
 
-        budget = resolve_memory_budget_bytes()
+    def _run_relay_python(self, syndromes, prior):
+        batch, n = syndromes.shape[0], self._n
+        budget = (
+            resolve_memory_budget_bytes()
+            - self._relay_memory.nbytes
+            - self._relay_iterations.nbytes
+        )
+        output_bytes = batch * (9 * n + np.dtype(np.intp).itemsize + 1)
+        # Reserve the permanent output, active marginals, routing arrays and
+        # one full leg's edge/node workspace. Stream syndrome tiles.
+        layout_bytes = 64 * (self._num_edges + self._m + n)
+        per_shot = 128 * self._num_edges + 128 * (self._m + n) + 256
+        available = budget - output_bytes - layout_bytes
+        if output_bytes > budget or (batch and available < per_shot):
+            raise ResourceError("Relay BP workspace exceeds available memory.")
+        hard = np.zeros((batch, n), dtype=np.uint8)
+        posterior = np.empty((batch, n), dtype=np.float64)
+        counts = np.zeros(batch, dtype=np.intp)
+        converged = np.zeros(batch, dtype=bool)
+        if not batch:
+            return hard, converged, counts, posterior
+        tile = min(batch, available // per_shot)
+        for start in range(0, batch, tile):
+            stop = min(batch, start + tile)
+            rows = stop - start
+            active = np.arange(start, stop, dtype=np.intp)
+            prev = np.broadcast_to(prior, (rows, n)).copy()
+            found = np.zeros(rows, dtype=np.intp)
+            best_cost = np.full(rows, np.inf)
+            leg_budget = budget - output_bytes - rows * (32 * n + 64)
+            for gamma, limit in zip(self._relay_memory, self._relay_iterations, strict=True):
+                corr, done, steps, post = self._run_bp_leg(
+                    syndromes[active],
+                    prior,
+                    memory=gamma,
+                    initial=prev,
+                    limit=int(limit),
+                    available_budget=leg_budget,
+                )
+                counts[active] += steps
+                local = active - start
+                cost = corr @ prior
+                replace_best = (found[local] == 0) | (done & (cost < best_cost[local]))
+                hard[active[replace_best]] = corr[replace_best]
+                posterior[active[replace_best]] = post[replace_best]
+                improved = done & replace_best
+                best_cost[local[improved]] = cost[improved]
+                found[local] += done
+                keep = found[local] < self._relay_solutions
+                if not keep.any():
+                    break
+                active, prev = active[keep], post[keep]
+            converged[start:stop] = found > 0
+        return hard, converged, counts, posterior
+
+    def _run_bp_leg(
+        self, syndromes, prior_llr, *, memory=None, initial=None, limit=None, available_budget=None
+    ):
+        """Stream active syndrome tiles for one memory or ordinary BP leg."""
+        batch_size = syndromes.shape[0]
+        n, m, edges = self._n, self._m, self._num_edges
+        limit = self._max_iter if limit is None else limit
+        budget = resolve_memory_budget_bytes() if available_budget is None else available_budget
         output_bytes = batch_size * (9 * n + np.dtype(np.intp).itemsize + 1)
         if output_bytes > budget:
             raise ResourceError("BP decoder outputs exceed available memory.")
         hard_out = np.zeros((batch_size, n), dtype=np.uint8)
         conv_out = np.zeros(batch_size, dtype=np.bool_)
-        iters_out = np.full(batch_size, self._max_iter, dtype=np.intp)
+        iters_out = np.full(batch_size, limit, dtype=np.intp)
         post_out = np.empty((batch_size, n), dtype=np.float64)
         if not batch_size:
             return hard_out, conv_out, iters_out, post_out
@@ -1293,7 +1444,8 @@ class BPOSDDecoder:
             active_syn = syndromes[active_idx]
             syn_sign = np.where(active_syn == 0, 1.0, -1.0)
             q = np.broadcast_to(prior_llr[edge_vars], (active_idx.size, edges)).copy()
-            for iteration in range(1, self._max_iter + 1):
+            prev = initial[active_idx] if memory is not None else None
+            for iteration in range(1, limit + 1):
                 r = np.empty_like(q)
                 for checks, idx in layout.checks:
                     degree = idx.shape[1]
@@ -1322,9 +1474,15 @@ class BPOSDDecoder:
                         prod = np.clip(signs * prefix * suffix, -1 + 1e-12, 1 - 1e-12)
                         r[:, idx] = 2.0 * np.arctanh(prod)
 
-                posterior = np.broadcast_to(prior_llr, (active_idx.size, n)).copy()
+                if memory is None:
+                    posterior = np.broadcast_to(prior_llr, (active_idx.size, n)).copy()
+                else:
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        posterior = prior_llr + memory * (prev - prior_llr)
                 for variables, idx in layout.variables:
                     posterior[:, variables] += r[:, idx].sum(axis=-1)
+                if memory is not None and not np.isfinite(posterior).all():
+                    raise NumericalError("Nonfinite marginal in the relay BP decoder.")
                 hard = (posterior < 0.0).astype(np.uint8)
                 syn_hat = np.zeros((active_idx.size, m), dtype=np.uint8)
                 syn_hat[:, nonempty] = np.bitwise_xor.reduceat(
@@ -1335,7 +1493,7 @@ class BPOSDDecoder:
                     finished = active_idx[done]
                     hard_out[finished], post_out[finished] = hard[done], posterior[done]
                     conv_out[finished], iters_out[finished] = True, iteration
-                if iteration == self._max_iter:
+                if iteration == limit:
                     hard_out[active_idx], post_out[active_idx] = hard, posterior
                     break
                 keep = ~done
@@ -1346,6 +1504,8 @@ class BPOSDDecoder:
                     active_syn[keep],
                     syn_sign[keep],
                 )
+                if memory is not None:
+                    prev = posterior[keep]
                 q = np.clip(posterior[keep][:, edge_vars] - r[keep], -50.0, 50.0)
         return hard_out, conv_out, iters_out, post_out
 

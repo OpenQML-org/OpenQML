@@ -40,9 +40,12 @@ def resolve_device(backend):
 def gpu_batch(paths, device, budget, d, count):
     import torch
 
+    from ..runtime.environment import _torch_free_device_memory
     from ._transfer_triton import TransferBatch
 
-    available, _ = torch.cuda.mem_get_info(device)
+    available = _torch_free_device_memory(torch, device)
+    if available is None:
+        raise BackendError(f"{device} does not expose available memory.")
     require_bytes(
         64 * count * d * d + sum(map(len, paths)) * (128 * d + 64),
         min(available, budget),

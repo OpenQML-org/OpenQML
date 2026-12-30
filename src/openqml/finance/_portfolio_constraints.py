@@ -25,16 +25,35 @@ def _vector(value, size, label, *, finite=True):
     return result
 
 
-def _exposures(constraints, n):
+def normalize_net_exposure(value):
+    """Normalize an equality, a closed interval or absence of a budget row."""
+    if value is None:
+        return None
+    raw = np.asarray(value)
+    if raw.dtype.kind not in "fiu" or raw.shape not in ((), (2,)):
+        raise ValidationError("net_exposure must be a real scalar, (lower, upper), or None.")
+    if raw.ndim == 0 and not np.isfinite(raw):
+        raise ValidationError("A scalar net_exposure must be finite.")
+    lo, hi = np.broadcast_to(raw.astype(float), (2,))
+    if np.isnan([lo, hi]).any() or lo > hi or np.isposinf(lo) or np.isneginf(hi):
+        raise ValidationError("net_exposure bounds must be ordered and valid.")
+    return (float(lo), float(hi))
+
+
+def _exposures(constraints, n, net_exposure=(1.0, 1.0)):
+    if net_exposure is None:
+        rows, lows, highs = [], [], []
+    else:
+        rows = [np.ones((1, n))]
+        lows, highs = [np.array([net_exposure[0]])], [np.array([net_exposure[1]])]
     if constraints is None:
-        return np.ones((1, n)), np.ones(1), np.ones(1)
+        constraints = ()
     if isinstance(constraints, LinearConstraint):
         constraints = (constraints,)
     try:
         constraints = tuple(constraints)
     except TypeError as exc:
         raise ValidationError("Use scipy.optimize.LinearConstraint objects.") from exc
-    rows, lows, highs = [np.ones((1, n))], [np.ones(1)], [np.ones(1)]
     for c in constraints:
         if not isinstance(c, LinearConstraint):
             raise ValidationError("Use scipy.optimize.LinearConstraint objects.")
@@ -52,6 +71,8 @@ def _exposures(constraints, n):
         rows.append(matrix.astype(np.float64, copy=False))
         lows.append(lo)
         highs.append(hi)
+    if not rows:
+        return np.empty((0, n)), np.empty(0), np.empty(0)
     get_compute_kernel().admit(sum(row.size for row in rows), itemsize=16)
     return np.concatenate(rows), np.concatenate(lows), np.concatenate(highs)
 
@@ -73,8 +94,8 @@ def _solve_subspace(mu, cov, previous, risk, turnover, lo, hi, a, al, au):
     eq, rhs, ub, ceiling = _split_constraints(a, al, au)
     feasible = linprog(
         np.zeros(n),
-        A_eq=eq,
-        b_eq=rhs,
+        A_eq=eq if len(eq) else None,
+        b_eq=rhs if len(eq) else None,
         A_ub=ub if len(ub) else None,
         b_ub=ceiling if len(ub) else None,
         bounds=list(zip(lo, hi, strict=True)),
@@ -123,7 +144,7 @@ def _solve_subspace(mu, cov, previous, risk, turnover, lo, hi, a, al, au):
     else:
         start = feasible.x
         bounds = Bounds(lo, hi)
-    constraints = [LinearConstraint(eq, rhs, rhs)]
+    constraints = [LinearConstraint(eq, rhs, rhs)] if len(eq) else []
     if len(ub):
         constraints.append(LinearConstraint(ub, -np.inf, ceiling))
     result = minimize(
@@ -202,6 +223,7 @@ def constrained_allocation(
     default_bounds,
     asset_bounds,
     constraints,
+    net_exposure=(1.0, 1.0),
     candidate_mu=None,
 ):
     """Use the actual exposure matrix and re-optimize continuous weights on feasible supports."""
@@ -214,7 +236,7 @@ def constrained_allocation(
     hi = _vector(high, n, "asset upper bound", finite=False)
     if np.any(lo > hi) or np.isposinf(lo).any() or np.isneginf(hi).any():
         raise ValidationError("Asset lower bounds must not exceed upper bounds.")
-    a, al, au = _exposures(constraints, n)
+    a, al, au = _exposures(constraints, n, net_exposure)
     k = n if cardinality is None else cardinality
     if k > n:
         raise ValidationError("Cardinality cannot exceed the number of assets.")

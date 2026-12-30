@@ -2,7 +2,8 @@
 
 import numpy as np
 
-from ..errors import BackendError, MissingDependencyError, _require_choice
+from ..errors import BackendError, MissingDependencyError, ValidationError
+from ..runtime.environment import _torch_free_device_memory
 
 
 def adjoint(matrix):
@@ -19,68 +20,104 @@ def trace(matrix):
 
 class DenseQuantumKernels:
     def __init__(self, backend):
-        self.backend = _require_choice(backend, ("auto", "cpu", "cuda", "numpy"), "backend")
+        if not isinstance(backend, str):
+            raise ValidationError("backend must be a string.")
+        self.backend = backend
         self.xp = np
         self.device = None
         self._cpu = None
         self._use_triton = False
-        if self.backend == "auto":
-            try:
-                import torch
-            except ImportError:
-                torch = None
-            if torch is not None and torch.version.cuda is not None and torch.cuda.is_available():
-                self.xp = torch
-                self.device = torch.device("cuda", torch.cuda.current_device())
-                self.backend = "cuda"
-                try:
-                    from ..sim._device_ops import _has_triton
-
-                    self._use_triton = bool(
-                        _has_triton() and torch.cuda.get_device_capability()[0] >= 8
-                    )
-                except Exception:
-                    self._use_triton = False
-            else:
-                try:
-                    from ..sim import _cpu_kernels
-                except ImportError:
-                    _cpu_kernels = None
-                if hasattr(_cpu_kernels, "small_complex_matmul"):
-                    self._cpu = _cpu_kernels
-                    self.backend = "cpu"
-                else:
-                    self.backend = "numpy"
-        elif self.backend == "cpu":
-            try:
-                from ..sim import _cpu_kernels
-            except ImportError:
-                _cpu_kernels = None
-            if hasattr(_cpu_kernels, "small_complex_matmul"):
-                self._cpu = _cpu_kernels
-                self.backend = "cpu"
-            else:
-                raise BackendError("The OpenQML C99 extension is required for backend='cpu'.")
-        elif self.backend == "cuda":
-            try:
-                import torch
-            except ImportError as exc:
-                raise MissingDependencyError(
-                    "Install 'openqml[gpu]' to use the Quantum AI CUDA backend."
-                ) from exc
-
-            if torch.version.cuda is None or not torch.cuda.is_available():
-                raise BackendError("The Quantum AI CUDA backend requires an available NVIDIA GPU.")
-            self.xp = torch
-            self.device = torch.device("cuda", torch.cuda.current_device())
+        if backend in ("cpu", "numpy"):
+            if backend == "cpu":
+                self._select_cpu(required=True)
+            return
+        try:
+            import torch
+        except ImportError as exc:
+            if backend == "auto":
+                self._select_cpu(required=False)
+                return
+            raise MissingDependencyError(
+                "Install 'openqml[torch]' for accelerator execution."
+            ) from exc
+        if backend == "auto":
+            if not torch.cuda.is_available():
+                self._select_cpu(required=False)
+                return
+            requested = "cuda"
+        else:
+            requested = backend
+        try:
+            device = torch.device(requested)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            raise ValidationError(f"Unknown dense quantum backend {backend!r}.") from exc
+        if device.type == "cpu":
+            raise ValidationError("Use backend='cpu' or 'numpy' for host execution.")
+        try:
+            getter = getattr(torch, "get_device_module", None)
+            module = (
+                getter(device.type) if getter is not None else getattr(torch, device.type, None)
+            )
+            available = getattr(module, "is_available", None)
+            if not callable(available) or not available():
+                raise BackendError(f"No actual {device.type!r} accelerator is available.")
+            if device.index is None:
+                current = getattr(module, "current_device", None)
+                if callable(current):
+                    device = torch.device(device.type, current())
+            # Actual capability checks, not vendor-name assumptions. In
+            # particular Metal does not support this exact complex128 path.
+            free = _torch_free_device_memory(torch, device, module)
+            if free is None:
+                raise BackendError(f"{device} does not expose device-local free memory.")
+            if free < 256:
+                raise BackendError(f"Insufficient free memory on {device}.")
+            probe = torch.ones((1, 1), device=device, dtype=torch.complex128)
+            if (probe @ probe).dtype != torch.complex128:
+                raise BackendError(f"{device} does not preserve complex128 arithmetic.")
+        except (RuntimeError, TypeError, ValueError) as exc:
+            if backend == "auto":
+                self._select_cpu(required=False)
+                return
+            raise BackendError(
+                f"Cannot initialize complex128 quantum execution on {device}."
+            ) from exc
+        except BackendError:
+            if backend == "auto":
+                self._select_cpu(required=False)
+                return
+            raise
+        self.xp, self.device = torch, device
+        self.backend = device.type if backend in ("auto", device.type) else str(device)
+        if device.type == "cuda" and torch.version.cuda is not None:
             try:
                 from ..sim._device_ops import _has_triton
 
                 self._use_triton = bool(
-                    _has_triton() and torch.cuda.get_device_capability()[0] >= 8
+                    _has_triton() and torch.cuda.get_device_capability(device)[0] >= 8
                 )
-            except Exception:
+            except (RuntimeError, ImportError, OSError, AttributeError):
                 self._use_triton = False
+
+    def _select_cpu(self, *, required):
+        try:
+            from ..sim import _cpu_kernels
+        except ImportError:
+            _cpu_kernels = None
+        if hasattr(_cpu_kernels, "small_complex_matmul"):
+            self._cpu, self.backend = _cpu_kernels, "cpu"
+        elif required:
+            raise BackendError("The OpenQML C99 extension is required for backend='cpu'.")
+        else:
+            self.backend = "numpy"
+
+    def memory_limit(self, budget):
+        if self.device is None:
+            return budget
+        free = _torch_free_device_memory(self.xp, self.device)
+        if free is None:
+            raise BackendError(f"{self.device} no longer exposes available memory.")
+        return min(budget, free)
 
     def array(self, matrix):
         if self.device is None:
@@ -100,7 +137,7 @@ class DenseQuantumKernels:
     def matmul(self, left, right):
         rows, inner = left.shape[-2:]
         cols = right.shape[-1]
-        if self.backend == "numpy" or not (rows and cols and 0 < inner <= 32):
+        if (self._cpu is None and not self._use_triton) or not (rows and cols and 0 < inner <= 32):
             return left @ right
 
         batch = np.broadcast_shapes(left.shape[:-2], right.shape[:-2])

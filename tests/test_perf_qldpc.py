@@ -668,3 +668,110 @@ def test_css_irregular_high_degree_syndromes_use_actual_incidence_and_tiling(mon
     monkeypatch.setattr(qldpc, "resolve_memory_budget_bytes", lambda: expected.size + 200)
     np.testing.assert_array_equal(code.syndrome_x_batch(batch), expected)
     np.testing.assert_array_equal(code.syndrome_x(batch[0]), expected[0])
+
+
+@pytest.mark.parametrize("method", ["min_sum", "sum_product"])
+def test_relay_memory_bias_and_batch_selection(method):
+    # A one-check two-fault problem with known first-round messages. The
+    # second leg receives its bias from the preceding marginal, not its edges.
+    h = np.array([[1, 1]], dtype=np.uint8)
+    syndrome = np.array([[1]], dtype=np.uint8)
+    prior = np.array([1.5, 2.0])
+    gamma = np.array([[0.0, 0.0], [-0.5, 0.25]])
+    d = BPOSDDecoder(
+        h,
+        backend="python",
+        bp_method=method,
+        ms_scaling_factor=1,
+        relay_memory=gamma,
+        relay_iterations=[1, 1],
+        relay_solutions=2,
+    )
+    a, _, _, post = d._run_bp_batch(syndrome, prior)
+    first = prior - prior[::-1]
+    second = prior + gamma[1] * (first - prior) - prior[::-1]
+    # Both legs give the same correction, so retain the first (equal cost).
+    np.testing.assert_array_equal(a[0], first < 0)
+    np.testing.assert_allclose(post[0], first, atol=1e-12)
+    _, _, _, actual = d._run_bp_leg(
+        syndrome, prior, memory=gamma[1], initial=first[None, :], limit=1
+    )
+    np.testing.assert_allclose(actual[0], second, atol=1e-12)
+
+
+def test_relay_resolves_short_cycle_and_validates_schedule(monkeypatch):
+    from openqml.interop import qldpc
+
+    h = np.array(
+        [
+            [0, 0, 1, 0, 0, 1, 1],
+            [0, 1, 1, 0, 1, 1, 1],
+            [0, 1, 0, 0, 1, 0, 0],
+            [0, 1, 1, 0, 0, 1, 0],
+        ],
+        dtype=np.uint8,
+    )
+    syndrome = [1, 1, 0, 1]
+    probabilities = [0.239, 0.046, 0.246, 0.029, 0.039, 0.266, 0.228]
+    memory = [
+        [0] * 7,
+        [-0.694, -0.001, 0.344, 0.647, 0.684, 0.721, -0.658],
+        [0.461, 0.730, 0.153, 0.293, -0.078, 0.533, -0.553],
+    ]
+    base = BPOSDDecoder(h, backend="python", max_iter=2).decode(
+        syndrome, channel_probs=probabilities
+    )
+    assert not base.converged_bp
+    result = BPOSDDecoder(
+        h, backend="python", relay_memory=memory, relay_iterations=(2, 4, 4)
+    ).decode(syndrome, channel_probs=probabilities)
+    assert result.converged_bp and not result.used_osd
+    np.testing.assert_array_equal((h @ result.correction) & 1, syndrome)
+
+    for kwargs in (
+        dict(relay_memory=[]),
+        dict(relay_memory=[float("nan")]),
+        dict(relay_memory=np.zeros((2, 8))),
+        dict(relay_memory=[0], relay_iterations=[1, 2]),
+        dict(relay_memory=[0], relay_solutions=2),
+        dict(relay_iterations=[1]),
+    ):
+        with pytest.raises(ValidationError, match="relay"):
+            BPOSDDecoder(h, backend="python", **kwargs)
+
+    decoder = BPOSDDecoder(h, backend="python", relay_memory=memory)
+    prior = decoder._compute_channel_llrs(None, probabilities)
+    monkeypatch.setattr(qldpc, "resolve_memory_budget_bytes", lambda: 100)
+    with pytest.raises(qldpc.ResourceError, match="Relay BP workspace"):
+        decoder._run_bp_batch(np.array([syndrome], dtype=np.uint8), prior)
+
+
+@pytest.mark.parametrize("method", ["min_sum", "sum_product"])
+def test_native_relay_matches_python(method):
+    from openqml.sim import _rust
+
+    if _rust.tanner_relay_kernel() is None:
+        pytest.skip("The Rust relay kernel is unavailable.")
+    rng = np.random.default_rng(917)
+    h = (rng.random((8, 19)) < 0.25).astype(np.uint8)
+    h[0] = 0
+    h[1] = 0
+    h[1, 3] = 1
+    syndromes = (rng.integers(0, 2, (200, 19), dtype=np.uint8) @ h.T) & 1
+    syndromes[::11, 0] = 1
+    probabilities = rng.uniform(0.01, 0.8, 19)
+    memory = rng.uniform(-0.7, 0.8, (5, 19))
+    memory[0] = 0
+    options = dict(
+        bp_method=method, relay_memory=memory, relay_iterations=[3, 3, 5, 2, 7], relay_solutions=3
+    )
+    py = BPOSDDecoder(h, backend="python", **options)
+    prior = py._compute_channel_llrs(None, probabilities)
+    reference = py._run_bp_batch(syndromes, prior)
+    for workers in (1, None):
+        native = BPOSDDecoder(h, backend="rust", workers=workers, **options)
+        actual = native._run_bp_batch(syndromes, prior)
+        for a, b in zip(reference[:3], actual[:3], strict=True):
+            np.testing.assert_array_equal(a, b)
+        np.testing.assert_allclose(actual[3], reference[3], atol=2e-11)
+        assert "_numpy_layout" not in native.__dict__

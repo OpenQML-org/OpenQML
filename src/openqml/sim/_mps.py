@@ -360,11 +360,14 @@ def _mps_cuda_factor(matrix: np.ndarray, method: str):
     # highly rectangular matrices retain the native CPU/BLAS execution path.
     if torch is None or min(matrix.shape) < 64 or matrix.size < 32768:
         return None
-    free_bytes, _ = torch.cuda.mem_get_info()
-    if 32 * matrix.nbytes > free_bytes:
+    from ..runtime.environment import _torch_free_device_memory
+
+    target = torch.device("cuda", torch.cuda.current_device())
+    free_bytes = _torch_free_device_memory(torch, target)
+    if free_bytes is None or 32 * matrix.nbytes > free_bytes:
         return None
     try:
-        device = torch.as_tensor(matrix, device="cuda", dtype=torch.complex128)
+        device = torch.as_tensor(matrix, device=target, dtype=torch.complex128)
         kernel = get_compute_kernel()
         if method == "svd":
             factors = kernel.svd(device, xp=torch, backend="torch", full_matrices=False)

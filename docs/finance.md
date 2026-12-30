@@ -63,6 +63,13 @@ Set risk aversion, the lower and upper asset weight bounds and the turnover pena
 
 Pass arithmetic returns of shape `(observations, assets)` in decimal units (for example, `0.01` for 1%) to `QuantPortfolioOptimizer.optimize(returns)`. You can also supply prices or an explicit covariance matrix with expected returns. Configure `cardinality` to fix the number of holdings and set `min_weight` and `max_weight` to bound position sizes.
 
+The default net exposure is one. Pass `net_exposure=0.0` with signed
+`asset_bounds` for a market-neutral allocation, a scalar for another net
+exposure, a pair `(lower, upper)` for an interval, or `None` to omit the
+net exposure constraint. Per-asset bounds and custom linear constraints
+remain independent. Effective holdings use gross-normalized absolute
+positions, so the measure remains meaningful for long-short allocations.
+
 In `mode="auto"`:
 
 - With `cardinality=None`, the optimizer runs continuous classical optimization.
@@ -196,3 +203,10 @@ A width-`w` wavepacket has positions starting at `-(w // 2)` and evolves on
 the full `w + 2 * steps` reachable grid. A point-source default returns only
 the reachable parity. Memory and arithmetic work are admitted from this
 actual shape; custom `max_memory_mb` and `max_work` are optional.
+
+The American and barrier PDE solver accepts caller-selected grid sizes.
+Its space minimum is three intervals (four nodes for interpolation and
+Greek stencils), with at least one time step. Such a coarse grid is a
+valid discretization, not an accuracy guarantee; refine the grid for the
+required pricing and Greek tolerances. Projected SOR requires a relaxation
+factor strictly between zero and two.

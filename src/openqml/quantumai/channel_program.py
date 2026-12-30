@@ -109,9 +109,7 @@ class _BoundChannel:
         self.program = program
         self.k = kernels
         self.workspace_bytes = program._workspace(batch)
-        if kernels.device is not None:
-            available, _ = kernels.xp.cuda.mem_get_info(kernels.device)
-            budget = min(budget, available)
+        budget = kernels.memory_limit(budget)
         require_bytes(self.workspace_bytes, budget, "Quantum channel program")
         self.operators = tuple(
             kernels.array(node.operators if kernels.device is None else node.operators.copy())

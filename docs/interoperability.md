@@ -199,7 +199,7 @@ print(plan.verify().matched)  # True
 
 Dynamic quantum and classical addresses lower to conditional operations over concrete indices and accept computed unsigned indices such as `q[(i + 1) & 3]`. Operands in a single statement read from the same pre-statement state. When static range proof is unavailable, IR v7 retains a runtime check that raises `CLASSICAL_INDEX_RANGE` on out-of-range execution.
 
-- **NumPy sampling**: runs measurement-controlled loops until all shots exit within `max_loop_steps`.
+- **NumPy sampling**: runs measurement-controlled loops until all shots exit within `max_loop_steps`. When omitted, native execution uses its safety budget; an explicitly supplied budget is not silently ignored by an external backend.
 - **Density execution**: for probability-one loops with unbounded iteration counts, `density_matrix` evaluates the limit of the quantum instrument on the finite control graph. `plan.verify()` checks termination and compares the instrument on a complete operator basis; nonzero nontermination probability raises a diagnostic.
 - **Tensor backends**: set `backend="torch"` or `backend="jax"` for runtime density evaluation and sampling (keep parameters as native tensors to differentiate density outputs).
 
@@ -342,3 +342,12 @@ rotations fused. The structured design follows the same separation of
 control flow and gate bodies used in
 [QuEra's structured circuit exchange](https://bloqade.quera.com/blog/bloqade-speaks-jeff/).
 It exports OpenQASM 3.
+
+### Exact circuit cutting
+
+`UniversalHybridBridge.cut_and_evaluate` streams the six-term quasiprobability
+decomposition per cross-partition CX or CZ. Set `max_subcircuit_pairs` to
+bound the exponential enumeration and `max_memory_mb` to bound the partition
+state workspace. Use `verify=False` to reconstruct the observable without a
+full-system state calculation; the exact reference and absolute error fields
+then return `None`. The number of cuts is not capped separately.

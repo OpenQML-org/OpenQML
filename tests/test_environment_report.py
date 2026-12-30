@@ -173,3 +173,22 @@ def test_missing_optional_integrations_are_healthy_and_selected_extras_are_requi
 def test_invalid_extra_selections_are_rejected(extras):
     with pytest.raises(oq.ValidationError):
         oq.environment_report(extras=extras)
+
+
+def test_device_memory_query_uses_selected_device_and_never_guesses():
+    from openqml.errors import ValidationError
+    from openqml.runtime.environment import _torch_free_device_memory
+
+    devices = []
+    module = SimpleNamespace(mem_get_info=lambda device: (devices.append(device) or 17, 32))
+    torch = SimpleNamespace(
+        device=lambda name: SimpleNamespace(type=name.split(":")[0], name=name),
+        get_device_module=lambda kind: module,
+    )
+    assert _torch_free_device_memory(torch, "xpu:3") == 17
+    assert devices[0].name == "xpu:3"
+    assert _torch_free_device_memory(torch, "cuda:2") == 17
+    assert devices[1].name == "cuda:2"
+    assert _torch_free_device_memory(torch, "mps", SimpleNamespace()) is None
+    with pytest.raises(ValidationError, match="invalid memory"):
+        _torch_free_device_memory(torch, "xpu:3", SimpleNamespace(mem_get_info=lambda _: (33, 32)))
