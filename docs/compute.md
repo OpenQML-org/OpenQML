@@ -216,6 +216,17 @@ Place gradient and batching transforms inside `function`. Each compiled callable
 
 `max_memory_mb=None` (default) preserves each caller's operation-specific budget. When a global ceiling is configured, OpenQML applies the smaller of the global ceiling and the per-call budget (for example, a 512 MiB ceiling keeps a 64 MiB request at 64 MiB and caps a 1024 MiB request at 512 MiB). Primitive output admission accounts for broadcast shapes so small inputs cannot bypass the ceiling through large outer products.
 
+### Shape-dependent routing
+
+Adaptive circuit profiling chooses dense or sparse connectivity storage
+from the active-wire estimate and the current budget. The same policy
+controls whether to allocate an activity bitmap and a cutwidth array.
+Adjoint gate blocking estimates the fused matrix, state workspace, and
+arithmetic cost using the actual gate widths and state shape.
+MPS orthogonality-center movement selects the native QR path by estimated
+factorization work rather than bond dimension alone.
+These choices select execution paths; they do not impose fixed model widths.
+
 ## Numerical contracts
 
 | Check | Default behavior |

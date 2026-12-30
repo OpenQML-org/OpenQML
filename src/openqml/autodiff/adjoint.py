@@ -234,19 +234,51 @@ def _apply_diag_1q_inplace(arr, d0, d1, q, width):
             v[:, :, :, 1, :] *= d1
 
 
+def _adjoint_block_width(arr, qubit_mats, qs, pos: int, end: int, width: int) -> int:
+    """Select a contiguous Kronecker block by estimated arithmetic and data movement.
+
+    The additional fused matrix must fit inside a state-sized workspace;
+    isolated two-by-two matrices are already covered by adjoint admission.
+    """
+    start = qs[pos]
+    remaining = end - pos
+    matrix_lanes = 1
+    best_width, best_cost = 1, float("inf")
+    # Approximate one state sweep as sixteen complex multiply-adds per
+    # amplitude (memory/dispatch cost); contiguous terminal rows amortize
+    # matrix dispatch more efficiently. The relative cost, not register
+    # width, determines whether fusion is useful.
+    for k in range(1, remaining + 1):
+        mat = qubit_mats[qs[pos + k - 1]]
+        if mat.ndim == 3:
+            matrix_lanes = max(matrix_lanes, mat.shape[0])
+        dimension = 1 << k
+        matrix_bytes = 16 * matrix_lanes * dimension * dimension
+        if k > 1 and matrix_bytes > max(64, arr.nbytes):
+            break
+        suffix = 1 << (width - start - k)
+        sweep = 32 if suffix == 1 else 16
+        # Dense application needs d operations per amplitude; building the
+        # Kronecker matrix adds d**2 operations per matrix lane.
+        cost = (arr.size * (sweep + dimension) + matrix_lanes * dimension**2) / k
+        if cost < best_cost:
+            best_width, best_cost = k, cost
+        # Once even arithmetic alone exceeds the best per-wire cost, wider
+        # blocks cannot improve it (2**k / k grows for k >= 2).
+        if k >= 2 and arr.size * dimension / k > best_cost:
+            break
+    return best_width
+
+
 def _apply_1q_layer_fused(arr, buf, qubit_mats, width):
     """Apply a dict {q: mat} of 1-qubit gates (each (2, 2) or (B, 2, 2)) via Kronecker blocks."""
     if not qubit_mats:
         return arr, buf
     qs = sorted(qubit_mats.keys())
-    # Split into contiguous qubit runs so each run can be applied with zero-copy reshape.
-    # For width >= 15, block size 2 on upper qubits and up to 4 on bottom 4 qubits is optimal
-    # on CPU BLAS; for width <= 14, block size up to 4 minimizes memory passes.
-    max_upper_k = 2 if width >= 15 else 4
+    # Split into contiguous runs; choose each block from its actual matrix and state shape.
     i = 0
     n = len(qs)
     while i < n:
-        qs[i]
         # Find maximal contiguous run starting at q0
         j = i + 1
         while j < n and qs[j] == qs[j - 1] + 1:
@@ -266,14 +298,7 @@ def _apply_1q_layer_fused(arr, buf, qubit_mats, width):
                 arr, buf = _apply_block_multi(arr, buf, U, q_start, 1, width)
                 pos += 1
                 continue
-            # Use up to 4-qubit block when reaching the bottom of the register (small suffix)
-            if q_start >= width - 4:
-                k = min(4, rem)
-            else:
-                k = min(max_upper_k, rem)
-                # Don't leave an orphan 1-qubit tail at the very bottom if k+1 <= 4
-                if q_start + k == width - 1 and rem == k + 1 and k + 1 <= 4:
-                    k += 1
+            k = _adjoint_block_width(arr, qubit_mats, qs, pos, j, width)
             K = qubit_mats[qs[pos]]
             for off in range(1, k):
                 K = _kron_mats(K, qubit_mats[qs[pos + off]])

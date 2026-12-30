@@ -102,3 +102,109 @@ def test_qnas_dense_admission_accounts_for_workload_shape():
         assert not nas._dense_workspace_fits(100, 100, obs)
     with compute_context(policy=ComputePolicy(max_memory_mb=1)):
         assert not nas._dense_workspace_fits(1, 1, obs)
+
+
+def test_exact_proof_coefficient_capacity_is_configurable_and_scoped():
+    import openqml as oq
+    from openqml.errors import ResourceError
+
+    theta = oq.Parameter("x")
+    angle = theta * theta
+    for _ in range(150):
+        angle = angle * (2.0**100)
+    source = Circuit(1).rz(angle, 0).rz(angle, 0)
+    target = Circuit(1).rz(angle + angle, 0)
+    limits = dict(max_terms=1024, max_work=100_000, max_memory_mb=128)
+    with pytest.raises(ResourceError, match="coefficient complexity"):
+        oq.prove_equivalence(source, target, max_coefficient_bits=4096, **limits)
+    proof = oq.prove_equivalence(source, target, max_coefficient_bits=20_000, **limits)
+    assert proof.proven and proof.coefficient_limit_bits == 20_000
+    assert proof.to_dict()["coefficient_limit_bits"] == 20_000
+    assert proof.check(source, target, **limits)
+    with pytest.raises(ResourceError, match="coefficient complexity"):
+        oq.prove_equivalence(source, target, max_coefficient_bits=4096, **limits)
+
+
+def test_graph_profiler_handles_dense_and_sparse_wide_registers():
+    from openqml.ir.core import CircuitBuilder
+    from openqml.sim.adaptive import analyze_circuit
+
+    dense = CircuitBuilder(6000)
+    for q in range(6000):
+        dense.h(q)
+    profile = analyze_circuit(dense.build())
+    assert profile.active_qubit_count == 6000
+    assert profile.active_qubit_mask == (1 << 6000) - 1
+    sparse = analyze_circuit(Circuit(10**8).cx(0, 10**8 - 1))
+    assert sparse.active_qubit_mask is None
+    assert sparse.active_qubit_count == 2
+    assert sparse.cutwidth == 1
+
+
+def test_mps_factorization_device_and_shape_based_native_qr():
+    from openqml.errors import ValidationError
+    from openqml.sim._mps import (
+        _move_center,
+        _native_center_preferred,
+        _validate_factorization_device,
+        mps_factorization_device,
+    )
+
+    assert _validate_factorization_device("cuda:3") == "cuda:3"
+    assert _validate_factorization_device("xpu:1") == "xpu:1"
+    with pytest.raises(ValidationError):
+        _validate_factorization_device("cuda:-1")
+    rng = np.random.default_rng(51)
+    a = rng.normal(size=(3, 2, 4)) + 1j * rng.normal(size=(3, 2, 4))
+    b = rng.normal(size=(4, 2, 5)) + 1j * rng.normal(size=(4, 2, 5))
+    reference = np.tensordot(a, b, axes=1)
+    with mps_factorization_device("cpu", native_qr_work_limit=0):
+        assert not _native_center_preferred(a, b, 1)
+        lapack = [a.copy(), b.copy()]
+        _move_center(lapack, 0, 1)
+    with mps_factorization_device("cpu", native_qr_work_limit=100_000):
+        assert _native_center_preferred(a, b, 1)
+        native = [a.copy(), b.copy()]
+        _move_center(native, 0, 1)
+    np.testing.assert_allclose(np.tensordot(*lapack, axes=1), reference, atol=1e-12)
+    np.testing.assert_allclose(np.tensordot(*native, axes=1), reference, atol=1e-12)
+
+
+def test_register_amplitude_damping_preserves_trace_and_adjoint():
+    from openqml.quantumai.quantum_continuum_fusion import (
+        _apply_kraus,
+        _register_amplitude_damping,
+        _register_petz_recovery,
+        _two_qubit_amplitude_damping_kraus,
+    )
+
+    rng = np.random.default_rng(52)
+    for dim in (4, 8, 16):
+        x = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))
+        rho = x @ x.conj().T
+        rho /= np.trace(rho)
+        obs = np.diag(np.arange(dim))
+        noisy = _register_amplitude_damping(rho, 0.27)
+        adj = _register_amplitude_damping(obs, 0.27, adjoint=True)
+        np.testing.assert_allclose(np.trace(noisy), 1.0, atol=1e-12)
+        np.testing.assert_allclose(np.trace(noisy @ obs), np.trace(rho @ adj), atol=1e-12)
+        assert np.linalg.eigvalsh(noisy).min() >= -1e-12
+        if dim == 4:
+            np.testing.assert_allclose(
+                noisy, _apply_kraus(rho, _two_qubit_amplitude_damping_kraus(0.27)), atol=1e-12
+            )
+        recovered = _register_petz_recovery(noisy, rho, 0.27)
+        np.testing.assert_allclose(recovered, rho, atol=1e-10)
+
+
+@pytest.mark.parametrize("n", [1, 3, 5])
+def test_metrology_odd_spins_and_deterministic_parity(n):
+    from openqml.quantumai import QuantumMetrologyHeisenbergEngine
+
+    result = QuantumMetrologyHeisenbergEngine(n).run_heisenberg_sensing(
+        phi_true=0.0, dephasing_gamma=0.0, twist_angles=[0.0, 0.1, 0.3]
+    )
+    assert result.ghz_qfi == pytest.approx(n**2)
+    assert result.parity_classical_fisher_info == pytest.approx(n**2)
+    assert result.post_collapse_norm == pytest.approx(1.0)
+    assert sum(result.born_parity_probs) == pytest.approx(1.0)

@@ -9,12 +9,14 @@ a proof. An unsuccessful normal-form comparison is inconclusive.
 import hashlib
 import heapq
 import json
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from itertools import zip_longest
 from math import gcd as _gcd
 from math import pi as _pi
 
+from ..compute.kernel import resolve_memory_budget_bytes
 from ..errors import ConversionError, Diagnostic, ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES as _CLIFFORD
 from ..ir._clifford import PackedPaulis
@@ -81,19 +83,51 @@ _JSON_MAX_BYTES = 2_000_000
 _ZERO_PHASE = Expression()
 
 
+_EXACT_COEFFICIENT_BITS: ContextVar[int | None] = ContextVar(
+    "openqml_exact_coefficient_bits", default=None
+)
+
+
+def _resolve_coefficient_bits(max_terms, max_work, max_coefficient_bits, max_memory_mb):
+    terms = integer(max_terms, "max_terms", 1)
+    work = integer(max_work, "max_work", 1)
+    requested = (
+        None
+        if max_coefficient_bits is None
+        else integer(max_coefficient_bits, "max_coefficient_bits", 1)
+    )
+    # Reserve eight integer-sized slots per possible live term (four
+    # cyclotomic rational coordinates). Work also bounds the maximum integer
+    # size even when only a small number of terms are allowed.
+    budget = resolve_memory_budget_bytes(max_memory_mb)
+    capacity = max(1, min(work, budget // min(terms, work)))
+    return capacity if requested is None else min(capacity, requested)
+
+
+def _check_exact_bits(num, den=0, *, label="Exact proof coefficient complexity"):
+    limit = _EXACT_COEFFICIENT_BITS.get()
+    if limit is None:
+        # Internal callers outside a public proof still observe host policy.
+        limit = _resolve_coefficient_bits(100_000, 2_000_000, None, None)
+    if num.bit_length() > limit or den.bit_length() > limit:
+        raise ResourceError(f"{label} exceeds the configured {limit}-bit limit.")
+
+
 def _bounded_coefficient(value):
-    if max(value.numerator.bit_length(), value.denominator.bit_length()) > 4096:
-        raise ResourceError("Exact proof coefficient complexity exceeds the 4096-bit kernel limit.")
+    _check_exact_bits(value.numerator, value.denominator)
     return value
 
 
 def _to_rat(value):
     if isinstance(value, int):
-        return value, 1
-    if isinstance(value, float):
-        return value.as_integer_ratio()
-    frac = Fraction(value)
-    return frac.numerator, frac.denominator
+        num, den = value, 1
+    elif isinstance(value, float):
+        num, den = value.as_integer_ratio()
+    else:
+        frac = Fraction(value)
+        num, den = frac.numerator, frac.denominator
+    _check_exact_bits(num, den)
+    return num, den
 
 
 def _rat_scale(value, sn, sd):
@@ -111,10 +145,7 @@ def _rat_scale(value, sn, sd):
             if g > 1:
                 num //= g
                 den //= g
-        if num.bit_length() > 4096 or den.bit_length() > 4096:
-            raise ResourceError(
-                "Exact proof coefficient complexity exceeds the 4096-bit kernel limit."
-            )
+        _check_exact_bits(num, den)
         result[key] = (num, den)
     return result
 
@@ -149,10 +180,7 @@ def _rat_accumulate(result, right, sn=1, sd=1):
             if g > 1:
                 num //= g
                 den //= g
-        if num.bit_length() > 4096 or den.bit_length() > 4096:
-            raise ResourceError(
-                "Exact proof coefficient complexity exceeds the 4096-bit kernel limit."
-            )
+        _check_exact_bits(num, den)
         result[atom] = (num, den)
 
 
@@ -243,9 +271,12 @@ def _scale(value, factor):
 def _angle(value):
     """Exact binary-rational coefficients; nonlinear functions remain opaque atoms."""
     if value.op is None:
-        result = {("parameter", name): Fraction(coefficient) for name, coefficient in value.terms}
+        result = {
+            ("parameter", name): _bounded_coefficient(Fraction(coefficient))
+            for name, coefficient in value.terms
+        }
         if value.constant:
-            result[_ONE] = Fraction(value.constant)
+            result[_ONE] = _bounded_coefficient(Fraction(value.constant))
         return result
     if value.op == "add":
         return _add(_angle(value.args[0]), _angle(value.args[1]))
@@ -560,6 +591,7 @@ class EquivalenceProof:
     work: int
     normal_form_fingerprint: str | None
     diagnostics: tuple[Diagnostic, ...] = ()
+    coefficient_limit_bits: int | None = None
 
     def raise_for_errors(self):
         if not self.proven:
@@ -567,6 +599,7 @@ class EquivalenceProof:
 
     def check(self, source, target, **limits):
         """Recompute the exact decision; reject stale source/target associations."""
+        limits.setdefault("max_coefficient_bits", self.coefficient_limit_bits)
         checked = prove_equivalence(
             source, target, phase_sensitive=self.semantics != "projective_unitary", **limits
         )
@@ -582,7 +615,6 @@ class EquivalenceProof:
             "parameter_domain": "all_real_bindings_where_expressions_are_defined",
             "numeric_constants": "exact_stored_binary_rationals",
             "requires_valid_IR_parameters": True,
-            "coefficient_limit_bits": 4096,
             "named_gate_angles": "mathematical_pi",
             "global_phase": (
                 "unobservable_for_quantum_instruments"
@@ -602,9 +634,25 @@ class EquivalenceProof:
         return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
 
+def _exact_repr(value):
+    """Preserve ordinary fingerprints; avoid Python's decimal-digit guard for big integers."""
+    try:
+        return repr(value)
+    except ValueError:
+        if isinstance(value, int):
+            return hex(value)
+        if isinstance(value, Fraction):
+            return f"Fraction({hex(value.numerator)}, {hex(value.denominator)})"
+        if isinstance(value, tuple):
+            return "(" + ", ".join(map(_exact_repr, value)) + ("," if len(value) == 1 else "") + ")"
+        if isinstance(value, list):
+            return "[" + ", ".join(map(_exact_repr, value)) + "]"
+        raise
+
+
 def _digest(form):
     # Hashes identify a result for auditing. The decision compares full forms.
-    return hashlib.sha256(repr(form).encode()).hexdigest()
+    return hashlib.sha256(_exact_repr(form).encode()).hexdigest()
 
 
 def _phase_form(circuit, max_terms, max_work):
@@ -626,10 +674,7 @@ def _phase_form(circuit, max_terms, max_work):
                 if g > 1:
                     num //= g
                     den //= g
-            if num.bit_length() > 4096 or den.bit_length() > 4096:
-                raise ResourceError(
-                    "Exact proof coefficient complexity exceeds the 4096-bit kernel limit."
-                )
+            _check_exact_bits(num, den)
             target[atom] = (num, den)
             atom_count += 1
         else:
@@ -648,10 +693,7 @@ def _phase_form(circuit, max_terms, max_work):
                 if g > 1:
                     num //= g
                     den //= g
-            if num.bit_length() > 4096 or den.bit_length() > 4096:
-                raise ResourceError(
-                    "Exact proof coefficient complexity exceeds the 4096-bit kernel limit."
-                )
+            _check_exact_bits(num, den)
             target[atom] = (num, den)
 
     def accumulate(mask, angle, sn=1, sd=1):
@@ -1037,7 +1079,7 @@ def _word_ops(operations, global_phase, max_terms, max_work):
                     edges.append(index)
                     degree[index] += 1
             prev = index
-    ready = [(repr(frozen_tokens[i]), i) for i in range(n_tokens) if degree[i] == 0]
+    ready = [(_exact_repr(frozen_tokens[i]), i) for i in range(n_tokens) if degree[i] == 0]
     heapq.heapify(ready)
     result = []
     heappop = heapq.heappop
@@ -1051,7 +1093,7 @@ def _word_ops(operations, global_phase, max_terms, max_work):
                 deg = degree[next_index] - 1
                 degree[next_index] = deg
                 if deg == 0:
-                    heappush(ready, (repr(frozen_tokens[next_index]), next_index))
+                    heappush(ready, (_exact_repr(frozen_tokens[next_index]), next_index))
     return (tuple(result), _frozen_angle_rat(phase)), work
 
 
@@ -1356,6 +1398,8 @@ def prove_equivalence(
     max_terms=100_000,
     max_work=2_000_000,
     max_component_qubits=None,
+    max_coefficient_bits=None,
+    max_memory_mb=None,
 ):
     """Prove a supported identity for every binding; never promote a numeric check.
 
@@ -1367,7 +1411,38 @@ def prove_equivalence(
     Effectful programs use factored exact density kernels with initially zero
     classical storage. All final bits and the full quantum output are retained.
     Each connected component has an explicit width/term/work budget.
+    Coefficient and real-atom power sizes use the memory/work policy; an
+    optional max_coefficient_bits can further tighten the exact arithmetic.
     """
+    limit = _resolve_coefficient_bits(max_terms, max_work, max_coefficient_bits, max_memory_mb)
+    token = _EXACT_COEFFICIENT_BITS.set(limit)
+    try:
+        return _prove_equivalence(
+            source,
+            target,
+            phase_sensitive=phase_sensitive,
+            max_qubits=max_qubits,
+            max_operations=max_operations,
+            max_terms=max_terms,
+            max_work=max_work,
+            max_component_qubits=max_component_qubits,
+        )
+    finally:
+        _EXACT_COEFFICIENT_BITS.reset(token)
+
+
+def _prove_equivalence(
+    source,
+    target,
+    *,
+    phase_sensitive,
+    max_qubits,
+    max_operations,
+    max_terms,
+    max_work,
+    max_component_qubits,
+):
+
     if type(phase_sensitive) is not bool:
         raise ValidationError("phase_sensitive must be a boolean.")
     for value, label in ((max_terms, "max_terms"), (max_work, "max_work")):
@@ -1530,6 +1605,7 @@ def prove_equivalence(
         work,
         _digest(normal) if normal is not None else None,
         tuple(notes),
+        _EXACT_COEFFICIENT_BITS.get(),
     )
 
 
@@ -1602,6 +1678,8 @@ def _certify_plan(
     max_terms=100_000,
     max_work=2_000_000,
     max_component_qubits=None,
+    max_coefficient_bits=None,
+    max_memory_mb=None,
     source_options=None,
 ):
     from ..ir.compiler import rename_parameters
@@ -1628,6 +1706,8 @@ def _certify_plan(
         max_terms=max_terms,
         max_work=max_work,
         max_component_qubits=max_component_qubits,
+        max_coefficient_bits=max_coefficient_bits,
+        max_memory_mb=max_memory_mb,
     )
     proof.raise_for_errors()
     return CertifiedConversion(exported.value, proof, plan.source_format, plan.target_format)
@@ -1641,6 +1721,8 @@ def compile_verified(
     max_terms=100_000,
     max_work=2_000_000,
     max_component_qubits=None,
+    max_coefficient_bits=None,
+    max_memory_mb=None,
     **conversion_options,
 ):
     """Export only when the imported artifact has an algebraic IR certificate.
@@ -1657,4 +1739,6 @@ def compile_verified(
         max_terms=max_terms,
         max_work=max_work,
         max_component_qubits=max_component_qubits,
+        max_coefficient_bits=max_coefficient_bits,
+        max_memory_mb=max_memory_mb,
     )

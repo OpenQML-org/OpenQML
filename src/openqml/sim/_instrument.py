@@ -16,7 +16,14 @@ from fractions import Fraction
 from math import isfinite, isqrt
 
 from ..errors import ResourceError, ValidationError
-from ..interop.semantics import _PI, _angle, _bounded_coefficient
+from ..interop.semantics import (
+    _EXACT_COEFFICIENT_BITS,
+    _PI,
+    _angle,
+    _bounded_coefficient,
+    _check_exact_bits,
+    _resolve_coefficient_bits,
+)
 from ..ir.core import CHANNEL_GATES, Operation
 
 # zeta = exp(i*pi/4), zeta**4 = -1. Unique rational coordinates make comparison
@@ -67,7 +74,12 @@ class _Algebra:
         value = complex(value)
         if not (isfinite(value.real) and isfinite(value.imag)):
             raise ValidationError("Exact density-kernel constants must be finite.")
-        coefficient = (Fraction(value.real), Fraction(0), Fraction(value.imag), Fraction(0))
+        coefficient = (
+            _bounded_coefficient(Fraction(value.real)),
+            Fraction(0),
+            _bounded_coefficient(Fraction(value.imag)),
+            Fraction(0),
+        )
         return {_MONOMIAL: coefficient} if any(coefficient) else {}
 
     def scale(self, value, factor):
@@ -110,10 +122,7 @@ class _Algebra:
                     phase[atom] = phase.get(atom, 0) + coefficient
                 for atom, power in powers_b:
                     powers[atom] = powers.get(atom, 0) + power
-                    if powers[atom].bit_length() > 4096:
-                        raise ResourceError(
-                            "Exact real-atom power exceeds the 4096-bit kernel limit."
-                        )
+                    _check_exact_bits(powers[atom], label="Exact real-atom power")
                 phase, root = self._phase(phase)
                 key = phase, tuple(sorted(powers.items()))
                 c = _cadd(result.get(key, _ZERO), _cmul(_cmul(ca, cb), root))
@@ -177,7 +186,22 @@ def _matrix_columns(matrix, alg):
     )
 
 
+def _with_algebra_budget(operation, alg, *args):
+    if _EXACT_COEFFICIENT_BITS.get() is not None:
+        return operation(*args, alg)
+    limit = _resolve_coefficient_bits(alg.max_terms, alg.max_work, None, None)
+    token = _EXACT_COEFFICIENT_BITS.set(limit)
+    try:
+        return operation(*args, alg)
+    finally:
+        _EXACT_COEFFICIENT_BITS.reset(token)
+
+
 def _matrix(op, alg):
+    return _with_algebra_budget(_matrix_impl, alg, op)
+
+
+def _matrix_impl(op, alg):
     """Sparse local unitary columns, in q0-most-significant order."""
     one, imag = alg.constant(), alg.constant(1j)
 
@@ -298,6 +322,10 @@ def _components(source, target, alg):
 
 
 def _kernel(circuit, component, alg):
+    return _with_algebra_budget(_kernel_impl, alg, circuit, component)
+
+
+def _kernel_impl(circuit, component, alg):
     quantum = {q: i for i, (kind, q) in enumerate(r for r in component if r[0] == 0)}
     classical = {q: i for i, (kind, q) in enumerate(r for r in component if r[0] == 1)}
     n, component = len(quantum), set(component)

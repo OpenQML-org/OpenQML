@@ -49,9 +49,17 @@ def _load_mps_c_kernels():
 
 
 _MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _MPS_LOCAL_EXP_C = _load_mps_c_kernels()
-# The native step avoids LAPACK setup for small bonds. Householder QR uses
-# blocked matrix operations at larger bonds and is more stable near rank loss.
-_NATIVE_QR_MAX_BOND = 16
+# Scalar native Householder QR avoids LAPACK dispatch for small *workloads*.
+# This is a tunable crossover estimate, not an allowed bond dimension.
+_NATIVE_QR_WORK = ContextVar("openqml_native_qr_work", default=32768)
+
+
+def _native_center_preferred(cur, nbr, direction: int) -> bool:
+    left, _, right = cur.shape
+    rows, cols = (2 * left, right) if direction > 0 else (2 * right, left)
+    other = 2 * (nbr.shape[2] if direction > 0 else nbr.shape[0])
+    work = min(rows, cols) * cols * (rows + other)
+    return work <= _NATIVE_QR_WORK.get()
 
 
 def _apply_1q_site(site: np.ndarray, matrix: np.ndarray, *, in_place: bool = True) -> np.ndarray:
@@ -332,40 +340,81 @@ def _layout(
 _FACTORIZATION_TORCH = ContextVar("openqml_mps_factorization_torch", default=None)
 
 
+def _validate_factorization_device(device: str) -> str:
+    if not isinstance(device, str):
+        raise ValidationError("factorization_device must be a device string.")
+    if device == "cpu":
+        return device
+    kind, sep, ordinal = device.partition(":")
+    if kind not in ("cuda", "xpu") or (sep and (not ordinal.isascii() or not ordinal.isdigit())):
+        raise ValidationError("Use cpu, cuda[:index] or xpu[:index] for MPS factorization.")
+    return device
+
+
 @contextmanager
-def mps_factorization_device(device: str):
-    """Optionally offload large local factorizations; MPS remains host-resident."""
-    torch = None
-    if device == "cuda":
+def mps_factorization_device(
+    device: str, *, native_qr_work_limit: int = 32768, accelerator_min_work: int = 1 << 20
+):
+    """Optionally offload large local factorizations; MPS remains host-resident.
+
+    CUDA is the primary accelerator path (including PyTorch's ROCm CUDA alias);
+    XPU is optional when the installed PyTorch build exposes it. Explicit device
+    ordinals are preserved without changing the process-global current device.
+    Work estimates control dispatch only, never the supported bond dimension.
+    """
+    _validate_factorization_device(device)
+    native_qr_work_limit = integer(native_qr_work_limit, "native_qr_work_limit", 0)
+    accelerator_min_work = integer(accelerator_min_work, "accelerator_min_work", 0)
+    selected = None
+    if device != "cpu":
         try:
             import torch
         except ImportError as exc:
             raise MissingDependencyError(
-                "Install openqml[gpu] for CUDA MPS factorization."
+                "Install openqml[gpu] for accelerator MPS factorization."
             ) from exc
-        if not torch.cuda.is_available():
-            raise BackendError("CUDA MPS factorization requires an available NVIDIA GPU.")
-    elif device != "cpu":
-        raise ValidationError("MPS factorization device must be 'cpu' or 'cuda'.")
-    token = _FACTORIZATION_TORCH.set(torch)
+        requested = torch.device(device)
+        module = getattr(torch, requested.type, None)
+        if module is None or not module.is_available():
+            raise BackendError(f"MPS factorization requires an available {requested.type} device.")
+        index = module.current_device() if requested.index is None else requested.index
+        if index < 0 or index >= module.device_count():
+            raise BackendError(f"MPS factorization device {requested} is unavailable.")
+        target = torch.device(requested.type, index)
+        selected = (torch, target, module, accelerator_min_work)
+    token = _FACTORIZATION_TORCH.set(selected)
+    qr_token = _NATIVE_QR_WORK.set(native_qr_work_limit)
     try:
         yield
     finally:
+        _NATIVE_QR_WORK.reset(qr_token)
         _FACTORIZATION_TORCH.reset(token)
 
 
-def _mps_cuda_factor(matrix: np.ndarray, method: str):
-    torch = _FACTORIZATION_TORCH.get()
-    # Transfer and launch overhead dominates small local factors. Small or
-    # highly rectangular matrices retain the native CPU/BLAS execution path.
-    if torch is None or min(matrix.shape) < 64 or matrix.size < 32768:
+def _mps_accelerator_factor(matrix: np.ndarray, method: str):
+    selected = _FACTORIZATION_TORCH.get()
+    if selected is None:
+        return None
+    torch, target, module, minimum_work = selected
+    rows, cols = matrix.shape
+    rank = min(rows, cols)
+    # Arithmetic must amortize the host/device transfer and factor outputs.
+    work = rows * cols * rank
+    if work < max(minimum_work, 32 * (matrix.size + (rows + cols) * rank)):
         return None
     from ..runtime.environment import _torch_free_device_memory
 
-    target = torch.device("cuda", torch.cuda.current_device())
-    free_bytes = _torch_free_device_memory(torch, target)
+    free_bytes = _torch_free_device_memory(torch, target, module)
     if free_bytes is None or 32 * matrix.nbytes > free_bytes:
         return None
+    oom_types = tuple(
+        cls
+        for cls in (
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(module, "OutOfMemoryError", None),
+        )
+        if isinstance(cls, type) and issubclass(cls, BaseException)
+    )
     try:
         device = torch.as_tensor(matrix, device=target, dtype=torch.complex128)
         kernel = get_compute_kernel()
@@ -374,14 +423,13 @@ def _mps_cuda_factor(matrix: np.ndarray, method: str):
         else:
             factors = kernel.qr(device, xp=torch, backend="torch", mode="reduced")
         return tuple(t.detach().resolve_conj().resolve_neg().cpu().numpy() for t in factors)
-    except torch.cuda.OutOfMemoryError:
-        # The host working-memory policy has already admitted the operation.
-        # A transient device allocation failure is not a width restriction.
+    except oom_types:
+        # A transient device allocation failure does not impose a width limit.
         return None
 
 
 def _mps_qr(matrix):
-    result = _mps_cuda_factor(matrix, "qr")
+    result = _mps_accelerator_factor(matrix, "qr")
     return np.linalg.qr(matrix, mode="reduced") if result is None else result
 
 
@@ -402,7 +450,7 @@ def _get_scipy_svd():
 
 def _svd_gesdd(block: np.ndarray, *, recompute=None):
     """Fast LAPACK gesdd SVD with automatic gesvd fallback on convergence failure."""
-    result = _mps_cuda_factor(block, "svd")
+    result = _mps_accelerator_factor(block, "svd")
     if result is not None:
         return result
     global _LAPACK_ZGESDD
@@ -750,7 +798,7 @@ def _move_center(sites, center, target):
             and isinstance(nxt, np.ndarray)
             and cur.dtype == np.complex128
             and nxt.dtype == np.complex128
-            and max(left, right) <= _NATIVE_QR_MAX_BOND
+            and _native_center_preferred(cur, nxt, 1)
         ):
             k = min(2 * left, right)
             cur_c = np.ascontiguousarray(cur, dtype=np.complex128)
@@ -791,7 +839,7 @@ def _move_center(sites, center, target):
             and isinstance(prv, np.ndarray)
             and cur.dtype == np.complex128
             and prv.dtype == np.complex128
-            and max(left, right) <= _NATIVE_QR_MAX_BOND
+            and _native_center_preferred(cur, prv, -1)
         ):
             k = min(left, 2 * right)
             cur_c = np.ascontiguousarray(cur, dtype=np.complex128)

@@ -20,7 +20,7 @@ from scipy.optimize import minimize
 from ..errors import NumericalError, ValidationError
 from ..ir.core import integer
 from ..qml._archive import atomic_write, checked_npz
-from ..sim._mps import mps_inner_product
+from ..sim._mps import _validate_factorization_device, mps_inner_product
 from ._channel_backend import PathObjective, resolve_device
 from ._state_channel import basis_output, check_channel, coherent_output, polar_channel
 from ._state_transfer import frame_block, sequence_loss, split_register
@@ -57,8 +57,7 @@ class QuantumTransducerConfig:
         _check_text(self.exchangeable_symbols)
         if len(set(self.exchangeable_symbols)) != len(self.exchangeable_symbols):
             raise ValidationError("Exchangeable symbols must be distinct.")
-        if self.factorization_device not in ("cpu", "cuda"):
-            raise ValidationError("factorization_device must be 'cpu' or 'cuda'.")
+        _validate_factorization_device(self.factorization_device)
         if self.max_memory_mb is not None and (
             not math.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0
         ):

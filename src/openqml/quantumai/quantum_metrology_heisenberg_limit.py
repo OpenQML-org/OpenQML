@@ -22,9 +22,13 @@ qubit)
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
+
+from ..ir.core import integer
+from ._state_workspace import budget_bytes, require_bytes
 
 
 @dataclass(frozen=True)
@@ -48,10 +52,12 @@ class QuantumMetrologyResult:
 class QuantumMetrologyHeisenbergEngine:
     """Symmetric Dicke-subspace Heisenberg-limit quantum phase sensor & OAT squeezer."""
 
-    def __init__(self, n_spins: int) -> None:
-        if n_spins < 4 or (n_spins % 2) != 0:
-            raise ValueError("n_spins must be an even integer >= 4.")
-        self.N: int = int(n_spins)
+    def __init__(self, n_spins: int, *, max_memory_mb: float | None = None) -> None:
+        self.N = integer(n_spins, "n_spins", 1)
+        self.max_memory_mb = max_memory_mb
+        require_bytes(
+            16 * 24 * (self.N + 1) ** 2, budget_bytes(max_memory_mb), "Dicke spin workspace"
+        )
         self.J: float = self.N / 2.0
         self.m_vals: np.ndarray = np.arange(self.J, -self.J - 1, -1, dtype=np.float64)
         self.Jz: np.ndarray = np.diag(self.m_vals).astype(np.complex128)
@@ -95,15 +101,35 @@ class QuantumMetrologyHeisenbergEngine:
         c_yz = float(0.5 * np.vdot(psi, (jy_c @ jz_c + jz_c @ jy_c) @ psi).real)
         cov = np.array([[c_yy, c_yz], [c_yz, c_zz]], dtype=np.float64)
         eigvals, eigvecs = np.linalg.eigh(cov)
-        xi_r2 = float(self.N * eigvals[0] / (mean_jx**2))
+        xi_r2 = (
+            float(self.N * max(0.0, eigvals[0]) / (mean_jx**2))
+            if abs(mean_jx) > np.finfo(float).eps * self.N
+            else float("inf")
+        )
         j_anti = eigvecs[0, 1] * self.Jy + eigvecs[1, 1] * self.Jz
         qfi_opt = self.pure_qfi(psi, j_anti)
         return xi_r2, qfi_opt
 
     def run_heisenberg_sensing(
-        self, phi_true: float, dephasing_gamma: float
+        self,
+        phi_true: float,
+        dephasing_gamma: float,
+        *,
+        twist_angles: Sequence[float] | None = None,
     ) -> QuantumMetrologyResult:
-        """Compare CSS SQL, GHZ Heisenberg Limit, OAT spin squeezing, & parity Born readout."""
+        """Compute Dicke-space QFI, OAT squeezing and parity readout."""
+        if not np.isfinite([phi_true, dephasing_gamma]).all() or not 0 <= dephasing_gamma <= 1:
+            raise ValueError("Use a finite phase and a dephasing probability in [0,1].")
+        require_bytes(
+            16 * 24 * (self.N + 1) ** 2, budget_bytes(self.max_memory_mb), "Dicke spin workspace"
+        )
+        mu_grid = (
+            np.linspace(0.05, 0.85, 80)
+            if twist_angles is None
+            else np.asarray(twist_angles, dtype=np.float64)
+        )
+        if mu_grid.ndim != 1 or mu_grid.size == 0 or not np.isfinite(mu_grid).all():
+            raise ValueError("twist_angles must be a nonempty finite vector.")
         comm_err = float(np.linalg.norm((self.Jx @ self.Jy - self.Jy @ self.Jx) - 1j * self.Jz))
 
         evals_x, evecs_x = np.linalg.eigh(self.Jx)
@@ -120,26 +146,29 @@ class QuantumMetrologyHeisenbergEngine:
         f_ghz_deph = self.mixed_sld_qfi(rho_deph, self.Jz)
 
         # Optimize OAT twisting angle mu = 2 * chi * t
-        mu_grid = np.linspace(0.05, 0.85, 80)
-        best_xi, best_qfi = 1e9, 0.0
+        best_xi, best_qfi = float("inf"), 0.0
         for mu in mu_grid:
             psi_oat = np.exp(-0.5j * mu * (self.m_vals**2)) * psi_css
             xi_r2, qfi_opt = self._wineland_squeezing(psi_oat)
             if xi_r2 < best_xi:
                 best_xi, best_qfi = xi_r2, qfi_opt
-        squeezing_db = float(-10.0 * np.log10(best_xi))
+        if not np.isfinite(best_xi):
+            raise ValueError("The supplied twisting angles have no nonzero mean spin.")
+        squeezing_db = float(-10.0 * np.log10(max(best_xi, np.finfo(float).tiny)))
 
         # Collective x-parity Heisenberg phase estimation + Born collapse
         parity_eigs = np.where((np.round(self.J - evals_x).astype(int) % 2) == 0, 1.0, -1.0)
         pi_x = (evecs_x * parity_eigs) @ evecs_x.conj().T
         psi_phi = np.exp(-1j * phi_true * self.m_vals) * psi_ghz
-        exp_pi = float(np.vdot(psi_phi, pi_x @ psi_phi).real)
-        f_c_parity = float(((-self.N * np.sin(self.N * phi_true)) ** 2) / (1.0 - exp_pi**2))
-
+        # Ideal GHZ parity has p=(1 +/- cos(N phi))/2. The classical FI
+        # equals N**2, including its continuous limit at deterministic outcomes.
+        f_c_parity = float(self.N**2)
         p_even_op = 0.5 * (np.eye(self.N + 1, dtype=np.complex128) + pi_x)
-        p_even = float(np.vdot(psi_phi, p_even_op @ psi_phi).real)
-        p_odd = float(1.0 - p_even)
-        psi_post = (p_even_op @ psi_phi) / np.sqrt(max(p_even, 1e-15))
+        p_even = float(np.clip(np.vdot(psi_phi, p_even_op @ psi_phi).real, 0.0, 1.0))
+        p_odd = 1.0 - p_even
+        # Use a supported measurement branch, not an epsilon-normalized zero state.
+        post = p_even_op @ psi_phi if p_even >= p_odd else psi_phi - p_even_op @ psi_phi
+        psi_post = post / np.linalg.norm(post)
 
         return QuantumMetrologyResult(
             n_spins=self.N,

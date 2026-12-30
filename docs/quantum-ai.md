@@ -381,7 +381,7 @@ operations, including explicit unitary materialization.
 | `numpy` | Forces the portable NumPy implementation |
 | `cuda` | Runs batched complex kernels on NVIDIA GPUs (requires `openqml[gpu]`, Triton 3.4+, compute capability 8.0+) |
 
-- **GPU offload**: Pass `backend="cuda"` to study engines, or set `factorization_device="cuda"` on MPS models to offload large local QR/SVD factorizations to PyTorch while keeping the MPS on host memory.
+- **GPU offload**: Pass `backend="cuda"` to study engines, or set `factorization_device="cuda"` (or an indexed device such as `"cuda:1"`) on MPS models to offload large local QR/SVD factorizations to PyTorch while keeping the MPS on host memory. Local factorization can also use an available PyTorch XPU provider. It checks the selected device and memory, and retains CPU factorization when the operation is too small or cannot fit. This does not distribute the MPS itself.
 - **Memory guards**: Set `max_memory_mb` on any model config to enforce explicit admission limits. Dense full-state routines (`O(2^n)` statevectors and `O(4^n)` density matrices) raise `MemoryBudgetExceededError` before exhausting RAM.
 - **Bond rank**: Leaving `max_bond_dim=None` lets MPS bond rank grow within the memory budget; setting an integer caps bond rank rather than qubit count.
 
@@ -437,3 +437,23 @@ probability; it does not bound detuned eigenvalue errors. Choose the cutoff
 for the requested amplitude and accuracy. The cat eigenvectors are obtained
 in separate even and odd parity sectors to avoid accidental mixing near
 degeneracy.
+
+
+### Coupled continuum registers
+
+The Majorana braid acts on two logical wires and extends by identity to
+additional wires. The continuum engines therefore accept power-of-two
+logical dimensions of at least four, within the admitted memory budget.
+When the spectral subspace and logical code have different dimensions,
+supply the corresponding isometric embeddings. A Floquet readout into a
+different output dimension requires an explicit column-stochastic map;
+outcomes are not folded by modular indexing. The coupled Hamiltonian is
+projected into the same logical basis used for the state. Local amplitude
+damping and Petz recovery act on the entire admitted register.
+`all_couplings_verified` reports numerical and structural consistency,
+not an empirical performance or quantum-advantage threshold.
+
+The collective-spin metrology engine admits any positive spin count
+subject to memory, including odd counts. Optional `twist_angles` specify
+the pulse sequence; the parity Fisher information is evaluated at the
+deterministic-outcome boundary by continuity.

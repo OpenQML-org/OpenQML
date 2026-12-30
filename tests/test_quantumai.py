@@ -3046,3 +3046,66 @@ def test_kerr_cat_truncation_and_exact_parity_sectors():
             pytest.fail("Non-finite spectrum.")
         if large.coherent_tail_bound(alpha) > small.coherent_tail_bound(alpha):
             pytest.fail("Omitted norm bound must decrease with cutoff.")
+
+
+def test_continuum_wider_logical_register_and_odd_metrology():
+    """Run all stages with eight logical states and five physical sensor spins."""
+    positive = np.linspace(0.38, 0.82, 8)
+    template = _spectral_filter()
+    gqsp = qai.QuantumSingularValueHolonomyEngine(
+        spectrum=np.r_[-positive[::-1], positive],
+        coefficients=template.coefficients,
+        evolution_time=template.evolution_time,
+        effective_basis=np.eye(16)[:, :8],
+    )
+    floquet = qai.FloquetHoneycombDynamicalQECEngine(
+        [
+            [(0, 1), (2, 3), (4, 5), (6, 7)],
+            [(1, 2), (3, 4), (5, 6), (7, 0)],
+            [(0, 4), (1, 5), (2, 6), (3, 7)],
+        ],
+        x_site=0,
+        z_site=2,
+    )
+    kerr_cat = qai.BosonicKerrCatReservoirEngine(n_fock=30, kerr=1.0)
+    stimulus = [0.72, -0.45, 0.88, 0.31, -0.62, 0.54, 0.19, -0.77]
+    sovereign = qai.SovereignQuantumContinuum(
+        omega=_omega(),
+        gqsp=gqsp,
+        floquet=floquet,
+        kerr_cat=kerr_cat,
+        alpha_low=1.0,
+        alpha_high=2.0,
+        prior_mix=0.15,
+    ).deliberate(stimulus, initial_state=np.eye(8)[-1], damping_gamma=0.0)
+    assert len(sovereign.unified_born_probabilities) == 8
+    assert sum(sovereign.unified_born_probabilities) == pytest.approx(1.0)
+    assert sovereign.deep_coupling.switch_p_minus_abs_err < 1e-12
+    embedding = np.eye(8)[:, ::-1]
+    hyper = qai.HyperCoupledQuantumContinuum(
+        alpha=2.0,
+        drive_strength=0.05,
+        battery=qai.QuantumBatterySuperabsorptionEngine(n_qubits=4, omega=1.0, g=1.0),
+        chaos=_chaos(),
+        scar=_scar(),
+        metrology=qai.QuantumMetrologyHeisenbergEngine(n_spins=5),
+        gqsp=gqsp,
+        floquet=floquet,
+        kerr_cat=kerr_cat,
+        spectral_embedding=embedding,
+    ).run_continuum(
+        stimulus,
+        seed=7,
+        theta_act=0.1,
+        recovery_mix=0.15,
+        fault_probability=0.0,
+        photon_loss=0.02,
+        t_max=20,
+        n_steps=101,
+        dephasing_gamma=0.2,
+        damping_gamma=0.0,
+    )
+    assert len(hyper.born_probabilities) == 8
+    assert sum(hyper.born_probabilities) == pytest.approx(1.0)
+    assert hyper.all_couplings_verified
+    assert hyper.heisenberg_qfi == pytest.approx(25.0)

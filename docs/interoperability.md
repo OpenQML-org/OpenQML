@@ -262,6 +262,16 @@ Bindings always use source parameter names; internal OpenQASM aliases are expose
 - `plan.verify(bindings, mode="native")` executes supported native artifacts directly.
 - `plan.certify()` runs exact algebraic verification within configured resource limits.
 
+Exact algebraic proofs derive their coefficient-size limit from the work,
+term and memory budgets rather than a fixed integer bit width. Pass
+`max_coefficient_bits` to impose a tighter limit and `max_memory_mb` to
+bound the estimated algebra workspace. These options are available on
+`prove_equivalence`, `plan.certify` and `compile_verified`.
+A proof records the admitted coefficient width so that subsequent checks
+can use the same policy. Very large integers use an exact hexadecimal
+representation when decimal conversion is unavailable. The memory estimate
+is an admission bound for the algebra, not an operating-system RSS limit.
+
 Parameter-free expression subgraphs fold automatically at conversion boundaries while preserving source parameter names and global phase. See [compute policies](compute.md) and [runtime dispatch](runtime.md) for verification limits.
 
 `semantic_diff` uses Pauli generator bounds for full-unitary equivalence,
