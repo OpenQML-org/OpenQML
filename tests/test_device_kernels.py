@@ -698,7 +698,11 @@ def test_channel_training_uses_transfer_kernels_end_to_end(monkeypatch):
 
         monkeypatch.setattr(channel_learner, "resolve_device", resolve)
         monkeypatch.setattr(state_transducer, "resolve_device", resolve)
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (2**30, 2**30))
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Host interpreter execution must not query CUDA memory.")
+
+        monkeypatch.setattr(torch.cuda, "mem_get_info", forbidden)
 
     def fit(backend):
         inputs = np.random.default_rng(9).normal(size=(4, 2))
