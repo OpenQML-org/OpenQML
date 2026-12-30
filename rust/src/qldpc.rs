@@ -674,7 +674,14 @@ pub unsafe extern "C" fn openqml_qldpc_lsd(input: *const LsdInput, correction: *
     let Some(correction) = (unsafe { buffer_mut(correction, input.bits) }) else {
         return 1;
     };
-    match lsd_zero(offsets, variables, residual, order, input.budget, correction) {
+    match lsd_zero(
+        offsets,
+        variables,
+        residual,
+        order,
+        input.budget,
+        correction,
+    ) {
         Ok(()) => 0,
         Err(status) => status,
     }
