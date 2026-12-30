@@ -17,6 +17,7 @@ from enum import Enum
 import numpy as np
 
 from .._math import as_ir_circuit
+from ..compute.kernel import resolve_memory_budget_bytes
 from ..errors import ResourceError, ValidationError, _as_tuple
 from ..ir.core import Circuit, integer
 from ..ir.observables import Hamiltonian, PauliString
@@ -60,7 +61,6 @@ _CX_GT = np.array([[1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [0, 1, 0, 0]], dtyp
 _CZ_MAT = np.diag([1.0, 1.0, 1.0, -1.0]).astype(np.complex128)
 _SWAP_MAT = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.complex128)
 
-_OBS_DENSE_QUBIT_LIMIT = 14
 _OBS_TILE_SIZE = 16384
 
 
@@ -244,7 +244,7 @@ class TrajectoryConfig:
     seed: int | None = None
     antithetic: bool = True
     delta: float = 0.05
-    max_memory_mb: float = 512.0
+    max_memory_mb: float | None = None
     max_batch_size: int = 64
     renorm_interval: int = 16
     norm_eps: float = 1e-15
@@ -279,7 +279,7 @@ class TrajectoryConfig:
             or not (0.0 < float(self.delta) < 1.0)
         ):
             raise ValidationError("delta must lie in (0, 1).")
-        if (
+        if self.max_memory_mb is not None and (
             isinstance(self.max_memory_mb, bool)
             or not isinstance(self.max_memory_mb, (int, float, np.integer, np.floating))
             or not math.isfinite(float(self.max_memory_mb))
@@ -1269,7 +1269,17 @@ def _renormalize_nb(states: np.ndarray, prob_buf: np.ndarray, eps: float) -> Non
 class _CompiledObservables:
     """Precompiled batched expectation evaluator for (2^n, B) statevectors."""
 
-    def __init__(self, observables: tuple[PauliString | Hamiltonian, ...], n_qubits: int) -> None:
+    def __init__(
+        self,
+        observables: tuple[PauliString | Hamiltonian, ...],
+        n_qubits: int,
+        *,
+        table_budget_bytes: int | None = None,
+    ) -> None:
+        if table_budget_bytes is None:
+            table_budget_bytes = resolve_memory_budget_bytes() // 8
+        remaining = table_budget_bytes
+        self.table_bytes = 0
         self.n_obs = len(observables)
         self.n_qubits = n_qubits
         self.const_terms = np.zeros(self.n_obs, dtype=np.float64)
@@ -1299,24 +1309,24 @@ class _CompiledObservables:
         self.diag_multi_z: list[tuple[int, list[tuple[int, float]]]] = []
 
         if self.has_diag:
-            if n_qubits <= _OBS_DENSE_QUBIT_LIMIT:
-                dim = 1 << n_qubits
+            sign_map: dict[int, list[tuple[int, float]]] = {}
+            for obs_idx, d_terms in enumerate(diag_terms_by_obs):
+                for sign, c in d_terms:
+                    sign_map.setdefault(sign, []).append((obs_idx, c))
+            dim = 1 << n_qubits
+            # Reserve index, parity and arithmetic temporaries as well as the table.
+            if 8 * dim * (self.n_obs + 6) <= remaining:
                 index = np.arange(dim, dtype=np.int64)
                 w_diag = np.zeros((self.n_obs, dim), dtype=np.float64)
-                parity_cache: dict[int, np.ndarray] = {}
-                for obs_idx, d_terms in enumerate(diag_terms_by_obs):
-                    for sign, c in d_terms:
-                        vec = parity_cache.get(sign)
-                        if vec is None:
-                            vec = np.where(_numpy_parity(index, sign), -1.0, 1.0)
-                            parity_cache[sign] = vec
+                for sign, entries in sign_map.items():
+                    vec = np.where(_numpy_parity(index, sign), -1.0, 1.0)
+                    for obs_idx, c in entries:
                         w_diag[obs_idx] += c * vec
-                self.w_diag_dense = np.ascontiguousarray(w_diag, dtype=np.float64)
+                self.w_diag_dense = w_diag
+                remaining -= w_diag.nbytes
+                self.table_bytes += w_diag.nbytes
+                del index, vec
             else:
-                sign_map: dict[int, list[tuple[int, float]]] = {}
-                for obs_idx, d_terms in enumerate(diag_terms_by_obs):
-                    for sign, c in d_terms:
-                        sign_map.setdefault(sign, []).append((obs_idx, c))
                 for sign, entries in sign_map.items():
                     if sign.bit_count() == 1:
                         wire = n_qubits - sign.bit_length()
@@ -1354,38 +1364,43 @@ class _CompiledObservables:
             tuple[int, list[tuple[int, int, list[tuple[int, float]]]]]
         ] = []
 
-        if n_qubits <= _OBS_DENSE_QUBIT_LIMIT:
+        for flip, items in flip_groups.items():
             half_dim = 1 << (n_qubits - 1)
-            base_idx = np.arange(half_dim, dtype=np.int64)
-            for flip, items in flip_groups.items():
-                pivot = 1 << (flip.bit_length() - 1)
-                idx = ((base_idx & -pivot) << 1) | (base_idx & (pivot - 1))
-                idx_flip = idx ^ flip
-                re_rows: list[np.ndarray] = []
-                re_meta: list[tuple[int, float, int]] = []
-                im_rows: list[np.ndarray] = []
-                im_meta: list[tuple[int, float, int]] = []
-                for sign, y_cnt, entries in items:
-                    scale = 2.0 * (-1.0 if (y_cnt & 2) else 1.0)
-                    if y_cnt & 1:
-                        scale = -scale
-                    w = np.where(_numpy_parity(idx, sign), -scale, scale)
-                    if y_cnt & 1:
-                        row_id = len(im_rows)
-                        im_rows.append(w)
-                        for obs_idx, c in entries:
-                            im_meta.append((obs_idx, c, row_id))
-                    else:
-                        row_id = len(re_rows)
-                        re_rows.append(w)
-                        for obs_idx, c in entries:
-                            re_meta.append((obs_idx, c, row_id))
-                w_re = np.ascontiguousarray(np.vstack(re_rows)) if re_rows else None
-                w_im = np.ascontiguousarray(np.vstack(im_rows)) if im_rows else None
-                self.dense_flip_groups.append((idx, idx_flip, w_re, w_im, re_meta, im_meta))
-        else:
-            for flip, items in flip_groups.items():
+            # Include paired indices, temporary rows and their stacked copies.
+            if half_dim * (64 + 16 * len(items)) > remaining:
                 self.tiled_flip_groups.append((flip, items))
+                continue
+            base_idx = np.arange(half_dim, dtype=np.int64)
+            pivot = 1 << (flip.bit_length() - 1)
+            idx = ((base_idx & -pivot) << 1) | (base_idx & (pivot - 1))
+            idx_flip = idx ^ flip
+            re_rows: list[np.ndarray] = []
+            re_meta: list[tuple[int, float, int]] = []
+            im_rows: list[np.ndarray] = []
+            im_meta: list[tuple[int, float, int]] = []
+            for sign, y_cnt, entries in items:
+                scale = 2.0 * (-1.0 if (y_cnt & 2) else 1.0)
+                if y_cnt & 1:
+                    scale = -scale
+                w = np.where(_numpy_parity(idx, sign), -scale, scale)
+                if y_cnt & 1:
+                    row_id = len(im_rows)
+                    im_rows.append(w)
+                    for obs_idx, c in entries:
+                        im_meta.append((obs_idx, c, row_id))
+                else:
+                    row_id = len(re_rows)
+                    re_rows.append(w)
+                    for obs_idx, c in entries:
+                        re_meta.append((obs_idx, c, row_id))
+            w_re = np.ascontiguousarray(np.vstack(re_rows)) if re_rows else None
+            w_im = np.ascontiguousarray(np.vstack(im_rows)) if im_rows else None
+            self.dense_flip_groups.append((idx, idx_flip, w_re, w_im, re_meta, im_meta))
+            retained = idx.nbytes + idx_flip.nbytes
+            retained += sum(w.nbytes for w in (w_re, w_im) if w is not None)
+            remaining -= retained
+            self.table_bytes += retained
+            del base_idx, re_rows, im_rows, w
 
     def evaluate_nb(self, states: np.ndarray, prob_buf: np.ndarray) -> np.ndarray:
         """Return (B, n_obs) float64 array of expectation values for (2^n, B) states."""
@@ -1494,17 +1509,15 @@ class QuantumTrajectoryPlan:
         self.noise_model = noise_model
         self.config = config or TrajectoryConfig()
 
-        state_bytes = 16 * (1 << self.n_qubits)
-        budget_bytes = int(self.config.max_memory_mb * 1024 * 1024)
-        if state_bytes > budget_bytes:
+        budget_bytes = resolve_memory_budget_bytes(self.config.max_memory_mb)
+        # Two complex state buffers, probability buffer and gate/channel/readout
+        # temporaries. This is a workspace estimate rather than an RSS guarantee.
+        if self.n_qubits >= (budget_bytes // 192).bit_length():
             raise ResourceError(
-                f"{self.n_qubits}-qubit complex128 state ({state_bytes / (1024**2):.1f} MiB) "
-                f"exceeds max_memory_mb={self.config.max_memory_mb:.1f}."
+                f"{self.n_qubits}-qubit trajectory workspace exceeds the memory budget."
             )
-        max_states = budget_bytes // state_bytes
-        self.batch_size = max(1, min(self.config.max_batch_size, max_states))
-        if self.config.antithetic and self.batch_size >= 2:
-            self.batch_size -= self.batch_size % 2
+        self._lane_state_bytes = 192 * (1 << self.n_qubits)
+        self.batch_size = self._select_batch_size(budget_bytes, self._lane_state_bytes)
         self._schedule_cache: (
             tuple[
                 int,
@@ -1514,6 +1527,15 @@ class QuantumTrajectoryPlan:
             ]
             | None
         ) = None
+
+    def _select_batch_size(self, available: int, lane_bytes: int) -> int:
+        max_states = available // lane_bytes
+        if max_states < 1:
+            raise ResourceError("A single trajectory and its workspace exceed the memory budget.")
+        batch = min(self.config.max_batch_size, self.config.n_trajectories, max_states)
+        if self.config.antithetic and batch >= 2:
+            batch -= batch % 2
+        return int(batch)
 
     def _get_compiled_schedule(
         self,
@@ -1530,10 +1552,15 @@ class QuantumTrajectoryPlan:
         ops_helper = _TensorOps()
         schedule: list[tuple[_CompiledGate, tuple[_CompiledChannel, ...]]] = []
         n_noise_steps = 0
+        remaining = resolve_memory_budget_bytes(self.config.max_memory_mb) - self._lane_state_bytes
         for op in self.circuit.operations:
             if op.name.lower() == "barrier":
                 continue
             wires = tuple(op.qubits)
+            gate_bytes = 48 * (1 << (2 * len(wires)))
+            if gate_bytes > remaining:
+                raise ResourceError("Trajectory gate schedule exceeds the memory budget.")
+            remaining -= gate_bytes
             mat = np.ascontiguousarray(
                 _gate_matrix(op.name, [p.evaluate({}) for p in op.params], ops_helper, op.matrix),
                 dtype=np.complex128,
@@ -1542,6 +1569,13 @@ class QuantumTrajectoryPlan:
             compiled_channels: list[_CompiledChannel] = []
             for ch in self.noise_model.channels_for(op.name, len(wires)):
                 for target_wires in self._resolve_channel_targets(ch, wires):
+                    if ch.kraus_ops is not None:
+                        channel_bytes = 4 * sum(k.nbytes for k in ch.kraus_ops)
+                        if channel_bytes > remaining:
+                            raise ResourceError(
+                                "Trajectory Kraus schedule exceeds the memory budget."
+                            )
+                        remaining -= channel_bytes
                     compiled_channels.append(_compile_channel(ch, target_wires))
                     n_noise_steps += 1
             schedule.append((c_gate, tuple(compiled_channels)))
@@ -1582,10 +1616,42 @@ class QuantumTrajectoryPlan:
         ranges = np.array([_obs_spectral_range(o) for o in obs_tuple], dtype=np.float64)
 
         n_groups = cfg.n_trajectories // 2 if cfg.antithetic else cfg.n_trajectories
-        seeds = np.random.SeedSequence(cfg.seed).spawn(n_groups)
+        seed_sequence = np.random.SeedSequence(cfg.seed)
 
         schedule, n_noise_steps = self._get_compiled_schedule()
-        compiled_obs = _CompiledObservables(obs_tuple, self.n_qubits)
+        budget = resolve_memory_budget_bytes(cfg.max_memory_mb)
+        # Account for compiled numeric matrices, noise samples, Kraus
+        # probabilities and output statistics before choosing a resident batch.
+        schedule_bytes = 0
+        max_rank = 0
+        for gate, channels in schedule:
+            schedule_bytes += gate.mat.nbytes
+            if gate.mat_real is not None:
+                schedule_bytes += gate.mat_real.nbytes
+            for ch in channels:
+                for array in (ch.k_stack, ch.m_mat):
+                    if array is not None:
+                        schedule_bytes += array.nbytes
+                if ch.k_ops_1q:
+                    schedule_bytes += sum(
+                        k.mat_real.nbytes for k in ch.k_ops_1q if k.mat_real is not None
+                    )
+                if ch.k_real_2q:
+                    schedule_bytes += sum(k.nbytes for k in ch.k_real_2q if k is not None)
+                if ch.orig_spec and ch.orig_spec.kraus_ops:
+                    max_rank = max(max_rank, len(ch.orig_spec.kraus_ops))
+        n_terms = sum(1 if isinstance(o, PauliString) else len(o.terms) for o in obs_tuple)
+        lane_bytes = (
+            self._lane_state_bytes + 32 * n_noise_steps + 64 * max_rank + 64 * n_obs + 32 * n_terms
+        )
+        available = budget - schedule_bytes - 128 * n_obs
+        self._select_batch_size(available, lane_bytes)
+        compiled_obs = _CompiledObservables(
+            obs_tuple,
+            self.n_qubits,
+            table_budget_bytes=max(0, min(budget // 8, available - lane_bytes)),
+        )
+        self.batch_size = self._select_batch_size(available - compiled_obs.table_bytes, lane_bytes)
 
         mean = np.zeros(n_obs, dtype=np.float64)
         m2 = np.zeros(n_obs, dtype=np.float64)
@@ -1604,7 +1670,7 @@ class QuantumTrajectoryPlan:
         prob_buf = np.empty((dim, max_b), dtype=np.float64)
 
         for start in range(0, n_groups, groups_per_batch):
-            batch_seeds = seeds[start : start + groups_per_batch]
+            batch_seeds = seed_sequence.spawn(min(groups_per_batch, n_groups - start))
             vals = self._run_compiled_batch(
                 batch_seeds,
                 schedule,
@@ -1732,9 +1798,12 @@ class QuantumTrajectoryPlan:
             scratch = scratch_buf
             pbuf = prob_buf
         else:
-            states = np.empty((states_buf.shape[0], b), dtype=np.complex128)
-            scratch = np.empty((states_buf.shape[0], b), dtype=np.complex128)
-            pbuf = np.empty((states_buf.shape[0], b), dtype=np.float64)
+            dim = states_buf.shape[0]
+            # Prefix views of the flat buffers remain contiguous even when a
+            # final partial batch uses fewer lanes.
+            states = states_buf.reshape(-1)[: dim * b].reshape(dim, b)
+            scratch = scratch_buf.reshape(-1)[: dim * b].reshape(dim, b)
+            pbuf = prob_buf.reshape(-1)[: dim * b].reshape(dim, b)
 
         if n_noise_steps > 0:
             u_groups = np.empty((g, n_noise_steps), dtype=np.float64)

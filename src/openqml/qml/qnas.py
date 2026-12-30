@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from ..autodiff import adjoint_vjp
+from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
 from ..errors import ValidationError, _require_choice, _require_instance
 from ..ir import Circuit, Operation
 from ..ir.observables import (
@@ -20,7 +21,8 @@ from ..ir.observables import (
     _pauli_terms,
 )
 from ..ir.parameters import Expression
-from ..sim import expectation, expectations_batch, statevector
+from ..sim import expectations_batch, statevector
+from ..sim.dense import _numpy_pauli_expectation
 
 _VALID_SINGLE_QUBIT_OPS = ("rx", "ry", "rz", "identity")
 _VALID_ENTANGLER_OPS = ("cx_ring", "cx_linear", "cz_ring", "rzz_ring")
@@ -30,8 +32,6 @@ _ROTATION_GATES = frozenset(
     {"rx", "ry", "rz", "rxx", "ryy", "rzz", "p", "u", "crx", "cry", "crz", "cp"}
 )
 _CONTROLLED_PAULI_ROTATION_GATES = frozenset({"crx", "cry", "crz"})
-_DENSE_FAST_MAX_QUBITS = 16
-_DENSE_FAST_MAX_BYTES = 256 * 1024 * 1024
 
 ObservableType = PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian
 
@@ -557,9 +557,8 @@ class DifferentiableQuantumNAS:
         cached = self._obs_cache.get(key)
         if cached is not None and cached[0] is obs:
             return cached[1]
+        self._obs_cache.clear()
         compiled = _CompiledObservable(obs, self.config.n_qubits)
-        if len(self._obs_cache) >= 8:
-            self._obs_cache.clear()
         self._obs_cache[key] = (obs, compiled)
         return compiled
 
@@ -1067,6 +1066,26 @@ class DifferentiableQuantumNAS:
 
         return loss, grad_theta, grad_p_1q, grad_p_ent
 
+    def _dense_workspace_fits(
+        self,
+        n_candidates: int,
+        n_samples: int,
+        obs: ObservableType,
+        *,
+        feature_cache_bytes: int = 0,
+    ) -> bool:
+        """Estimate state, adjoint, feature and compiled Pauli/entangler storage."""
+        cfg = self.config
+        # State-sized arrays include advanced-index gathers, forward/adjoint
+        # vectors, derivatives and contraction temporaries.
+        per_element = 256 * n_candidates * n_samples + 32 * n_samples
+        per_element += 24 * len(_pauli_terms(obs)) + 64
+        for ent, pairs in self._pairs_cache.items():
+            per_element += 8 * max(2, len(pairs)) if ent == "rzz_ring" else 16
+        per_element += 16 * (cfg.n_layers + 1)
+        available = resolve_memory_budget_bytes() - feature_cache_bytes
+        return cfg.n_qubits < (max(0, available) // per_element).bit_length()
+
     def _eval_candidates(
         self,
         X: np.ndarray | None,
@@ -1078,6 +1097,7 @@ class DifferentiableQuantumNAS:
         encode_features: bool,
         need_theta_grad: bool,
         _psi_init: np.ndarray | None = None,
+        _feature_cache_bytes: int = 0,
     ) -> tuple[float, dict[str, float], np.ndarray, np.ndarray]:
         base_1q = np.argmax(probs_1q, axis=-1)
         base_ent = np.argmax(probs_ent, axis=-1)
@@ -1087,9 +1107,11 @@ class DifferentiableQuantumNAS:
         n_samples = 1 if X is None else X.shape[0]
         n_q = self.config.n_qubits
 
-        if (
-            n_q <= _DENSE_FAST_MAX_QUBITS
-            and n_u * n_samples * (1 << n_q) * 16 <= _DENSE_FAST_MAX_BYTES
+        if self._dense_workspace_fits(
+            n_u,
+            n_samples,
+            obs,
+            feature_cache_bytes=_feature_cache_bytes,
         ):
             psi_init = (
                 _psi_init
@@ -1107,6 +1129,9 @@ class DifferentiableQuantumNAS:
                 need_theta_grad=need_theta_grad,
             )
 
+        # Release optional dense tables when routing to the general simulator.
+        self._ent_op_tables = None
+        self._obs_cache.clear()
         unique_circuits = [
             self._build_circuit(
                 plan.unique_c1[u], plan.unique_ce[u], encode_features=encode_features
@@ -1251,7 +1276,17 @@ class DifferentiableQuantumNAS:
 
         psi_tr: np.ndarray | None = None
         psi_va: np.ndarray | None = None
-        if self.config.n_qubits <= _DENSE_FAST_MAX_QUBITS:
+        # Conservatively charge the entire training/validation feature cache;
+        # if it cannot coexist with the candidate workspace, encode on demand.
+        n_train = 1 if x_tr is None else len(x_tr)
+        n_val = 1 if x_va is None else len(x_va)
+        n_encoded = n_train + (0 if x_va is x_tr else n_val)
+        candidate_bound = 1 + self.config.n_layers * (
+            self.config.n_qubits * len(self.config.single_qubit_ops)
+            + len(self.config.entangler_ops)
+        )
+        feature_cache_bytes = 0
+        if self._dense_workspace_fits(candidate_bound, n_encoded, obs):
             psi_tr = _encode_feature_states(
                 x_tr, self.config.n_qubits, encode_features=encode_features
             )
@@ -1262,6 +1297,9 @@ class DifferentiableQuantumNAS:
                     x_va, self.config.n_qubits, encode_features=encode_features
                 )
             )
+
+        if psi_tr is not None and psi_va is not None:
+            feature_cache_bytes = psi_tr.nbytes + (0 if psi_va is psi_tr else psi_va.nbytes)
 
         train_losses: list[float] = []
         val_losses: list[float] = []
@@ -1297,6 +1335,7 @@ class DifferentiableQuantumNAS:
                     encode_features=encode_features,
                     need_theta_grad=True,
                     _psi_init=psi_tr,
+                    _feature_cache_bytes=feature_cache_bytes,
                 )
                 if theta_keys:
                     g_vec = np.fromiter(
@@ -1322,6 +1361,7 @@ class DifferentiableQuantumNAS:
                 encode_features=encode_features,
                 need_theta_grad=False,
                 _psi_init=psi_va,
+                _feature_cache_bytes=feature_cache_bytes,
             )
 
             # Exact softmax Jacobian-vector product: dL/dalpha = (1/tau) * p * (g_p - sum(p * g_p))
@@ -1601,18 +1641,31 @@ class QuantumCircuitPruner:
             fidelity = 1.0
             drift = 0.0
         else:
+            check_qubit_memory_budget(
+                circuit.num_qubits, copies=8, label="Circuit pruning fidelity workspace"
+            )
             sv_orig = np.asarray(statevector(circuit, bindings), dtype=np.complex128)
             sv_pruned = np.asarray(statevector(pruned_circuit, rebound_params), dtype=np.complex128)
             overlap = np.vdot(sv_orig, sv_pruned)
             fidelity = float(min(1.0, max(0.0, np.abs(overlap) ** 2)))
 
-            if circuit.num_qubits <= _DENSE_FAST_MAX_QUBITS:
-                compiled_obs = _CompiledObservable(obs, circuit.num_qubits)
-                exp_orig = float(compiled_obs.expectation(sv_orig))
-                exp_pruned = float(compiled_obs.expectation(sv_pruned))
-            else:
-                exp_orig = float(expectation(circuit, obs, bindings))
-                exp_pruned = float(expectation(pruned_circuit, obs, rebound_params))
+            # Both states are already available for fidelity. Evaluate each
+            # Pauli directly rather than compiling large tables or resimulating.
+            exp_orig = exp_pruned = 0.0
+            for term in _pauli_terms(obs):
+                if isinstance(term, SparsePauliString):
+                    chars = ["I"] * circuit.num_qubits
+                    for q, pauli in term.sites:
+                        chars[q] = pauli
+                    label = "".join(chars)
+                else:
+                    label = term.paulis
+                exp_orig += float(term.coefficient) * float(
+                    _numpy_pauli_expectation(sv_orig, label)
+                )
+                exp_pruned += float(term.coefficient) * float(
+                    _numpy_pauli_expectation(sv_pruned, label)
+                )
             drift = float(abs(exp_orig - exp_pruned))
 
         total_ops = len(ops)
