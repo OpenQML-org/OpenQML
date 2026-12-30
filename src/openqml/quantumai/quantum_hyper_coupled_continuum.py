@@ -7,14 +7,16 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._state_workspace import require_bytes
+from ._state_workspace import budget_bytes, require_bytes
 from .bosonic_kerr_cat_reservoir import BosonicKerrCatReservoirEngine
 from .floquet_honeycomb_dynamical_qec import FloquetHoneycombDynamicalQECEngine
 from .quantum_battery_superabsorption import QuantumBatterySuperabsorptionEngine
 from .quantum_continuum_fusion import (
-    _apply_kraus,
-    _exact_petz_recovery,
-    _two_qubit_amplitude_damping_kraus,
+    _braid_dimension,
+    _extend_braid,
+    _normalize_density,
+    _register_amplitude_damping,
+    _register_petz_recovery,
     uhlmann_fidelity,
 )
 from .quantum_kicked_top_chaos_krylov import QuantumChaosKrylovEngine
@@ -125,20 +127,48 @@ class HyperCoupledQuantumContinuum:
         drive_strength: float,
         spectral_embedding: np.ndarray | None = None,
         logical_embedding: np.ndarray | None = None,
+        max_memory_mb: float | None = None,
     ) -> None:
         self.battery_engine = battery
         self.gqsp_engine = gqsp
+        self.max_memory_mb = max_memory_mb
         signal_dim = int(np.count_nonzero(gqsp.spectrum > 0))
-        if spectral_embedding is None:
-            if signal_dim != 4:
-                raise ValueError("Supply a four-column spectral_embedding for the braid.")
-            spectral_embedding = np.eye(signal_dim)
-        em = np.asarray(spectral_embedding, dtype=np.complex128)
-        if em.shape != (signal_dim, 4) or not np.allclose(
-            em.conj().T @ em, np.eye(4), rtol=0, atol=1e-10
+        code_dim = 1 << (floquet.n_qubits - floquet.isg_rank)
+        spectral = None if spectral_embedding is None else np.asarray(spectral_embedding)
+        logical = None if logical_embedding is None else np.asarray(logical_embedding)
+        if spectral is not None and spectral.ndim != 2:
+            raise ValueError("spectral_embedding must be a matrix.")
+        if logical is not None and logical.ndim != 2:
+            raise ValueError("logical_embedding must be a matrix.")
+        dim = _braid_dimension(
+            spectral.shape[1]
+            if spectral is not None
+            else logical.shape[1]
+            if logical is not None
+            else signal_dim
+        )
+        self.logical_dim = dim
+        self._workspace_bytes = 16 * (
+            24 * floquet.dim**2 + 32 * dim**2 + 4 * (signal_dim + code_dim) * dim
+        )
+        require_bytes(
+            self._workspace_bytes,
+            min(budget_bytes(max_memory_mb), floquet._budget),
+            "Coupled density matrices",
+        )
+        if spectral is None:
+            if signal_dim != dim:
+                raise ValueError(
+                    "Supply spectral_embedding for differing signal and logical dimensions."
+                )
+            spectral = np.eye(dim)
+        em = np.asarray(spectral, dtype=np.complex128)
+        if em.shape != (signal_dim, dim) or not np.allclose(
+            em.conj().T @ em, np.eye(dim), rtol=0, atol=1e-10
         ):
-            raise ValueError("The spectral embedding must map four states isometrically.")
+            raise ValueError("The spectral embedding must map the logical register isometrically.")
         self.spectral_embedding = em.copy()
+        self.spectral_embedding.flags.writeable = False
         if not np.isfinite([alpha, drive_strength]).all() or alpha <= 0 or drive_strength <= 0:
             raise ValueError("The cat amplitude and drive must be finite and positive.")
         self.alpha = alpha
@@ -149,21 +179,18 @@ class HyperCoupledQuantumContinuum:
         self.scar_engine = scar
         self.metrology_engine = metrology
 
-        require_bytes(16 * 24 * floquet.dim**2, floquet._budget, "Coupled density matrices")
         v = floquet.isometry()
-        if logical_embedding is not None:
-            embed = np.asarray(logical_embedding, dtype=np.complex128)
-            if embed.shape != (v.shape[1], 4) or not np.allclose(
-                embed.conj().T @ embed, np.eye(4), atol=1e-10, rtol=0
+        if logical is not None:
+            embed = np.asarray(logical, dtype=np.complex128)
+            if embed.shape != (v.shape[1], dim) or not np.allclose(
+                embed.conj().T @ embed, np.eye(dim), atol=1e-10, rtol=0
             ):
-                raise ValueError(
-                    "The braid requires an isometric embedding of four logical states."
-                )
+                raise ValueError("The logical embedding must be an isometry into the code.")
             v = v @ embed
-        if v.shape[1] != 4:
-            raise ValueError("Supply a four-column logical_embedding for this braid.")
+        if v.shape[1] != dim:
+            raise ValueError("Supply logical_embedding for differing code and logical dimensions.")
         self._floquet_code = v
-        self._isg_err = float(np.linalg.norm(v.conj().T @ v - np.eye(4)))
+        self._isg_err = float(np.linalg.norm(v.conj().T @ v - np.eye(dim)))
         self._fault = floquet.pauli_op(floquet.word("Z", (floquet.z_site,)))
         self._syndrome = floquet.pauli_op(floquet.word("X", floquet.x_check))
 
@@ -196,9 +223,10 @@ class HyperCoupledQuantumContinuum:
         return b12 @ b23
 
     @staticmethod
-    def _partial_trace_qubit_b(rho_4x4: np.ndarray) -> np.ndarray:
-        """Exact partial trace Tr_B(rho_AB) mapping D(C^4) -> D(C^2)."""
-        r = rho_4x4.reshape(2, 2, 2, 2)
+    def _partial_trace_qubit_b(rho: np.ndarray) -> np.ndarray:
+        """Retain the first logical qubit, tracing all other logical wires."""
+        rest = rho.shape[0] // 2
+        r = rho.reshape(2, rest, 2, rest)
         rho_a = np.einsum("abcb->ac", r)
         return 0.5 * (rho_a + rho_a.conj().T)
 
@@ -220,8 +248,7 @@ class HyperCoupledQuantumContinuum:
         k1 = a @ np.diag(scale_1).astype(np.complex128)
         out = k0 @ rho_fock @ k0.conj().T + k1 @ rho_fock @ k1.conj().T
         out = 0.5 * (out + out.conj().T)
-        tr = float(np.real(np.trace(out)))
-        return out / max(tr, 1e-15)
+        return _normalize_density(out, "Photon-loss output")
 
     def run_continuum(
         self,
@@ -235,9 +262,16 @@ class HyperCoupledQuantumContinuum:
         t_max: float,
         n_steps: int,
         dephasing_gamma: float,
+        damping_gamma: float | None = None,
     ) -> HyperCoupledContinuumReport:
         """Execute the full 8-stage live state-to-state hyper-coupled quantum continuum."""
-        for probability in (recovery_mix, fault_probability, photon_loss):
+        dim = self.logical_dim
+        require_bytes(
+            self._workspace_bytes,
+            min(budget_bytes(self.max_memory_mb), self.floquet_engine._budget),
+            "Coupled density matrices",
+        )
+        for probability in (recovery_mix, fault_probability, photon_loss, dephasing_gamma):
             if not 0 <= probability <= 1:
                 raise ValueError("Mixing, fault and loss probabilities must be in [0,1].")
         vec = np.asarray(stimulus, dtype=np.float64).ravel()
@@ -248,7 +282,7 @@ class HyperCoupledQuantumContinuum:
         # =====================================================================
         bat_rep = self.battery_engine.run_supercharging_cycle(theta_act=theta_act, seed=seed)
         w_erg = float(bat_rep.ergotropy_charged)
-        erg_phase = float(np.tanh(0.5 * max(w_erg, 0.1)))
+        erg_phase = float(np.tanh(0.5 * max(w_erg, 0.0)))
 
         h_signal = self.gqsp_engine.build_semantic_hermitian(vec)
         u_h = self.gqsp_engine.build_block_encoding(h_signal)
@@ -276,13 +310,17 @@ class HyperCoupledQuantumContinuum:
 
         psi_raw = p_h @ psi_in
         p_succ_gqsp = float(np.real(np.vdot(psi_raw, psi_raw)))
-        psi_gqsp = psi_raw / np.sqrt(max(p_succ_gqsp, 1e-15))
+        if not np.isfinite(p_succ_gqsp) or p_succ_gqsp <= 1e-15:
+            raise ValueError("The spectral filter has zero or nonfinite success probability.")
+        psi_gqsp = psi_raw / np.sqrt(p_succ_gqsp)
         amps_after = eigenvectors.conj().T @ psi_gqsp
         high_w_coupled = float(np.sum(np.abs(amps_after[high_mask]) ** 2))
 
         v_signal = self.spectral_embedding.conj().T @ eigenvectors[:, high_mask].conj().T
         signal_iso_err = float(
-            np.linalg.norm(v_signal @ v_signal.conj().T - np.eye(4, dtype=np.complex128), ord="fro")
+            np.linalg.norm(
+                v_signal @ v_signal.conj().T - np.eye(dim, dtype=np.complex128), ord="fro"
+            )
         )
         psi_1_4d = v_signal @ psi_gqsp
         if np.linalg.norm(psi_1_4d) < 1e-12:
@@ -293,12 +331,13 @@ class HyperCoupledQuantumContinuum:
         # =====================================================================
         # STAGE 2: Live 4D State -> Coherent Quantum Switch(U_A=Majorana, U_B=GQSP_H)
         # =====================================================================
-        u_a = self._build_majorana_braid_4d()
-        # Extract 4D effective Hamiltonian in computational basis from the high-signal sector
-        h_4 = h_signal[:4, :4]
-        h_4 = 0.5 * (h_4 + h_4.conj().T)
-        e4, v4 = np.linalg.eigh(h_4)
-        u_b = (v4 * np.exp(-1j * 2.30 * e4)) @ v4.conj().T
+        u_a = _extend_braid(self._build_majorana_braid_4d(), dim)
+        # Use precisely the isometry used by the filtered state. Compression
+        # precedes exponentiation so the logical evolution remains unitary.
+        h_logical = v_signal @ h_signal @ v_signal.conj().T
+        h_logical = 0.5 * (h_logical + h_logical.conj().T)
+        eigs, vecs = np.linalg.eigh(h_logical)
+        u_b = (vecs * np.exp(-2j * self.gqsp_engine.evolution_time * eigs)) @ vecs.conj().T
 
         comm_ab = u_a @ u_b - u_b @ u_a
         comm_norm = float(np.linalg.norm(comm_ab, ord="fro"))
@@ -324,16 +363,19 @@ class HyperCoupledQuantumContinuum:
         # STAGE 3: Live rho_2 -> Chaos-Modulated Amplitude Damping -> 4D Petz Recovery
         # =====================================================================
         chaos_rep = self.chaos_engine.run_chaos_krylov_audit(seed=seed)
-        gamma = float(
-            np.clip(0.32 + 0.25 * max(chaos_rep.spectral_transition_delta, 0.0), 0.28, 0.42)
+        gamma = (
+            float(np.clip(0.32 + 0.25 * max(chaos_rep.spectral_transition_delta, 0.0), 0.28, 0.42))
+            if damping_gamma is None
+            else float(damping_gamma)
         )
-        kraus_ad = _two_qubit_amplitude_damping_kraus(gamma)
-        rho_noisy = _apply_kraus(rho_2, kraus_ad)
+        if not 0 <= gamma <= 1:
+            raise ValueError("damping_gamma must be in [0,1].")
+        rho_noisy = _register_amplitude_damping(rho_2, gamma)
         f_noisy = uhlmann_fidelity(rho_2, rho_noisy)
 
         lam_reg = recovery_mix
-        sigma_prior = (1.0 - lam_reg) * rho_2 + lam_reg * (np.eye(4, dtype=np.complex128) / 4.0)
-        rho_3 = _exact_petz_recovery(rho_noisy, sigma_prior, kraus_ad)
+        sigma_prior = (1.0 - lam_reg) * rho_2 + lam_reg * (np.eye(dim, dtype=np.complex128) / dim)
+        rho_3 = _register_petz_recovery(rho_noisy, sigma_prior, gamma)
         f_petz = uhlmann_fidelity(rho_2, rho_3)
 
         # =====================================================================
@@ -363,8 +405,7 @@ class HyperCoupledQuantumContinuum:
         rho_corrected = 0.5 * (rho_corrected + rho_corrected.conj().T)
         # Exact isometric decoding back to C^4
         rho_4 = v_isg.conj().T @ rho_corrected @ v_isg
-        rho_4 = 0.5 * (rho_4 + rho_4.conj().T)
-        rho_4 /= max(float(np.real(np.trace(rho_4))), 1e-15)
+        rho_4 = _normalize_density(rho_4, "Logical decoding")
         f_floquet_dec = uhlmann_fidelity(rho_3, rho_4)
 
         # =====================================================================
@@ -386,15 +427,13 @@ class HyperCoupledQuantumContinuum:
         z_half = np.diag([np.exp(-0.25j * np.pi), np.exp(0.25j * np.pi)])
         rho_4a_ideal_gated = z_half @ rho_4a @ z_half.conj().T
         rho_cat_gated_2d = v_cat.conj().T @ rho_cat_gated @ v_cat
-        rho_cat_gated_2d = 0.5 * (rho_cat_gated_2d + rho_cat_gated_2d.conj().T)
-        rho_cat_gated_2d /= max(float(np.real(np.trace(rho_cat_gated_2d))), 1e-15)
+        rho_cat_gated_2d = _normalize_density(rho_cat_gated_2d, "Cat manifold readout")
         kc_gate_fid = uhlmann_fidelity(rho_4a_ideal_gated, rho_cat_gated_2d)
 
         kappa_dt = photon_loss
-        rho_cat_loss_30 = self._apply_bosonic_single_photon_loss(rho_cat_gated, kappa_dt=kappa_dt)
-        rho_5 = v_cat.conj().T @ rho_cat_loss_30 @ v_cat
-        rho_5 = 0.5 * (rho_5 + rho_5.conj().T)
-        rho_5 /= max(float(np.real(np.trace(rho_5))), 1e-15)
+        rho_cat_loss = self._apply_bosonic_single_photon_loss(rho_cat_gated, kappa_dt=kappa_dt)
+        rho_5 = v_cat.conj().T @ rho_cat_loss @ v_cat
+        rho_5 = _normalize_density(rho_5, "Cat loss readout")
         kc_loss_fid = uhlmann_fidelity(rho_cat_gated_2d, rho_5)
 
         # Ablation E: Measure exact bit-flip population error |p_1_after - p_1_before|
@@ -432,10 +471,10 @@ class HyperCoupledQuantumContinuum:
         # STAGE 7: Heisenberg-Limit Interferometer (N=12) Interrogating Live Phase phi_live
         # =====================================================================
         off_diag = rho_5[0, 1]
-        phi_live = float(abs(np.angle(off_diag)))
-        # Keep phi_live away from exact parity-extrema zero-derivative points for clean FI
-        # estimation
-        phi_probe = float(np.clip(phi_live * 0.12 + 0.04, 0.03, 0.12))
+        phi_live = float(np.angle(off_diag))
+        # The collective GHZ phase is N times the per-spin phase. Match it
+        # to the actual logical coherence instead of inserting a test offset.
+        phi_probe = phi_live / self.metrology_engine.N
         met_rep = self.metrology_engine.run_heisenberg_sensing(
             phi_true=phi_probe, dephasing_gamma=dephasing_gamma
         )
@@ -445,11 +484,13 @@ class HyperCoupledQuantumContinuum:
         # =====================================================================
         # Coherent parity modulation from Heisenberg readout applied as exact diagonal POVM
         p_par_even, p_par_odd = met_rep.born_parity_probs
-        povm_diag = np.array([p_par_even, p_par_odd, p_par_even, p_par_odd], dtype=np.float64)
-        # Combine with live diagonal of rho_scar_mem (exact Born Tr(E_i rho_scar_mem))
-        raw_probs = np.maximum(np.real(np.diag(rho_scar_mem)), 0.0) * np.maximum(povm_diag, 1e-6)
+        povm_diag = np.where(np.arange(dim) & 1, p_par_odd, p_par_even)
+        # The conditional POVM readout cannot invent support on a zero-probability outcome.
+        raw_probs = np.maximum(np.real(np.diag(rho_scar_mem)), 0.0) * np.maximum(povm_diag, 0.0)
         raw_sum = float(np.sum(raw_probs))
-        born_probs = raw_probs / raw_sum if raw_sum > 1e-15 else np.full(4, 0.25)
+        if raw_sum <= 1e-15:
+            raise ValueError("The coupled POVM has zero support.")
+        born_probs = raw_probs / raw_sum
 
         decision_idx = int(np.argmax(born_probs))
         decision_prob = float(born_probs[decision_idx])
@@ -470,23 +511,19 @@ class HyperCoupledQuantumContinuum:
             bosonic_bitflip_suppression_ratio=bosonic_supp_ratio,
         )
 
+        # Verify identities and probability normalization, not a particular
+        # experiment's desired fidelity gain, cat error ratio or spin count.
         all_ok = bool(
-            signal_iso_err < 1e-12
-            and self._isg_err < 1e-12
-            and self._kerr_cat_iso_err < 1e-12
-            and high_w_coupled > 0.99
-            and high_w_ablated < 0.55
-            and p_minus > 1e-3
-            and switch_err < 1e-12
-            and p_minus_ablated < 1e-12
-            and (f_petz - f_noisy) > 0.05
-            and f_floquet_dec > 0.999999
-            and (f_floquet_dec - f_floquet_unprot) > 0.15
-            and kc_gate_fid > 0.999
-            and bosonic_supp_ratio > 50.0
-            and f_scar_mem > f_therm_mem
-            and met_rep.ghz_qfi > 140.0
-            and abs(float(np.sum(born_probs)) - 1.0) < 1e-12
+            signal_iso_err < 1e-10
+            and self._isg_err < 1e-10
+            and self._kerr_cat_iso_err < 1e-10
+            and abs(stage1_norm - 1.0) < 1e-10
+            and abs(p_plus + p_minus - 1.0) < 1e-10
+            and switch_err < 1e-10
+            and p_minus_ablated < 1e-10
+            and np.isclose(met_rep.ghz_qfi, float(met_rep.n_spins**2), rtol=1e-10, atol=1e-10)
+            and np.isfinite(born_probs).all()
+            and abs(float(np.sum(born_probs)) - 1.0) < 1e-10
         )
 
         return HyperCoupledContinuumReport(

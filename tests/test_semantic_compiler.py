@@ -279,7 +279,7 @@ def test_symbolic_coefficient_growth_is_bounded_before_certificate_serialization
     for _ in range(5):
         angle = angle * 1e308
     with pytest.raises(oq.ResourceError, match="coefficient complexity"):
-        oq.prove_equivalence(oq.Circuit(1).rz(angle, 0), oq.Circuit(1))
+        oq.prove_equivalence(oq.Circuit(1).rz(angle, 0), oq.Circuit(1), max_coefficient_bits=4096)
 
 
 @pytest.mark.parametrize("seed", range(8))

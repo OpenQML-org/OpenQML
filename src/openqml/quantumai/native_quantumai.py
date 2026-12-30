@@ -39,6 +39,7 @@ from ..sim._mps import (
     _move_center,
     _shift_center_to_pair,
     _two_site,
+    _validate_factorization_device,
     mps_inner_product,
     mps_log_inner_product,
 )
@@ -185,8 +186,7 @@ class NativeQuantumAIConfig:
     factorization_device: str = "cpu"
 
     def __post_init__(self) -> None:
-        if self.factorization_device not in ("cpu", "cuda"):
-            raise ValidationError("factorization_device must be 'cpu' or 'cuda'.")
+        _validate_factorization_device(self.factorization_device)
         integer(self.num_qubits, "num_qubits", 1)
         if self.max_bond_dim is not None:
             integer(self.max_bond_dim, "max_bond_dim", 1)

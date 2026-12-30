@@ -20,6 +20,7 @@ from ..sim._mps import (
     _move_center,
     _shift_center_to_pair,
     _two_site,
+    _validate_factorization_device,
     mps_inner_product,
     mps_log_inner_product,
 )
@@ -120,8 +121,7 @@ class FullQuantumAIConfig:
             raise ValueError("svd_tolerance must be finite and in [0, 1).")
         if not math.isfinite(self.gibbs_beta) or self.gibbs_beta < 0:
             raise ValueError("gibbs_beta must be finite and nonnegative.")
-        if self.factorization_device not in ("cpu", "cuda"):
-            raise ValueError("factorization_device must be 'cpu' or 'cuda'.")
+        _validate_factorization_device(self.factorization_device)
         if self.max_memory_mb is not None and (
             not math.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0
         ):

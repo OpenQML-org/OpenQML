@@ -15,6 +15,7 @@ from ..compute.kernel import (
     get_compute_kernel,
     memory_budget,
     resolve_branch_limit,
+    resolve_memory_budget_bytes,
 )
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES
@@ -53,8 +54,6 @@ _ALLOWED_METHODS = frozenset(
 _ALLOWED_DEVICES = frozenset(("CPU", "GPU", "auto"))
 _EVAL_BACKENDS = frozenset(("numpy", "torch", "jax"))
 _T_GATES = frozenset(("t", "tdg"))
-_BITMASK_MAX_QUBITS = 4096
-_DENSE_UF_MAX_QUBITS = 512
 _PROFILE_CACHE_MAXSIZE = 512
 _PLAN_CACHE_MAXSIZE = 256
 _MPS_RUNNER_CACHE_MAXSIZE = 32
@@ -151,13 +150,17 @@ class CircuitProfile:
         )
 
 
-def _compute_cutwidth(edges, min_edge_q, max_edge_q):
+def _compute_cutwidth(edges, min_edge_q, max_edge_q, budget):
     """Compute linear-order cutwidth in O(E + span) or O(E log E) for sparse registers."""
     n_edges = len(edges)
     if n_edges == 0:
         return 0
     edge_span = max_edge_q - min_edge_q
-    if edge_span <= _BITMASK_MAX_QUBITS and edge_span <= 4 * n_edges + 64:
+    # A difference array uses one Python-list slot per spanned wire and
+    # avoids sorting; prefer sparse events for wide, lightly touched spans.
+    dense_bytes = 36 * (edge_span + 2)
+    sparse_bytes = 2 * n_edges * 96
+    if dense_bytes <= min(sparse_bytes, budget):
         diff = [0] * (edge_span + 2)
         base = min_edge_q
         for lo, hi in edges:
@@ -188,12 +191,16 @@ def _compute_cutwidth(edges, min_edge_q, max_edge_q):
 def analyze_circuit(circuit) -> CircuitProfile:
     """Analyze circuit structure and qubit interaction graph in a single O(G) pass."""
     _require_circuit(circuit)
+    policy = get_compute_kernel().policy
+    # The optional bitmask depends on the active memory ceiling.
+    cache_key = (circuit, policy.max_memory_mb, policy.cache_bytes)
     with _PROFILE_CACHE_LOCK:
-        cached = _PROFILE_CACHE.get(circuit)
-        if cached is not None:
-            _PROFILE_CACHE.move_to_end(circuit)
+        cached = _PROFILE_CACHE.get(cache_key)
+        if cached is not None and policy.cache_entries:
+            _PROFILE_CACHE.move_to_end(cache_key)
             return cached
 
+    budget = resolve_memory_budget_bytes()
     num_qubits = circuit.num_qubits
     ops = circuit.operations
     num_operations = len(ops)
@@ -219,8 +226,16 @@ def analyze_circuit(circuit) -> CircuitProfile:
     max_arity = 0
     bandwidth = 0
 
-    use_bitmask = num_qubits <= _BITMASK_MAX_QUBITS
-    use_dense_uf = num_qubits <= _DENSE_UF_MAX_QUBITS
+    # Count an upper bound on touched wires rather than treating register
+    # width as an algorithmic restriction. Dense lists trade idle-wire
+    # capacity for much lower Python bookkeeping overhead per touched wire.
+    active_bound = min(num_qubits, sum(len(op.qubits) for op in ops if op.name != "barrier"))
+    dense_bytes = 48 * num_qubits
+    sparse_bytes = 160 * active_bound
+    use_dense_uf = dense_bytes <= min(sparse_bytes, budget)
+    mask_bytes = (num_qubits + 7) // 8
+    use_bitmask = mask_bytes <= min(budget, 8 * max(1, active_bound))
+    mask_buffer = bytearray(mask_bytes) if use_bitmask else None
 
     edges: set[tuple[int, int]] = set()
     add_edge = edges.add
@@ -347,11 +362,11 @@ def analyze_circuit(circuit) -> CircuitProfile:
         active_qubit_count = 0
         active_comp_count = 0
         max_active_size = 0
-        active_mask = 0
         for q in range(num_qubits):
             if touched[q]:
                 active_qubit_count += 1
-                active_mask |= 1 << q
+                if mask_buffer is not None:
+                    mask_buffer[q // 8] |= 1 << (q % 8)
                 if parent_arr[q] == q:
                     active_comp_count += 1
                     sz = size_arr[q]
@@ -486,10 +501,9 @@ def analyze_circuit(circuit) -> CircuitProfile:
         active_qubit_count = len(parent_map)
         active_comp_count = 0
         max_active_size = 0
-        active_mask = 0
         for q, p in parent_map.items():
-            if use_bitmask:
-                active_mask |= 1 << q
+            if mask_buffer is not None:
+                mask_buffer[q // 8] |= 1 << (q % 8)
             if q == p:
                 active_comp_count += 1
                 sz = size_map[q]
@@ -506,7 +520,7 @@ def analyze_circuit(circuit) -> CircuitProfile:
     num_components = active_comp_count + idle_qubits
     max_component_size = max_active_size if (max_active_size > 0 or idle_qubits <= 0) else 1
 
-    cutwidth = _compute_cutwidth(edges, min_edge_q, max_edge_q)
+    cutwidth = _compute_cutwidth(edges, min_edge_q, max_edge_q, budget)
     fp = hash((num_qubits, circuit.num_clbits, tuple(fp_parts))) & _FP_MASK
 
     profile = CircuitProfile(
@@ -527,7 +541,9 @@ def analyze_circuit(circuit) -> CircuitProfile:
         max_arity=max_arity,
         parameter_count=len(circuit.parameters),
         active_qubit_count=active_qubit_count,
-        active_qubit_mask=active_mask if use_bitmask else None,
+        active_qubit_mask=int.from_bytes(mask_buffer, "little")
+        if mask_buffer is not None
+        else None,
         num_components=num_components,
         max_component_size=max_component_size,
         bandwidth=bandwidth,
@@ -537,9 +553,10 @@ def analyze_circuit(circuit) -> CircuitProfile:
     )
 
     with _PROFILE_CACHE_LOCK:
-        _PROFILE_CACHE[circuit] = profile
-        _PROFILE_CACHE.move_to_end(circuit)
-        while len(_PROFILE_CACHE) > _PROFILE_CACHE_MAXSIZE:
+        if policy.cache_entries and policy.cache_bytes:
+            _PROFILE_CACHE[cache_key] = profile
+            _PROFILE_CACHE.move_to_end(cache_key)
+        while len(_PROFILE_CACHE) > min(_PROFILE_CACHE_MAXSIZE, policy.cache_entries):
             _PROFILE_CACHE.popitem(last=False)
     return profile
 

@@ -761,6 +761,8 @@ class ConversionPlan:
         max_terms=100_000,
         max_work=2_000_000,
         max_component_qubits=None,
+        max_coefficient_bits=None,
+        max_memory_mb=None,
         source_options=None,
     ):
         """Export with an exact algebraic certificate within the selected proof budget.
@@ -777,6 +779,8 @@ class ConversionPlan:
             max_terms=max_terms,
             max_work=max_work,
             max_component_qubits=max_component_qubits,
+            max_coefficient_bits=max_coefficient_bits,
+            max_memory_mb=max_memory_mb,
             source_options=source_options,
         )
 
