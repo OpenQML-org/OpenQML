@@ -702,40 +702,73 @@ def _expectation_cross_rank(
 
 @dataclass(frozen=True)
 class NodeTopologyConfig:
-    """Uniform cluster topology for binary rank sharding.
+    """Physical node membership independent of binary rank sharding.
 
-    max_memory_mb caps the modeled workspace in the current process: total
-    state for in-process execution, local shard workspace for distributed ranks.
+    Without membership or explicit counts, use one node and one rank.
+    Bandwidth estimates require caller-calibrated rates. max_memory_mb caps
+    the modeled workspace in the current process: total state for in-process
+    execution, local shard workspace for distributed ranks.
     """
 
-    n_nodes: int = 2
-    ranks_per_node: int = 2
-    bandwidth_intra_gbps: float = 200.0
-    bandwidth_inter_gbps: float = 25.0
+    n_nodes: int | None = None
+    ranks_per_node: int | None = None
+    bandwidth_intra_gbps: float | None = None
+    bandwidth_inter_gbps: float | None = None
     enable_swap_coalescing: bool = True
     dtype: str = "complex128"
     max_qubits: int | None = None
     max_memory_mb: float | None = None
+    rank_nodes: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
-        if not _is_power_of_two(self.n_nodes):
-            raise ValidationError("n_nodes must be a positive power of 2.")
-        if not _is_power_of_two(self.ranks_per_node):
-            raise ValidationError("ranks_per_node must be a positive power of 2.")
-        if (
-            not isinstance(self.bandwidth_intra_gbps, (int, float))
-            or isinstance(self.bandwidth_intra_gbps, bool)
-            or not math.isfinite(self.bandwidth_intra_gbps)
-            or self.bandwidth_intra_gbps <= 0
-        ):
-            raise ValidationError("bandwidth_intra_gbps must be a positive finite number.")
-        if (
-            not isinstance(self.bandwidth_inter_gbps, (int, float))
-            or isinstance(self.bandwidth_inter_gbps, bool)
-            or not math.isfinite(self.bandwidth_inter_gbps)
-            or self.bandwidth_inter_gbps <= 0
-        ):
-            raise ValidationError("bandwidth_inter_gbps must be a positive finite number.")
+        if self.rank_nodes is None:
+            n_nodes = 1 if self.n_nodes is None else self.n_nodes
+            ranks_per_node = 1 if self.ranks_per_node is None else self.ranks_per_node
+            if not _is_power_of_two(n_nodes):
+                raise ValidationError("n_nodes must be a positive power of 2.")
+            if not _is_power_of_two(ranks_per_node):
+                raise ValidationError("ranks_per_node must be a positive power of 2.")
+        else:
+            if not isinstance(self.rank_nodes, (tuple, list)):
+                raise ValidationError("rank_nodes must be a sequence of integer node identifiers.")
+            nodes = tuple(self.rank_nodes)
+            if not _is_power_of_two(len(nodes)):
+                raise ValidationError("rank_nodes must describe a power-of-two total rank count.")
+            labels: dict[int, int] = {}
+            counts: dict[int, int] = {}
+            members = []
+            for node in nodes:
+                if not isinstance(node, int) or isinstance(node, bool) or node < 0:
+                    raise ValidationError("rank_nodes identifiers must be nonnegative integers.")
+                canonical = labels.setdefault(node, len(labels))
+                members.append(canonical)
+                counts[canonical] = counts.get(canonical, 0) + 1
+            n_nodes = len(counts)
+            ranks_per_node = next(iter(counts.values())) if len(set(counts.values())) == 1 else None
+            if self.n_nodes is not None and (
+                not isinstance(self.n_nodes, int)
+                or isinstance(self.n_nodes, bool)
+                or self.n_nodes != n_nodes
+            ):
+                raise ValidationError("n_nodes does not match rank_nodes.")
+            if self.ranks_per_node is not None and (
+                not isinstance(self.ranks_per_node, int)
+                or isinstance(self.ranks_per_node, bool)
+                or self.ranks_per_node != ranks_per_node
+            ):
+                raise ValidationError("ranks_per_node does not match rank_nodes.")
+            object.__setattr__(self, "rank_nodes", tuple(members))
+        object.__setattr__(self, "n_nodes", n_nodes)
+        object.__setattr__(self, "ranks_per_node", ranks_per_node)
+        for name in ("bandwidth_intra_gbps", "bandwidth_inter_gbps"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValidationError(f"{name} must be a positive finite number or None.")
         if not isinstance(self.enable_swap_coalescing, bool):
             raise ValidationError("enable_swap_coalescing must be a bool.")
         try:
@@ -760,19 +793,26 @@ class NodeTopologyConfig:
             raise ValidationError("max_qubits must be >= 1 or None.")
 
     @classmethod
-    def from_process_group(cls, *, process_group=None, ranks_per_node=None, **options):
-        """Build a uniform topology from an initialized torch.distributed process group.
+    def from_process_group(
+        cls, *, process_group=None, ranks_per_node=None, rank_nodes=None, **options
+    ):
+        """Build topology from an initialized torch.distributed process group.
 
-        For the default world group, torchrun's LOCAL_WORLD_SIZE supplies the node
-        size. For subgroups or other launchers, provide the actual ranks per node;
-        group ranks must be ordered by node. The binary shard layout requires
-        power-of-two node and local rank counts.
+        Supply rank_nodes in group-rank order for uneven or noncontiguous nodes.
+        Without it, use uniform node-contiguous ranks_per_node (LOCAL_WORLD_SIZE
+        for the default group). Only the total rank count must be a power of two.
+        This method does not discover host membership or perform collectives.
         """
         import torch.distributed as dist
 
         if not dist.is_initialized():
             raise ValidationError("Initialize torch.distributed before discovering topology.")
         world_size = dist.get_world_size(group=process_group)
+        if rank_nodes is not None:
+            topology = cls(rank_nodes=rank_nodes, ranks_per_node=ranks_per_node, **options)
+            if topology.total_ranks != world_size:
+                raise ValidationError("rank_nodes must describe every process-group rank.")
+            return topology
         if ranks_per_node is None and process_group is None:
             value = os.environ.get("LOCAL_WORLD_SIZE")
             if value is not None:
@@ -791,19 +831,40 @@ class NodeTopologyConfig:
         )
 
     @property
-    def node_bits(self) -> int:
-        return self.n_nodes.bit_length() - 1
+    def node_bits(self) -> int | None:
+        """Number of node-prefix bits, when ranks have a uniform contiguous layout."""
+        if self.local_rank_bits is None:
+            return None
+        return self.total_rank_bits - self.local_rank_bits
 
     @property
-    def local_rank_bits(self) -> int:
+    def local_rank_bits(self) -> int | None:
+        if self.ranks_per_node is None:
+            return None
+        if self.rank_nodes is not None and any(
+            node != rank // self.ranks_per_node for rank, node in enumerate(self.rank_nodes)
+        ):
+            return None
         return self.ranks_per_node.bit_length() - 1
 
     @property
+    def node_rank_counts(self) -> tuple[int, ...]:
+        """Number of group ranks on each node, in first-occurrence order."""
+        if self.rank_nodes is None:
+            return (self.ranks_per_node,) * self.n_nodes
+        counts = [0] * self.n_nodes
+        for node in self.rank_nodes:
+            counts[node] += 1
+        return tuple(counts)
+
+    @property
     def total_rank_bits(self) -> int:
-        return self.node_bits + self.local_rank_bits
+        return self.total_ranks.bit_length() - 1
 
     @property
     def total_ranks(self) -> int:
+        if self.rank_nodes is not None:
+            return len(self.rank_nodes)
         return self.n_nodes * self.ranks_per_node
 
 
@@ -815,7 +876,7 @@ class AllToAllExchangeStats:
     inter_node_rounds: int
     intra_node_bytes: int
     inter_node_bytes: int
-    estimated_comm_ms: float
+    estimated_comm_ms: float | None
     swap_coalesced_gates: int
 
 
@@ -825,20 +886,108 @@ class MultiNodeSimReport:
 
     n_qubits: int
     n_nodes: int
-    ranks_per_node: int
+    ranks_per_node: int | None
     total_ranks: int
     exchange_stats: AllToAllExchangeStats
     memory_per_rank_bytes: int
+    node_rank_counts: tuple[int, ...] = ()
 
 
 def _estimate_comm_ms(
     intra_bytes: int,
     inter_bytes: int,
     topology: NodeTopologyConfig,
-) -> float:
-    intra_ms = (intra_bytes * 8.0) / (topology.bandwidth_intra_gbps * 1e6)
-    inter_ms = (inter_bytes * 8.0) / (topology.bandwidth_inter_gbps * 1e6)
-    return float(intra_ms + inter_ms)
+) -> float | None:
+    estimate = 0.0
+    for amount, bandwidth in (
+        (intra_bytes, topology.bandwidth_intra_gbps),
+        (inter_bytes, topology.bandwidth_inter_gbps),
+    ):
+        if amount:
+            if bandwidth is None:
+                return None
+            estimate += (amount * 8.0) / (bandwidth * 1e6)
+    return estimate
+
+
+def _xor_same_node_count(
+    flip: int, total_ranks: int, local_rank_bits: int, rank_nodes: tuple[int, ...] | None
+) -> int:
+    if rank_nodes is None:
+        return total_ranks if not flip >> local_rank_bits else 0
+    return sum(node == rank_nodes[r ^ flip] for r, node in enumerate(rank_nodes))
+
+
+def _group_exchange_bytes(
+    rank_wires: Sequence[int],
+    rank_bits: int,
+    local_rank_bits: int,
+    payload: int,
+    rank_nodes: tuple[int, ...] | None,
+) -> tuple[int, int]:
+    """Aggregate directed payload, excluding self transfers."""
+    total_ranks = 1 << rank_bits
+    group_size = 1 << len(rank_wires)
+    if rank_nodes is None:
+        local_partners = 1 << sum(p >= rank_bits - local_rank_bits for p in rank_wires)
+        inside = total_ranks * (local_partners - 1)
+    else:
+        mask = sum(1 << (rank_bits - 1 - p) for p in rank_wires)
+        counts: dict[tuple[int, int], int] = {}
+        for rank, node in enumerate(rank_nodes):
+            key = (rank & ~mask, node)
+            counts[key] = counts.get(key, 0) + 1
+        inside = sum(count * (count - 1) for count in counts.values())
+    return inside * payload, (total_ranks * (group_size - 1) - inside) * payload
+
+
+def _rank_reorder_bytes(
+    rank_axes: Sequence[int],
+    node_bits: int,
+    payload: int,
+    rank_nodes: tuple[int, ...] | None,
+) -> tuple[int, int]:
+    total_ranks = 1 << len(rank_axes)
+    fixed = _fixed_rank_count(rank_axes, len(rank_axes))
+    if rank_nodes is None:
+        same = _fixed_rank_count(rank_axes, node_bits)
+    else:
+        same = sum(
+            rank_nodes[_rank_remap(rank, rank_axes)] == node for rank, node in enumerate(rank_nodes)
+        )
+    return (same - fixed) * payload, (total_ranks - same) * payload
+
+
+def _permutation_exchange_stats(
+    cur_l2p,
+    new_l2p,
+    rank_bits,
+    node_bits,
+    local_rank_bits,
+    payload,
+    rank_nodes,
+) -> tuple[int, int, int, int]:
+    """Model the same exchanges as the rank-local permutation implementation."""
+    cur_p2l = sorted(range(len(cur_l2p)), key=cur_l2p.__getitem__)
+    new_p2l = sorted(range(len(new_l2p)), key=new_l2p.__getitem__)
+    after_rank = cur_p2l[:rank_bits]
+    target = new_p2l[:rank_bits]
+    changed = [p for p, q in enumerate(after_rank) if q not in target]
+    incoming = [q for q in target if cur_l2p[q] >= rank_bits]
+    ib = eb = ir = er = 0
+    if changed:
+        ib, eb = _group_exchange_bytes(
+            changed, rank_bits, local_rank_bits, payload // (1 << len(changed)), rank_nodes
+        )
+        ir, er = int(ib > 0), int(eb > 0)
+        for p, q in zip(changed, incoming, strict=True):
+            after_rank[p] = q
+    rank_axes = [after_rank.index(q) for q in target]
+    if rank_axes != list(range(rank_bits)):
+        ib2, eb2 = _rank_reorder_bytes(rank_axes, node_bits, payload, rank_nodes)
+        ib, eb = ib + ib2, eb + eb2
+        ir, er = ir + int(ib2 > 0), er + int(eb2 > 0)
+    return ir, er, ib, eb
 
 
 def _permute_shards(
@@ -848,6 +997,7 @@ def _permute_shards(
     n_qubits: int,
     node_bits: int,
     local_rank_bits: int,
+    rank_nodes: tuple[int, ...] | None = None,
 ) -> tuple[int, int, int, int]:
     """Execute an All-to-All bit permutation across shards from cur_l2p to new_l2p.
 
@@ -880,29 +1030,9 @@ def _permute_shards(
     for r in range(total_ranks):
         shards[r] = permuted[r]
 
-    node_changed = sum(1 for p in range(node_bits) if cur_p2l[p] != new_p2l[p])
-    local_rank_changed = sum(1 for p in range(node_bits, rank_bits) if cur_p2l[p] != new_p2l[p])
-
-    intra_rounds = 0
-    inter_rounds = 0
-    intra_bytes = 0
-    inter_bytes = 0
-
-    if node_changed > 0:
-        inter_rounds = 1
-        n_nodes = 1 << node_bits
-        inter_bytes = total_ranks * ((n_nodes - 1) * bytes_per_shard // n_nodes)
-        if local_rank_changed > 0 and local_rank_bits > 0:
-            ranks_per_node = 1 << local_rank_bits
-            intra_bytes = total_ranks * (
-                (ranks_per_node - 1) * bytes_per_shard // (n_nodes * ranks_per_node)
-            )
-    elif local_rank_changed > 0:
-        intra_rounds = 1
-        ranks_per_node = 1 << local_rank_bits
-        intra_bytes = total_ranks * ((ranks_per_node - 1) * bytes_per_shard // ranks_per_node)
-
-    return intra_rounds, inter_rounds, intra_bytes, inter_bytes
+    return _permutation_exchange_stats(
+        cur_l2p, new_l2p, rank_bits, node_bits, local_rank_bits, bytes_per_shard, rank_nodes
+    )
 
 
 def _rank_remap(rank: int, axes: Sequence[int]) -> int:
@@ -941,6 +1071,9 @@ def _distributed_signature(circuit, resolved, topology, restore_order):
                 phase,
                 topology.n_nodes,
                 topology.ranks_per_node,
+                topology.rank_nodes,
+                topology.bandwidth_intra_gbps,
+                topology.bandwidth_inter_gbps,
                 topology.dtype,
                 topology.enable_swap_coalescing,
                 restore_order,
@@ -956,6 +1089,80 @@ def _distributed_signature(circuit, resolved, topology, restore_order):
             matrix = np.ascontiguousarray(op.matrix, dtype="<c16")
             digest.update(matrix.view(np.uint8))
     return digest.digest()
+
+
+def _distributed_rank_device(torch, dist, group, requested):
+    """Bind to a real device supported by the initialized process group."""
+    backend = str(dist.get_backend(group)).lower()
+    owner = group if group is not None else dist.group.WORLD
+    bound = getattr(owner, "bound_device_id", None)
+    explicit = None if requested is None else torch.device(requested)
+    if backend == "nccl":
+        backends = {"cuda": backend}
+    elif backend == "gloo" and (
+        (explicit is None and (bound is None or bound.type == "cpu"))
+        or (explicit is not None and explicit.type == "cpu")
+    ):
+        backends = {"cpu": backend}
+    else:
+        # A process group can expose multiple transports (or an accelerator
+        # backend registered by an extension), even when get_backend is undefined.
+        config = dist.get_backend_config(group)
+        backends = dict(entry.split(":", 1) for entry in config.split(",") if ":" in entry)
+    backends = {kind: name for kind, name in backends.items() if name != "fake"}
+    if explicit is None:
+        if bound is not None:
+            device = torch.device(bound)
+        elif "cpu" in backends:
+            device = torch.device("cpu")
+        elif len(backends) == 1:
+            device = torch.device(next(iter(backends)))
+        else:
+            raise ValidationError("Specify a device supported by the initialized process group.")
+    else:
+        device = explicit
+        if device.index is None and bound is not None and bound.type == device.type:
+            device = bound
+    if device.type not in backends:
+        raise ValidationError(f"The process group has no real transport for {device.type!r}.")
+    if device.type == "cpu":
+        if bound is not None and bound.type != "cpu":
+            raise ValidationError(
+                "The requested device does not match the process group's bound device."
+            )
+        return torch.device("cpu"), None
+
+    get_module = getattr(torch, "get_device_module", None)
+    try:
+        module = (
+            get_module(device.type) if get_module is not None else getattr(torch, device.type, None)
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise ValidationError(f"No device module is registered for {device.type!r}.") from exc
+    required = ("is_available", "device_count", "current_device", "set_device")
+    if module is None or not all(callable(getattr(module, attr, None)) for attr in required):
+        raise ValidationError(f"{device.type!r} has no process-local accelerator device interface.")
+    if not module.is_available():
+        raise ValidationError(f"No actual {device.type!r} accelerator is available.")
+    count = module.device_count()
+    if device.index is None:
+        local_rank = os.environ.get("LOCAL_RANK") if requested is None else None
+        try:
+            index = int(local_rank) if local_rank is not None else module.current_device()
+        except ValueError as exc:
+            raise ValidationError("LOCAL_RANK must be an integer.") from exc
+        if index < 0:
+            raise ValidationError("LOCAL_RANK or current device index must be nonnegative.")
+        index = 0 if count == 1 and local_rank is not None else index
+        device = torch.device(device.type, index)
+    if not 0 <= device.index < count:
+        raise ValidationError(f"The selected {device.type!r} device is not visible to this rank.")
+    if bound is not None and device != bound:
+        raise ValidationError(
+            "The requested device does not match the process group's bound device."
+        )
+    module.set_device(device)
+    return device, module
 
 
 def _collective_admit(dist, torch, error, signature, device, group) -> None:
@@ -984,6 +1191,7 @@ def _distributed_apply_gate_rank(
     node_bits: int,
     local_rank_bits: int,
     group=None,
+    rank_nodes: tuple[int, ...] | None = None,
 ):
     """Apply a gate spanning rank/local axes with bounded peer-shard exchanges.
 
@@ -1021,7 +1229,9 @@ def _distributed_apply_gate_rank(
     result = torch.zeros(
         (gate_local_dim, spectator_dim), dtype=local_shard.dtype, device=local_shard.device
     )
-    intra_rounds = inter_rounds = 0
+    intra_rounds = inter_rounds = intra_bytes = inter_bytes = 0
+    total_ranks = 1 << rank_bits
+    shard_bytes = local_shard.numel() * local_shard.element_size()
     for offset in range(rank_dim):
         if offset == 0:
             peer_shard = local_shard
@@ -1037,10 +1247,11 @@ def _distributed_apply_gate_rank(
             ):
                 req.wait()
             peer_shard = torch.view_as_complex(recv_real)
-            if flip >> local_rank_bits:
-                inter_rounds += 1
-            else:
-                intra_rounds += 1
+            same = _xor_same_node_count(flip, total_ranks, local_rank_bits, rank_nodes)
+            intra_rounds += int(same > 0)
+            inter_rounds += int(same < total_ranks)
+            intra_bytes += same * shard_bytes
+            inter_bytes += (total_ranks - same) * shard_bytes
         input_block = (
             peer_shard.reshape((2,) * local_qubits)
             .permute(local_perm)
@@ -1048,14 +1259,7 @@ def _distributed_apply_gate_rank(
         )
         result.add_(blocks[rank_index, :, rank_index ^ offset, :] @ input_block)
     output = result.reshape((2,) * local_qubits).permute(inverse).contiguous().reshape(-1)
-    bytes_per_round = (1 << rank_bits) * local_shard.numel() * local_shard.element_size()
-    return (
-        output,
-        intra_rounds,
-        inter_rounds,
-        intra_rounds * bytes_per_round,
-        inter_rounds * bytes_per_round,
-    )
+    return output, intra_rounds, inter_rounds, intra_bytes, inter_bytes
 
 
 def _distributed_permute_rank(
@@ -1066,6 +1270,7 @@ def _distributed_permute_rank(
     node_bits: int,
     local_rank_bits: int,
     group=None,
+    rank_nodes: tuple[int, ...] | None = None,
 ) -> tuple[object, int, int, int, int]:
     """Permute rank/local bits using at most shard-sized communication buffers."""
     import torch
@@ -1075,7 +1280,6 @@ def _distributed_permute_rank(
         return local_shard, 0, 0, 0, 0
 
     rank_bits = node_bits + local_rank_bits
-    total_ranks = 1 << rank_bits
     local_qubits = n_qubits - rank_bits
     local_dim = 1 << local_qubits
     bytes_per_shard = int(local_shard.numel() * local_shard.element_size())
@@ -1135,10 +1339,10 @@ def _distributed_permute_rank(
             after_rank[p] = q
 
         # Count aggregate payload, excluding local copies and protocol overhead.
-        local_partners = 1 << sum(p >= node_bits for p in changed)
         chunk_bytes = bytes_per_shard // sub_size
-        intra_bytes = total_ranks * (local_partners - 1) * chunk_bytes
-        inter_bytes = total_ranks * (sub_size - local_partners) * chunk_bytes
+        intra_bytes, inter_bytes = _group_exchange_bytes(
+            changed, rank_bits, local_rank_bits, chunk_bytes, rank_nodes
+        )
         intra_rounds = int(intra_bytes > 0)
         inter_rounds = int(inter_bytes > 0)
         del send, send_real, recv_real
@@ -1168,12 +1372,11 @@ def _distributed_permute_rank(
             ):
                 req.wait()
             local_shard = torch.view_as_complex(recv_real)
-        same_node = _fixed_rank_count(rank_axes, node_bits)
-        fixed = _fixed_rank_count(rank_axes, rank_bits)
-        intra_rounds += int(same_node > fixed)
-        inter_rounds += int(total_ranks > same_node)
-        intra_bytes += (same_node - fixed) * bytes_per_shard
-        inter_bytes += (total_ranks - same_node) * bytes_per_shard
+        ib, eb = _rank_reorder_bytes(rank_axes, node_bits, bytes_per_shard, rank_nodes)
+        intra_rounds += int(ib > 0)
+        inter_rounds += int(eb > 0)
+        intra_bytes += ib
+        inter_bytes += eb
 
     local_axes = [after_local.index(q) for q in new_p2l[rank_bits:]]
     out = (
@@ -1272,9 +1475,10 @@ class MultiNodeStateSimulator:
     ) -> tuple[int, int, int, int, int]:
         from ..compute.kernel import check_qubit_memory_budget
 
-        node_bits = self.topology.node_bits
-        local_rank_bits = self.topology.local_rank_bits
-        rank_bits = node_bits + local_rank_bits
+        rank_bits = self.topology.total_rank_bits
+        # Explicit membership drives communication accounting for non-prefix layouts.
+        node_bits = self.topology.node_bits or 0
+        local_rank_bits = rank_bits - node_bits
         if rank_bits > num_qubits:
             raise ValidationError(
                 f"Total rank bits ({rank_bits}) cannot exceed circuit num_qubits={num_qubits}."
@@ -1340,20 +1544,10 @@ class MultiNodeStateSimulator:
             return 0, 0, 0, 0
 
         rank_wires = tuple(sorted(p for p in phys_wires if p < rank_bits))
-        k_r = len(rank_wires)
-        k_node = sum(1 for p in rank_wires if p < node_bits)
-        k_local_rank = k_r - k_node
-        group_size = 1 << k_r
-        bytes_per_shard = shards[0].nbytes
-
-        if k_node == 0:
-            return 1, 0, total_ranks * (group_size - 1) * bytes_per_shard, 0
-
-        inter_bytes = total_ranks * (group_size - (1 << k_local_rank)) * bytes_per_shard
-        intra_bytes = (
-            total_ranks * ((1 << k_local_rank) - 1) * bytes_per_shard if k_local_rank > 0 else 0
+        ib, eb = _group_exchange_bytes(
+            rank_wires, rank_bits, local_rank_bits, shards[0].nbytes, self.topology.rank_nodes
         )
-        return (1 if k_local_rank > 0 else 0), 1, intra_bytes, inter_bytes
+        return int(ib > 0), int(eb > 0), ib, eb
 
     def _plan_coalesced_mapping(
         self,
@@ -1467,7 +1661,13 @@ class MultiNodeStateSimulator:
                         for r in range(total_ranks):
                             shards[r] = shard_mat[r]
                     ir, nr, ib, nb = _permute_shards(
-                        shards, cur_l2p, new_l2p, n, node_bits, local_rank_bits
+                        shards,
+                        cur_l2p,
+                        new_l2p,
+                        n,
+                        node_bits,
+                        local_rank_bits,
+                        self.topology.rank_nodes,
                     )
                     shard_mat = _shards_as_matrix(shards)
                     intra_rounds += ir
@@ -1485,19 +1685,13 @@ class MultiNodeStateSimulator:
             phys_wires = tuple(cur_l2p[q] for q in op.qubits)
             shard_mat = _apply_gate_to_matrix(shard_mat, matrix, phys_wires, n, ops)
             rank_wires = tuple(sorted(p for p in phys_wires if p < rank_bits))
-            k_r = len(rank_wires)
-            k_node = sum(1 for p in rank_wires if p < node_bits)
-            k_local_rank = k_r - k_node
-            group_size = 1 << k_r
-            if k_node == 0:
-                intra_rounds += 1
-                intra_bytes += total_ranks * (group_size - 1) * bytes_per_shard
-            else:
-                inter_rounds += 1
-                inter_bytes += total_ranks * (group_size - (1 << k_local_rank)) * bytes_per_shard
-                if k_local_rank > 0:
-                    intra_rounds += 1
-                    intra_bytes += total_ranks * ((1 << k_local_rank) - 1) * bytes_per_shard
+            ib, eb = _group_exchange_bytes(
+                rank_wires, rank_bits, local_rank_bits, bytes_per_shard, self.topology.rank_nodes
+            )
+            intra_rounds += int(ib > 0)
+            inter_rounds += int(eb > 0)
+            intra_bytes += ib
+            inter_bytes += eb
             idx += 1
 
         if shards[0].base is not shard_mat:
@@ -1506,7 +1700,13 @@ class MultiNodeStateSimulator:
 
         if restore_order and cur_l2p != list(range(n)):
             ir, nr, ib, nb = _permute_shards(
-                shards, cur_l2p, list(range(n)), n, node_bits, local_rank_bits
+                shards,
+                cur_l2p,
+                list(range(n)),
+                n,
+                node_bits,
+                local_rank_bits,
+                self.topology.rank_nodes,
             )
             shard_mat = _shards_as_matrix(shards)
             intra_rounds += ir
@@ -1533,6 +1733,7 @@ class MultiNodeStateSimulator:
             n_nodes=self.topology.n_nodes,
             ranks_per_node=self.topology.ranks_per_node,
             total_ranks=total_ranks,
+            node_rank_counts=self.topology.node_rank_counts,
             exchange_stats=stats,
             memory_per_rank_bytes=shards[0].nbytes,
         )
@@ -1606,12 +1807,9 @@ class MultiNodeStateSimulator:
             coeff = float(term.coefficient)
 
             rank_flip = 0
-            has_node_flip = False
             for q, p in enumerate(rank_pauli):
                 if p in ("X", "Y"):
                     rank_flip |= 1 << (rank_bits - 1 - q)
-                    if q < node_bits:
-                        has_node_flip = True
 
             rank_phases = _rank_phase_factors(rank_pauli, rank_bits, rank_flip)
 
@@ -1650,12 +1848,13 @@ class MultiNodeStateSimulator:
                     )
                 total += coeff * val
             else:
-                if has_node_flip:
-                    inter_rounds += 1
-                    inter_bytes += total_ranks * bytes_per_shard
-                else:
-                    intra_rounds += 1
-                    intra_bytes += total_ranks * bytes_per_shard
+                same = _xor_same_node_count(
+                    rank_flip, total_ranks, local_rank_bits, self.topology.rank_nodes
+                )
+                intra_rounds += int(same > 0)
+                inter_rounds += int(same < total_ranks)
+                intra_bytes += same * bytes_per_shard
+                inter_bytes += (total_ranks - same) * bytes_per_shard
                 total += coeff * _expectation_cross_rank(
                     shard_mat, rank_phases, rank_flip, local_pauli, local_qubits
                 )
@@ -1686,6 +1885,7 @@ class MultiNodeStateSimulator:
             n_nodes=report.n_nodes,
             ranks_per_node=report.ranks_per_node,
             total_ranks=report.total_ranks,
+            node_rank_counts=report.node_rank_counts,
             exchange_stats=new_stats,
             memory_per_rank_bytes=report.memory_per_rank_bytes,
         )
@@ -2068,9 +2268,9 @@ class MultiNodeStateSimulator:
         fmt = f"0{n}b"
         result = {format(int(idx), fmt): int(cnt) for idx, cnt in zip(uniq, counts, strict=True)}
 
-        extra_ir = 1 if self.topology.ranks_per_node > 1 else 0
-        extra_nr = 1 if self.topology.n_nodes > 1 else 0
-        self._merge_readout_stats(report, extra_ir, extra_nr, total_ranks * 8, total_ranks * 8)
+        intra = total_ranks - self.topology.n_nodes
+        inter = self.topology.n_nodes - 1
+        self._merge_readout_stats(report, int(intra > 0), int(inter > 0), intra * 8, inter * 8)
         return result
 
     def fidelity_distributed(
@@ -2103,12 +2303,12 @@ class MultiNodeStateSimulator:
         )
 
         es_b = report_b.exchange_stats
-        extra_ir = es_b.intra_node_rounds + (1 if self.topology.ranks_per_node > 1 else 0)
-        extra_nr = es_b.inter_node_rounds + (1 if self.topology.n_nodes > 1 else 0)
-        extra_ib = es_b.intra_node_bytes + (
-            total_ranks * 16 if self.topology.ranks_per_node > 1 else 0
-        )
-        extra_nb = es_b.inter_node_bytes + (total_ranks * 16 if self.topology.n_nodes > 1 else 0)
+        intra = total_ranks - self.topology.n_nodes
+        inter = self.topology.n_nodes - 1
+        extra_ir = es_b.intra_node_rounds + int(intra > 0)
+        extra_nr = es_b.inter_node_rounds + int(inter > 0)
+        extra_ib = es_b.intra_node_bytes + intra * 16
+        extra_nb = es_b.inter_node_bytes + inter * 16
         self._merge_readout_stats(report_a, extra_ir, extra_nr, extra_ib, extra_nb)
         return fidelity
 
@@ -2232,12 +2432,9 @@ class MultiNodeStateSimulator:
             rank_pauli = word[:rank_bits]
             local_pauli = word[rank_bits:]
             rank_flip = 0
-            has_node_flip = False
             for q, p in enumerate(rank_pauli):
                 if p in ("X", "Y"):
                     rank_flip |= 1 << (rank_bits - 1 - q)
-                    if q < node_bits:
-                        has_node_flip = True
             phases = _rank_phase_factors(rank_pauli, rank_bits, rank_flip)
             non_i = tuple((q, ch) for q, ch in enumerate(local_pauli) if ch != "I")
             is_local_diag = all(ch == "Z" for _, ch in non_i)
@@ -2251,7 +2448,9 @@ class MultiNodeStateSimulator:
                 (
                     coeff_val,
                     rank_flip,
-                    has_node_flip,
+                    _xor_same_node_count(
+                        rank_flip, total_ranks, local_rank_bits, self.topology.rank_nodes
+                    ),
                     phases,
                     partner_idx,
                     non_i,
@@ -2264,7 +2463,7 @@ class MultiNodeStateSimulator:
         def _apply_pauli_exp(
             coeff_val: float,
             rank_flip: int,
-            has_node_flip: bool,
+            same_node_ranks: int,
             phases: np.ndarray,
             partner_idx: np.ndarray | None,
             non_i: tuple[tuple[int, str], ...],
@@ -2341,12 +2540,10 @@ class MultiNodeStateSimulator:
                 shard_mat = c * shard_mat + (neg_is * phases)[:, None] * p_ket
                 return
 
-            if has_node_flip:
-                inter_rounds += 1
-                inter_bytes += total_ranks * bytes_per_shard
-            else:
-                intra_rounds += 1
-                intra_bytes += total_ranks * bytes_per_shard
+            intra_rounds += int(same_node_ranks > 0)
+            inter_rounds += int(same_node_ranks < total_ranks)
+            intra_bytes += same_node_ranks * bytes_per_shard
+            inter_bytes += (total_ranks - same_node_ranks) * bytes_per_shard
 
             p_src = shard_mat[partner_idx]
             if src_idx is None and local_phase is None:
@@ -2397,6 +2594,7 @@ class MultiNodeStateSimulator:
             n_nodes=self.topology.n_nodes,
             ranks_per_node=self.topology.ranks_per_node,
             total_ranks=total_ranks,
+            node_rank_counts=self.topology.node_rank_counts,
             exchange_stats=stats,
             memory_per_rank_bytes=bytes_per_shard,
         )
@@ -2427,27 +2625,7 @@ class MultiNodeStateSimulator:
         ws = dist.get_world_size(group=process_group)
         if my_rank < 0 or ws < 1:
             raise ValidationError("The calling process must belong to the process group.")
-        if device is None:
-            if dist.get_backend(process_group) == "nccl":
-                count = torch.cuda.device_count()
-                launcher_rank = os.environ.get("LOCAL_RANK")
-                local_rank = (
-                    int(launcher_rank) if launcher_rank is not None else torch.cuda.current_device()
-                )
-                local_gpu = 0 if count == 1 else local_rank
-                if not 0 <= local_gpu < count:
-                    raise ValidationError("LOCAL_RANK does not identify a visible CUDA device.")
-                device = torch.device("cuda", local_gpu)
-            else:
-                device = torch.device("cpu")
-        else:
-            device = torch.device(device)
-        if dist.get_backend(process_group) == "nccl":
-            if device.type != "cuda":
-                raise ValidationError("NCCL requires a CUDA device.")
-            if device.index is None:
-                device = torch.device("cuda", torch.cuda.current_device())
-            torch.cuda.set_device(device)
+        device, device_module = _distributed_rank_device(torch, dist, process_group, device)
 
         # Coordinate admission before the first shard exchange. A rank may have
         # less available memory than its peers, so local rejection alone would
@@ -2462,8 +2640,14 @@ class MultiNodeStateSimulator:
             _require_unitary_circuit(circuit)
             n = circuit.num_qubits
             free_device_memory = None
-            if device.type == "cuda":
-                free_device_memory, _ = torch.cuda.mem_get_info(device)
+            if device_module is not None:
+                mem_get_info = getattr(device_module, "mem_get_info", None)
+                if callable(mem_get_info):
+                    free_device_memory, _ = mem_get_info(device)
+                elif self.topology.max_memory_mb is None:
+                    raise ValidationError(
+                        "Specify max_memory_mb when the accelerator cannot report free memory."
+                    )
             node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = (
                 self._validate_circuit_width(
                     n, distributed_rank=True, device_memory_bytes=free_device_memory
@@ -2547,6 +2731,7 @@ class MultiNodeStateSimulator:
                             node_bits,
                             local_rank_bits,
                             group=process_group,
+                            rank_nodes=self.topology.rank_nodes,
                         )
                         intra_rounds += ir
                         inter_rounds += er
@@ -2580,6 +2765,7 @@ class MultiNodeStateSimulator:
                     node_bits,
                     local_rank_bits,
                     group=process_group,
+                    rank_nodes=self.topology.rank_nodes,
                 )
                 intra_rounds += ir
                 inter_rounds += er
@@ -2611,6 +2797,7 @@ class MultiNodeStateSimulator:
                     node_bits,
                     local_rank_bits,
                     group=process_group,
+                    rank_nodes=self.topology.rank_nodes,
                 )
                 intra_rounds += ir
                 inter_rounds += er
@@ -2628,6 +2815,7 @@ class MultiNodeStateSimulator:
                 node_bits,
                 local_rank_bits,
                 group=process_group,
+                rank_nodes=self.topology.rank_nodes,
             )
             intra_rounds += ir
             inter_rounds += er
@@ -2652,6 +2840,7 @@ class MultiNodeStateSimulator:
             n_nodes=self.topology.n_nodes,
             ranks_per_node=self.topology.ranks_per_node,
             total_ranks=total_ranks,
+            node_rank_counts=self.topology.node_rank_counts,
             exchange_stats=stats,
             memory_per_rank_bytes=int(local_shard.numel() * local_shard.element_size()),
         )
@@ -2749,7 +2938,7 @@ class MultiNodeStateSimulator:
         import torch
         import torch.distributed as dist
 
-        local_shard, _, cur_l2p = self.run_distributed_rank(
+        local_shard, report, cur_l2p = self.run_distributed_rank(
             circuit, bindings, process_group=process_group, device=device, restore_order=False
         )
         n = circuit.num_qubits
@@ -2780,6 +2969,9 @@ class MultiNodeStateSimulator:
                     word_to_idx[word] = len(unique_words)
                     unique_words.append(word)
 
+        intra_rounds = inter_rounds = intra_bytes = inter_bytes = 0
+        total_ranks = self.topology.total_ranks
+        local_rank_bits = rank_bits - (self.topology.node_bits or 0)
         if unique_words:
             local_vals = []
             for word in unique_words:
@@ -2803,6 +2995,14 @@ class MultiNodeStateSimulator:
                     partner_shard = local_shard
                 else:
                     partner = my_rank ^ rank_flip
+                    same = _xor_same_node_count(
+                        rank_flip, total_ranks, local_rank_bits, self.topology.rank_nodes
+                    )
+                    shard_bytes = report.memory_per_rank_bytes
+                    intra_rounds += int(same > 0)
+                    inter_rounds += int(same < total_ranks)
+                    intra_bytes += same * shard_bytes
+                    inter_bytes += (total_ranks - same) * shard_bytes
                     send_real = torch.view_as_real(local_shard.contiguous())
                     recv_real = torch.empty_like(send_real)
                     peer = _global_peer(dist, process_group, partner)
@@ -2863,6 +3063,16 @@ class MultiNodeStateSimulator:
         out = np.empty(len(expanded_obs), dtype=np.float64)
         for obs_idx, terms in enumerate(expanded_obs):
             out[obs_idx] = sum(coeff * float(word_vals[word_to_idx[word]]) for word, coeff in terms)
+        if unique_words:
+            # Model a hierarchical reduce and broadcast of the real-valued
+            # readouts; the actual process-group collective algorithm may differ.
+            intra = total_ranks - self.topology.n_nodes
+            inter = self.topology.n_nodes - 1
+            intra_rounds += 2 * int(intra > 0)
+            inter_rounds += 2 * int(inter > 0)
+            intra_bytes += 2 * intra * len(unique_words) * 8
+            inter_bytes += 2 * inter * len(unique_words) * 8
+        self._merge_readout_stats(report, intra_rounds, inter_rounds, intra_bytes, inter_bytes)
         return float(out[0]) if is_single else out
 
     def run_distributed(

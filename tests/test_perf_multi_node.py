@@ -282,10 +282,19 @@ def test_benchmark_12q_to_16q_multi_shard() -> None:
 
 
 @pytest.mark.parametrize(
-    "n_qubits,rank_bits,node_bits", [(3, 3, 2), (4, 3, 1), (5, 3, 2), (6, 3, 1)]
+    "n_qubits,rank_bits,node_bits,rank_nodes",
+    [
+        (3, 3, 2, None),
+        (4, 3, 1, None),
+        (5, 3, 2, None),
+        (6, 3, 1, None),
+        (3, 3, 0, (0, 1, 0, 2, 1, 2, 0, 1)),
+        (5, 3, 0, (0, 1, 0, 1, 0, 1, 0, 1)),
+        (6, 3, 0, (0, 1, 0, 2, 1, 2, 0, 1)),
+    ],
 )
 def test_distributed_permutation_and_gates_use_shard_sized_transfers(
-    monkeypatch, n_qubits, rank_bits, node_bits
+    monkeypatch, n_qubits, rank_bits, node_bits, rank_nodes
 ):
     """Exercise rank-local tensor routing without a network or accelerator."""
     import queue
@@ -306,6 +315,25 @@ def test_distributed_permutation_and_gates_use_shard_sized_transfers(
     # the subgroup rather than mistaken for world ranks.
     peers = {r: 2 * r + 3 for r in range(size)}
     mail = {(a, b): queue.Queue() for a in peers.values() for b in peers.values()}
+    nodes = (
+        rank_nodes
+        if rank_nodes is not None
+        else tuple(r >> (rank_bits - node_bits) for r in range(size))
+    )
+    peer_nodes = {peer: nodes[r] for r, peer in peers.items()}
+    transfers = queue.Queue()
+
+    def send(me, peer, data):
+        if me != peer:
+            transfers.put((peer_nodes[me] == peer_nodes[peer], data.numel() * data.element_size()))
+        mail[me, peer].put(data.clone())
+
+    def check_payload(result):
+        payload = [0, 0]
+        while not transfers.empty():
+            same, amount = transfers.get_nowait()
+            payload[0 if same else 1] += amount
+        assert tuple(payload) == result[-2:]
 
     def batch(ops):
         me = peers[rank_ctx.rank]
@@ -314,7 +342,7 @@ def test_distributed_permutation_and_gates_use_shard_sized_transfers(
             assert op.group is group
             assert op.tensor.numel() <= local_dim * 2
             if op.op is dist.isend:
-                mail[me, op.peer].put(op.tensor.clone())
+                send(me, op.peer, op.tensor)
             else:
                 receivers.append(
                     SimpleNamespace(
@@ -327,7 +355,7 @@ def test_distributed_permutation_and_gates_use_shard_sized_transfers(
         assert output.numel() == data.numel() == local_dim * 2
         me = peers[rank_ctx.rank]
         for r, peer in peers.items():
-            mail[me, peer].put(data[r].clone())
+            send(me, peer, data[r])
         for r, peer in peers.items():
             output[r].copy_(mail[peer, me].get(timeout=10))
 
@@ -369,13 +397,27 @@ def test_distributed_permutation_and_gates_use_shard_sized_transfers(
             rank_ctx.rank = r
             shard = torch.from_numpy(before[r].copy())
             return _distributed_permute_rank(
-                shard, current, target, n_qubits, node_bits, rank_bits - node_bits, group
+                shard,
+                current,
+                target,
+                n_qubits,
+                node_bits,
+                rank_bits - node_bits,
+                group,
+                rank_nodes=rank_nodes,
             )
 
         with ThreadPoolExecutor(max_workers=size) as pool:
             results = list(pool.map(permute, range(size)))
         np.testing.assert_array_equal(np.stack([result[0].numpy() for result in results]), expected)
         assert all(result[1:] == results[0][1:] for result in results)
+        check_payload(results[0])
+        local = [row.copy() for row in before]
+        stats = _permute_shards(
+            local, current, target, n_qubits, node_bits, rank_bits - node_bits, rank_nodes
+        )
+        np.testing.assert_array_equal(np.stack(local), expected)
+        assert stats == results[0][1:]
         assert all(q.empty() for q in mail.values())
         current = target
 
@@ -404,6 +446,7 @@ def test_distributed_permutation_and_gates_use_shard_sized_transfers(
                 node_bits,
                 rank_bits - node_bits,
                 group,
+                rank_nodes=rank_nodes,
             )
 
         with ThreadPoolExecutor(max_workers=size) as pool:
@@ -413,7 +456,12 @@ def test_distributed_permutation_and_gates_use_shard_sized_transfers(
         )
         assert all(result[1:] == results[0][1:] for result in results)
         active_rank_bits = sum(w < rank_bits for w in wires)
-        assert sum(results[0][1:3]) == (1 << active_rank_bits) - 1
+        rounds = (1 << active_rank_bits) - 1
+        if rank_nodes is None:
+            assert sum(results[0][1:3]) == rounds
+        else:
+            assert rounds <= sum(results[0][1:3]) <= 2 * rounds
+        check_payload(results[0])
         assert all(q.empty() for q in mail.values())
 
 
@@ -518,3 +566,183 @@ def test_distributed_wide_gate_memory_admission():
     )
     with pytest.raises(ResourceError, match="gate and shard workspace"):
         tiny._validate_distributed_circuit_ops(circuit)
+
+
+@pytest.mark.parametrize("rank_nodes", [(1, 2, 1, 3, 2, 3, 1, 2), (0, 1, 0, 1, 0, 1, 0, 1)])
+def test_distributed_rank_topology_membership(rank_nodes, monkeypatch):
+    from openqml.errors import ValidationError
+
+    topology = NodeTopologyConfig(rank_nodes=rank_nodes, enable_swap_coalescing=False)
+    assert topology.total_ranks == 8
+    assert topology.total_rank_bits == 3
+    assert topology.node_bits is None and topology.local_rank_bits is None
+    assert topology.node_rank_counts == tuple(
+        rank_nodes.count(node) for node in dict.fromkeys(rank_nodes)
+    )
+    assert topology.ranks_per_node == (4 if len(set(rank_nodes)) == 2 else None)
+    circuit = Circuit(4).h(0).cx(0, 1).ry(0.3, 2).cx(2, 3)
+    sim = MultiNodeStateSimulator(topology)
+    np.testing.assert_allclose(sim.statevector(circuit), dense.statevector(circuit), atol=1e-12)
+    assert sim.last_report.node_rank_counts == topology.node_rank_counts
+    assert sim.last_report.ranks_per_node == topology.ranks_per_node
+    ref = dense.expectation(circuit, "XYYZ")
+    assert sim.expectation(circuit, "XYYZ") == pytest.approx(ref)
+    # A single rank-bit flip has some/all intra-node partners according to physical membership.
+    c = Circuit(4)
+    sim.expectation(c, "IIXI")
+    same = sum(rank_nodes[r] == rank_nodes[r ^ 1] for r in range(8))
+    assert sim.last_report.exchange_stats.intra_node_bytes == same * 32
+    assert sim.last_report.exchange_stats.inter_node_bytes == (8 - same) * 32
+    hamiltonian = Hamiltonian([PauliString("IIXI", 0.3), PauliString("XIZY", 0.7)])
+    ref_sim = MultiNodeStateSimulator(NodeTopologyConfig(n_nodes=1, ranks_per_node=1))
+    actual, report = sim.evolve_trotter_distributed(hamiltonian, 0.3, 2)
+    expected, _ = ref_sim.evolve_trotter_distributed(hamiltonian, 0.3, 2)
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
+    assert report.node_rank_counts == topology.node_rank_counts
+    # One-rank and all-local reductions must not charge phantom inter-node bytes.
+    single = MultiNodeStateSimulator(NodeTopologyConfig(rank_nodes=(0,)))
+    single.measure_shots_distributed(Circuit(2), shots=10)
+    assert single.last_report.exchange_stats.intra_node_bytes == 0
+    assert single.last_report.exchange_stats.inter_node_bytes == 0
+
+    pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 8)
+    resolved = NodeTopologyConfig.from_process_group(rank_nodes=rank_nodes, process_group=object())
+    assert resolved.rank_nodes == topology.rank_nodes
+    for invalid in ((), (0, 1, 1), (0, -1), (0, True), (0, 1.1), "01"):
+        with pytest.raises(ValidationError, match="rank_nodes"):
+            NodeTopologyConfig(rank_nodes=invalid)
+    with pytest.raises(ValidationError, match="n_nodes"):
+        NodeTopologyConfig(rank_nodes=rank_nodes, n_nodes=1)
+    with pytest.raises(ValidationError, match="ranks_per_node"):
+        NodeTopologyConfig(rank_nodes=rank_nodes, ranks_per_node=2)
+    with pytest.raises(ValidationError, match="every process-group rank"):
+        NodeTopologyConfig.from_process_group(rank_nodes=(0, 1))
+
+
+def test_distributed_rank_device_binding(monkeypatch):
+    from types import SimpleNamespace
+
+    from openqml.errors import ValidationError
+    from openqml.sim.multi_node import _distributed_rank_device
+
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    group = SimpleNamespace(bound_device_id=None)
+    selected = []
+    # Exercise selection and validation only; this does not represent GPU execution.
+    module = SimpleNamespace(
+        is_available=lambda: True,
+        device_count=lambda: 4,
+        current_device=lambda: 1,
+        set_device=selected.append,
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda kind: module, raising=False)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "undefined")
+    monkeypatch.setattr(dist, "get_backend_config", lambda group: "cpu:gloo,cuda:nccl,xpu:xccl")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    assert _distributed_rank_device(torch, dist, group, None) == (torch.device("cpu"), None)
+    assert _distributed_rank_device(torch, dist, group, "cuda")[0] == torch.device("cuda", 1)
+    assert _distributed_rank_device(torch, dist, group, "xpu:3")[0] == torch.device("xpu", 3)
+    group.bound_device_id = torch.device("xpu", 2)
+    assert _distributed_rank_device(torch, dist, group, None)[0] == torch.device("xpu", 2)
+    assert _distributed_rank_device(torch, dist, group, "xpu")[0] == torch.device("xpu", 2)
+    with pytest.raises(ValidationError, match="bound device"):
+        _distributed_rank_device(torch, dist, group, "cuda:0")
+    group.bound_device_id = None
+    monkeypatch.setattr(dist, "get_backend_config", lambda group: "xpu:xccl")
+    assert _distributed_rank_device(torch, dist, group, None)[0] == torch.device("xpu", 2)
+    monkeypatch.setattr(module, "device_count", lambda: 1)
+    assert _distributed_rank_device(torch, dist, group, None)[0] == torch.device("xpu", 0)
+    monkeypatch.setenv("LOCAL_RANK", "-1")
+    with pytest.raises(ValidationError, match="nonnegative"):
+        _distributed_rank_device(torch, dist, group, None)
+    with pytest.raises(ValidationError, match="no real transport"):
+        _distributed_rank_device(torch, dist, group, "cpu")
+    monkeypatch.setattr(dist, "get_backend_config", lambda group: "cpu:fake")
+    with pytest.raises(ValidationError, match="no real transport"):
+        _distributed_rank_device(torch, dist, group, "cpu")
+    assert selected == [
+        torch.device("cuda", 1),
+        torch.device("xpu", 3),
+        torch.device("xpu", 2),
+        torch.device("xpu", 2),
+        torch.device("xpu", 2),
+        torch.device("xpu", 0),
+    ]
+
+
+def _irregular_group_worker(rank, uri):
+    from datetime import timedelta
+
+    import torch
+    import torch.distributed as dist
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=uri, rank=rank, world_size=4, timeout=timedelta(seconds=40)
+    )
+    try:
+        membership = (0, 1, 0, 0)
+        topology = NodeTopologyConfig.from_process_group(rank_nodes=membership)
+        simulator = MultiNodeStateSimulator(topology)
+        circuit = Circuit(3).h(0).rx(0.2, 1).ccx(0, 1, 2).ry(0.7, 2)
+        shard, report, mapping = simulator.run_distributed_rank(circuit)
+        np.testing.assert_allclose(
+            shard.numpy(), dense.statevector(circuit).reshape(4, 2)[rank], atol=1e-12
+        )
+        assert mapping == [0, 1, 2]
+        assert (report.n_nodes, report.ranks_per_node, report.node_rank_counts) == (2, None, (3, 1))
+        readout = simulator.expectation_distributed_rank(Circuit(2), "XI")
+        assert readout == pytest.approx(0.0)
+        stats = simulator.last_report.exchange_stats
+        # Two intra-node and two inter-node rank transfers, then one
+        # modeled scalar reduce/broadcast over the supplied membership.
+        assert stats.intra_node_bytes == 64
+        assert stats.inter_node_bytes == 48
+        # Mismatched topology agreements must be rejected before peer exchanges.
+        from openqml.errors import ValidationError
+
+        different = membership if rank != 1 else (0, 0, 0, 1)
+        with pytest.raises(ValidationError, match="inconsistent"):
+            MultiNodeStateSimulator(NodeTopologyConfig(rank_nodes=different)).run_distributed_rank(
+                circuit
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux distributed integration")
+def test_distributed_rank_topology_real_gloo(tmp_path):
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+
+    if not dist.is_gloo_available():
+        pytest.skip("Gloo unavailable")
+    torch.multiprocessing.spawn(
+        _irregular_group_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4, join=True
+    )
+
+
+def test_distributed_rank_topology_default_and_bandwidth_estimates():
+    from openqml.errors import ValidationError
+    from openqml.sim.multi_node import _estimate_comm_ms
+
+    default = NodeTopologyConfig()
+    assert default.total_ranks == 1
+    sim = MultiNodeStateSimulator()
+    np.testing.assert_allclose(sim.statevector(Circuit(1).h(0)), dense.statevector(Circuit(1).h(0)))
+    assert sim.last_report.exchange_stats.estimated_comm_ms == 0.0
+    assert _estimate_comm_ms(10, 0, default) is None
+    assert _estimate_comm_ms(0, 10, default) is None
+    calibrated = NodeTopologyConfig(bandwidth_intra_gbps=10, bandwidth_inter_gbps=5)
+    assert _estimate_comm_ms(1_000_000, 1_000_000, calibrated) == pytest.approx(2.4)
+    assert _estimate_comm_ms(1_000_000, 0, NodeTopologyConfig(bandwidth_intra_gbps=10)) == 0.8
+    assert _estimate_comm_ms(1, 1, NodeTopologyConfig(bandwidth_intra_gbps=10)) is None
+    for rate in (0, -1, float("inf"), True, "10"):
+        with pytest.raises(ValidationError, match="bandwidth_intra_gbps"):
+            NodeTopologyConfig(bandwidth_intra_gbps=rate)

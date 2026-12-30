@@ -286,12 +286,32 @@ if __name__ == "__main__":
     main()
 ```
 
-The discovery method uses `LOCAL_WORLD_SIZE` for the default group (as supplied
-by torchrun). If your launcher does not expose this variable, or you use a
-subgroup, pass `ranks_per_node` explicitly. The topology assumes uniform nodes
-and node-contiguous group rank ordering. Both node count and ranks per node
-must be powers of two for the binary sharding scheme. Gates that fit the local
-qubits use local execution or rank/local permutations. Wider gates use a block
+Without an explicit topology the simulator uses one node and one rank; it does
+not invent a cluster. For uniform, node-contiguous world groups the discovery method uses
+`LOCAL_WORLD_SIZE` (as supplied by torchrun). For nonuniform nodes, subgroups
+or launchers with noncontiguous ranks, supply the actual physical membership in
+process-group rank order. For example, an eight-rank group with three nodes
+of sizes 3, 3 and 2 can use:
+
+```python
+topology = NodeTopologyConfig.from_process_group(
+    process_group=group,
+    rank_nodes=(0, 1, 0, 2, 1, 2, 0, 1),
+    dtype="complex64",
+)
+```
+
+The labels identify physical nodes, not devices; arbitrary nonnegative integer
+labels are normalized by first occurrence. All ranks must supply the same
+membership. Only the total participating rank count must be a power of two.
+For unequal node sizes, `ranks_per_node` is `None` and
+`node_rank_counts` reports the actual counts; the node-prefix
+`node_bits` and `local_rank_bits` are `None` when the rank layout
+cannot be represented by a uniform contiguous prefix. Rank sharding still
+uses `total_rank_bits`. Membership is supplied by the launcher or caller,
+not discovered by hostname.
+
+Gates that fit the local qubits use local execution or rank/local permutations. Wider gates use a block
 contraction over rank-space matrix rows: each rank receives one peer shard at
 a time, applies its local matrix block and accumulates the output, including
 when a rank holds only one amplitude. This avoids gathering the full state, but
@@ -303,16 +323,35 @@ The optional `max_qubits` limits the global circuit width. `max_memory_mb` is
 a modeled workspace limit: for local NumPy execution it applies to the complete
 state, while distributed ranks admit their local state, gate matrices and communication
 buffers. This is not a bound on total process RSS or accelerator allocator
-overhead. Communication reports count modeled intra- and inter-node payload
-bytes, excluding protocol overhead; bandwidth-based latency remains an estimate.
+overhead. Communication reports classify directed shard and Pauli readout
+transfers using the configured physical membership. Scalar collective
+communication is modeled as hierarchical reductions (and broadcasts for
+all-reduce); protocol overhead and admission traffic are excluded.
+Bandwidth-based latency is an estimate, not measured network time. Supply
+calibrated `bandwidth_intra_gbps` and `bandwidth_inter_gbps` to enable
+it; `estimated_comm_ms` is `None` if a used fabric has no supplied rate.
+With an uneven topology one exchange can use both fabrics.
+
+The rank-local path binds to the process group's actual registered device
+transport, using a bound device when present and selecting a visible accelerator
+via `LOCAL_RANK` or its current device. An explicit `device` can select a
+transport in a multi-backend group. Free memory is queried when the device module
+provides it; otherwise an explicit `max_memory_mb` is required for accelerators.
+All ranks must select devices compatible with the same communication path and
+support the required complex tensor and collective operations. CPU/Gloo and
+CUDA/NCCL are established execution paths; other registered accelerator
+transports are not hardware-qualified by this interface.
+
 Rank admission checks and input agreement can reject invalid jobs collectively,
 but do not provide recovery after process, network or hardware failures.
 The convenience launcher starts processes on a single machine and is not a
 cluster scheduler; real multi-host jobs must be launched externally.
+Its communication report uses the supplied topology as a model, not measured
+physical node placement.
 
-Production cluster orchestration, heterogeneous-node layouts, arbitrary
-rank counts, and broad multi-vendor accelerator qualification remain future
-engineering work.
+Production cluster orchestration, arbitrary rank counts, unequal shard sizes,
+mixed accelerator transports in a single job, and broad multi-vendor hardware
+qualification remain future engineering work.
 
 
 Distributed tensor contraction plans derive their default per-rank memory

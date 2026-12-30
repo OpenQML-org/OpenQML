@@ -43,6 +43,10 @@ jobs:
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install ".[gpu]" "${{ matrix.compiler }}" pytest
       - run: python -m pytest -q tests/test_device_kernels.py tests/test_resident_mps_and_csr_trajectories.py -k offline
+      # Older Triton interpreters convert length-one ndarray values to scalars,
+      # which NumPy 2.4+ rejects. Keep the restriction on interpreter testing only.
+      - if: matrix.compiler == 'triton==3.4.0'
+        run: python -m pip install "numpy<2.4" scipy
       - run: >-
           python -m pytest -q tests/test_device_kernels.py
           tests/test_v076_gpu_accelerator_fixes.py tests/test_v076_r2_gpu_ntk_fixes.py
@@ -70,7 +74,7 @@ jobs:
       - name: Check rank-local state exchange and admission
         run: >-
           python -m pytest -q tests/test_perf_multi_node.py tests/test_v076_r4_cpu_tn_fixes.py
-          -k 'distributed_permutation or distributed_rank_budget or distributed_admission or distributed_wide_gate or multinode_distributed_small_shards or multinode_distributed_gate_wider_than_local_shard'
+          -k 'distributed_permutation or distributed_rank_budget or distributed_rank_topology or distributed_rank_device or distributed_admission or distributed_wide_gate or multinode_distributed_small_shards or multinode_distributed_gate_wider_than_local_shard'
   hybrid-quant-compiler:
     runs-on: ubuntu-latest
     timeout-minutes: 12
