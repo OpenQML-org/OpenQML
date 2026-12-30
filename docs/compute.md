@@ -428,9 +428,10 @@ When constructing `DistributedTensorPlan` directly, set
 `slices_per_rank` above one to ask for finer independent tasks before
 weighted partitioning. The memory, work and maximum-slice budgets still
 apply. On binary tensor meshes, `overlap_communication=True` submits the
-two operand layout requests asynchronously before local matrix preparation;
-data-dependent operations wait for their own inputs. Both options enter
-the rank-agreement fingerprint. This opt-in scheduling is not an NVSHMEM
+two operand layout requests asynchronously before local matrix preparation
+in inference under `torch.no_grad()`. Data-dependent operations wait for
+their inputs. Gradient-enabled execution retains synchronous layout
+exchanges. Both options enter the rank-agreement fingerprint. This opt-in scheduling is not an NVSHMEM
 implementation and does not guarantee concurrent device execution.
 NVIDIA CUDA/NCCL remains the primary accelerator path. Other registered
 device/transport pairs are supplementary and must support the operations

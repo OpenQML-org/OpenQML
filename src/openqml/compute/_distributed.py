@@ -730,6 +730,7 @@ class DistributedTensorPlan:
             "rank_weights": self.rank_weights,
             "slices_per_rank": self.slices_per_rank,
             "overlap_communication": self.overlap_communication,
+            "overlap_scope": "inference_only" if self.overlap_communication else None,
             "estimated_work_by_rank": self._slice_work if self.strategy == "slices" else None,
             "working_bytes_per_rank": self.working_bytes_per_rank,
             "estimated_communication_bytes": self.estimated_communication_bytes,
@@ -1104,7 +1105,7 @@ class _DTensorExecutor:
 
     def _request_layout(self, value, placements):
         if tuple(value.placements) != placements:
-            if self.plan.overlap_communication:
+            if self.plan.overlap_communication and not self._torch.is_grad_enabled():
                 return value.redistribute(placements=placements, async_op=True)
             return value.redistribute(placements=placements)
         return value
@@ -1293,8 +1294,9 @@ class _DTensorExecutor:
 
         # Submit both independent operand redistributions before either local
         # reshape/GEMM. DTensor waits for the collective on first dependent use.
-        # The layout planner already admits simultaneous old/new operand buffers.
-        if self.plan.overlap_communication:
+        # Async redistribution also changes DTensor's backward collective;
+        # preserve the synchronous gradient contract until that path is verified.
+        if self.plan.overlap_communication and not self._torch.is_grad_enabled():
             left = self._request_layout(
                 left, self._placements_from_offsets(left_place_offsets, left.ndim - n_la)
             )

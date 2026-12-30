@@ -141,6 +141,13 @@ def _worker(rank, directory, size, cuda):
         actual, report = plan.evaluate(bindings, mesh=mesh, like=like, return_report=True)
         if not tensors_close(actual, expected, atol=2e-12, rtol=2e-12):
             pytest.fail("Numerical results differ.")
+        if size != 3:
+            # Exercise actual async operand requests in inference, independently
+            # of the synchronous and gradient-safe training path.
+            with torch.no_grad():
+                inference = plan.evaluate(bindings, mesh=mesh, like=like)
+            if not tensors_close(inference, expected, atol=2e-12, rtol=2e-12):
+                pytest.fail("Asynchronous inference differs from serial contraction.")
         # A replicated loss must give one full gradient on each tensor rank,
         # not a world-size multiple, including across checkpoint recomputation.
         gradient = torch.autograd.grad(actual.square().sum(), tuple(bindings.values()))
