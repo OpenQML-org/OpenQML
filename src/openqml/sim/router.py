@@ -52,7 +52,6 @@ _PAULI_PROP_GATES = _CLIFFORD_GATES | frozenset(
     {"t", "tdg", "rx", "ry", "rz", "p", "u", "rzz", "rxx", "ryy", "barrier"}
 )
 _ROTATION_1Q_GATES = frozenset({"rx", "ry", "rz", "p", "u1"})
-_INV_HALF_PI = 2.0 / math.pi
 
 _FEATURE_CACHE_MAX = 256
 _FEATURE_CACHE_LOCK = threading.Lock()
@@ -78,8 +77,8 @@ class RouterConfig:
     max_memory_mb: float | None = None
     eps_target: float = 1e-4
     sv_max_qubits: int | None = None
-    ext_stab_min_qubits: int = 17
-    ext_stab_max_non_clifford: int = 10
+    ext_stab_min_qubits: int | None = None
+    ext_stab_max_non_clifford: int | None = None
     mps_max_bond_dim: int | None = None
     mps_max_bandwidth: int | None = None
     pp_max_terms: int | None = None
@@ -93,12 +92,13 @@ class RouterConfig:
 
     def __post_init__(self) -> None:
         for name, minimum in (
-            ("ext_stab_min_qubits", 1),
-            ("ext_stab_max_non_clifford", 0),
             ("fusion_max_qubits", 1),
             ("trajectory_samples", 4),
         ):
             object.__setattr__(self, name, integer(getattr(self, name), name, minimum))
+        for name, minimum in (("ext_stab_min_qubits", 1), ("ext_stab_max_non_clifford", 0)):
+            if getattr(self, name) is not None:
+                object.__setattr__(self, name, integer(getattr(self, name), name, minimum))
         if self.pp_max_terms is not None:
             object.__setattr__(self, "pp_max_terms", integer(self.pp_max_terms, "pp_max_terms", 1))
         if self.mps_max_bond_dim is not None:
@@ -199,12 +199,10 @@ def _clifford_angle_turns_named(name: str, params: tuple[Any, ...]) -> tuple[boo
         ang = float(p.evaluate({}))
         if not math.isfinite(ang):
             return False, 0
-        q = ang * _INV_HALF_PI
-        if abs(q) > 1e3:
-            return False, 0
-        q_r = round(q)
-        if abs(q - q_r) < 1e-12:
-            return True, int(q_r) & 3
+        from ._extended_stabilizer import _is_clifford_angle
+
+        is_clifford, turns = _is_clifford_angle(ang)
+        return is_clifford, turns & 3
     return False, 0
 
 
@@ -699,31 +697,45 @@ class UnifiedSimRouter:
             reason="" if sv_ok else "noise, max_qubits, or RAM budget limit",
         )
 
-        # 3. Extended-Stabilizer Branching (unclamped branch estimate matching
-        # ExtendedStabilizerPlan.compile)
-        branches = _pow2_scaled(1.0, t)
-        ext_mb = (branches * max(128.0, 32.0 * width)) / mb
+        # 3. Extended-stabilizer branching. Use the same memory model as
+        # compilation instead of fixed width or non-Clifford count cutoffs.
+        from ._extended_stabilizer import _branch_exponent, _branch_workspace_bytes
+
+        active_width = (
+            None
+            if circuit is None
+            else len(
+                {
+                    wire
+                    for op in circuit.operations
+                    if op.name not in {"id", "i", "barrier"}
+                    for wire in op.qubits
+                }
+            )
+        )
+        branch_bound = 1 << _branch_exponent(n, t, active_width)
+        ext_bytes = _branch_workspace_bytes(n, t, active_width)
+        ext_mb = _estimate_float(ext_bytes) / mb
         ext_ok = (
             noiseless
-            and n >= cfg.ext_stab_min_qubits
-            and 1 <= t <= cfg.ext_stab_max_non_clifford
+            and (cfg.ext_stab_min_qubits is None or n >= cfg.ext_stab_min_qubits)
+            and (cfg.ext_stab_max_non_clifford is None or t <= cfg.ext_stab_max_non_clifford)
             and profile.ext_stab_compatible
             and pure_unitary
             and profile.observable_is_pauli
-            and ext_mb <= memory_mb
+            and ext_bytes <= budget.max_bytes
         )
         out[EngineKind.EXTENDED_STABILIZER] = ResourceEstimate(
             engine=EngineKind.EXTENDED_STABILIZER,
             peak_memory_mb=ext_mb,
-            estimated_flops=float(branches * max(1, profile.n_raw_gates)),
+            estimated_flops=_estimate_float(branch_bound * max(1, profile.n_raw_gates)),
             feasible=ext_ok,
             reason=""
             if ext_ok
-            else (
-                f"requires n>={cfg.ext_stab_min_qubits}, 1<=t<="
-                f"{cfg.ext_stab_max_non_clifford}, supported gates"
-            ),
-            params={"max_branches": 1 << t if math.isfinite(branches) else -1},
+            else "incompatible gates/observables, explicit limits, or memory budget",
+            params={
+                "max_branches": branch_bound if math.isfinite(_estimate_float(branch_bound)) else -1
+            },
         )
 
         # 4. Heisenberg Pauli propagation. Account for one actual active-wire
@@ -1183,9 +1195,7 @@ class UnifiedSimRouter:
             plan = ExtendedStabilizerPlan.compile(
                 circuit,
                 obs_tuple,
-                max_non_clifford=max(
-                    self.config.ext_stab_max_non_clifford, profile.non_clifford_count
-                ),
+                max_non_clifford=self.config.ext_stab_max_non_clifford,
                 max_memory_mb=self.config.max_memory_mb,
             )
             vals, meta = plan.expectations_with_meta()

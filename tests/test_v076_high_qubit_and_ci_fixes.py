@@ -118,6 +118,7 @@ def test_pauli_prop_and_router_10000_qubits_sparse_observable() -> None:
         EngineKind.HEISENBERG_PAULI_PROP,
         EngineKind.MPS_TENSOR_TRAIN,
         EngineKind.FUSED_STATEVECTOR_C,
+        EngineKind.EXTENDED_STABILIZER,
     )
     assert math.isclose(float(np.real(rep.value)), expected, abs_tol=1e-10)
 
@@ -352,19 +353,19 @@ def test_sparse_pauli_sum_70_qubits_algebra_and_qwc():
 
 
 def test_extended_stabilizer_sample_70_qubits():
-    """ExtendedStabilizerPlan.sample runs Metropolis sampling cleanly at n = 70 (> 64)."""
+    """The public plan constructor must compile a wide entangled circuit before sampling."""
     from openqml.ir import Circuit
     from openqml.sim._extended_stabilizer import ExtendedStabilizerPlan
 
     n = 70
     c = Circuit(n).h(0).t(0).cx(0, 69)
     plan = ExtendedStabilizerPlan(c, (), 1)
-    counts = plan.sample(shots=32, seed=42, burn_in=8, thin=1)
+    counts = plan.sample(shots=32, seed=42)
     assert sum(counts.values()) == 32
     assert all(len(bs) == n for bs in counts)
     # Only |0...0> and |10...01> have nonzero support for H(0)-T(0)-CX(0, 69)
     valid = {"0" * n, "1" + "0" * (n - 2) + "1"}
-    assert set(counts.keys()).issubset(valid)
+    assert set(counts.keys()) == valid
 
 
 def test_subspace_simulator_70_qubits_u1_sector():

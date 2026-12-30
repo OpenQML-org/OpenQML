@@ -976,6 +976,88 @@ def _collective_admit(dist, torch, error, signature, device, group) -> None:
         raise ValidationError("Distributed ranks supplied inconsistent execution inputs.")
 
 
+def _distributed_apply_gate_rank(
+    local_shard,
+    matrix,
+    phys_wires: tuple[int, ...],
+    n_qubits: int,
+    node_bits: int,
+    local_rank_bits: int,
+    group=None,
+):
+    """Apply a gate spanning rank/local axes with bounded peer-shard exchanges.
+
+    For output rank r, evaluate each U[r, s] block on the corresponding input
+    shard s. XOR partner rounds are symmetric and need no global state gather.
+    """
+    import torch
+    import torch.distributed as dist
+
+    rank_bits = node_bits + local_rank_bits
+    local_qubits = n_qubits - rank_bits
+    rank_axes = tuple(i for i, wire in enumerate(phys_wires) if wire < rank_bits)
+    local_axes = tuple(i for i, wire in enumerate(phys_wires) if wire >= rank_bits)
+    rank_wires = tuple(phys_wires[i] for i in rank_axes)
+    local_wires = tuple(phys_wires[i] - rank_bits for i in local_axes)
+    k = len(phys_wires)
+    rank_dim, gate_local_dim = 1 << len(rank_wires), 1 << len(local_wires)
+    spectator_dim = 1 << (local_qubits - len(local_wires))
+    axes = rank_axes + local_axes
+    blocks = (
+        matrix.reshape((2,) * (2 * k))
+        .permute(axes + tuple(k + i for i in axes))
+        .reshape(rank_dim, gate_local_dim, rank_dim, gate_local_dim)
+    )
+
+    my_rank = dist.get_rank(group=group)
+    masks = tuple(1 << (rank_bits - 1 - w) for w in rank_wires)
+    rank_index = 0
+    for mask in masks:
+        rank_index = (rank_index << 1) | int(bool(my_rank & mask))
+    local_perm = local_wires + tuple(w for w in range(local_qubits) if w not in local_wires)
+    inverse = tuple(sorted(range(local_qubits), key=local_perm.__getitem__))
+    send_real = torch.view_as_real(local_shard.contiguous())
+    recv_real = torch.empty_like(send_real) if rank_dim > 1 else None
+    result = torch.zeros(
+        (gate_local_dim, spectator_dim), dtype=local_shard.dtype, device=local_shard.device
+    )
+    intra_rounds = inter_rounds = 0
+    for offset in range(rank_dim):
+        if offset == 0:
+            peer_shard = local_shard
+        else:
+            flip = sum(mask for i, mask in enumerate(masks) if offset & (1 << (len(masks) - 1 - i)))
+            partner = my_rank ^ flip
+            peer = _global_peer(dist, group, partner)
+            for req in dist.batch_isend_irecv(
+                [
+                    dist.P2POp(dist.isend, send_real, peer, group=group),
+                    dist.P2POp(dist.irecv, recv_real, peer, group=group),
+                ]
+            ):
+                req.wait()
+            peer_shard = torch.view_as_complex(recv_real)
+            if flip >> local_rank_bits:
+                inter_rounds += 1
+            else:
+                intra_rounds += 1
+        input_block = (
+            peer_shard.reshape((2,) * local_qubits)
+            .permute(local_perm)
+            .reshape(gate_local_dim, spectator_dim)
+        )
+        result.add_(blocks[rank_index, :, rank_index ^ offset, :] @ input_block)
+    output = result.reshape((2,) * local_qubits).permute(inverse).contiguous().reshape(-1)
+    bytes_per_round = (1 << rank_bits) * local_shard.numel() * local_shard.element_size()
+    return (
+        output,
+        intra_rounds,
+        inter_rounds,
+        intra_rounds * bytes_per_round,
+        inter_rounds * bytes_per_round,
+    )
+
+
 def _distributed_permute_rank(
     local_shard,
     cur_l2p: list[int],
@@ -1119,6 +1201,12 @@ def _distributed_spawn_worker(
     import torch
     import torch.distributed as dist
 
+    if not 0 <= rank < world_size:
+        raise ValidationError("Local distributed worker rank must be within world_size.")
+    if backend_name == "nccl" and (
+        not torch.cuda.is_available() or world_size > torch.cuda.device_count()
+    ):
+        raise ValidationError("Local NCCL execution requires one visible CUDA device per rank.")
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     if backend_name == "nccl":
@@ -2386,7 +2474,9 @@ class MultiNodeStateSimulator:
                     f"Topology expects total_ranks={total_ranks}, but torch.distributed "
                     f"world_size={ws}."
                 )
-            self._validate_distributed_gate_widths(circuit, total_ranks, local_qubits)
+            self._validate_distributed_gate_workspace(
+                circuit, local_qubits, device_memory_bytes=free_device_memory
+            )
             local_dim = 1 << local_qubits
             torch_dt = torch.complex128 if self.topology.dtype == "complex128" else torch.complex64
             np_dt = np.dtype(self.topology.dtype)
@@ -2507,11 +2597,25 @@ class MultiNodeStateSimulator:
                     local_shard, mat_t, local_wires, local_qubits, ops
                 )
             else:
-                raise ValidationError(
-                    f"Gate '{op.name}' spans {len(op.qubits)} qubits, which exceeds "
-                    f"local_qubits={local_qubits} per rank (n_qubits={n}, "
-                    f"total_ranks={total_ranks})."
+                mat_np = self._eval_op_matrix(op, resolved, np_dt)
+                mat_t = torch.as_tensor(
+                    mat_np if mat_np.flags.writeable else np.array(mat_np, copy=True),
+                    dtype=torch_dt,
+                    device=device,
                 )
+                local_shard, ir, er, ib, eb = _distributed_apply_gate_rank(
+                    local_shard,
+                    mat_t,
+                    phys_wires,
+                    n,
+                    node_bits,
+                    local_rank_bits,
+                    group=process_group,
+                )
+                intra_rounds += ir
+                inter_rounds += er
+                intra_bytes += ib
+                inter_bytes += eb
             idx += 1
 
         if restore_order and cur_l2p != list(range(n)):
@@ -2559,23 +2663,37 @@ class MultiNodeStateSimulator:
     ) -> None:
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        _, _, _, total_ranks, local_qubits = self._validate_circuit_width(
+        _, _, _, _, local_qubits = self._validate_circuit_width(
             n, distributed_rank=distributed_rank
         )
-        self._validate_distributed_gate_widths(circuit, total_ranks, local_qubits)
+        self._validate_distributed_gate_workspace(circuit, local_qubits)
 
-    @staticmethod
-    def _validate_distributed_gate_widths(circuit, total_ranks: int, local_qubits: int) -> None:
-        n = circuit.num_qubits
-        for op in circuit.operations:
-            if op.name == "barrier":
-                continue
-            if len(op.qubits) > local_qubits:
-                raise ValidationError(
-                    f"Gate '{op.name}' spans {len(op.qubits)} qubits, which exceeds "
-                    f"local_qubits={local_qubits} per rank (n_qubits={n}, "
-                    f"total_ranks={total_ranks})."
-                )
+    def _validate_distributed_gate_workspace(
+        self, circuit, local_qubits: int, *, device_memory_bytes: int | None = None
+    ) -> None:
+        from ..compute.kernel import resolve_memory_budget_bytes
+
+        max_arity = max(
+            (len(op.qubits) for op in circuit.operations if op.name != "barrier"),
+            default=0,
+        )
+        if max_arity == 0:
+            return
+        requested = self.topology.max_memory_mb
+        if device_memory_bytes is not None:
+            device_mb = device_memory_bytes / 2**20
+            requested = device_mb if requested is None else min(requested, device_mb)
+        budget = resolve_memory_budget_bytes(requested)
+        itemsize = np.dtype(self.topology.dtype).itemsize
+        # A rank-spanning block contraction retains input/output shards, a peer
+        # receive buffer and reordered operands. Gate construction/transpose
+        # can retain several 4**arity matrices; account for them as well.
+        shard_copies = 7 if max_arity > local_qubits else 4
+        required = itemsize * (shard_copies * (1 << local_qubits) + 4 * (1 << (2 * max_arity)))
+        if required > budget:
+            raise ResourceError(
+                "Distributed gate and shard workspace exceeds the per-rank memory budget."
+            )
 
     def _normalize_distributed_observables(
         self,

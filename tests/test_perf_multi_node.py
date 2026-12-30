@@ -284,7 +284,7 @@ def test_benchmark_12q_to_16q_multi_shard() -> None:
 @pytest.mark.parametrize(
     "n_qubits,rank_bits,node_bits", [(3, 3, 2), (4, 3, 1), (5, 3, 2), (6, 3, 1)]
 )
-def test_distributed_permutation_uses_shard_sized_transfers(
+def test_distributed_permutation_and_gates_use_shard_sized_transfers(
     monkeypatch, n_qubits, rank_bits, node_bits
 ):
     """Exercise rank-local tensor routing without a network or accelerator."""
@@ -296,7 +296,7 @@ def test_distributed_permutation_uses_shard_sized_transfers(
     torch = pytest.importorskip("torch")
     import torch.distributed as dist
 
-    from openqml.sim.multi_node import _distributed_permute_rank
+    from openqml.sim.multi_node import _distributed_apply_gate_rank, _distributed_permute_rank
 
     size = 1 << rank_bits
     local_dim = 1 << (n_qubits - rank_bits)
@@ -378,6 +378,43 @@ def test_distributed_permutation_uses_shard_sized_transfers(
         assert all(result[1:] == results[0][1:] for result in results)
         assert all(q.empty() for q in mail.values())
         current = target
+
+    # Include arbitrary gate wire order, rank-only gates and mixed local/rank
+    # gates, including a single-amplitude shard when local_qubits == 0.
+    wire_sets = [tuple(reversed(range(rank_bits))), tuple(reversed(range(n_qubits)))]
+    if n_qubits > rank_bits:
+        wire_sets.append((n_qubits - 1, 0, rank_bits - 1))
+    for wires in wire_sets:
+        dim = 1 << len(wires)
+        matrix, _ = np.linalg.qr(rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim)))
+        shape = (2,) * n_qubits
+        axes = wires + tuple(w for w in range(n_qubits) if w not in wires)
+        inverse = np.argsort(axes)
+        expected = matrix @ state.reshape(shape).transpose(axes).reshape(dim, -1)
+        expected = expected.reshape(shape).transpose(inverse).reshape(size, local_dim)
+
+        def apply(r, matrix=matrix, wires=wires):
+            rank_ctx.rank = r
+            shard = torch.from_numpy(state.reshape(size, local_dim)[r].copy())
+            return _distributed_apply_gate_rank(
+                shard,
+                torch.from_numpy(matrix),
+                wires,
+                n_qubits,
+                node_bits,
+                rank_bits - node_bits,
+                group,
+            )
+
+        with ThreadPoolExecutor(max_workers=size) as pool:
+            results = list(pool.map(apply, range(size)))
+        np.testing.assert_allclose(
+            np.stack([result[0].numpy() for result in results]), expected, atol=1e-12
+        )
+        assert all(result[1:] == results[0][1:] for result in results)
+        active_rank_bits = sum(w < rank_bits for w in wires)
+        assert sum(results[0][1:3]) == (1 << active_rank_bits) - 1
+        assert all(q.empty() for q in mail.values())
 
 
 def test_distributed_rank_budget_and_topology(monkeypatch):
@@ -465,3 +502,19 @@ def test_distributed_admission_rejects_different_programs(monkeypatch):
     sim = MultiNodeStateSimulator(NodeTopologyConfig(n_nodes=1, ranks_per_node=2))
     with pytest.raises(ValidationError, match="inconsistent"):
         sim.run_distributed_rank(Circuit(3).h(0))
+
+
+def test_distributed_wide_gate_memory_admission():
+    from openqml.errors import ResourceError
+
+    circuit = Circuit(3).h(0).ccx(0, 1, 2)
+    topology = NodeTopologyConfig(n_nodes=2, ranks_per_node=2, max_memory_mb=1)
+    sim = MultiNodeStateSimulator(topology)
+    sim._validate_distributed_circuit_ops(circuit)
+    with pytest.raises(ResourceError, match="gate and shard workspace"):
+        sim._validate_distributed_gate_workspace(circuit, 1, device_memory_bytes=1024)
+    tiny = MultiNodeStateSimulator(
+        NodeTopologyConfig(n_nodes=2, ranks_per_node=2, max_memory_mb=0.001)
+    )
+    with pytest.raises(ResourceError, match="gate and shard workspace"):
+        tiny._validate_distributed_circuit_ops(circuit)

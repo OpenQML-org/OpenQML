@@ -413,10 +413,10 @@ def test_fix4_cuquantum_state_fp32_reduces_parameterized_and_constant_angles():
 
 @pytest.mark.parametrize(
     ("rank", "device_count", "expected_dev"),
-    [(0, 4, 0), (1, 4, 1), (3, 4, 3), (5, 4, 1), (2, 0, 0)],
+    [(0, 4, 0), (1, 4, 1), (3, 4, 3), (5, 4, None), (2, 0, None), (0, 2, None)],
 )
 def test_fix5_distributed_spawn_worker_sets_cuda_device_before_nccl_init(
-    rank: int, device_count: int, expected_dev: int
+    rank: int, device_count: int, expected_dev: int | None
 ):
     call_order: list[tuple] = []
 
@@ -444,6 +444,9 @@ def test_fix5_distributed_spawn_worker_sets_cuda_device_before_nccl_init(
         patch("torch.distributed.init_process_group", side_effect=fake_init_pg),
         patch("torch.distributed.destroy_process_group", side_effect=fake_destroy_pg),
         patch("openqml.sim.multi_node.MultiNodeStateSimulator", _FakeSim),
+        pytest.raises(ValidationError, match="rank|device")
+        if expected_dev is None
+        else nullcontext(),
     ):
         _distributed_spawn_worker(
             rank=rank,
@@ -457,6 +460,10 @@ def test_fix5_distributed_spawn_worker_sets_cuda_device_before_nccl_init(
             ret_dict=ret_dict,
         )
 
+    if expected_dev is None:
+        assert not call_order
+        assert not ret_dict
+        return
     assert call_order[0] == ("set_device", expected_dev)
     assert call_order[1] == ("init_process_group", "nccl", rank, 4)
     assert call_order[-1] == ("destroy_process_group",)

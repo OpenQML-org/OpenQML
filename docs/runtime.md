@@ -341,6 +341,23 @@ readout workspace, and an explicit `chunk_size` is an additional upper bound.
 When a returned dense array cannot fit, the simulator raises `ResourceError`
 rather than attempting an oversized allocation.
 
+## Extended-stabilizer execution
+
+The extended-stabilizer route uses the estimated Pauli branch workspace and
+active gate wires instead of preset minimum circuit width or maximum
+non-Clifford count. Explicit `ext_stab_min_qubits` and
+`ext_stab_max_non_clifford` remain optional policy limits. The branch
+bound is conservative; actual merged branch counts depend on the circuit
+and observable.
+
+`ExtendedStabilizerPlan.sample` draws independent computational-basis samples
+using a mixture of shifted stabilizer supports and rejection correction for
+interference. It does not require chain warmup or thinning. Existing
+`burn_in` and `thin` arguments are deprecated; use `max_proposals` to bound
+sampling work. If that budget is exhausted, the call raises an error rather
+than returning partial or biased counts. As with other numerical simulators,
+results are subject to floating-point arithmetic and resource limits.
+
 ## Shape-only route admission
 
 When a workload is described by gate names and multiplicities rather than

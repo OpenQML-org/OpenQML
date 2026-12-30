@@ -1,7 +1,7 @@
 """Extended-Stabilizer (Clifford + non-Clifford branching) exact quantum simulator.
 
 Implements two complementary exact algorithms for large-qubit circuits (20-100+ qubits)
-with moderate non-Clifford gate count (t <= 12):
+with a resource-budgeted non-Clifford expansion:
 1. Heisenberg Pauli-branching expectation evaluator: conjugates observables backward
    through Clifford gates in vectorized 64-bit word-packed bit-operations and branches
    only when an anti-commuting non-Clifford rotation intersects the observable's causal
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import cmath
 import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,7 +25,7 @@ from typing import Any
 import numpy as np
 
 from .._math import _popcount_uint, as_ir_circuit
-from ..compute.kernel import get_compute_kernel
+from ..compute.kernel import resolve_memory_budget_bytes
 from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString
@@ -68,7 +69,15 @@ def _is_clifford_angle(angle: float, atol: float = 1e-12) -> tuple[bool, int]:
     """Return (is_clifford, quarter_turns mod 8) for angle in radians."""
     if not math.isfinite(angle):
         raise ValidationError(f"Rotation angle must be finite; got {angle!r}.")
-    q = angle / (0.5 * math.pi)
+    # Classify the reduced half-angle, not the quotient of a huge angle
+    # by pi/2: beyond float integer precision the quotient can look integral
+    # for a genuinely non-Clifford rotation.
+    quarter = 0.5 * math.pi
+    nearest = round(angle / quarter)
+    if angle != nearest * quarter:
+        return False, 0
+    half = 0.5 * angle
+    q = math.atan2(math.sin(half), math.cos(half)) * (4.0 / math.pi)
     q_round = round(q)
     if abs(q - q_round) <= atol:
         return True, int(q_round) % 8
@@ -496,7 +505,7 @@ def _merge_pauli_terms_u64(
     """Deduplicate (x, z) uint64 pairs by summing coefficients and pruning zeros."""
     n_terms = x.size
     if n_terms <= 1:
-        if n_terms == 1 and abs(coeff[0]) <= 1e-15:
+        if n_terms == 1 and coeff[0] == 0:
             return x[:0], z[:0], coeff[:0]
         return x, z, coeff
     order = np.lexsort((z, x))
@@ -508,12 +517,12 @@ def _merge_pauli_terms_u64(
     diff[1:] = (xs[1:] != xs[:-1]) | (zs[1:] != zs[:-1])
     starts = np.flatnonzero(diff)
     if starts.size == n_terms:
-        keep = np.abs(cs) > 1e-15
+        keep = cs != 0
         if np.all(keep):
             return xs, zs, np.ascontiguousarray(cs)
         return xs[keep], zs[keep], np.ascontiguousarray(cs[keep])
     c_sum = np.add.reduceat(cs, starts)
-    keep = np.abs(c_sum) > 1e-15
+    keep = c_sum != 0
     starts_k = starts[keep]
     return xs[starts_k], zs[starts_k], np.ascontiguousarray(c_sum[keep])
 
@@ -524,7 +533,7 @@ def _merge_pauli_terms_mw(
     """Deduplicate multi-word (x, z) of shape (B, W) by summing coefficients."""
     n_terms = x.shape[0]
     if n_terms <= 1:
-        if n_terms == 1 and abs(coeff[0]) <= 1e-15:
+        if n_terms == 1 and coeff[0] == 0:
             return x[:0], z[:0], coeff[:0]
         return x, z, coeff
     keys = np.ascontiguousarray(np.concatenate((x, z), axis=1))
@@ -537,7 +546,7 @@ def _merge_pauli_terms_mw(
     diff[1:] = kv_s[1:] != kv_s[:-1]
     starts = np.flatnonzero(diff)
     if starts.size == n_terms:
-        keep = np.abs(cs) > 1e-15
+        keep = cs != 0
         idx = order[keep]
         return (
             np.ascontiguousarray(x[idx]),
@@ -545,7 +554,7 @@ def _merge_pauli_terms_mw(
             np.ascontiguousarray(cs[keep]),
         )
     c_sum = np.add.reduceat(cs, starts)
-    keep = np.abs(c_sum) > 1e-15
+    keep = c_sum != 0
     idx = order[starts[keep]]
     return (
         np.ascontiguousarray(x[idx]),
@@ -1097,6 +1106,10 @@ class _CHFormState:
         """Exact <x | omega U_C U_H | s> with full global phase."""
         if self._fast64 and self._amp_tables is not None:
             return complex(self.amplitudes_batch(np.array([x_int], dtype=np.uint64))[0])
+        return self._support_phase(x_int) * (2.0 ** (-0.5 * self.v.bit_count()))
+
+    def _support_phase(self, x_int: int) -> complex:
+        """Unscaled support phase, including omega, or zero off support."""
         acc_x = 0
         acc_z = 0
         acc_exp = 0
@@ -1114,7 +1127,7 @@ class _CHFormState:
             return 0.0j
         h_phase = -1.0 if ((acc_x & self.s & self.v).bit_count() & 1) else 1.0
         inv_i = (1.0, -1.0j, -1.0, 1.0j)[acc_exp]
-        return self.omega * inv_i * h_phase * (2.0 ** (-0.5 * self.v.bit_count()))
+        return self.omega * inv_i * h_phase
 
 
 def _bitstring_to_wire_int(bits: str) -> int:
@@ -1129,6 +1142,22 @@ def _bitstring_to_wire_int(bits: str) -> int:
 def _wire_int_to_bitstring(x_wire: int, n: int) -> str:
     """Convert wire-0=LSB integer back to big-endian bitstring of length n."""
     return "".join("1" if ((x_wire >> q) & 1) else "0" for q in range(n))
+
+
+def _branch_exponent(n: int, t: int, active_width: int | None = None) -> int:
+    return min(t, 2 * (n if active_width is None else active_width))
+
+
+def _branch_workspace_bytes(n: int, t: int, active_width: int | None = None) -> int:
+    # Distinct Pauli labels are bounded by 4**n after each merge; before
+    # merging a rotation generates at most two entries per existing label.
+    return (1 << _branch_exponent(n, t, active_width)) * max(512, 32 * n)
+
+
+def _ch_workspace_bytes(n: int) -> int:
+    # Include the bit-packed tableau, Python wide-integer rows, and the
+    # byte lookup tables needed for vectorized amplitudes (up to 64 wires).
+    return 64 * n + 4 * n * ((n + 7) // 8) + (8192 * max(1, (n + 7) // 8) if n <= 64 else 0)
 
 
 @dataclass(frozen=True)
@@ -1149,19 +1178,42 @@ class ExtendedStabilizerPlan:
       Clifford conjugation + lightcone-pruned non-Clifford branching (scales to 50-100+ qubits).
     - Exact computational-basis amplitudes `<x|U|0^n>` via Schrodinger stabilizer-rank
       branching over bit-packed CH-form tableaux (for moderate non-Clifford count).
-    - Vectorized batch amplitude/probability queries and Metropolis-Hastings sampling.
+    - Vectorized batch amplitude/probability queries and independent rejection sampling.
     """
 
     circuit: Circuit
     observables: tuple[PauliString | Hamiltonian, ...]
     non_clifford_count: int
-    max_non_clifford: int = 12
+    max_non_clifford: int | None = None
     max_memory_mb: float | None = None
-    _compiled_ops: tuple[tuple[str, tuple[int, ...], float | None], ...] = field(
-        default=(), repr=False
+    _compiled_ops: tuple[tuple[str, tuple[int, ...], float | None], ...] | None = field(
+        default=None, repr=False
     )
     _global_phase: complex = field(default=1.0 + 0.0j, repr=False)
+    _active_width: int | None = field(default=None, repr=False)
     _cache: dict[str, Any] = field(default_factory=dict, repr=False, compare=False, hash=False)
+
+    def __post_init__(self):
+        if self._compiled_ops is not None:
+            return
+        # The dataclass constructor has historically been public. It must
+        # compile the supplied circuit, not silently execute an empty program.
+        compiled = type(self).compile(
+            self.circuit,
+            self.observables,
+            max_non_clifford=self.max_non_clifford,
+            max_memory_mb=self.max_memory_mb,
+        )
+        for name in (
+            "circuit",
+            "observables",
+            "non_clifford_count",
+            "max_non_clifford",
+            "_compiled_ops",
+            "_global_phase",
+            "_active_width",
+        ):
+            object.__setattr__(self, name, getattr(compiled, name))
 
     @classmethod
     def compile(
@@ -1169,7 +1221,7 @@ class ExtendedStabilizerPlan:
         circuit: Circuit,
         observables: Sequence[PauliString | Hamiltonian] = (),
         *,
-        max_non_clifford: int = 12,
+        max_non_clifford: int | None = None,
         max_memory_mb: float | None = None,
     ) -> ExtendedStabilizerPlan:
         circ = as_ir_circuit(circuit)
@@ -1181,13 +1233,14 @@ class ExtendedStabilizerPlan:
             raise ValidationError(
                 "ExtendedStabilizerPlan requires a bound circuit with no free parameters."
             )
-        if (
-            isinstance(max_non_clifford, bool)
-            or not isinstance(max_non_clifford, (int, np.integer))
-            or int(max_non_clifford) < 0
-        ):
-            raise ValidationError("max_non_clifford must be a non-negative integer.")
-        max_non_clifford = int(max_non_clifford)
+        if max_non_clifford is not None:
+            if (
+                isinstance(max_non_clifford, bool)
+                or not isinstance(max_non_clifford, (int, np.integer))
+                or int(max_non_clifford) < 0
+            ):
+                raise ValidationError("max_non_clifford must be a non-negative integer or None.")
+            max_non_clifford = int(max_non_clifford)
 
         gp_val = float(circ.global_phase.evaluate({}))
         scalar_phase: complex = cmath.exp(1j * gp_val) if gp_val != 0.0 else (1.0 + 0.0j)
@@ -1236,11 +1289,20 @@ class ExtendedStabilizerPlan:
                     elif q_turns == 3:
                         compiled.append(("sxdg", tuple(op.qubits), None))
                         scalar_phase *= cmath.exp(-0.75j * math.pi)
-                elif is_cl and name == "ry" and q_turns in (0, 2):
+                elif is_cl and name == "ry":
                     scalar_phase *= half_sign
-                    if q_turns == 2:
+                    if q_turns == 1:
+                        compiled.extend(
+                            (("z", tuple(op.qubits), None), ("h", tuple(op.qubits), None))
+                        )
+                    elif q_turns == 2:
                         compiled.append(("y", tuple(op.qubits), None))
-                        scalar_phase *= -1.0j
+                        scalar_phase *= -1j
+                    elif q_turns == 3:
+                        compiled.extend(
+                            (("h", tuple(op.qubits), None), ("z", tuple(op.qubits), None))
+                        )
+                        scalar_phase *= -1
                 elif is_cl and name in {"rxx", "ryy", "rzz"} and q_turns == 0:
                     scalar_phase *= half_sign
                 else:
@@ -1251,19 +1313,17 @@ class ExtendedStabilizerPlan:
                     f"Gate {op.name!r} is not natively supported by ExtendedStabilizerPlan."
                 )
 
-        if t_count > max_non_clifford:
+        if max_non_clifford is not None and t_count > max_non_clifford:
             raise ResourceError(
                 f"Circuit has {t_count} non-Clifford gates, exceeding "
                 f"max_non_clifford={max_non_clifford}."
             )
-        if max_memory_mb is not None:
-            budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
-            est_bytes = (1 << t_count) * max(128, 32 * circ.num_qubits)
-            if est_bytes > budget:
-                raise ResourceError(
-                    f"Estimated ExtendedStabilizerPlan workspace ({est_bytes / (1024**2):.2f} MB) "
-                    f"exceeds max_memory_mb={max_memory_mb}."
-                )
+        budget = resolve_memory_budget_bytes(max_memory_mb)
+        active_width = len({wire for _, wires, _ in compiled for wire in wires})
+        if _branch_workspace_bytes(circ.num_qubits, t_count, active_width) > budget:
+            raise ResourceError(
+                "Estimated extended-stabilizer branch workspace exceeds the memory budget."
+            )
 
         return cls(
             circuit=circ,
@@ -1273,12 +1333,25 @@ class ExtendedStabilizerPlan:
             max_memory_mb=max_memory_mb,
             _compiled_ops=tuple(compiled),
             _global_phase=scalar_phase,
+            _active_width=active_width,
         )
+
+    def _workspace_budget(self, *, ch=False) -> int:
+        budget = resolve_memory_budget_bytes(self.max_memory_mb)
+        required = _branch_workspace_bytes(
+            self.circuit.num_qubits, self.non_clifford_count, self._active_width
+        )
+        if ch:
+            required += _ch_workspace_bytes(self.circuit.num_qubits)
+        if required > budget:
+            raise ResourceError("Extended-stabilizer workspace exceeds the memory budget.")
+        return budget - required
 
     def _expectation_pauli_string(self, paulis: str) -> tuple[float, int]:
         """Exact Heisenberg propagation of a single Pauli string returning (value,
         peak_branches).
         """
+        self._workspace_budget()
         n = self.circuit.num_qubits
         if len(paulis) != n:
             raise ValidationError(
@@ -1309,8 +1382,8 @@ class ExtendedStabilizerPlan:
                 c1 = sc * c_th
                 rx, rz, sgn = _i_q_times_p(qx, qz, sx, sz)
                 c2 = sc * s_th * sgn
-                keep1 = abs(c1) > 1e-15
-                keep2 = abs(c2) > 1e-15
+                keep1 = c1 != 0
+                keep2 = c2 != 0
                 if keep1 and not keep2:
                     sc = c1
                     continue
@@ -1406,12 +1479,12 @@ class ExtendedStabilizerPlan:
                 sgn = np.where(exp == 0, 1.0, -1.0)
                 c_new = ca * (s_th * sgn)
 
-            if abs(c_th) <= 1e-15:
+            if c_th == 0:
                 comm = ~anti
                 x_all = np.concatenate((x[comm], rx))
                 z_all = np.concatenate((z[comm], rz))
                 c_all = np.concatenate((coeff[comm], c_new))
-            elif abs(s_th) <= 1e-15:
+            elif s_th == 0:
                 coeff[anti] = ca * c_th
                 continue
             else:
@@ -1498,12 +1571,12 @@ class ExtendedStabilizerPlan:
             sgn = np.where(exp == 0, 1.0, -1.0)
             c_new = ca * (s_th * sgn)
 
-            if abs(c_th) <= 1e-15:
+            if c_th == 0:
                 comm = ~anti
                 x_all = np.concatenate((x[comm], rx_a), axis=0)
                 z_all = np.concatenate((z[comm], rz_a), axis=0)
                 c_all = np.concatenate((coeff[comm], c_new))
-            elif abs(s_th) <= 1e-15:
+            elif s_th == 0:
                 coeff[anti] = ca * c_th
                 continue
             else:
@@ -1581,17 +1654,39 @@ class ExtendedStabilizerPlan:
             raise ValidationError(f"Bitstring must have length {n} with '0'/'1' characters.")
         return bits
 
+    def _prefer_dense_amplitudes(self, count: int) -> bool:
+        n = self.circuit.num_qubits
+        budget = resolve_memory_budget_bytes(self.max_memory_mb)
+        dense_elements = 1 << n
+        if 64 * dense_elements > budget:
+            return False
+        if "dense_sv" in self._cache:
+            return True
+        branches = 1 << _branch_exponent(n, self.non_clifford_count, self._active_width)
+        dense_work = dense_elements * max(1, len(self._compiled_ops))
+        ch_work = max(1, len(self._compiled_ops)) * n * n + count * branches * max(1, n)
+        # If CH setup is inadmissible, a fitting dense path remains usable.
+        return (
+            dense_work <= ch_work
+            or _branch_workspace_bytes(n, self.non_clifford_count, self._active_width)
+            + _ch_workspace_bytes(n)
+            > budget
+        )
+
     def _get_cached_dense_sv(self) -> np.ndarray:
+        self._cache.pop("ch_decomp", None)
         sv = self._cache.get("dense_sv")
         if sv is None:
             from .dense import statevector
 
-            sv = statevector(self.circuit)
+            sv = statevector(self.circuit, max_memory_mb=self.max_memory_mb)
             self._cache["dense_sv"] = sv
         return sv
 
     def _prepare_ch_decomposition(self) -> dict[str, Any]:
         """Build and cache the commuted Pauli-branch expansion and evolved CH-form base state."""
+        self._workspace_budget(ch=True)
+        self._cache.pop("dense_sv", None)
         decomp = self._cache.get("ch_decomp")
         if decomp is not None:
             return decomp
@@ -1635,8 +1730,8 @@ class ExtendedStabilizerPlan:
             for qx_i, qz_i, c0, c1 in conjugated:
                 qx = np.uint64(qx_i)
                 qz = np.uint64(qz_i)
-                has0 = abs(c0) > 1e-15
-                has1 = abs(c1) > 1e-15
+                has0 = c0 != 0
+                has1 = c1 != 0
                 if not has0 and not has1:
                     bx = bx[:0]
                     bz = bz[:0]
@@ -1691,9 +1786,9 @@ class ExtendedStabilizerPlan:
             for qx, qz, c0, c1 in conjugated:
                 nxt: dict[tuple[int, int], complex] = {}
                 for coeff, bx_i, bz_i in pauli_branches:
-                    if abs(c0) > 1e-15:
+                    if c0 != 0:
                         nxt[(bx_i, bz_i)] = nxt.get((bx_i, bz_i), 0.0j) + coeff * c0
-                    if abs(c1) > 1e-15:
+                    if c1 != 0:
                         nx = qx ^ bx_i
                         nz = qz ^ bz_i
                         q_ox, q_oz, q_y = qx & ~qz, qz & ~qx, qx & qz
@@ -1702,7 +1797,7 @@ class ExtendedStabilizerPlan:
                         minus = (q_y & b_ox) | (q_oz & b_y) | (q_ox & b_oz)
                         ph = (1.0, 1.0j, -1.0, -1.0j)[(plus.bit_count() - minus.bit_count()) & 3]
                         nxt[(nx, nz)] = nxt.get((nx, nz), 0.0j) + coeff * c1 * ph
-                pauli_branches = [(c, kx, kz) for (kx, kz), c in nxt.items() if abs(c) > 1e-15]
+                pauli_branches = [(c, kx, kz) for (kx, kz), c in nxt.items() if c != 0]
             decomp = {
                 "fast64": False,
                 "ch_state": ch_state,
@@ -1729,7 +1824,14 @@ class ExtendedStabilizerPlan:
         if chi == 0:
             return np.zeros(k_total, dtype=np.complex128)
 
-        chunk_k = max(1, min(k_total, 65536 // max(1, chi)))
+        available = self._workspace_budget(ch=True)
+        if available < k_total * 16 + chi * 128:
+            raise ResourceError(
+                "Amplitude targets exceed the remaining extended-stabilizer budget."
+            )
+        chunk_k = max(
+            1, min(k_total, (available - k_total * 16) // (chi * 128), 65536 // max(1, chi))
+        )
         out = np.empty(k_total, dtype=np.complex128)
 
         for start in range(0, k_total, chunk_k):
@@ -1765,8 +1867,7 @@ class ExtendedStabilizerPlan:
     def amplitude(self, bitstring: str | int) -> complex:
         """Exact computational-basis amplitude <x|U|0^n>."""
         bits = self._validate_bitstring(bitstring)
-        n = self.circuit.num_qubits
-        if n <= 12:
+        if self._prefer_dense_amplitudes(1):
             sv = self._get_cached_dense_sv()
             return complex(sv[int(bits, 2)])
         return self._amplitude_via_commuted_paulis(bits)
@@ -1774,7 +1875,6 @@ class ExtendedStabilizerPlan:
     def _amplitude_via_commuted_paulis(
         self,
         bits: str,
-        _unused_branches: list | None = None,
     ) -> complex:
         """Exact <x|U|0^n> via commuted Pauli branches on the cached CH-form base state."""
         decomp = self._prepare_ch_decomposition()
@@ -1807,7 +1907,7 @@ class ExtendedStabilizerPlan:
         if len(bitstrings) == 0:
             return np.empty(0, dtype=np.complex128)
         validated = [self._validate_bitstring(b) for b in bitstrings]
-        if n <= 12:
+        if self._prefer_dense_amplitudes(len(validated)):
             sv = self._get_cached_dense_sv()
             indices = np.fromiter(
                 (int(b, 2) for b in validated), dtype=np.intp, count=len(validated)
@@ -1829,151 +1929,146 @@ class ExtendedStabilizerPlan:
         shots: int = 1024,
         *,
         seed: int | None = None,
-        burn_in: int = 64,
-        thin: int = 4,
+        max_proposals: int | None = None,
+        burn_in: int | None = None,
+        thin: int | None = None,
     ) -> dict[str, int]:
-        """Sample computational-basis bitstrings from |<x|U|0^n>|^2.
+        """Independent Born-rule samples from the stabilizer expansion.
 
-        Uses exact multinomial sampling for n <= 12 and vectorized multi-chain
-        Metropolis-Hastings over the CH-form stabilizer support for n > 12.
+        A shifted stabilizer support is selected with probability proportional
+        to its coefficient magnitude. Rejection correction accounts for
+        interference and overlapping supports. No mixing or minimum
+        probability cutoff is needed. The result is exact up to floating-point
+        arithmetic in the expansion. If the proposal budget is exhausted,
+        raise ResourceError rather than return a biased or partial sample.
+        burn_in and thin are deprecated because there is no Markov chain.
         """
-        if isinstance(shots, bool) or not isinstance(shots, (int, np.integer)) or int(shots) <= 0:
-            raise ValidationError("shots must be a positive integer.")
-        shots = int(shots)
+        from collections import Counter
+
+        def positive_integer(value, name, minimum=1):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, np.integer))
+                or value < minimum
+            ):
+                raise ValidationError(f"{name} must be an integer >= {minimum}.")
+            return int(value)
+
+        shots = positive_integer(shots, "shots")
+        if max_proposals is not None:
+            max_proposals = positive_integer(max_proposals, "max_proposals")
+            if max_proposals < shots:
+                raise ValidationError("max_proposals must be at least shots.")
+        if burn_in is not None or thin is not None:
+            if burn_in is not None:
+                positive_integer(burn_in, "burn_in", 0)
+            if thin is not None:
+                positive_integer(thin, "thin")
+            warnings.warn(
+                "burn_in and thin are deprecated for independent sampling.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         n = self.circuit.num_qubits
         rng = np.random.default_rng(seed)
-
-        if n == 0:
-            return {"": shots}
-
-        if n <= 12:
-            sv = self._get_cached_dense_sv()
-            probs = (sv.real * sv.real + sv.imag * sv.imag).astype(np.float64)
-            probs /= probs.sum()
-            draws = rng.choice(1 << n, size=shots, p=probs)
-            uniq, cnts = np.unique(draws, return_counts=True)
-            return {format(int(u), f"0{n}b"): int(c) for u, c in zip(uniq, cnts, strict=True)}
-
-        if n > 64:
-            from collections import Counter
-
-            decomp = self._prepare_ch_decomposition()
-            ch_state: _CHFormState = decomp["ch_state"]
-            pauli_branches: list[tuple[complex, int, int]] = decomp["branches"]
-            bx_list = [bx for _, bx, _ in pauli_branches]
-            chi = len(bx_list)
-
-            def _eval_prob_int(x_target: int) -> float:
-                re_terms: list[float] = []
-                im_terms: list[float] = []
-                for coeff, bx_i, bz_i in pauli_branches:
-                    y_b = x_target ^ bx_i
-                    amp0 = ch_state.amplitude(y_b)
-                    if amp0 == 0.0j:
-                        continue
-                    y_cnt = (bx_i & bz_i).bit_count()
-                    z_par = _bit_parity(bz_i & y_b)
-                    p_elem = (-1 if z_par else 1) * (1.0, 1.0j, -1.0, -1.0j)[y_cnt & 3]
-                    val = coeff * p_elem * amp0
-                    re_terms.append(val.real)
-                    im_terms.append(val.imag)
-                amp = self._global_phase * complex(math.fsum(re_terms), math.fsum(im_terms))
-                return float(amp.real * amp.real + amp.imag * amp.imag)
-
-            num_chains = min(shots, 64)
-            state_x = ch_state.sample_support_ints(num_chains, rng)
-            if chi > 1:
-                picks = rng.integers(0, chi, size=num_chains).tolist()
-                state_x = [sx ^ bx_list[pk] for sx, pk in zip(state_x, picks, strict=True)]
-            cur_prob = [_eval_prob_int(sx) for sx in state_x]
-
-            for _ in range(8):
-                dead_idx = [i for i, pr in enumerate(cur_prob) if pr <= 1e-30]
-                if not dead_idx:
-                    break
-                cands = ch_state.sample_support_ints(len(dead_idx), rng)
-                if chi > 1:
-                    picks = rng.integers(0, chi, size=len(dead_idx)).tolist()
-                    cands = [cx ^ bx_list[pk] for cx, pk in zip(cands, picks, strict=True)]
-                for idx_c, cx in zip(dead_idx, cands, strict=True):
-                    state_x[idx_c] = cx
-                    cur_prob[idx_c] = _eval_prob_int(cx)
-
-            steps_per_chain = (shots + num_chains - 1) // num_chains
-            thin_eff = max(1, thin)
-            total_steps = burn_in + steps_per_chain * thin_eff
-            collected_ints: list[int] = []
-
-            for step in range(total_steps):
-                if chi > 1 and (step & 1):
-                    picks = rng.integers(0, chi, size=num_chains).tolist()
-                    props = [sx ^ bx_list[pk] for sx, pk in zip(state_x, picks, strict=True)]
-                else:
-                    flips = rng.integers(0, n, size=num_chains).tolist()
-                    props = [sx ^ (1 << fl) for sx, fl in zip(state_x, flips, strict=True)]
-                us = rng.random(num_chains).tolist()
-                for c_idx in range(num_chains):
-                    p_pr = _eval_prob_int(props[c_idx])
-                    c_pr = cur_prob[c_idx]
-                    if c_pr <= 1e-30 or p_pr >= c_pr or us[c_idx] * c_pr < p_pr:
-                        state_x[c_idx] = props[c_idx]
-                        cur_prob[c_idx] = p_pr
-                if step >= burn_in and ((step - burn_in) % thin_eff == 0):
-                    collected_ints.extend(state_x)
-
-            counts_ctr = Counter(collected_ints[:shots])
-            return {_wire_int_to_bitstring(u, n): int(c) for u, c in counts_ctr.items()}
-
+        available = self._workspace_budget(ch=True)
+        # Bound output bookkeeping conservatively by the maximum distinct
+        # outcomes; the number of shots alone need not determine that size.
+        outcome_bytes = min(shots, 1 << n) * (128 + (n + 7) // 8 + n)
+        if outcome_bytes >= available:
+            raise ResourceError("Sample output exceeds the extended-stabilizer memory budget.")
+        available -= outcome_bytes
         decomp = self._prepare_ch_decomposition()
-        ch_state: _CHFormState = decomp["ch_state"]
-        bx: np.ndarray = decomp["bx"]
-        chi = bx.shape[0]
-
-        num_chains = min(shots, 64)
-        state_x = ch_state.sample_support_u64(num_chains, rng)
-        if chi > 1:
-            state_x ^= bx[rng.integers(0, chi, size=num_chains)]
-        cur_amps = self._amplitudes_u64_targets(state_x)
-        cur_prob = cur_amps.real * cur_amps.real + cur_amps.imag * cur_amps.imag
-
-        for _ in range(8):
-            dead = cur_prob <= 1e-30
-            if not np.any(dead):
-                break
-            n_dead = int(np.count_nonzero(dead))
-            cand = ch_state.sample_support_u64(n_dead, rng)
-            if chi > 1:
-                cand ^= bx[rng.integers(0, chi, size=n_dead)]
-            c_amps = self._amplitudes_u64_targets(cand)
-            c_prob = c_amps.real * c_amps.real + c_amps.imag * c_amps.imag
-            state_x[dead] = cand
-            cur_prob[dead] = c_prob
-
-        steps_per_chain = (shots + num_chains - 1) // num_chains
-        total_steps = burn_in + steps_per_chain * max(1, thin)
-        collected: list[np.ndarray] = []
-
-        for step in range(total_steps):
-            if chi > 1 and (step & 1):
-                prop = state_x ^ bx[rng.integers(0, chi, size=num_chains)]
+        ch_state = decomp["ch_state"]
+        fast = decomp["fast64"]
+        if fast:
+            bx = decomp["bx"]
+            bz = decomp["bz"]
+            coeffs = decomp["eff_coeffs"]
+        else:
+            branches = decomp["branches"]
+            bx = [x for _, x, _ in branches]
+            bz = [z for _, _, z in branches]
+            coeffs = np.asarray(
+                [
+                    coeff * (1.0, -1.0j, -1.0, 1.0j)[(x & z).bit_count() & 3]
+                    for coeff, x, z in branches
+                ],
+                dtype=np.complex128,
+            )
+        weights = np.abs(coeffs)
+        l1 = float(weights.sum())
+        if not math.isfinite(l1) or l1 <= 0:
+            raise NumericalError("The stabilizer expansion has no finite nonzero sampling weight.")
+        weights /= l1
+        coeffs = coeffs / l1
+        chi = len(bx)
+        if max_proposals is None:
+            # The expected proposal count is shots * ||coeff||_1**2.
+            # Leave a generous stochastic margin, not a gate-count ceiling.
+            max_proposals = math.ceil(16 * max(1.0, l1 * l1) * shots)
+        per_candidate = max(128 * chi, 128 + 16 * ((n + 63) // 64))
+        capacity = available // per_candidate
+        if capacity < 1:
+            raise ResourceError("Insufficient workspace for one sampling proposal.")
+        batch_cap = min(capacity, 4096)
+        counts = Counter()
+        accepted = attempted = 0
+        scale = 2.0 ** (-0.5 * ch_state.v.bit_count()) if fast else None
+        while accepted < shots and attempted < max_proposals:
+            count = min(batch_cap, shots - accepted, max_proposals - attempted)
+            picks = rng.choice(chi, size=count, p=weights)
+            if fast:
+                candidates = ch_state.sample_support_u64(count, rng) ^ bx[picks]
+                if chi == 1:
+                    # One shifted stabilizer has uniform support.
+                    good = candidates
+                else:
+                    targets = (candidates[:, None] ^ bx[None, :]).ravel()
+                    alive, phases = ch_state.amplitudes_batch_sparse(targets)
+                    rows = alive // chi
+                    cols = alive % chi
+                    sign = np.where(_popcount_uint(bz[cols] & candidates[rows]) & _U64_1, -1, 1)
+                    terms = coeffs[cols] * (phases / scale) * sign
+                    p_mass = np.bincount(rows, weights=weights[cols], minlength=count)
+                    re = np.bincount(rows, weights=terms.real, minlength=count)
+                    im = np.bincount(rows, weights=terms.imag, minlength=count)
+                    prob = np.divide(
+                        re * re + im * im, p_mass, out=np.zeros(count), where=p_mass > 0
+                    )
+                    good = candidates[rng.random(count) < np.minimum(1.0, prob)]
+                counts.update(int(x) for x in good)
+                accepted += len(good)
             else:
-                bit_pos = rng.integers(0, n, size=num_chains, dtype=np.uint64)
-                prop = state_x ^ (_U64_1 << bit_pos)
-
-            p_amps = self._amplitudes_u64_targets(prop)
-            p_prob = p_amps.real * p_amps.real + p_amps.imag * p_amps.imag
-
-            u = rng.random(num_chains)
-            accept = (cur_prob <= 1e-30) | (p_prob >= cur_prob) | (u * cur_prob < p_prob)
-            state_x = np.where(accept, prop, state_x)
-            cur_prob = np.where(accept, p_prob, cur_prob)
-
-            if step >= burn_in and ((step - burn_in) % max(1, thin) == 0):
-                collected.append(state_x.copy())
-
-        all_samples = np.concatenate(collected)[:shots]
-        uniq, cnts = np.unique(all_samples, return_counts=True)
-        return {_wire_int_to_bitstring(int(u), n): int(c) for u, c in zip(uniq, cnts, strict=True)}
+                candidates = [
+                    x ^ bx[pick]
+                    for x, pick in zip(ch_state.sample_support_ints(count, rng), picks, strict=True)
+                ]
+                for x in candidates:
+                    if chi == 1:
+                        counts[x] += 1
+                        accepted += 1
+                        continue
+                    terms = []
+                    mass = 0.0
+                    for c, w, a, b in zip(coeffs, weights, bx, bz, strict=True):
+                        phase = ch_state._support_phase(x ^ a)
+                        if phase:
+                            terms.append(c * phase * (-1 if _bit_parity(b & x) else 1))
+                            mass += w
+                    re = math.fsum(t.real for t in terms)
+                    im = math.fsum(t.imag for t in terms)
+                    prob = (re * re + im * im) / mass if mass > 0 else 0.0
+                    if rng.random() < min(1.0, prob):
+                        counts[x] += 1
+                        accepted += 1
+            attempted += count
+        if accepted != shots:
+            raise ResourceError(
+                f"Sampling proposal budget exhausted ({accepted}/{shots} accepted); "
+                "increase max_proposals."
+            )
+        return {_wire_int_to_bitstring(x, n): count for x, count in counts.items()}
 
 
 __all__ = ["ExtendedStabilizerPlan", "StabilizerBranch"]
