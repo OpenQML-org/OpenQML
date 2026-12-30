@@ -443,3 +443,67 @@ def test_nonlinux_memory_discovery_does_not_read_linux_resource_paths(monkeypatc
         )
         if kernel._available_memory() != 123456:
             pytest.fail("Host availability was not used on Windows.")
+
+
+@pytest.mark.parametrize(
+    "membership,mountinfo,memory_files,expected",
+    [
+        (
+            "0::/team/job/rank",
+            r"12 1 0:12 /team /isolated/cgroup\040memory rw - cgroup2 cgroup rw"
+            "\n13 1 0:13 /unrelated /other rw - cgroup2 cgroup rw",
+            {
+                "/isolated/cgroup memory/memory.max": "900",
+                "/isolated/cgroup memory/memory.current": "100",
+                "/isolated/cgroup memory/job/memory.max": "500",
+                "/isolated/cgroup memory/job/memory.current": "380",
+                "/other/memory.max": "5",
+                "/other/memory.current": "0",
+            },
+            120,
+        ),
+        (
+            "3:cpu:/group\n5:memory:/job/rank",
+            "10 1 0:10 /job /custom/mem rw - cgroup cgroup rw,memory",
+            {
+                "/custom/mem/memory.limit_in_bytes": "1000",
+                "/custom/mem/memory.usage_in_bytes": "200",
+                "/custom/mem/rank/memory.limit_in_bytes": "200",
+                "/custom/mem/rank/memory.usage_in_bytes": "20",
+            },
+            180,
+        ),
+        (
+            "0::/worker",
+            "10 1 0:10 /host/namespace /container/cgroup rw - cgroup2 cgroup rw",
+            {
+                "/container/cgroup/memory.max": "max",
+                "/container/cgroup/memory.current": "100",
+                "/container/cgroup/worker/memory.max": "0",
+                "/container/cgroup/worker/memory.current": "0",
+            },
+            0,
+        ),
+    ],
+)
+def test_memory_discovery_uses_mounted_cgroup_hierarchies(
+    monkeypatch, membership, mountinfo, memory_files, expected
+):
+    from pathlib import Path
+
+    from openqml.compute.kernel import _cgroup_available_memory
+
+    files = {
+        "/proc/self/cgroup": membership,
+        "/proc/self/mountinfo": mountinfo,
+        **memory_files,
+    }
+
+    def read(path, *args, **kwargs):
+        value = files.get(path.as_posix())
+        if value is None:
+            raise FileNotFoundError(path)
+        return value
+
+    monkeypatch.setattr(Path, "read_text", read)
+    assert _cgroup_available_memory(10000) == expected

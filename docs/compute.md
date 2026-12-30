@@ -294,16 +294,19 @@ process-group rank order. For example, an eight-rank group with three nodes
 of sizes 3, 3 and 2 can use:
 
 ```python
-topology = NodeTopologyConfig.from_process_group(
-    process_group=group,
+from openqml.sim.multi_node import NodeTopologyConfig
+
+topology = NodeTopologyConfig(
     rank_nodes=(0, 1, 0, 2, 1, 2, 0, 1),
     dtype="complex64",
 )
 ```
 
 The labels identify physical nodes, not devices; arbitrary nonnegative integer
-labels are normalized by first occurrence. All ranks must supply the same
-membership. Only the total participating rank count must be a power of two.
+labels are normalized by first occurrence. All ranks must supply the same membership. With an initialized process
+group, pass the membership to `NodeTopologyConfig.from_process_group` to
+validate the group size. Only the total participating rank count must be a
+power of two.
 For unequal node sizes, `ranks_per_node` is `None` and
 `node_rank_counts` reports the actual counts; the node-prefix
 `node_bits` and `local_rank_bits` are `None` when the rank layout
@@ -349,13 +352,54 @@ cluster scheduler; real multi-host jobs must be launched externally.
 Its communication report uses the supplied topology as a model, not measured
 physical node placement.
 
-Production cluster orchestration, arbitrary rank counts, unequal shard sizes,
-mixed accelerator transports in a single job, and broad multi-vendor hardware
-qualification remain future engineering work.
+Arbitrary rank counts for **statevector** sharding, unequal state shard sizes,
+production cluster orchestration, mixed accelerator transports within one job,
+and broad hardware qualification remain future engineering work.
 
+## Distributed tensor-network execution
 
-Distributed tensor contraction plans derive their default per-rank memory
-budget from the active compute policy or available host memory, rather than
-a fixed capacity. Explicit limits remain available, and CUDA evaluation also
-checks free device memory before entering the contraction collectives. These
-limits model forward workspaces, not allocator reserves or all backward tapes.
+The distributed contraction engine supports two exact execution strategies:
+
+- **Tensor-mode distribution:** a binary DeviceMesh with a power-of-two rank
+  count distributes intermediate tensor modes and uses placement-aware GEMMs.
+- **Slice distribution:** any participating rank count (at least two) and
+  rectangular DeviceMesh shape can distribute independent contraction tasks.
+  The planner partitions the complete set of graph/index assignments without
+  materializing a task list. It uses existing exact index slicing, adding
+  slices toward the available parallelism when allowed by the work, memory,
+  and slice limits. No slice is truncated or discarded.
+
+For a PyTorch hybrid network, the actual mesh shape selects the strategy:
+binary axes use mode distribution; other shapes use slice distribution.
+Optional `tensor_rank_weights` (one positive relative throughput per rank
+in row-major mesh-coordinate order) select weighted slice distribution even
+on binary meshes. Work is allocated using estimated contraction FLOPs.
+For example, a three-rank mesh may use weights `(1.0, 2.0, 1.5)` when
+calibrated measurements support those ratios. The weights are scheduling
+inputs, not hardware detection or performance guarantees. Work is reported by
+rank; a job with insufficient independent tasks may legitimately leave
+some ranks without contractions.
+
+Slices are evaluated with rank-local tensors and combined with one
+readout reduction across the mesh axes. For replicated training inputs and
+identical losses, each rank receives the full first-order gradient: output
+cotangents are not summed twice, and input gradients are reduced once across
+slice workers. Higher-order derivatives and nonreplicated losses are not
+supported by the distributed path. Use a separate data-parallel group for
+data-parallel training.
+
+The distributed contraction engine and statevector simulator share device
+binding to the process group's registered real transports. DeviceMesh
+placement determines where hybrid model parameters are initialized. For
+memory admission, the active compute policy or available host memory
+(including inherited limits from the actual mounted Linux cgroup hierarchies)
+supplies the default; explicit per-rank limits remain available. Accelerator
+free memory is checked when the device module exposes it. On devices
+without that query, supply an explicit workspace budget. These checks
+model forward workspaces, not allocator reserves or backward tapes.
+
+Slice distribution does not shard an individual intermediate tensor across
+slice workers; every assigned slice must fit its local rank's budget.
+Current multi-vendor transports require hardware qualification. Initialization,
+launch, topology consistency, and failure recovery are the caller's or
+cluster scheduler's responsibility.

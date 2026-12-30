@@ -258,8 +258,11 @@ binary statevector sharding requires a power-of-two total rank count, but suppor
 nonuniform node sizes and noncontiguous group rank membership. Gates that exceed
 the local qubit count use rank-spanning block contractions with shard-sized peer
 exchanges and memory-based admission. Accelerator binding uses the process
-group's registered device transport; additional hardware paths require qualification. Local worker spawning
-is not multi-host orchestration. See [distributed execution](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md#distributed-statevector-execution)
+group's registered device transport; additional hardware paths require qualification.
+The tensor-network engine also supports exact slice distribution over arbitrary rank
+counts, with optional weighted allocation across ranks and replicated first-order gradients
+in PyTorch hybrid models. Local worker spawning is not multi-host orchestration.
+See [distributed execution](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md#distributed-statevector-execution)
 for the current contract and limitations.
 
 See [Compute](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md) and [Runtime](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md).
