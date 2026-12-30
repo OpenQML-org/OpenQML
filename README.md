@@ -254,9 +254,10 @@ OpenQML is currently a general-purpose single-machine research and hybrid modeli
 with an evolving distributed execution foundation. The longer-term engineering goal is
 multi-node, multi-accelerator execution and broader hardware interoperability.
 `MultiNodeStateSimulator` can use externally initialized PyTorch process groups; its
-binary statevector sharding requires uniform power-of-two node and rank counts and
-gates that fit within a rank's local qubits. Local worker spawning is not multi-host
-orchestration. See [distributed execution](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md#distributed-statevector-execution)
+binary statevector sharding requires uniform power-of-two node and rank counts.
+Gates that exceed the local qubit count use rank-spanning block contractions
+with shard-sized peer exchanges and memory-based admission. Local worker spawning
+is not multi-host orchestration. See [distributed execution](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md#distributed-statevector-execution)
 for the current contract and limitations.
 
 See [Compute](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md) and [Runtime](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md).

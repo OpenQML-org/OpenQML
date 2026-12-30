@@ -1,4 +1,4 @@
-"""Correctness, high-qubit multi-word, sampling, and performance tests for extended stabilizer simulation."""
+"""Correctness, multi-word, sampling, and performance tests for extended stabilizer simulation."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from openqml.sim._extended_stabilizer import (
     _heisenberg_clifford_step,
     _heisenberg_clifford_vec64,
 )
-from openqml.sim.dense import expectation as dense_expectation
 from openqml.sim.dense import statevector
 
 
@@ -63,11 +62,6 @@ def _build_random_clifford_t(
     return c
 
 
-def _dense_pauli_expectation(sv: np.ndarray, paulis: str) -> float:
-    """Exact <sv|P|sv> directly from statevector for verification."""
-    return float(np.real(dense_expectation(Circuit(len(paulis)), PauliString(paulis, 1.0)))) if False else _sv_pauli_exp(sv, paulis)
-
-
 def _sv_pauli_exp(sv: np.ndarray, paulis: str) -> float:
     n = len(paulis)
     psi = sv.reshape((2,) * n)
@@ -96,7 +90,7 @@ def _sv_pauli_exp(sv: np.ndarray, paulis: str) -> float:
 
 
 def test_lazy_imports_no_heavy_ml_frameworks() -> None:
-    """Importing openqml.sim._extended_stabilizer must never eagerly load torch/triton/jax/flax/optax."""
+    """Extended-stabilizer imports must not eagerly load optional ML frameworks."""
     code = (
         "import sys; "
         "import openqml; "
@@ -161,7 +155,7 @@ def test_heisenberg_vec64_matches_scalar_all_cliffords() -> None:
 
 
 def test_ch_form_batch_and_support_exact() -> None:
-    """CH-form amplitudes_batch, amplitudes_batch_sparse, and sample_support_u64 match dense statevector."""
+    """CH-form batched/sparse amplitudes and support sampling match dense results."""
     n = 6
     c = _build_random_clifford_t(n, depth=6, t_count=0, seed=11, include_all_gates=True)
     sv = statevector(c)
@@ -221,10 +215,16 @@ def test_exact_equivalence_amplitudes_probabilities_expectations(
     plan = ExtendedStabilizerPlan.compile(c, max_non_clifford=12)
 
     # Check CH-form path explicitly on a sample of bitstrings (or all for n <= 6)
-    indices = list(range(1 << n)) if n <= 6 else list(np.random.default_rng(seed).choice(1 << n, size=64, replace=False))
+    indices = (
+        list(range(1 << n))
+        if n <= 6
+        else list(np.random.default_rng(seed).choice(1 << n, size=64, replace=False))
+    )
     bitstrings = [format(int(i), f"0{n}b") for i in indices]
 
-    ch_amps = np.array([plan._amplitude_via_commuted_paulis(b) for b in bitstrings], dtype=np.complex128)
+    ch_amps = np.array(
+        [plan._amplitude_via_commuted_paulis(b) for b in bitstrings], dtype=np.complex128
+    )
     dense_amps = sv[indices]
     assert float(np.max(np.abs(ch_amps - dense_amps))) < 1e-10
 
@@ -325,8 +325,8 @@ def test_multiword_above_64_qubits_expectations_and_amplitudes(n: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_sampling_exact_and_metropolis_support() -> None:
-    """Verify exact sampling (n <= 12) and Metropolis-Hastings sampling (n > 12)."""
+def test_independent_sampling_support() -> None:
+    """Verify Born-rule sampling across both compact and wide state spaces."""
     # 1. Small circuit (n = 4): exact sampling matches dense probabilities
     c4 = Circuit(4).h(0).t(0).cx(0, 1).ry(0.8, 2).cx(2, 3)
     p4 = ExtendedStabilizerPlan.compile(c4, max_non_clifford=8)
@@ -343,7 +343,7 @@ def test_sampling_exact_and_metropolis_support() -> None:
     for q in range(n - 1):
         c20 = c20.cx(q, q + 1)
     p20 = ExtendedStabilizerPlan.compile(c20, max_non_clifford=8)
-    counts20 = p20.sample(shots=256, seed=7, burn_in=32, thin=2)
+    counts20 = p20.sample(shots=256, seed=7)
     assert sum(counts20.values()) == 256
     assert set(counts20.keys()).issubset({"0" * n, "1" * n})
 
@@ -375,7 +375,7 @@ def test_edge_cases_and_validation() -> None:
 
 
 def test_perf_high_branching_expectations_and_batched_amplitudes() -> None:
-    """Verify vectorized Heisenberg expectations and batched CH-form amplitudes meet speed targets."""
+    """Verify Heisenberg expectation and CH-form amplitude performance."""
     # High-branching Heisenberg expectation: n=20, t=12 -> 4096 active Pauli branches
     rng = np.random.default_rng(7)
     n, t_count = 20, 12
@@ -408,3 +408,96 @@ def test_perf_high_branching_expectations_and_batched_amplitudes() -> None:
     assert amps.shape == (64,)
     assert np.all(np.isfinite(amps.real)) and np.all(np.isfinite(amps.imag))
     assert dt_amp < 1.0, f"64-bitstring n=20 t=10 batched amplitudes too slow: {dt_amp:.3f}s"
+
+
+@pytest.mark.parametrize("n", [1, 13, 65])
+def test_independent_sampling_interference_matches_density(n):
+    angle = 0.7
+    circuit = Circuit(n).h(0).ry(angle, 0).rz(0.4, 0)
+    plan = ExtendedStabilizerPlan.compile(circuit)
+    counts = plan.sample(shots=4096, seed=4)
+    one = "1" + "0" * (n - 1)
+    zero = "0" * n
+    expected = statevector(Circuit(1).h(0).ry(angle, 0).rz(0.4, 0))
+    assert set(counts) == {zero, one}
+    assert sum(counts.values()) == 4096
+    assert abs(counts[one] / 4096 - abs(expected[1]) ** 2) < 0.035
+    np.testing.assert_allclose(plan.amplitudes([zero, one]), expected, atol=1e-12)
+
+
+def test_wide_sampling_does_not_admit_impossible_outcomes_at_tiny_probabilities():
+    circuit = Circuit(110)
+    for wire in range(105):
+        circuit = circuit.h(wire)
+    plan = ExtendedStabilizerPlan.compile(circuit)
+    counts = plan.sample(shots=256, seed=7)
+    assert sum(counts.values()) == len(counts) == 256
+    assert all(word.endswith("00000") for word in counts)
+
+
+@pytest.mark.parametrize("angle", [math.pi / 2, math.pi, 3 * math.pi / 2, -math.pi / 2])
+def test_clifford_ry_lowering_preserves_phase(angle):
+    circuit = Circuit(1).ry(angle, 0)
+    plan = ExtendedStabilizerPlan.compile(circuit, max_non_clifford=0)
+    np.testing.assert_allclose(
+        [plan._amplitude_via_commuted_paulis("0"), plan._amplitude_via_commuted_paulis("1")],
+        statevector(circuit),
+        atol=2e-15,
+    )
+
+
+def test_stabilizer_limits_follow_budget_and_explicit_policy():
+    from openqml.compute.kernel import ComputePolicy, compute_context
+    from openqml.sim.router import EngineKind, RouterConfig, UnifiedSimRouter
+
+    circuit = Circuit(1)
+    for _ in range(14):
+        circuit = circuit.ry(0.2, 0)
+    plan = ExtendedStabilizerPlan.compile(circuit)
+    assert plan.non_clifford_count == 14
+    assert plan.expectations((PauliString("Z"),))[0] == pytest.approx(math.cos(2.8))
+    router = UnifiedSimRouter(RouterConfig(force_engine=EngineKind.EXTENDED_STABILIZER))
+    assert router.run(circuit, PauliString("Z")).value == pytest.approx(math.cos(2.8))
+    with pytest.raises(ResourceError):
+        ExtendedStabilizerPlan.compile(circuit, max_non_clifford=12)
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.001)):
+        with pytest.raises(ResourceError, match="workspace"):
+            plan.expectations((PauliString("Z"),))
+    with pytest.raises(ValidationError, match="max_proposals"):
+        plan.sample(4, max_proposals=3)
+    # Seeded finite work budget: two interfering branches need rejection.
+    with pytest.raises(ResourceError, match="proposal budget"):
+        ExtendedStabilizerPlan.compile(Circuit(1).h(0).ry(0.7, 0)).sample(
+            128, seed=4, max_proposals=128
+        )
+    with pytest.warns(DeprecationWarning, match="burn_in"):
+        assert sum(plan.sample(4, seed=3, burn_in=0, thin=1).values()) == 4
+
+
+def test_tiny_rotation_is_not_snapped_or_pruned():
+    from openqml.sim.router import UnifiedSimRouter
+
+    angle = 1e-16
+    circuit = Circuit(1).ry(angle, 0)
+    plan = ExtendedStabilizerPlan.compile(circuit)
+    assert plan.non_clifford_count == 1
+    assert plan.expectations([PauliString("X")])[0] == pytest.approx(angle, abs=1e-30)
+    assert UnifiedSimRouter().run(circuit, PauliString("X")).value == pytest.approx(
+        angle, abs=1e-30
+    )
+
+
+def test_branch_capacity_depends_on_active_wires_not_declared_width():
+    from openqml.sim.router import EngineKind, RouterConfig, UnifiedSimRouter
+
+    circuit = Circuit(96)
+    for _ in range(40):
+        circuit = circuit.ry(0.13, 95)
+    obs = PauliString("I" * 95 + "Z")
+    plan = ExtendedStabilizerPlan.compile(circuit, max_memory_mb=1)
+    assert plan.non_clifford_count == 40
+    assert plan.expectations([obs])[0] == pytest.approx(math.cos(40 * 0.13))
+    router = UnifiedSimRouter(
+        RouterConfig(force_engine=EngineKind.EXTENDED_STABILIZER, max_memory_mb=1)
+    )
+    assert router.run(circuit, obs).value == pytest.approx(math.cos(40 * 0.13))

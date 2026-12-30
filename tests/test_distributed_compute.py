@@ -50,6 +50,19 @@ def test_communication_cost_changes_layouts_and_search_is_bounded():
         DistributedTensorPlan(c, obs, 3, hardware())
 
 
+def test_distributed_plan_default_memory_respects_active_policy():
+    c, obs = circuit(), (q.PauliString("XYZXZ"),)
+    with q.compute_context(policy=q.ComputePolicy(max_memory_mb=512)):
+        plan = DistributedTensorPlan(c, obs, 4, hardware())
+        assert plan.max_memory_mb == 512
+    with q.compute_context(policy=q.ComputePolicy(max_memory_mb=8)):
+        plan = DistributedTensorPlan(c, obs, 4, hardware(), max_memory_mb=128)
+        assert plan.max_memory_mb == 8
+    with q.compute_context(policy=q.ComputePolicy(max_memory_mb=0.001)):
+        with pytest.raises(q.ResourceError, match="memory|budget"):
+            DistributedTensorPlan(c, obs, 4, hardware())
+
+
 def test_partial_layouts_preserve_mesh_axes_and_charge_only_collective_moves():
     from openqml._distributed_tensor import _layouts, _redistribution
 

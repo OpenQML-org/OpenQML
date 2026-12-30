@@ -68,7 +68,7 @@ jobs:
       - name: Check rank-local state exchange and admission
         run: >-
           python -m pytest -q tests/test_perf_multi_node.py tests/test_v076_r4_cpu_tn_fixes.py
-          -k 'distributed_permutation or distributed_rank_budget or distributed_admission or multinode_distributed_small_shards'
+          -k 'distributed_permutation or distributed_rank_budget or distributed_admission or distributed_wide_gate or multinode_distributed_small_shards or multinode_distributed_gate_wider_than_local_shard'
   hybrid-quant-compiler:
     runs-on: ubuntu-latest
     timeout-minutes: 12

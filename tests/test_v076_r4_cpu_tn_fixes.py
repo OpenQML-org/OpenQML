@@ -34,18 +34,22 @@ from openqml.sim.tensor_train import (
 # ---------------------------------------------------------------------------
 
 
-def test_multinode_distributed_rejects_gate_exceeding_local_qubits() -> None:
-    """Gates spanning more qubits than local_qubits per rank must raise ValidationError."""
-    c3 = Circuit(3).x(0).cx(0, 1).cx(1, 2)
-    # 4 ranks -> rank_bits=2, local_qubits=1 < len(cx.qubits)=2
+@pytest.mark.parametrize(
+    "circuit",
+    [
+        Circuit(2).h(0).cx(0, 1).ry(0.32, 1),
+        Circuit(3).h(0).cx(0, 1).cx(1, 2),
+        Circuit(4).h(0).h(1).ccx(0, 1, 2).ry(0.7, 3),
+    ],
+)
+def test_multinode_distributed_gate_wider_than_local_shard(circuit):
+    """Rank-spanning gates execute even with one amplitude per rank."""
+    pytest.importorskip("torch")
     mn = MultiNodeStateSimulator(NodeTopologyConfig(n_nodes=2, ranks_per_node=2))
-    with pytest.raises(ValidationError, match="local_qubits=1"):
-        mn.run_distributed(c3, backend="gloo")
-
-    # 3-qubit gate with local_qubits=2
-    c4_ccx = Circuit(4).x(0).x(1).ccx(0, 1, 2)
-    with pytest.raises(ValidationError, match="local_qubits=2"):
-        mn.run_distributed(c4_ccx, backend="gloo")
+    shards, _ = mn.run_distributed(circuit, backend="gloo")
+    np.testing.assert_allclose(
+        np.asarray(shards).reshape(-1), dense.statevector(circuit), atol=1e-12
+    )
 
 
 def test_multinode_distributed_valid_circuit_matches_dense() -> None:

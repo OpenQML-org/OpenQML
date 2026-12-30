@@ -1,6 +1,6 @@
 """Communication-aware intermediate tensor distribution for exact contractions.
 
-One rank owns one CUDA device. A binary DeviceMesh maps quantum mode bits to
+Each rank uses one CPU or accelerator device. A binary DeviceMesh maps quantum mode bits to
 DTensor shards. Contractions become distributed GEMMs with explicit layouts;
 scalar/readout outputs are replicated. Partial mode layouts retain replica axes
 when their lower communication cost offsets duplicate local arithmetic.
@@ -443,7 +443,7 @@ class DistributedTensorPlan:
     observables: tuple
     world_size: int
     interconnect: Interconnect
-    max_memory_mb: float = 256
+    max_memory_mb: float | None = None
     max_layout_work: int = 100_000
     beam_width: int = 4
     max_layouts: int = 12
@@ -474,6 +474,7 @@ class DistributedTensorPlan:
         budget = memory_budget(self.max_memory_mb) * 2**20
         if budget <= 0:
             raise ValidationError("max_memory_mb must be positive.")
+        object.__setattr__(self, "max_memory_mb", budget / 2**20)
         options = dict(self.tensor_options)
         if {"max_memory_mb", "rematerialize"} & options.keys():
             raise ValidationError("Use the distributed plan's memory/rematerialize arguments.")
@@ -518,7 +519,7 @@ class DistributedTensorPlan:
             ("_schedules", tuple(schedules)),
             ("_layout_digest", layout_digest),
             ("_base_hasher", hashlib.sha256(layout_digest)),
-            ("_circuit_params", frozenset(self.circuit.parameters)),
+            ("_circuit_params", frozenset(plan.circuit.parameters)),
             ("_expected_mesh_shape", (2,) * bits),
             ("_step_cache", {}),
             ("working_bytes_per_rank", plan._metadata_bytes + max(peak, 16)),
@@ -575,7 +576,11 @@ class DistributedTensorPlan:
         metadata = self._plan._metadata_bytes
         io_bytes = 8 * (len(local) + len(self.observables))
         required = metadata + rows * (self.working_bytes_per_rank - metadata + io_bytes)
-        if required > memory_budget(self.max_memory_mb) * 2**20:
+        available = memory_budget(self.max_memory_mb) * 2**20
+        if device.type == "cuda":
+            free, _ = torch.cuda.mem_get_info(device)
+            available = min(available, free)
+        if required > available:
             raise ResourceError("Distributed batch exceeds the per-rank memory budget.")
 
         fingerprint = self._base_hasher.copy()
@@ -665,6 +670,7 @@ class DistributedTensorPlan:
             shape, items, digest = self._prepare_call(
                 bindings, mesh, device, like, batch_shape, torch
             )
+            digest = hashlib.sha256(digest + bytes([return_report])).digest()
             status = 0
         except Exception as exc:
             error = exc

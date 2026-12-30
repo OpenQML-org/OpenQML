@@ -260,37 +260,48 @@ Implementation references:
 `MultiNodeStateSimulator` supports a local NumPy shard execution path and a
 PyTorch distributed rank path. For multi-host jobs, initialize a PyTorch process
 group on every participating process using your cluster launcher. Use the same
-circuit, bindings and execution options on every rank.
+circuit, bindings and execution options on every rank. Save the following as
+example.py and launch it with `torchrun --nproc-per-node=2 example.py` for a
+two-rank CPU run.
 
 ```python
 import torch.distributed as dist
 from openqml import Circuit
 from openqml.sim.multi_node import MultiNodeStateSimulator, NodeTopologyConfig
 
-# The launcher supplies rendezvous and rank information; choose a supported
-# process-group backend (for example, Gloo on CPU or NCCL on CUDA).
-dist.init_process_group(backend="gloo")
-try:
-    topology = NodeTopologyConfig.from_process_group()
-    simulator = MultiNodeStateSimulator(topology)
-    circuit = Circuit(topology.total_rank_bits + 2).h(0)
-    shard, report, logical_to_physical = simulator.run_distributed_rank(circuit)
-finally:
-    dist.destroy_process_group()
+
+def main():
+    # The launcher supplies rendezvous and rank information.
+    dist.init_process_group(backend="gloo")
+    try:
+        topology = NodeTopologyConfig.from_process_group()
+        simulator = MultiNodeStateSimulator(topology)
+        circuit = Circuit(topology.total_rank_bits + 2).h(0)
+        shard, report, logical_to_physical = simulator.run_distributed_rank(circuit)
+    finally:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
 ```
 
 The discovery method uses `LOCAL_WORLD_SIZE` for the default group (as supplied
 by torchrun). If your launcher does not expose this variable, or you use a
 subgroup, pass `ranks_per_node` explicitly. The topology assumes uniform nodes
 and node-contiguous group rank ordering. Both node count and ranks per node
-must be powers of two for the binary sharding scheme. Each gate must fit in
-the local qubits per rank. The rank path keeps state shards on their own device
-and exchanges only the necessary chunks during permutations, including cases
-where the local qubit count is below the rank-bit count.
+must be powers of two for the binary sharding scheme. Gates that fit the local
+qubits use local execution or rank/local permutations. Wider gates use a block
+contraction over rank-space matrix rows: each rank receives one peer shard at
+a time, applies its local matrix block and accumulates the output, including
+when a rank holds only one amplitude. This avoids gathering the full state, but
+communication grows with the number of rank axes in the gate; explicitly dense
+gate matrices still require exponential matrix storage. Both the gate matrix
+and shard workspace are checked against the resource budget.
 
 The optional `max_qubits` limits the global circuit width. `max_memory_mb` is
 a modeled workspace limit: for local NumPy execution it applies to the complete
-state, while distributed ranks admit their local state and communication
+state, while distributed ranks admit their local state, gate matrices and communication
 buffers. This is not a bound on total process RSS or accelerator allocator
 overhead. Communication reports count modeled intra- and inter-node payload
 bytes, excluding protocol overhead; bandwidth-based latency remains an estimate.
@@ -302,3 +313,10 @@ cluster scheduler; real multi-host jobs must be launched externally.
 Production cluster orchestration, heterogeneous-node layouts, arbitrary
 rank counts, and broad multi-vendor accelerator qualification remain future
 engineering work.
+
+
+Distributed tensor contraction plans derive their default per-rank memory
+budget from the active compute policy or available host memory, rather than
+a fixed capacity. Explicit limits remain available, and CUDA evaluation also
+checks free device memory before entering the contraction collectives. These
+limits model forward workspaces, not allocator reserves or all backward tapes.
