@@ -8,7 +8,7 @@ import sys
 import numpy as np
 import pytest
 
-from openqml.errors import ValidationError
+from openqml.errors import ResourceError, ValidationError
 from openqml.interop.qldpc import (
     BivariateBicycleCode,
     BPOSDDecoder,
@@ -775,3 +775,63 @@ def test_native_relay_matches_python(method):
             np.testing.assert_array_equal(a, b)
         np.testing.assert_allclose(actual[3], reference[3], atol=2e-11)
         assert "_numpy_layout" not in native.__dict__
+
+
+def test_lsd_local_growth_merges_clusters_and_honors_reliability():
+    from openqml.interop.qldpc import _lsd_zero
+
+    # Two unsatisfied checks share one low-cost fault, while an independent
+    # third check needs its own fault. An empty check is unreachable.
+    h = np.array([[1, 1, 0, 0], [1, 0, 1, 0], [0, 0, 0, 1], [0, 0, 0, 0]], dtype=np.uint8)
+    decoder = BPOSDDecoder(h, backend="python", osd_method="lsd_0")
+    syn = np.array([1, 1, 1, 0], dtype=np.uint8)
+    prior = np.ones(4)
+    post = np.array([-2.0, 1.0, 2.0, 0.0])
+    result, valid = decoder._run_lsd(syn, prior, post)
+    np.testing.assert_array_equal(result, [1, 0, 0, 1])
+    if not valid:
+        pytest.fail("Reachable syndrome was not solved.")
+    result, valid = decoder._run_lsd(syn ^ [0, 0, 0, 1], prior, post)
+    if valid:
+        pytest.fail("Unreachable syndrome was reported as solved.")
+    with pytest.raises(ResourceError, match="workspace"):
+        _lsd_zero(decoder._check_ptr, decoder._edge_vars, syn, np.arange(4), 1)
+    with pytest.raises(ValidationError, match="osd_order"):
+        BPOSDDecoder(h, backend="python", osd_method="lsd_0", osd_order=1)
+
+
+def test_lsd_random_reachable_syndromes_and_native_parity():
+    from openqml.sim import _rust
+
+    rng = np.random.default_rng(528)
+    for m, n in [(9, 17), (37, 65), (51, 129)]:
+        h = (rng.random((m, n)) < 3 / m).astype(np.uint8)
+        python = BPOSDDecoder(h, backend="python", osd_method="lsd_0", max_iter=1)
+        native = (
+            BPOSDDecoder(h, backend="rust", osd_method="lsd_0", max_iter=1)
+            if _rust.tanner_lsd_kernel() is not None
+            else None
+        )
+        syndromes = (rng.integers(0, 2, size=(10, n), dtype=np.uint8) @ h.T) & 1
+        prior = rng.normal(0.5, 1.0, n)
+        probs = 1 / (1 + np.exp(prior))
+        batch = python.decode_batch(syndromes, channel_probs=probs)
+        seen_lsd = False
+        for syndrome, result in zip(syndromes, batch, strict=True):
+            direct = python.decode(syndrome, channel_probs=probs)
+            np.testing.assert_array_equal(result.correction, direct.correction)
+            np.testing.assert_array_equal(h @ result.correction & 1, syndrome)
+            if not result.syndrome_satisfied or result.used_osd:
+                pytest.fail("LSD fallback reporting is inconsistent.")
+            seen_lsd |= result.used_lsd
+            post = rng.normal(size=n)
+            expected, satisfied = python._run_lsd(syndrome, prior, post)
+            if not satisfied:
+                pytest.fail("Reachable syndrome not solved by localized elimination.")
+            if native is not None:
+                actual, valid = native._run_lsd(syndrome, prior, post)
+                if not valid:
+                    pytest.fail("Native LSD failed on a reachable syndrome.")
+                np.testing.assert_array_equal(actual, expected)
+        if not seen_lsd:
+            pytest.fail("Test did not exercise the post-BP path.")

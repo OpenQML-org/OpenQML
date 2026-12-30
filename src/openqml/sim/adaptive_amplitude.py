@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -99,6 +99,36 @@ class AdaptiveAmplitudeEstimationPlan:
         object.__setattr__(self, "batch_cost", overhead)
         for name in ("shots_per_batch", "max_queries", "max_rounds"):
             object.__setattr__(self, name, integer(getattr(self, name), name, 1))
+
+    @classmethod
+    def from_compiled_depths(
+        cls,
+        preparation_depth,
+        grover_depth,
+        *,
+        max_coherent_depth=None,
+        max_power=32,
+        **options,
+    ):
+        """Use compiled state-preparation and Grover-iteration depths as shot costs.
+
+        If the depth cap permits preparation but no Grover iteration, the
+        schedule is exactly depth-zero direct sampling. Depths must use the
+        same units and include any backend-specific routing/compilation costs.
+        This is a coherent-depth proxy, not a wall-clock or speedup guarantee.
+        """
+        preparation = integer(preparation_depth, "preparation_depth", 1)
+        grover = integer(grover_depth, "grover_depth", 1)
+        maximum = integer(max_power, "max_power")
+        if max_coherent_depth is not None:
+            ceiling = integer(max_coherent_depth, "max_coherent_depth", 1)
+            if preparation > ceiling:
+                raise ResourceError("State preparation exceeds max_coherent_depth.")
+            maximum = min(maximum, (ceiling - preparation) // grover)
+        if "costs" in options:
+            raise ValidationError("Use compiled depths or explicit costs, not both.")
+        plan = cls(max_power=maximum, **options)
+        return replace(plan, costs=tuple(preparation + power * grover for power in plan.powers))
 
     @property
     def _threshold(self):

@@ -1,6 +1,9 @@
 //! Shared CSR Tanner graph with independent, bounded message sweeps per syndrome.
 
-use std::thread;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    thread,
+};
 
 use crate::ffi::{buffer, buffer_mut};
 
@@ -471,9 +474,237 @@ pub unsafe extern "C" fn openqml_qldpc_relay(
     }
 }
 
+// Serial order-zero localized statistics decoding. Each cluster owns a
+// disjoint set of detector rows; its local column-echelon basis carries a
+// witness in fault coordinates, without materializing a dense augmented matrix.
+type Indices = BTreeSet<usize>;
+type Basis = BTreeMap<usize, (Indices, Indices)>;
+
+#[derive(Default)]
+struct LsdCluster {
+    checks: Indices,
+    residual: Indices,
+    frontier: BTreeSet<(usize, usize)>,
+    basis: Basis,
+}
+
+fn xor_sets(a: &Indices, b: &Indices) -> Indices {
+    a.symmetric_difference(b).copied().collect()
+}
+
+impl LsdCluster {
+    fn solve(&self) -> Option<Indices> {
+        let mut residual = self.residual.clone();
+        let mut faults = Indices::new();
+        while let Some(&pivot) = residual.last() {
+            let (column, witness) = self.basis.get(&pivot)?;
+            residual = xor_sets(&residual, column);
+            faults = xor_sets(&faults, witness);
+        }
+        Some(faults)
+    }
+}
+
+fn lsd_zero(
+    offsets: &[usize],
+    variables: &[usize],
+    residual: &[u8],
+    order: &[usize],
+    budget: usize,
+    correction: &mut [u8],
+) -> Result<(), i32> {
+    let (m, n) = (residual.len(), order.len());
+    if offsets.len() != m.saturating_add(1)
+        || correction.len() != n
+        || offsets.first() != Some(&0)
+        || offsets.last() != Some(&variables.len())
+        || offsets.windows(2).any(|p| p[0] > p[1])
+        || variables.iter().any(|&v| v >= n)
+        || residual.iter().any(|&s| s > 1)
+    {
+        return Err(1);
+    }
+    let base = m
+        .saturating_add(n)
+        .saturating_add(1)
+        .saturating_mul(512)
+        .saturating_add(variables.len().saturating_mul(128));
+    if base > budget {
+        return Err(2);
+    }
+    let missing = usize::MAX;
+    let mut rank = vec![missing; n];
+    for (r, &f) in order.iter().enumerate() {
+        if f >= n || rank[f] != missing {
+            return Err(1);
+        }
+        rank[f] = r;
+    }
+    let mut by_fault = vec![Vec::new(); n];
+    for row in 0..m {
+        let faults = &variables[offsets[row]..offsets[row + 1]];
+        for &f in faults {
+            if by_fault[f].last() == Some(&row) {
+                return Err(1);
+            }
+            by_fault[f].push(row);
+        }
+    }
+    let mut clusters: Vec<Option<LsdCluster>> = (0..m).map(|_| None).collect();
+    let mut owner = vec![missing; m];
+    let mut selected = vec![false; n];
+    for row in 0..m {
+        if residual[row] == 0 {
+            continue;
+        }
+        owner[row] = row;
+        let mut cluster = LsdCluster::default();
+        cluster.checks.insert(row);
+        cluster.residual.insert(row);
+        cluster.frontier.extend(
+            variables[offsets[row]..offsets[row + 1]]
+                .iter()
+                .map(|&f| (rank[f], f)),
+        );
+        clusters[row] = Some(cluster);
+    }
+    let mut fill = 0usize;
+    for root in 0..m {
+        let Some(mut cluster) = clusters[root].take() else {
+            continue;
+        };
+        while cluster.solve().is_none() {
+            let Some((_, fault)) = cluster.frontier.pop_first() else {
+                break;
+            };
+            if selected[fault] {
+                continue;
+            }
+            selected[fault] = true;
+            let mut column: Indices = by_fault[fault].iter().copied().collect();
+            for &row in &by_fault[fault] {
+                let other = owner[row];
+                if other == root {
+                    continue;
+                }
+                if other == missing {
+                    owner[row] = root;
+                    cluster.checks.insert(row);
+                    cluster.frontier.extend(
+                        variables[offsets[row]..offsets[row + 1]]
+                            .iter()
+                            .filter(|&&f| !selected[f])
+                            .map(|&f| (rank[f], f)),
+                    );
+                } else {
+                    let Some(mut merged) = clusters[other].take() else {
+                        return Err(1);
+                    };
+                    for &r in &merged.checks {
+                        owner[r] = root;
+                    }
+                    cluster.checks.append(&mut merged.checks);
+                    cluster.residual.append(&mut merged.residual);
+                    cluster.basis.append(&mut merged.basis);
+                    cluster.frontier.append(&mut merged.frontier);
+                }
+            }
+            let mut witness = Indices::from([fault]);
+            while let Some(&pivot) = column.last() {
+                if let Some((existing, combination)) = cluster.basis.get(&pivot) {
+                    column = xor_sets(&column, existing);
+                    witness = xor_sets(&witness, combination);
+                } else {
+                    fill = fill
+                        .saturating_add(column.len())
+                        .saturating_add(witness.len());
+                    if base.saturating_add(fill.saturating_mul(256)) > budget {
+                        return Err(2);
+                    }
+                    cluster.basis.insert(pivot, (column, witness));
+                    break;
+                }
+            }
+        }
+        clusters[root] = Some(cluster);
+    }
+    correction.fill(0);
+    for cluster in clusters.iter().flatten() {
+        if let Some(solution) = cluster.solve() {
+            for fault in solution {
+                correction[fault] = 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[repr(C)]
+pub struct LsdInput {
+    offsets: *const usize,
+    variables: *const usize,
+    residual: *const u8,
+    order: *const usize,
+    checks: usize,
+    edges: usize,
+    bits: usize,
+    budget: usize,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openqml_qldpc_lsd(input: *const LsdInput, correction: *mut u8) -> i32 {
+    let Some(input) = (unsafe { buffer(input, 1) }).and_then(|a| a.first()) else {
+        return 1;
+    };
+    let Some(n_offsets) = input.checks.checked_add(1) else {
+        return 1;
+    };
+    let Some(offsets) = (unsafe { buffer(input.offsets, n_offsets) }) else {
+        return 1;
+    };
+    let Some(variables) = (unsafe { buffer(input.variables, input.edges) }) else {
+        return 1;
+    };
+    let Some(residual) = (unsafe { buffer(input.residual, input.checks) }) else {
+        return 1;
+    };
+    let Some(order) = (unsafe { buffer(input.order, input.bits) }) else {
+        return 1;
+    };
+    let Some(correction) = (unsafe { buffer_mut(correction, input.bits) }) else {
+        return 1;
+    };
+    match lsd_zero(offsets, variables, residual, order, input.budget, correction) {
+        Ok(()) => 0,
+        Err(status) => status,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localized_elimination_merges_checks_and_returns_a_syndrome_witness() {
+        let mut out = [0u8; 4];
+        let offsets = [0, 2, 4, 5, 5];
+        let variables = [0, 1, 0, 2, 3];
+        let order = [0, 3, 1, 2];
+        lsd_zero(
+            &offsets,
+            &variables,
+            &[1, 1, 1, 0],
+            &order,
+            100_000,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [1, 0, 0, 1]);
+        assert_eq!(
+            lsd_zero(&offsets, &variables, &[1, 1, 1, 0], &order, 1, &mut out),
+            Err(2)
+        );
+    }
 
     #[test]
     fn relay_keeps_lowest_cost_valid_candidate() {

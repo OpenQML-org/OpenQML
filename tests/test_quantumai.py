@@ -3029,3 +3029,20 @@ def test_sld_retains_small_positive_eigenvalues_and_rejects_invalid_tangents():
         qai.bures_wasserstein_geodesic(np.diag([1.1, -0.1]), np.eye(2) / 2, 0.5)
     with pytest.raises(ValidationError, match="Hermitian"):
         qai.compute_sld_qfim_and_uhlmann(rho, np.array([[[0, 1], [0, 0]]]))
+
+
+def test_kerr_cat_truncation_and_exact_parity_sectors():
+    from openqml.quantumai import BosonicKerrCatReservoirEngine
+
+    small = BosonicKerrCatReservoirEngine(n_fock=5, kerr=1.0)
+    large = BosonicKerrCatReservoirEngine(n_fock=20, kerr=1.0)
+    for alpha in (0.0, 0.25, 1.5):
+        even, odd, splitting, gap = small.extract_cat_manifold(alpha)
+        np.testing.assert_allclose(even[1::2], 0.0)
+        np.testing.assert_allclose(odd[::2], 0.0)
+        np.testing.assert_allclose(np.linalg.norm(even), 1.0)
+        np.testing.assert_allclose(np.linalg.norm(odd), 1.0)
+        if not np.isfinite(splitting + gap):
+            pytest.fail("Non-finite spectrum.")
+        if large.coherent_tail_bound(alpha) > small.coherent_tail_bound(alpha):
+            pytest.fail("Omitted norm bound must decrease with cutoff.")

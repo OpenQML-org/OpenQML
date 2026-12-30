@@ -227,6 +227,12 @@ class _TannerRelay(Structure):
     ]
 
 
+class _TannerLsdInput(Structure):
+    _fields_ = [(name, c_void_p) for name in ("offsets", "variables", "residual", "order")] + [
+        (name, c_size_t) for name in ("checks", "edges", "bits", "budget")
+    ]
+
+
 class _TannerOutput(Structure):
     _fields_ = [(field, c_void_p) for field in ("hard", "posterior", "iterations", "converged")]
 
@@ -278,7 +284,7 @@ def _library():
             version = library.openqml_rust_abi_version
             version.argtypes = []
             version.restype = c_uint32
-            if version() != 8:
+            if version() != 9:
                 continue
         except (OSError, AttributeError):
             continue
@@ -322,6 +328,35 @@ def tanner_relay_kernel():
         "openqml_qldpc_relay",
         [POINTER(_TannerInput), POINTER(_TannerOutput), POINTER(_TannerRelay)],
     )
+
+
+@lru_cache(maxsize=1)
+def tanner_lsd_kernel():
+    return _entrypoint("openqml_qldpc_lsd", [POINTER(_TannerLsdInput), c_void_p])
+
+
+def tanner_lsd(kernel, offsets, variables, residual, order, budget):
+    offsets = _native_array(offsets, np.intp)
+    variables = _native_array(variables, np.intp)
+    residual = _native_array(residual, np.uint8)
+    order = _native_array(order, np.intp)
+    correction = np.zeros(order.size, dtype=np.uint8)
+    data = _TannerLsdInput(
+        offsets.ctypes.data,
+        variables.ctypes.data,
+        residual.ctypes.data,
+        order.ctypes.data,
+        residual.size,
+        variables.size,
+        order.size,
+        min(budget, np.iinfo(np.uintp).max),
+    )
+    status = kernel(byref(data), correction.ctypes.data)
+    if status == 1:
+        raise ValidationError("Invalid packed Tanner graph or reliability order for LSD.")
+    if status:
+        raise ResourceError("Rust LSD workspace exceeds available memory.")
+    return correction
 
 
 def tanner_decode(

@@ -116,7 +116,15 @@ def _worker(rank, directory, size, cuda):
                 q.Hamiltonian((q.PauliString("ZZZZZ", 0.3), q.PauliString("XIIII", -0.2))),
             ),
         )
-        plan = DistributedTensorPlan(c, obs, size, hardware(), rematerialize=True)
+        plan = DistributedTensorPlan(
+            c,
+            obs,
+            size,
+            hardware(),
+            rematerialize=True,
+            overlap_communication=size != 3,
+            slices_per_rank=2 if size == 3 else 1,
+        )
         if size == 3:
             assert plan.strategy == "slices"
             assert min(plan.to_dict()["task_counts"]) > 0
@@ -476,3 +484,24 @@ def test_autocast_contract_legacy_and_current():
     assert _torch_autocast_dtype(torch, "cpu") is None
     with torch.autocast("cpu", dtype=torch.bfloat16):
         assert _torch_autocast_dtype(torch, "cpu") == torch.bfloat16
+
+
+def test_distributed_fine_slice_preferences_and_async_contract():
+    c, obs = circuit(), (q.PauliString("XYZXZ"),)
+    base = DistributedTensorPlan(c, obs, 3, hardware())
+    fine = DistributedTensorPlan(c, obs, 3, hardware(), slices_per_rank=4)
+    if sum(fine.to_dict()["task_counts"]) < 12:
+        pytest.fail("Planner did not create the requested extra slice tasks.")
+    if sum(fine.to_dict()["task_counts"]) <= sum(base.to_dict()["task_counts"]):
+        pytest.fail("Planner did not improve slice granularity.")
+    auto = DistributedTensorPlan(c, obs, 4, hardware(), slices_per_rank=2)
+    if auto.strategy != "slices":
+        pytest.fail("Explicit slice granularity was ignored.")
+    with pytest.raises(q.ValidationError, match="requires slice"):
+        DistributedTensorPlan(c, obs, 4, hardware(), strategy="tensor", slices_per_rank=2)
+    with pytest.raises(q.ValidationError, match="requires tensor"):
+        DistributedTensorPlan(c, obs, 3, hardware(), overlap_communication=True)
+    sync = DistributedTensorPlan(c, obs, 4, hardware())
+    async_plan = DistributedTensorPlan(c, obs, 4, hardware(), overlap_communication=True)
+    if sync._layout_digest == async_plan._layout_digest:
+        pytest.fail("Collective scheduling mode missing from agreement fingerprint.")

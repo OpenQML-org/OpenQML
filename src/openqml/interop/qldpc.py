@@ -8,6 +8,7 @@ and syndrome extraction circuit compilation to OpenQML native IR.
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -895,6 +896,103 @@ class BPOSDResult:
     osd_order: int
     llr_posterior: np.ndarray
     weight: int
+    used_lsd: bool = False
+
+
+@dataclass
+class _LsdCluster:
+    checks: set[int]
+    residual: set[int]
+    frontier: list[tuple[int, int]]
+    basis: dict[int, tuple[set[int], set[int]]]
+
+    def solve(self):
+        remaining = self.residual.copy()
+        faults: set[int] = set()
+        while remaining:
+            pair = self.basis.get(max(remaining))
+            if pair is None:
+                return None
+            column, witness = pair
+            remaining ^= column
+            faults ^= witness
+        return faults
+
+
+def _lsd_zero(offsets, variables, residual, order, budget):
+    """Serial localized GF(2) column growth over disjoint check clusters."""
+    m, n = residual.size, order.size
+    # Frontier entries, ownership, sparse adjacency, and cluster metadata.
+    base = 512 * (m + n + 1) + 128 * variables.size
+    if base > budget:
+        raise ResourceError("LSD graph workspace exceeds available memory.")
+    by_fault: list[list[int]] = [[] for _ in range(n)]
+    by_check = []
+    for row in range(m):
+        checks = variables[offsets[row] : offsets[row + 1]].tolist()
+        by_check.append(checks)
+        for fault in checks:
+            by_fault[fault].append(row)
+    rank = np.empty(n, dtype=np.intp)
+    rank[order] = np.arange(n, dtype=np.intp)
+    owner = [-1] * m
+    selected = bytearray(n)
+    clusters = {}
+    for row in np.flatnonzero(residual).tolist():
+        owner[row] = row
+        frontier = [(int(rank[f]), f) for f in by_check[row]]
+        heapq.heapify(frontier)
+        clusters[row] = _LsdCluster({row}, {row}, frontier, {})
+    fill = 0
+    for root in list(clusters):
+        cluster = clusters.get(root)
+        if cluster is None:
+            continue
+        while cluster.solve() is None and cluster.frontier:
+            _, fault = heapq.heappop(cluster.frontier)
+            if selected[fault]:
+                continue
+            selected[fault] = 1
+            column = set(by_fault[fault])
+            for row in by_fault[fault]:
+                other = owner[row]
+                if other == root:
+                    continue
+                if other == -1:
+                    owner[row] = root
+                    cluster.checks.add(row)
+                    for f in by_check[row]:
+                        if not selected[f]:
+                            heapq.heappush(cluster.frontier, (int(rank[f]), f))
+                else:
+                    # Old clusters have disjoint check ownership, so their
+                    # pivot rows cannot collide. Only the new column needs elimination.
+                    merged = clusters.pop(other)
+                    for r in merged.checks:
+                        owner[r] = root
+                    cluster.checks.update(merged.checks)
+                    cluster.residual.update(merged.residual)
+                    cluster.basis.update(merged.basis)
+                    cluster.frontier.extend(merged.frontier)
+                    heapq.heapify(cluster.frontier)
+            witness = {fault}
+            while column:
+                pivot = max(column)
+                pair = cluster.basis.get(pivot)
+                if pair is None:
+                    fill += len(column) + len(witness)
+                    if base + 256 * fill > budget:
+                        raise ResourceError("LSD GF(2) fill exceeds available memory.")
+                    cluster.basis[pivot] = column, witness
+                    break
+                column ^= pair[0]
+                witness ^= pair[1]
+    correction = np.zeros(n, dtype=np.uint8)
+    for cluster in clusters.values():
+        solution = cluster.solve()
+        if solution is not None:
+            correction[list(solution)] = 1
+    return correction
 
 
 @dataclass(frozen=True)
@@ -1002,7 +1100,10 @@ class BPOSDDecoder:
     and passes final marginals forward. relay_iterations specifies the limits
     per leg (default max_iter); relay_solutions controls how many successful
     legs are sought before selecting the lowest original channel cost.
-    OSD remains the fallback if no leg finds a valid correction.
+    OSD remains the default fallback if no leg finds a valid correction.
+    Set osd_method="lsd_0" for serial reliability-ordered localized GF(2)
+    cluster growth instead of a global dense elimination. This is order zero,
+    not a minimum-weight or higher-order LSD search.
     """
 
     def __init__(
@@ -1038,8 +1139,14 @@ class BPOSDDecoder:
             raise ValidationError(
                 f"bp_method must be 'min_sum' or 'sum_product'; got {bp_method!r}."
             )
-        if not isinstance(osd_method, str) or osd_method not in {"osd_0", "osd_cs"}:
-            raise ValidationError(f"osd_method must be 'osd_0' or 'osd_cs'; got {osd_method!r}.")
+        if not isinstance(osd_method, str) or osd_method not in {"osd_0", "osd_cs", "lsd_0"}:
+            raise ValidationError(
+                f"osd_method must be 'osd_0', 'osd_cs' or 'lsd_0'; got {osd_method!r}."
+            )
+        if osd_method == "lsd_0" and osd_order_i:
+            raise ValidationError("lsd_0 requires osd_order=0.")
+        if osd_method == "lsd_0" and backend == "rust" and _rust.tanner_lsd_kernel() is None:
+            raise BackendError("The requested Rust LSD decoder is unavailable.")
         if isinstance(ms_scaling_factor, bool) or not isinstance(
             ms_scaling_factor, (int, float, np.integer, np.floating)
         ):
@@ -1509,6 +1616,30 @@ class BPOSDDecoder:
                 q = np.clip(posterior[keep][:, edge_vars] - r[keep], -50.0, 50.0)
         return hard_out, conv_out, iters_out, post_out
 
+    def _run_lsd(self, syndrome, prior_llr, posterior_llr):
+        # Shift by the independent prior MAP assignment: a negative prior
+        # indicates a more-likely-than-not fault, not an invalid probability.
+        baseline = (prior_llr < 0).astype(np.uint8)
+        residual = syndrome ^ self._syndrome_fast(baseline)
+        order = np.argsort(np.where(baseline, -posterior_llr, posterior_llr), kind="stable")
+        budget = resolve_memory_budget_bytes()
+        kernel = _rust.tanner_lsd_kernel() if self.backend == "rust" else None
+        if kernel is not None:
+            flips = _rust.tanner_lsd(
+                kernel, self._check_ptr, self._edge_vars, residual, order, budget
+            )
+        elif self._backend == "rust":
+            raise BackendError("The requested Rust LSD decoder is unavailable.")
+        else:
+            flips = _lsd_zero(self._check_ptr, self._edge_vars, residual, order, budget)
+        correction = baseline ^ flips
+        return correction, bool(np.array_equal(self._syndrome_fast(correction), syndrome))
+
+    def _postprocess(self, syndrome, prior, posterior):
+        if self._osd_method == "lsd_0":
+            return self._run_lsd(syndrome, prior, posterior)
+        return self._run_osd(syndrome, prior, posterior)
+
     def _run_osd(
         self,
         syndrome: np.ndarray,
@@ -1640,12 +1771,13 @@ class BPOSDDecoder:
                 weight=int(np.sum(bp_corr)),
             )
 
-        osd_corr, satisfied = self._run_osd(syn, prior_llr, posterior)
-        effective_order = 0 if self._osd_method == "osd_0" else self._osd_order
+        osd_corr, satisfied = self._postprocess(syn, prior_llr, posterior)
+        effective_order = self._osd_order if self._osd_method == "osd_cs" else 0
         return BPOSDResult(
             correction=osd_corr,
             converged_bp=False,
-            used_osd=True,
+            used_osd=self._osd_method != "lsd_0",
+            used_lsd=self._osd_method == "lsd_0",
             syndrome_satisfied=satisfied,
             iterations=iters,
             osd_order=effective_order,
@@ -1703,7 +1835,7 @@ class BPOSDDecoder:
                 syn_batch[active_indices], prior_llr
             )
             bp_weights = bp_corrs.sum(axis=1)
-            effective_order = 0 if self._osd_method == "osd_0" else self._osd_order
+            effective_order = self._osd_order if self._osd_method == "osd_cs" else 0
             for local_i, global_i in enumerate(active_indices.tolist()):
                 if bp_convs[local_i]:
                     corr = bp_corrs[local_i]
@@ -1719,11 +1851,12 @@ class BPOSDDecoder:
                     )
                 else:
                     post = bp_posts[local_i]
-                    osd_corr, satisfied = self._run_osd(syn_batch[global_i], prior_llr, post)
+                    osd_corr, satisfied = self._postprocess(syn_batch[global_i], prior_llr, post)
                     results[global_i] = BPOSDResult(
                         correction=osd_corr,
                         converged_bp=False,
-                        used_osd=True,
+                        used_osd=self._osd_method != "lsd_0",
+                        used_lsd=self._osd_method == "lsd_0",
                         syndrome_satisfied=satisfied,
                         iterations=int(bp_iters[local_i]),
                         osd_order=effective_order,

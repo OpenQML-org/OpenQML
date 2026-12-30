@@ -424,6 +424,18 @@ inputs, not hardware detection or performance guarantees. Work is reported by
 rank; a job with insufficient independent tasks may legitimately leave
 some ranks without contractions.
 
+When constructing `DistributedTensorPlan` directly, set
+`slices_per_rank` above one to ask for finer independent tasks before
+weighted partitioning. The memory, work and maximum-slice budgets still
+apply. On binary tensor meshes, `overlap_communication=True` submits the
+two operand layout requests asynchronously before local matrix preparation;
+data-dependent operations wait for their own inputs. Both options enter
+the rank-agreement fingerprint. This opt-in scheduling is not an NVSHMEM
+implementation and does not guarantee concurrent device execution.
+NVIDIA CUDA/NCCL remains the primary accelerator path. Other registered
+device/transport pairs are supplementary and must support the operations
+used by the selected strategy.
+
 Slices are evaluated with rank-local tensors and combined with one
 readout reduction across the mesh axes. For replicated training inputs and
 identical losses, each rank receives the full first-order gradient: output

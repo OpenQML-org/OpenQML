@@ -428,3 +428,12 @@ CUDA capability checks pass; other admitted devices use tensor operations.
 Explicit accelerator requests do not silently substitute CPU execution. This
 path does not imply support on devices without complex128 or a free-memory
 query; these devices require a separate numerical or memory contract.
+
+
+The truncated Kerr-cat engine accepts any Fock dimension that contains both
+parity sectors and an excited level, subject to the memory budget.
+`coherent_tail_bound(alpha)` bounds the omitted ideal reference-cat
+probability; it does not bound detuned eigenvalue errors. Choose the cutoff
+for the requested amplitude and accuracy. The cat eigenvectors are obtained
+in separate even and odd parity sectors to avoid accidental mixing near
+degeneracy.

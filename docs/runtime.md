@@ -179,6 +179,17 @@ follows the memory-assisted BP construction in
 budgets belong to the caller, not to a particular code family. The default
 without a schedule retains ordinary BP.
 
+For an order-zero localized fallback, set `osd_method="lsd_0"` with
+`osd_order=0`. After BP or relay sweeps fail, the decoder grows detector
+clusters in posterior-reliability order, merges intersecting regions and
+maintains a sparse GF(2) column basis with fault witnesses. This serial
+variant of [localized statistics decoding](https://arxiv.org/abs/2406.18655)
+uses the Rust implementation when available, with a Python fallback for
+portable installations. The decoder independently checks the returned
+syndrome; `used_lsd` distinguishes this path from `used_osd`. The memory
+policy admits graph storage and elimination fill. It is not a minimum-weight
+guarantee or the parallel on-the-fly factorization implementation in the paper.
+
 For independent binary faults with known logical effects, supply
 `logical_observables=L` alongside the detector matrix `H`. Both matrices
 must have one column per fault (for a CSS X-error decoder, use `code.hz`

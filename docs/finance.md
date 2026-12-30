@@ -43,6 +43,17 @@ The risk estimator can evaluate cumulative probabilities and excess loss through
 
 These formulations define the numerical problem rather than guaranteeing a speedup. Actual runtime and oracle cost depend on scenario representation and circuit depth plus readout budget and execution backend.
 
+When compiled preparation and Grover-iteration depths are available,
+`AdaptiveAmplitudeEstimationPlan.from_compiled_depths` assigns shot cost
+`D_A + m * D_Q` to power `m`. Supply an optional `max_coherent_depth`
+to disallow longer circuits. If only preparation fits, the same confidence
+sequence runs on direct sampling at power zero. Pass the plan to the
+existing payoff-estimation interface. On the resulting amplitude estimate,
+`depth_weighted_cost(D_A, D_Q)` reports the sum of shot-weighted depths.
+This is a compiled-depth proxy, not a runtime estimate. The importance of
+coherent depth alongside query counts is discussed in
+[The Cost of Local Readout in Amplitude-Encoded Quantum Simulations](https://arxiv.org/abs/2612.35380).
+
 ### Jump-diffusion and variance swaps
 
 `QuantumJumpDiffusionPricer` and `QuantumVarianceSwapPricer` select the

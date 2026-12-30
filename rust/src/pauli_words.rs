@@ -54,13 +54,38 @@ pub(crate) fn diagonal(word: &[u64]) -> bool {
     word.iter().step_by(2).all(|&x| x == 0)
 }
 
-pub(crate) fn anticommutes(a: &[u64], b: &[u64]) -> bool {
+fn symplectic_scalar(a: &[u64], b: &[u64]) -> u64 {
     a.chunks_exact(2)
         .zip(b.chunks_exact(2))
         .fold(0, |parity, (a, b)| parity ^ (a[0] & b[1]) ^ (a[1] & b[0]))
-        .count_ones()
-        & 1
-        != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn symplectic_avx2(a: &[u64], b: &[u64]) -> u64 {
+    use std::arch::x86_64::*;
+    let end = a.len().min(b.len()) / 4 * 4;
+    let mut accum = _mm256_setzero_si256();
+    // Four interleaved words are two independent (X, Z) blocks.
+    for i in (0..end).step_by(4) {
+        // Bounds are guaranteed by end; the slices need not be aligned.
+        let va = unsafe { _mm256_loadu_si256(a.as_ptr().add(i).cast()) };
+        let vb = unsafe { _mm256_loadu_si256(b.as_ptr().add(i).cast()) };
+        let cross = _mm256_and_si256(va, _mm256_shuffle_epi32::<0x4e>(vb));
+        accum = _mm256_xor_si256(accum, cross);
+    }
+    let mut words = [0u64; 4];
+    unsafe { _mm256_storeu_si256(words.as_mut_ptr().cast(), accum) };
+    words.into_iter().fold(0, |p, x| p ^ x) ^ symplectic_scalar(&a[end..], &b[end..])
+}
+
+pub(crate) fn anticommutes(a: &[u64], b: &[u64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len()) >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // Runtime feature detection is required for portable wheels.
+        return unsafe { symplectic_avx2(a, b) }.count_ones() & 1 != 0;
+    }
+    symplectic_scalar(a, b).count_ones() & 1 != 0
 }
 
 pub(crate) struct WordArena {
@@ -173,6 +198,26 @@ impl WordArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symplectic_parity_matches_scalar_at_every_word_boundary() {
+        for blocks in 1..=33 {
+            let a: Vec<u64> = (0..2 * blocks)
+                .map(|i| (i as u64 + 1).wrapping_mul(0xd6e8feb86659fd93))
+                .collect();
+            let b: Vec<u64> = a
+                .iter()
+                .enumerate()
+                .map(|(i, x)| x.rotate_left(i as u32 + 1))
+                .collect();
+            let expected = symplectic_scalar(&a, &b);
+            assert_eq!(anticommutes(&a, &b), expected.count_ones() & 1 != 0);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                assert_eq!(unsafe { symplectic_avx2(&a, &b) }, expected);
+            }
+        }
+    }
 
     #[test]
     fn distinct_masks_with_equal_fingerprints_keep_their_own_indices() {

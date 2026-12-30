@@ -929,8 +929,8 @@ class PauliPropagationPlan:
                 ix_arr = np.empty((n_init, n_words), dtype=np.uint64)
                 iz_arr = np.empty((n_init, n_words), dtype=np.uint64)
                 for row_i, (xm, zm) in enumerate(self._init_map):
-                    ix_arr[row_i] = np.frombuffer(xm.to_bytes(n_bytes, "little"), dtype=np.uint64)
-                    iz_arr[row_i] = np.frombuffer(zm.to_bytes(n_bytes, "little"), dtype=np.uint64)
+                    ix_arr[row_i] = np.frombuffer(xm.to_bytes(n_bytes, "little"), dtype="<u8")
+                    iz_arr[row_i] = np.frombuffer(zm.to_bytes(n_bytes, "little"), dtype="<u8")
                 self._init_x_u64 = np.ascontiguousarray(ix_arr)
                 self._init_z_u64 = np.ascontiguousarray(iz_arr)
             self._init_c_f64 = np.fromiter(self._init_map.values(), dtype=np.float64, count=n_init)
