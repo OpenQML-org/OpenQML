@@ -25,6 +25,7 @@ from ..errors import MissingDependencyError, NumericalError, ResourceError, Vali
 from ..ir.core import Circuit, CircuitBuilder
 from ..ir.observables import Hamiltonian, PauliString, _pauli_sites, _pauli_terms
 from ..ir.parameters import Parameter
+from ..runtime.environment import _torch_autocast_dtype
 from ..sim._mps import (
     MPSBackend,
     MPSEntanglementReport,
@@ -1714,23 +1715,9 @@ def _get_torch_mps_layer_fn():
         device_type = x.device.type
         if device_type not in ("cpu", "cuda") or out_dtype == torch.float64:
             return out_dtype
-        try:
-            autocast_on = bool(torch.is_autocast_enabled(device_type))
-        except TypeError:
-            autocast_on = bool(
-                torch.is_autocast_cpu_enabled()
-                if device_type == "cpu"
-                else torch.is_autocast_enabled()
-            )
-        if autocast_on:
-            try:
-                out_dtype = torch.get_autocast_dtype(device_type)
-            except AttributeError:
-                out_dtype = (
-                    torch.get_autocast_cpu_dtype()
-                    if device_type == "cpu"
-                    else torch.get_autocast_gpu_dtype()
-                )
+        autocast_dtype = _torch_autocast_dtype(torch, device_type)
+        if autocast_dtype is not None:
+            out_dtype = autocast_dtype
         return out_dtype
 
     class _MPSHVPFunction(torch.autograd.Function):

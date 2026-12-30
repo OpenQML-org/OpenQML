@@ -6,8 +6,10 @@ import hashlib
 import math
 import os
 import threading
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import accumulate
 
 import numpy as np
 
@@ -40,13 +42,12 @@ def _global_peer(dist, group, local_rank: int) -> int:
     return int(dist.get_global_rank(group, int(local_rank)))
 
 
+def _positive_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 def _is_power_of_two(value: int) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and value >= 1
-        and (value & (value - 1)) == 0
-    )
+    return _positive_int(value) and (value & (value - 1)) == 0
 
 
 def _shards_as_matrix(shards: Sequence[np.ndarray]) -> np.ndarray:
@@ -708,7 +709,8 @@ class NodeTopologyConfig:
     Without membership or explicit counts, use one node and one rank.
     Bandwidth estimates require caller-calibrated rates. max_memory_mb caps
     the modeled workspace in the current process: total state for in-process
-    execution, local shard workspace for distributed ranks.
+    execution, local shard workspace for distributed ranks. Unequal rank_tiles
+    specify contiguous tile counts in group-rank order with a power-of-two sum.
     """
 
     n_nodes: int | None = None
@@ -720,21 +722,22 @@ class NodeTopologyConfig:
     max_qubits: int | None = None
     max_memory_mb: float | None = None
     rank_nodes: tuple[int, ...] | None = None
+    rank_tiles: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.rank_nodes is None:
             n_nodes = 1 if self.n_nodes is None else self.n_nodes
             ranks_per_node = 1 if self.ranks_per_node is None else self.ranks_per_node
-            if not _is_power_of_two(n_nodes):
-                raise ValidationError("n_nodes must be a positive power of 2.")
-            if not _is_power_of_two(ranks_per_node):
-                raise ValidationError("ranks_per_node must be a positive power of 2.")
+            if not _positive_int(n_nodes):
+                raise ValidationError("n_nodes must be a positive integer.")
+            if not _positive_int(ranks_per_node):
+                raise ValidationError("ranks_per_node must be a positive integer.")
         else:
             if not isinstance(self.rank_nodes, (tuple, list)):
                 raise ValidationError("rank_nodes must be a sequence of integer node identifiers.")
             nodes = tuple(self.rank_nodes)
-            if not _is_power_of_two(len(nodes)):
-                raise ValidationError("rank_nodes must describe a power-of-two total rank count.")
+            if not nodes:
+                raise ValidationError("rank_nodes must describe at least one rank.")
             labels: dict[int, int] = {}
             counts: dict[int, int] = {}
             members = []
@@ -761,6 +764,27 @@ class NodeTopologyConfig:
             object.__setattr__(self, "rank_nodes", tuple(members))
         object.__setattr__(self, "n_nodes", n_nodes)
         object.__setattr__(self, "ranks_per_node", ranks_per_node)
+        # The state is partitioned into binary logical tiles, not binary physical
+        # ranks. Keep the original one-tile fast path for uniform binary layouts.
+        tiles = self.rank_tiles
+        size = self.total_ranks
+        if tiles is None and not _is_power_of_two(size):
+            count = 1 << (size - 1).bit_length()
+            base, remainder = divmod(count, size)
+            tiles = tuple(base + int(r < remainder) for r in range(size))
+        elif tiles is not None:
+            if not isinstance(tiles, (tuple, list)) or len(tiles) != size:
+                raise ValidationError("rank_tiles must contain one tile count per rank.")
+            tiles = tuple(tiles)
+            if not all(_positive_int(t) for t in tiles) or not _is_power_of_two(sum(tiles)):
+                raise ValidationError(
+                    "rank_tiles must be positive integers with a power-of-two sum."
+                )
+            # Equal allocations are equivalent to one tile per rank; retaining
+            # extra tile axes would unnecessarily restrict circuit widths.
+            if len(set(tiles)) == 1:
+                tiles = None
+        object.__setattr__(self, "rank_tiles", tiles)
         for name in ("bandwidth_intra_gbps", "bandwidth_inter_gbps"):
             value = getattr(self, name)
             if value is not None and (
@@ -801,7 +825,8 @@ class NodeTopologyConfig:
 
         Supply rank_nodes in group-rank order for uneven or noncontiguous nodes.
         Without it, use uniform node-contiguous ranks_per_node (LOCAL_WORLD_SIZE
-        for the default group). Only the total rank count must be a power of two.
+        for the default group). Nonbinary groups receive balanced logical tiles;
+        pass rank_tiles for an explicit capacity-weighted allocation.
         This method does not discover host membership or perform collectives.
         """
         import torch.distributed as dist
@@ -821,8 +846,8 @@ class NodeTopologyConfig:
                     ranks_per_node = int(value)
                 except ValueError as exc:
                     raise ValidationError("LOCAL_WORLD_SIZE must be an integer.") from exc
-        if not _is_power_of_two(ranks_per_node):
-            raise ValidationError("Provide a positive power-of-two ranks_per_node.")
+        if not _positive_int(ranks_per_node):
+            raise ValidationError("Provide a positive integer ranks_per_node.")
         if world_size < ranks_per_node or world_size % ranks_per_node:
             raise ValidationError("The process group must contain whole, uniform nodes.")
         return cls(
@@ -840,7 +865,7 @@ class NodeTopologyConfig:
 
     @property
     def local_rank_bits(self) -> int | None:
-        if self.ranks_per_node is None:
+        if self.ranks_per_node is None or self.rank_tiles is not None:
             return None
         if self.rank_nodes is not None and any(
             node != rank // self.ranks_per_node for rank, node in enumerate(self.rank_nodes)
@@ -859,8 +884,24 @@ class NodeTopologyConfig:
         return tuple(counts)
 
     @property
-    def total_rank_bits(self) -> int:
+    def total_rank_bits(self) -> int | None:
+        """Physical rank bits, only for equal binary state shards."""
+        if self.rank_tiles is not None:
+            return None
         return self.total_ranks.bit_length() - 1
+
+    @property
+    def rank_tile_counts(self) -> tuple[int, ...]:
+        return self.rank_tiles or (1,) * self.total_ranks
+
+    @property
+    def tile_bits(self) -> int:
+        return sum(self.rank_tile_counts).bit_length() - 1
+
+    @property
+    def tile_offsets(self) -> tuple[int, ...]:
+        """Contiguous logical tile boundaries in process-group rank order."""
+        return (0, *accumulate(self.rank_tile_counts))
 
     @property
     def total_ranks(self) -> int:
@@ -883,7 +924,11 @@ class AllToAllExchangeStats:
 
 @dataclass(frozen=True)
 class MultiNodeSimReport:
-    """Execution and memory report for MultiNodeStateSimulator."""
+    """State allocation and communication report.
+
+    memory_per_rank_bytes is the calling rank's state size; rank_state_bytes
+    enumerates every participating rank's state allocation in rank order.
+    """
 
     n_qubits: int
     n_nodes: int
@@ -892,6 +937,7 @@ class MultiNodeSimReport:
     exchange_stats: AllToAllExchangeStats
     memory_per_rank_bytes: int
     node_rank_counts: tuple[int, ...] = ()
+    rank_state_bytes: tuple[int, ...] = ()
 
 
 def _estimate_comm_ms(
@@ -1073,6 +1119,7 @@ def _distributed_signature(circuit, resolved, topology, restore_order):
                 topology.n_nodes,
                 topology.ranks_per_node,
                 topology.rank_nodes,
+                topology.rank_tiles,
                 topology.bandwidth_intra_gbps,
                 topology.bandwidth_inter_gbps,
                 topology.dtype,
@@ -1187,6 +1234,193 @@ def _distributed_apply_gate_rank(
         result.add_(blocks[rank_index, :, rank_index ^ offset, :] @ input_block)
     output = result.reshape((2,) * local_qubits).permute(inverse).contiguous().reshape(-1)
     return output, intra_rounds, inter_rounds, intra_bytes, inter_bytes
+
+
+def _xor_intervals(start: int, stop: int, flip: int):
+    """Sorted disjoint intervals representing {i ^ flip : start <= i < stop}."""
+    intervals = []
+    while start < stop:
+        size = 1 << ((stop - start).bit_length() - 1)
+        if start:
+            size = min(size, start & -start)
+        mapped = (start ^ flip) & -size
+        intervals.append((mapped, mapped + size))
+        start += size
+    return sorted(intervals)
+
+
+def _exchange_rank_tiles(tiles, flip: int, topology: NodeTopologyConfig, group=None):
+    """Route the XOR partner of each local tile using only point-to-point slices.
+
+    Dyadic intervals describe transfers without constructing a table of all tile
+    IDs. The sender and receiver independently derive the same source ordering.
+    """
+    import torch
+    import torch.distributed as dist
+
+    if not flip:
+        return tiles, 0, 0, 0, 0
+    rank = dist.get_rank(group=group)
+    offsets = topology.tile_offsets
+    own_start = offsets[rank]
+    nodes = topology.rank_nodes
+    if nodes is None:
+        nodes = tuple(r // topology.ranks_per_node for r in range(topology.total_ranks))
+    tile_bytes = tiles.shape[1] * tiles.element_size()
+    sends = {}
+    receives = {}
+    result = torch.empty_like(tiles)
+    intra_bytes = inter_bytes = 0
+
+    def place(start, stop, values):
+        positions = (torch.arange(start, stop, device=tiles.device) ^ flip) - own_start
+        result.index_copy_(0, positions, values)
+
+    for destination in range(topology.total_ranks):
+        for start, stop in _xor_intervals(offsets[destination], offsets[destination + 1], flip):
+            source = bisect_right(offsets, start) - 1
+            while start < stop:
+                end = min(stop, offsets[source + 1])
+                if source == destination:
+                    if rank == source:
+                        place(start, end, tiles[start - own_start : end - own_start])
+                else:
+                    payload = (end - start) * tile_bytes
+                    if nodes[source] == nodes[destination]:
+                        intra_bytes += payload
+                    else:
+                        inter_bytes += payload
+                    if rank == source:
+                        sends.setdefault(destination, []).append(
+                            tiles[start - own_start : end - own_start]
+                        )
+                    elif rank == destination:
+                        buf = torch.empty(
+                            (end - start, tiles.shape[1]), dtype=tiles.dtype, device=tiles.device
+                        )
+                        receives.setdefault(source, []).append((start, end, buf))
+                start = end
+                source += 1
+
+    exchanges = []
+    for peer_rank in sorted(sends.keys() | receives.keys()):
+        peer = _global_peer(dist, group, peer_rank)
+        for buf in sends.get(peer_rank, ()):
+            exchanges.append(dist.P2POp(dist.isend, torch.view_as_real(buf), peer, group=group))
+        for _, _, buf in receives.get(peer_rank, ()):
+            exchanges.append(dist.P2POp(dist.irecv, torch.view_as_real(buf), peer, group=group))
+    if exchanges:
+        for req in dist.batch_isend_irecv(exchanges):
+            req.wait()
+    for transfers in receives.values():
+        for start, end, buf in transfers:
+            place(start, end, buf)
+    return result, int(intra_bytes > 0), int(inter_bytes > 0), intra_bytes, inter_bytes
+
+
+def _distributed_apply_gate_tiles(local_shard, matrix, wires, n, topology, group=None):
+    """Contract gate blocks over logical tile bits on unequal physical shards."""
+    import torch
+    import torch.distributed as dist
+
+    tile_bits = topology.tile_bits
+    local_qubits = n - tile_bits
+    rank_axes = tuple(i for i, wire in enumerate(wires) if wire < tile_bits)
+    local_axes = tuple(i for i, wire in enumerate(wires) if wire >= tile_bits)
+    masks = tuple(1 << (tile_bits - 1 - wires[i]) for i in rank_axes)
+    local_wires = tuple(wires[i] - tile_bits for i in local_axes)
+    rank_dim, gate_dim = 1 << len(masks), 1 << len(local_wires)
+    spectator_dim = 1 << (local_qubits - len(local_wires))
+    k = len(wires)
+    axes = rank_axes + local_axes
+    blocks = (
+        matrix.reshape((2,) * (2 * k))
+        .permute(axes + tuple(k + i for i in axes))
+        .reshape(rank_dim, gate_dim, rank_dim, gate_dim)
+    )
+    count = local_shard.numel() >> local_qubits
+    tiles = local_shard.reshape(count, 1 << local_qubits)
+    perm = local_wires + tuple(i for i in range(local_qubits) if i not in local_wires)
+    inverse = tuple(sorted(range(local_qubits), key=perm.__getitem__))
+    tile_shape = (count,) + (2,) * local_qubits
+    batched_perm = (0,) + tuple(i + 1 for i in perm)
+    batched_inverse = (0,) + tuple(i + 1 for i in inverse)
+
+    def reorder(values):
+        return (
+            values.reshape(tile_shape).permute(batched_perm).reshape(count, gate_dim, spectator_dim)
+        )
+
+    if not masks:
+        out = reorder(tiles).transpose(1, 2) @ blocks[0, :, 0, :].T
+        result = out.transpose(1, 2)
+        stats = (0, 0, 0, 0)
+    else:
+        rank = dist.get_rank(group=group)
+        lo = topology.tile_offsets[rank]
+        ids = torch.arange(lo, lo + count, device=tiles.device)
+        gate_ids = torch.zeros_like(ids)
+        for mask in masks:
+            gate_ids = (gate_ids << 1) | ((ids & mask) != 0).to(ids.dtype)
+        # Group tiles that use the same matrix block; never replicate a dense
+        # gate matrix per tile.
+        groups = []
+        for gate_id in range(rank_dim):
+            indices = torch.nonzero(gate_ids == gate_id, as_tuple=True)[0]
+            if indices.numel():
+                groups.append((gate_id, indices))
+        result = torch.zeros(
+            (count, gate_dim, spectator_dim), dtype=tiles.dtype, device=tiles.device
+        )
+        totals = [0, 0, 0, 0]
+        for offset in range(rank_dim):
+            flip = sum(mask for i, mask in enumerate(masks) if offset & (rank_dim >> (i + 1)))
+            partner, *stats = _exchange_rank_tiles(tiles, flip, topology, group)
+            totals = [a + b for a, b in zip(totals, stats, strict=True)]
+            inputs = reorder(partner)
+            for gate_id, indices in groups:
+                block = blocks[gate_id, :, gate_id ^ offset, :]
+                values = inputs.index_select(0, indices).transpose(1, 2) @ block.T
+                updated = result.index_select(0, indices) + values.transpose(1, 2)
+                result.index_copy_(0, indices, updated)
+        stats = totals
+    output = result.reshape(tile_shape).permute(batched_inverse).contiguous().reshape(-1)
+    return output, *stats
+
+
+def _distributed_pauli_tiles(local_shard, word, topology, group=None):
+    """Pauli readout on uneven shards using XOR routing and factored phases."""
+    import torch
+    import torch.distributed as dist
+
+    bits = topology.tile_bits
+    width = len(word) - bits
+    tiles = local_shard.reshape(-1, 1 << width)
+    rank = dist.get_rank(group=group)
+    lo = topology.tile_offsets[rank]
+
+    def flip_mask(chars):
+        return sum(1 << (len(chars) - i - 1) for i, ch in enumerate(chars) if ch in "XY")
+
+    def phases(ids, chars):
+        phase = torch.ones(ids.shape, dtype=tiles.dtype, device=tiles.device)
+        for i, ch in enumerate(chars):
+            if ch in "YZ":
+                bit = (ids >> (len(chars) - i - 1)) & 1
+                if ch == "Y":
+                    phase = torch.where(bit == 1, 1j * phase, -1j * phase)
+                else:
+                    phase = torch.where(bit == 1, -phase, phase)
+        return phase
+
+    partner, *stats = _exchange_rank_tiles(tiles, flip_mask(word[:bits]), topology, group)
+    local_ids = torch.arange(tiles.shape[1], device=tiles.device)
+    local_flip = flip_mask(word[bits:])
+    ket = partner[:, local_ids ^ local_flip] if local_flip else partner
+    local_phases = phases(local_ids, word[bits:])
+    tile_phases = phases(torch.arange(lo, lo + tiles.shape[0], device=tiles.device), word[:bits])
+    dot = ((tiles.conj() * ket * local_phases).sum(dim=1) * tile_phases).sum()
+    return dot.real, *stats
 
 
 def _distributed_permute_rank(
@@ -1399,23 +1633,30 @@ class MultiNodeStateSimulator:
         *,
         distributed_rank: bool = False,
         device_memory_bytes: int | None = None,
+        rank: int | None = None,
     ) -> tuple[int, int, int, int, int]:
-        from ..compute.kernel import check_qubit_memory_budget
+        from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
 
-        rank_bits = self.topology.total_rank_bits
+        tiled = self.topology.rank_tiles is not None
+        if tiled and not distributed_rank:
+            raise ValidationError(
+                "Unequal rank shards require run_distributed_rank or run_distributed."
+            )
+        rank_bits = self.topology.tile_bits
         # Explicit membership drives communication accounting for non-prefix layouts.
         node_bits = self.topology.node_bits or 0
         local_rank_bits = rank_bits - node_bits
         if rank_bits > num_qubits:
             raise ValidationError(
-                f"Total rank bits ({rank_bits}) cannot exceed circuit num_qubits={num_qubits}."
+                f"Total {'tile' if tiled else 'rank'} bits ({rank_bits}) cannot exceed "
+                f"circuit num_qubits={num_qubits}."
             )
         if self.topology.max_qubits is not None and num_qubits > self.topology.max_qubits:
             raise ResourceError(
                 f"MultiNodeStateSimulator requires {num_qubits} qubits, exceeding "
                 f"max_qubits={self.topology.max_qubits}."
             )
-        total_ranks = 1 << rank_bits
+        total_ranks = self.topology.total_ranks
         local_qubits = num_qubits - rank_bits
         # The in-process simulator holds all shards; an externally initialized
         # rank holds one shard and its send, receive and permutation workspace.
@@ -1425,6 +1666,21 @@ class MultiNodeStateSimulator:
                 raise ResourceError("No available accelerator memory for distributed execution.")
             device_mb = device_memory_bytes / 2**20
             max_memory_mb = device_mb if max_memory_mb is None else min(max_memory_mb, device_mb)
+        if tiled:
+            count = (
+                self.topology.rank_tiles[rank]
+                if rank is not None
+                else max(self.topology.rank_tiles)
+            )
+            budget = resolve_memory_budget_bytes(max_memory_mb)
+            # Include tile indices, receive buffers, reordered contraction
+            # operands and Pauli readout temporaries even for one-amplitude tiles.
+            unit_bytes = 16 * np.dtype(self.topology.dtype).itemsize * count
+            if local_qubits >= (budget // unit_bytes).bit_length():
+                raise ResourceError(
+                    "Distributed tile workspace exceeds the per-rank memory budget."
+                )
+            return node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits
         check_qubit_memory_budget(
             local_qubits if distributed_rank else num_qubits,
             exponent_scale=1,
@@ -1663,6 +1919,7 @@ class MultiNodeStateSimulator:
             node_rank_counts=self.topology.node_rank_counts,
             exchange_stats=stats,
             memory_per_rank_bytes=shards[0].nbytes,
+            rank_state_bytes=(shards[0].nbytes,) * total_ranks,
         )
         self.last_report = report
         return shards, report, cur_l2p
@@ -1807,15 +2064,7 @@ class MultiNodeStateSimulator:
             estimated_comm_ms=_estimate_comm_ms(intra_b, inter_b, self.topology),
             swap_coalesced_gates=es.swap_coalesced_gates,
         )
-        self.last_report = MultiNodeSimReport(
-            n_qubits=report.n_qubits,
-            n_nodes=report.n_nodes,
-            ranks_per_node=report.ranks_per_node,
-            total_ranks=report.total_ranks,
-            node_rank_counts=report.node_rank_counts,
-            exchange_stats=new_stats,
-            memory_per_rank_bytes=report.memory_per_rank_bytes,
-        )
+        self.last_report = replace(report, exchange_stats=new_stats)
 
     def expectation(
         self,
@@ -2524,6 +2773,7 @@ class MultiNodeStateSimulator:
             node_rank_counts=self.topology.node_rank_counts,
             exchange_stats=stats,
             memory_per_rank_bytes=bytes_per_shard,
+            rank_state_bytes=(bytes_per_shard,) * total_ranks,
         )
         self.last_report = report
         return shard_mat.reshape(-1), report
@@ -2575,20 +2825,21 @@ class MultiNodeStateSimulator:
                     raise ValidationError(
                         "Specify max_memory_mb when the accelerator cannot report free memory."
                     )
+            if ws != self.topology.total_ranks:
+                raise ValidationError(
+                    f"Topology expects total_ranks={self.topology.total_ranks}, but "
+                    f"torch.distributed world_size={ws}."
+                )
             node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = (
                 self._validate_circuit_width(
-                    n, distributed_rank=True, device_memory_bytes=free_device_memory
+                    n, distributed_rank=True, device_memory_bytes=free_device_memory, rank=my_rank
                 )
             )
-            if ws != total_ranks:
-                raise ValidationError(
-                    f"Topology expects total_ranks={total_ranks}, but torch.distributed "
-                    f"world_size={ws}."
-                )
+            tile_count = self.topology.rank_tile_counts[my_rank]
             self._validate_distributed_gate_workspace(
-                circuit, local_qubits, device_memory_bytes=free_device_memory
+                circuit, local_qubits, device_memory_bytes=free_device_memory, tile_count=tile_count
             )
-            local_dim = 1 << local_qubits
+            local_dim = tile_count << local_qubits
             torch_dt = torch.complex128 if self.topology.dtype == "complex128" else torch.complex64
             np_dt = np.dtype(self.topology.dtype)
             resolved = _normalize_scalar_bindings(circuit, bindings)
@@ -2623,6 +2874,22 @@ class MultiNodeStateSimulator:
         while idx < len(active_ops):
             op = active_ops[idx]
             phys_wires = tuple(cur_l2p[q] for q in op.qubits)
+            if self.topology.rank_tiles is not None:
+                mat_np = self._eval_op_matrix(op, resolved, np_dt)
+                mat_t = torch.as_tensor(
+                    mat_np if mat_np.flags.writeable else np.array(mat_np, copy=True),
+                    dtype=torch_dt,
+                    device=device,
+                )
+                local_shard, ir, er, ib, eb = _distributed_apply_gate_tiles(
+                    local_shard, mat_t, phys_wires, n, self.topology, process_group
+                )
+                intra_rounds += ir
+                inter_rounds += er
+                intra_bytes += ib
+                inter_bytes += eb
+                idx += 1
+                continue
             if all(p >= rank_bits for p in phys_wires):
                 local_wires = tuple(p - rank_bits for p in phys_wires)
                 mat_np = self._eval_op_matrix(op, resolved, np_dt)
@@ -2770,6 +3037,10 @@ class MultiNodeStateSimulator:
             node_rank_counts=self.topology.node_rank_counts,
             exchange_stats=stats,
             memory_per_rank_bytes=int(local_shard.numel() * local_shard.element_size()),
+            rank_state_bytes=tuple(
+                (count << local_qubits) * local_shard.element_size()
+                for count in self.topology.rank_tile_counts
+            ),
         )
         self.last_report = report
         return local_shard, report, cur_l2p
@@ -2782,10 +3053,17 @@ class MultiNodeStateSimulator:
         _, _, _, _, local_qubits = self._validate_circuit_width(
             n, distributed_rank=distributed_rank
         )
-        self._validate_distributed_gate_workspace(circuit, local_qubits)
+        self._validate_distributed_gate_workspace(
+            circuit, local_qubits, tile_count=max(self.topology.rank_tile_counts)
+        )
 
     def _validate_distributed_gate_workspace(
-        self, circuit, local_qubits: int, *, device_memory_bytes: int | None = None
+        self,
+        circuit,
+        local_qubits: int,
+        *,
+        device_memory_bytes: int | None = None,
+        tile_count: int = 1,
     ) -> None:
         from ..compute.kernel import resolve_memory_budget_bytes
 
@@ -2805,7 +3083,11 @@ class MultiNodeStateSimulator:
         # receive buffer and reordered operands. Gate construction/transpose
         # can retain several 4**arity matrices; account for them as well.
         shard_copies = 7 if max_arity > local_qubits else 4
-        required = itemsize * (shard_copies * (1 << local_qubits) + 4 * (1 << (2 * max_arity)))
+        if self.topology.rank_tiles is not None:
+            shard_copies = 16
+        required = itemsize * (
+            shard_copies * (tile_count << local_qubits) + 4 * (1 << (2 * max_arity))
+        )
         if required > budget:
             raise ResourceError(
                 "Distributed gate and shard workspace exceeds the per-rank memory budget."
@@ -2880,7 +3162,7 @@ class MultiNodeStateSimulator:
         if not expanded_obs:
             return np.empty(0, dtype=np.float64)
 
-        rank_bits = self.topology.total_rank_bits
+        rank_bits = self.topology.tile_bits
         local_qubits = n - rank_bits
         my_rank = dist.get_rank(group=process_group)
 
@@ -2903,6 +3185,16 @@ class MultiNodeStateSimulator:
             local_vals = []
             for word in unique_words:
                 phys_word = [word[cur_p2l[p]] for p in range(n)]
+                if self.topology.rank_tiles is not None:
+                    value, ir, er, ib, eb = _distributed_pauli_tiles(
+                        local_shard, "".join(phys_word), self.topology, process_group
+                    )
+                    local_vals.append(value)
+                    intra_rounds += ir
+                    inter_rounds += er
+                    intra_bytes += ib
+                    inter_bytes += eb
+                    continue
                 rank_pauli = "".join(phys_word[:rank_bits])
                 local_pauli = "".join(phys_word[rank_bits:])
 
@@ -3014,7 +3306,8 @@ class MultiNodeStateSimulator:
 
         If a torch.distributed process group is already initialized, runs on the calling rank.
         Otherwise spawns `topology.total_ranks` worker processes (using `nccl` when enough
-        CUDA devices are available or `gloo` on CPU) so each rank holds only 1/P of the state.
+        CUDA devices are available or `gloo` on CPU). Each worker holds its local
+        contiguous shard; the convenience launcher collects shards on the caller.
         """
         import socket
 
@@ -3029,7 +3322,9 @@ class MultiNodeStateSimulator:
             shard, report, _ = self.run_distributed_rank(circuit, bindings, restore_order=True)
             return shard, report
 
-        self._validate_distributed_circuit_ops(circuit)
+        self._validate_distributed_circuit_ops(
+            circuit, distributed_rank=self.topology.rank_tiles is not None
+        )
         if observables is not None:
             self._normalize_distributed_observables(observables, circuit.num_qubits)
 

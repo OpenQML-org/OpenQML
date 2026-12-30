@@ -75,6 +75,30 @@ def _package_installed(name: str) -> bool:
         return False
 
 
+def _torch_autocast_dtype(torch, device_type: str):
+    """Return the active autocast dtype using the installed Torch API."""
+    try:
+        enabled = torch.is_autocast_enabled(device_type)
+    except TypeError:
+        # Older Torch releases expose device-specific queries.
+        query = (
+            torch.is_autocast_enabled
+            if device_type == "cuda"
+            else getattr(torch, f"is_autocast_{device_type}_enabled", None)
+        )
+        enabled = query() if query is not None else False
+    if not enabled:
+        return None
+    query_dtype = getattr(torch, "get_autocast_dtype", None)
+    if query_dtype is not None:
+        return query_dtype(device_type)
+    legacy_type = "gpu" if device_type == "cuda" else device_type
+    query_dtype = getattr(torch, f"get_autocast_{legacy_type}_dtype", None)
+    if query_dtype is None:
+        raise RuntimeError(f"Torch cannot query the active autocast dtype for {device_type}.")
+    return query_dtype()
+
+
 def _distributed_transports(dist, group):
     """Device types registered on a real process group, not guessed from packages."""
     backend = str(dist.get_backend(group)).lower()

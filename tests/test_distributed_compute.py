@@ -447,3 +447,32 @@ def test_slice_collective_readouts_gradients_and_admission_without_network(
     with ThreadPoolExecutor(max_workers=size) as pool:
         values = list(pool.map(evaluate, range(size)))
     assert all(tensors_close(value, values[0]) for value in values)
+
+
+def test_autocast_contract_legacy_and_current():
+    from types import SimpleNamespace
+
+    from openqml.runtime.environment import _torch_autocast_dtype
+
+    legacy = SimpleNamespace(
+        is_autocast_enabled=lambda: False,
+        is_autocast_cpu_enabled=lambda: True,
+        get_autocast_cpu_dtype=lambda: "bf16",
+        get_autocast_gpu_dtype=lambda: "fp16",
+    )
+    assert _torch_autocast_dtype(legacy, "cpu") == "bf16"
+    assert _torch_autocast_dtype(legacy, "cuda") is None
+    assert _torch_autocast_dtype(legacy, "xpu") is None
+    legacy.is_autocast_enabled = lambda: True
+    assert _torch_autocast_dtype(legacy, "cuda") == "fp16"
+    modern = SimpleNamespace(
+        is_autocast_enabled=lambda device: device == "xpu",
+        get_autocast_dtype=lambda device: device + "-dtype",
+    )
+    assert _torch_autocast_dtype(modern, "xpu") == "xpu-dtype"
+    assert _torch_autocast_dtype(modern, "cpu") is None
+
+    torch = pytest.importorskip("torch")
+    assert _torch_autocast_dtype(torch, "cpu") is None
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert _torch_autocast_dtype(torch, "cpu") == torch.bfloat16

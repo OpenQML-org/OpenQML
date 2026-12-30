@@ -254,10 +254,11 @@ OpenQML is currently a general-purpose single-machine research and hybrid modeli
 with an evolving distributed execution foundation. The longer-term engineering goal is
 multi-node, multi-accelerator execution and broader hardware interoperability.
 `MultiNodeStateSimulator` can use externally initialized PyTorch process groups; its
-binary statevector sharding requires a power-of-two total rank count, but supports
-nonuniform node sizes and noncontiguous group rank membership. Gates that exceed
-the local qubit count use rank-spanning block contractions with shard-sized peer
-exchanges and memory-based admission. Accelerator binding uses the process
+statevector engine supports arbitrary positive process-group sizes, nonuniform node
+membership and capacity-weighted contiguous state shards. Equal binary shards keep
+the rank/local permutation path; unequal shards use logical tiles and bounded
+point-to-point block contractions. Each rank admits its own state and workspace
+against the available memory. Accelerator binding uses the process
 group's registered device transport; additional hardware paths require qualification.
 The tensor-network engine also supports exact slice distribution over arbitrary rank
 counts, with optional weighted allocation across ranks and replicated first-order gradients
