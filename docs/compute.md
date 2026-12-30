@@ -132,6 +132,22 @@ Under memory pressure, the planner scores candidate binary slices against the fu
 
 One-wire and adjacent two-wire gates execute through tensor views and batched GEMMs. Separated two-wire pairs use four input views and one reusable quarter-state product buffer without gathering indexed state copies. Larger local matrices use a bounded tiled path. Precomputed byte limits remove repeated MiB conversions from the hot admission path while keeping validation active.
 
+### Memory-adaptive readout and Monte Carlo trajectories
+
+NumPy expectation plans compare shared-state union work against separate batches
+and admit the union only when its estimated workspace fits. Pauli readout tables
+are cached subject to `ComputePolicy.cache_bytes` and `cache_entries`; larger
+tables use tiled contractions. Contiguous complex128 states can instead use the
+native matrix-free C99 batch without precomputing sign tables.
+
+`TrajectoryConfig(max_memory_mb=None)` uses the active compute policy or automatic
+host workspace budget. A caller can tighten this budget or `max_batch_size`. Batch
+selection reserves state, scratch and probability buffers, numeric schedule storage,
+noise samples and readout workspace. Observation tables are optional and tiled when
+they cannot fit. Seed streams are generated per batch in a stable sequence, including
+when antithetic partners must be evaluated serially. These are modeled numerical
+workspace limits, not guarantees of total process memory usage.
+
 ### Compiling full circuits (`compile_circuit`)
 
 `compile_circuit` traces a native circuit together with its declared readouts and an optional differentiation transform. Python gate dispatch runs once during tracing so warm calls execute the compiled graph on new parameter arrays:

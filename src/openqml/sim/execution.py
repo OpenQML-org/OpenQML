@@ -10,16 +10,18 @@ import json
 import math
 import weakref
 from bisect import bisect_left
+from collections import OrderedDict
 from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from heapq import heapify, heappop, heappush
+from threading import RLock
 from types import MappingProxyType
 
 import numpy as np
 
 from ..compute._program import lower_program
-from ..compute.kernel import memory_budget
+from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import ConversionError, Diagnostic, ResourceError, ValidationError, conversion_error
 from ..ir._clifford import CLIFFORD_GATES
 from ..ir.compiler import _check_circuit_limits, circuit_stats
@@ -53,10 +55,6 @@ _UNARY_NP = {
     "sqrt": np.sqrt,
 }
 _MEASUREMENT_GATES = frozenset({"measure", "reset"})
-_MAX_PRECOMPUTED_WEIGHT_ENTRIES = 2_000_000
-_MAX_PRECOMPUTED_OFF_ENTRIES = 1_000_000
-_MAX_PRECOMPUTED_QUBITS = 13
-_MAX_UNION_QUBITS = 16
 _PLAN_EVAL_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
@@ -453,6 +451,7 @@ class _OffDiagGroup:
 class _CompiledPauliReadouts:
     num_qubits: int
     count: int
+    words: tuple[str, ...]
     identity_obs: tuple[int, ...]
     diag_obs: tuple[int, ...]
     diag_signs: tuple[int, ...]
@@ -460,9 +459,67 @@ class _CompiledPauliReadouts:
     off_groups: tuple[_OffDiagGroup, ...]
 
 
-@lru_cache(maxsize=256)
-def _compile_pauli_readouts(num_qubits: int, paulis: tuple[str, ...]) -> _CompiledPauliReadouts:
-    """Group Pauli strings by flip mask and precompile matrix-free sign tables."""
+def _readout_table_bytes(compiled: _CompiledPauliReadouts) -> int:
+    return (compiled.w_diag.nbytes if compiled.w_diag is not None else 0) + sum(
+        arr.nbytes
+        for group in compiled.off_groups
+        for arr in (group.idx, group.idx_flip, group.w_even, group.w_odd)
+        if arr is not None
+    )
+
+
+_READOUT_CACHE: OrderedDict = OrderedDict()
+_READOUT_CACHE_BYTES = 0
+_READOUT_CACHE_LOCK = RLock()
+
+
+def _compile_pauli_readouts(
+    num_qubits: int,
+    paulis: tuple[str, ...],
+    *,
+    table_budget_bytes: int | None = None,
+) -> _CompiledPauliReadouts:
+    """Reuse readout tables subject to byte and entry budgets, not wire count."""
+    global _READOUT_CACHE_BYTES
+    policy = get_compute_kernel().policy
+    cache_bytes = policy.cache_bytes
+    if policy.max_memory_mb is not None:
+        cache_bytes = min(cache_bytes, int(policy.max_memory_mb * 2**20) // 8)
+    remaining = (
+        cache_bytes if table_budget_bytes is None else min(cache_bytes, max(0, table_budget_bytes))
+    )
+    key = (num_qubits, paulis, remaining)
+    with _READOUT_CACHE_LOCK:
+        while _READOUT_CACHE and (
+            _READOUT_CACHE_BYTES > cache_bytes or len(_READOUT_CACHE) > policy.cache_entries
+        ):
+            _, (_, cost) = _READOUT_CACHE.popitem(last=False)
+            _READOUT_CACHE_BYTES -= cost
+        cached = _READOUT_CACHE.get(key)
+        if cached is not None:
+            _READOUT_CACHE.move_to_end(key)
+            return cached[0]
+        compiled = _build_pauli_readouts(num_qubits, paulis, remaining)
+        # Include a conservative estimate of key and Python routing metadata.
+        cost = _readout_table_bytes(compiled) + sum(len(word) + 256 for word in paulis) + 256
+        if policy.cache_entries and cost <= cache_bytes:
+            while _READOUT_CACHE and (
+                _READOUT_CACHE_BYTES + cost > cache_bytes
+                or len(_READOUT_CACHE) >= policy.cache_entries
+            ):
+                _, (_, evicted) = _READOUT_CACHE.popitem(last=False)
+                _READOUT_CACHE_BYTES -= evicted
+            _READOUT_CACHE[key] = (compiled, cost)
+            _READOUT_CACHE_BYTES += cost
+        return compiled
+
+
+def _build_pauli_readouts(
+    num_qubits: int,
+    paulis: tuple[str, ...],
+    remaining: int,
+) -> _CompiledPauliReadouts:
+    """Group Pauli strings by flip mask and precompile affordable sign tables."""
     identity_obs: list[int] = []
     diag_obs: list[int] = []
     diag_signs: list[int] = []
@@ -490,21 +547,14 @@ def _compile_pauli_readouts(num_qubits: int, paulis: tuple[str, ...]) -> _Compil
 
     dim = 1 << num_qubits
     w_diag: np.ndarray | None = None
-    if (
-        diag_obs
-        and num_qubits <= _MAX_PRECOMPUTED_QUBITS
-        and dim * len(diag_obs) <= _MAX_PRECOMPUTED_WEIGHT_ENTRIES
-    ):
-        basis = np.arange(dim, dtype=np.uint32)
+    index_dtype = np.uint32 if num_qubits <= 32 else np.uint64
+    if diag_obs and dim * (8 + 32 * len(diag_obs)) <= remaining:
+        basis = np.arange(dim, dtype=index_dtype)
         w_diag = _parity_sign_matrix(basis, tuple(diag_signs))
+        remaining -= w_diag.nbytes
+        del basis
 
     half_dim = dim >> 1
-    half_arange = (
-        np.arange(half_dim, dtype=np.intp)
-        if off_map and num_qubits <= _MAX_PRECOMPUTED_QUBITS
-        else None
-    )
-
     off_groups: list[_OffDiagGroup] = []
     for flip, (even_list, odd_list) in off_map.items():
         pivot = 1 << (flip.bit_length() - 1)
@@ -520,14 +570,19 @@ def _compile_pauli_readouts(num_qubits: int, paulis: tuple[str, ...]) -> _Compil
         w_even = None
         w_odd = None
         total_k = len(even_obs) + len(odd_obs)
-        if half_arange is not None and half_dim * total_k <= _MAX_PRECOMPUTED_OFF_ENTRIES:
+        if half_dim * (64 + 32 * total_k) <= remaining:
+            half_arange = np.arange(half_dim, dtype=np.intp)
             idx_arr = ((half_arange & -pivot) << 1) | (half_arange & (pivot - 1))
             idx_flip_arr = idx_arr ^ flip
-            idx_u32 = idx_arr.astype(np.uint32, copy=False)
+            idx_unsigned = idx_arr.astype(index_dtype, copy=False)
             if even_obs:
-                w_even = _parity_sign_matrix(idx_u32, even_signs, even_scales)
+                w_even = _parity_sign_matrix(idx_unsigned, even_signs, even_scales)
             if odd_obs:
-                w_odd = _parity_sign_matrix(idx_u32, odd_signs, odd_scales)
+                w_odd = _parity_sign_matrix(idx_unsigned, odd_signs, odd_scales)
+            remaining -= sum(
+                arr.nbytes for arr in (idx_arr, idx_flip_arr, w_even, w_odd) if arr is not None
+            )
+            del half_arange, idx_unsigned
 
         off_groups.append(
             _OffDiagGroup(
@@ -549,11 +604,24 @@ def _compile_pauli_readouts(num_qubits: int, paulis: tuple[str, ...]) -> _Compil
     return _CompiledPauliReadouts(
         num_qubits=num_qubits,
         count=len(paulis),
+        words=paulis,
         identity_obs=tuple(identity_obs),
         diag_obs=tuple(diag_obs),
         diag_signs=tuple(diag_signs),
         w_diag=w_diag,
         off_groups=tuple(off_groups),
+    )
+
+
+def _native_readouts_available(state: np.ndarray, num_qubits: int) -> bool:
+    native = _dense_mod._cpu_kernels
+    return (
+        native is not None
+        and hasattr(native, "expectation_pauli_z_batch")
+        and hasattr(native, "pauli_expectation_batch")
+        and state.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and num_qubits <= 63
     )
 
 
@@ -568,6 +636,14 @@ def _evaluate_paulis_from_state_numpy(
 
     dim = state.shape[-1]
     rows = max(1, math.prod(batch_shape))
+
+    # The native matrix-free batch avoids allocating sign tables or gathered
+    # states. Retain the portable NumPy path for other dtypes/layouts/builds.
+    if _native_readouts_available(state, compiled.num_qubits):
+        results = _dense_mod._numpy_grouped_z_readouts(state, compiled.words)
+        for i, word in enumerate(compiled.words):
+            out[..., i] = results[word]
+        return out
 
     if compiled.identity_obs or compiled.diag_obs:
         if compiled.w_diag is not None:
@@ -683,7 +759,11 @@ def evaluate_pauli_expectations(state, observables, num_qubits: int | None = Non
     if not unique_paulis:
         return np.zeros(arr.shape[:-1] + (len(obs_list),), dtype=np.float64)
 
-    compiled = _compile_pauli_readouts(num_qubits, tuple(unique_paulis))
+    compiled = _compile_pauli_readouts(
+        num_qubits,
+        tuple(unique_paulis),
+        table_budget_bytes=0 if _native_readouts_available(arr, num_qubits) else None,
+    )
     raw = _evaluate_paulis_from_state_numpy(arr, compiled)
 
     # Fast path: 1-to-1 unit-coefficient PauliStrings
@@ -882,7 +962,7 @@ def _eval_linear_output_numpy(linear: _LinearOutputPlan, factors, shape) -> np.n
 class _UnionDensePlan:
     circuit: Circuit
     param_slots: tuple[tuple[str, int], ...]
-    readouts: _CompiledPauliReadouts
+    readout_words: tuple[str, ...]
     factor_destinations: tuple[tuple[int, ...], ...]
     bytes_per_row: int
 
@@ -897,7 +977,10 @@ def _build_union_dense_plan(plan: "ExpectationPlan") -> _UnionDensePlan | None:
 
     union_qubits = tuple(sorted(set().union(*(g.source_qubits for g in dense_groups))))
     union_width = len(union_qubits)
-    if union_width > _MAX_UNION_QUBITS:
+    available = plan._memory_bytes - plan._retained_bytes_per_row
+    if (
+        plan.max_dense_qubits is not None and union_width > plan.max_dense_qubits
+    ) or union_width >= (max(0, available) // 96).bit_length():
         return None
 
     union_ops = tuple(sorted(set().union(*(g.source_operations for g in dense_groups))))
@@ -959,17 +1042,18 @@ def _build_union_dense_plan(plan: "ExpectationPlan") -> _UnionDensePlan | None:
             else:
                 destinations[r_idx].append(factor_idx)
 
-    compiled_readouts = _compile_pauli_readouts(union_width, tuple(unique_paulis))
     bytes_per_row = (
         96 * (1 << union_width)
         + 32 * (1 << (2 * max_arity))
         + 16 * len(unique_paulis)
         + 8 * len(param_slots)
     )
+    if bytes_per_row > available:
+        return None
     return _UnionDensePlan(
         circuit=Circuit(union_width, tuple(operations)),
         param_slots=tuple(param_slots),
-        readouts=compiled_readouts,
+        readout_words=tuple(unique_paulis),
         factor_destinations=tuple(tuple(d) for d in destinations),
         bytes_per_row=bytes_per_row,
     )
@@ -1000,15 +1084,23 @@ def _evaluate_dense_numpy(plan: "ExpectationPlan", coefficients, factors, ops, s
             ops,
             None,
         )
-        vals = _evaluate_paulis_from_state_numpy(state, union_plan.readouts)
+        readouts = _compile_pauli_readouts(
+            union_plan.circuit.num_qubits,
+            union_plan.readout_words,
+            table_budget_bytes=(
+                0
+                if _native_readouts_available(state, union_plan.circuit.num_qubits)
+                else available - union_plan.bytes_per_row * rows
+            ),
+        )
+        vals = _evaluate_paulis_from_state_numpy(state, readouts)
         for r_idx, dests in enumerate(union_plan.factor_destinations):
             val = vals[..., r_idx]
             for factor_idx in dests:
                 factors[factor_idx] = val
         return
 
-    batch_readout_cache = cache.setdefault("batch_readouts", {})
-    for batch_idx, batch in enumerate(plan.dense_batches):
+    for batch in plan.dense_batches:
         width = min(
             plan.max_dense_batch,
             max(1, int(available // (batch.working_bytes_per_lane * rows))),
@@ -1061,12 +1153,16 @@ def _evaluate_dense_numpy(plan: "ExpectationPlan", coefficients, factors, ops, s
                     selected = state
 
                 readout_ids = tuple(r_idx for r_idx, _ in items)
-                cache_key = (batch_idx, readout_ids)
-                compiled = batch_readout_cache.get(cache_key)
-                if compiled is None:
-                    pauli_words = tuple(batch.observables[r_idx].paulis for r_idx in readout_ids)
-                    compiled = _compile_pauli_readouts(batch.circuit.num_qubits, pauli_words)
-                    batch_readout_cache[cache_key] = compiled
+                pauli_words = tuple(batch.observables[r_idx].paulis for r_idx in readout_ids)
+                compiled = _compile_pauli_readouts(
+                    batch.circuit.num_qubits,
+                    pauli_words,
+                    table_budget_bytes=(
+                        0
+                        if _native_readouts_available(selected, batch.circuit.num_qubits)
+                        else available - batch.working_bytes_per_lane * len(lanes) * rows
+                    ),
+                )
 
                 vals = _evaluate_paulis_from_state_numpy(selected, compiled)
                 for pos, (_, active) in enumerate(items):

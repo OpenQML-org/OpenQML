@@ -248,7 +248,7 @@ def test_fallback_path_matches_dense_path(monkeypatch: pytest.MonkeyPatch) -> No
     nas_dense = DifferentiableQuantumNAS(cfg, observable=obs)
     rep_dense = nas_dense.search()
 
-    monkeypatch.setattr(qnas_mod, "_DENSE_FAST_MAX_QUBITS", 0)
+    monkeypatch.setattr(DifferentiableQuantumNAS, "_dense_workspace_fits", lambda *args, **kwargs: False)
     nas_fallback = DifferentiableQuantumNAS(cfg, observable=obs)
     rep_fallback = nas_fallback.search()
 

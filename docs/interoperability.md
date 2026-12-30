@@ -298,6 +298,15 @@ The symbolic bridge requires `rz` together with either `sx` or both `rx` and `ry
 
 Process fidelity factors across connected circuit components so idle wires and identical components skip dense matrices. If a component exceeds the memory budget, canonicalization still returns a circuit with `process_fidelity` unset while explicit verification raises `ResourceError`.
 
+For numerical circuit equivalence, `CircuitEquivalenceChecker(max_memory_mb=...,
+max_dense_work=..., n_probes=..., max_lightcone_work=..., max_lightcone_probes=...)`
+controls dense SVD, randomized statevector screening, and local lightcone disproof.
+Dense work is estimated as the cube of the component Hilbert-space dimension;
+matrix, probe, and witness storage are checked separately. Lowering a budget can
+select a different numerical method or raise `ResourceError`. Randomized screening
+does not constitute an exact symbolic certificate; use `prove_equivalence` when
+an algebraic proof is required.
+
 Construct `BivariateBicycleCode(ell, m, a_terms, b_terms)` with explicit polynomial terms and pass measured assumptions to `estimate_eftqc_resources` through `EarlyFTQCProfile`.
 
 ## Approximate unitary verification

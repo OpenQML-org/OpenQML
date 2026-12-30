@@ -9,7 +9,8 @@ from typing import Any
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
+from ..errors import ResourceError, ValidationError
 from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, Circuit, Operation
 from ..ir.observables import (
     Hamiltonian,
@@ -32,10 +33,10 @@ _SELF_INVERSE_MULTI = frozenset({"cx", "cy", "cz", "ch", "swap", "ccx", "cswap"}
 _NEG_ANGLE_MULTI = frozenset({"cp", "crx", "cry", "crz", "rxx", "ryy", "rzz"})
 _SYMMETRIC_2Q = frozenset({"cz", "swap", "iswap", "iswap_dg", "cp", "rxx", "ryy", "rzz"})
 
-_DENSE_COMP_LIMIT = 10
-_WITNESS_MAX_QUBITS = 12
-_PROBE_MAX_QUBITS = 18
-_LIGHTCONE_PROBE_LIMIT = 12
+
+def _workspace_fits(width: int, budget: int, bytes_per_element: int, *, scale: int = 1) -> bool:
+    return scale * width < (max(0, budget) // bytes_per_element).bit_length()
+
 
 _ISWAP_DG_MAT = _FIXED["iswap"].conj().T
 _PERM_2Q = np.array([0, 2, 1, 3], dtype=np.intp)
@@ -412,6 +413,7 @@ def _circuit_unitary_tensor(circuit: Circuit) -> np.ndarray:
             f"Circuit still has unbound parameters: {sorted(circuit.parameters)}."
         )
     n = circuit.num_qubits
+    check_qubit_memory_budget(n, exponent_scale=2, copies=4, label="Circuit unitary")
     dim = 1 << n
     u = np.eye(dim, dtype=np.complex128)
     _apply_ops_to_array(u, circuit.operations, n, inverse=False)
@@ -975,7 +977,8 @@ def _eval_dense_component(
 
     local_phase = phase - phase_acc
     shift = complex(math.cos(local_phase), math.sin(local_phase))
-    delta = m - shift * np.eye(d, dtype=np.complex128)
+    m.flat[:: d + 1] -= shift
+    delta = m
 
     if need_witness:
         _, svals, vh = np.linalg.svd(delta, full_matrices=False)
@@ -992,9 +995,7 @@ def _probe_medium_component(
     seed: int | None,
     n_probes: int = 8,
 ) -> tuple[bool, float, float, float, np.ndarray | None]:
-    """Batched randomized Haar statevector probe screening for 11..18-qubit
-    non-Clifford components.
-    """
+    """Batched randomized Haar statevector screening of non-Clifford components."""
     d = 1 << n_comp
     rng = np.random.default_rng(seed)
     vecs = rng.standard_normal((d, n_probes)) + 1.0j * rng.standard_normal((d, n_probes))
@@ -1053,10 +1054,12 @@ def _lightcone_disprove_large_non_clifford(
     nodes: Sequence[_MiterNode],
     n_comp: int,
     eff_atol: float,
+    *,
+    budget: int,
+    max_work: int,
+    max_probes: int,
 ) -> bool:
-    """Try to disprove M != e^{i phi} I on a >18q non-Clifford component via small
-    local lightcones.
-    """
+    """Try to disprove scalar identity through affordable local lightcones."""
     # Check if any single qubit q has a small backward lightcone in the miter
     # For any qubit q, M = e^{i phi} I implies M^\dagger Z_q M = Z_q and M^\dagger X_q M = X_q.
     # Equivalently, the backward lightcone of q in M must act as a scalar on q's Pauli algebra.
@@ -1081,12 +1084,14 @@ def _lightcone_disprove_large_non_clifford(
                     if not in_cone[q]:
                         in_cone[q] = 1
                         cone_size += 1
-                        if cone_size > _LIGHTCONE_PROBE_LIMIT:
+                        if not _workspace_fits(cone_size, budget, 128) or not _workspace_fits(
+                            cone_size, max_work, 1
+                        ):
                             too_big = True
                             break
                 if too_big:
                     break
-        if too_big or not kept_rev:
+        if too_big or not kept_rev or not _workspace_fits(cone_size, max_work, len(kept_rev)):
             continue
 
         checked += 1
@@ -1113,7 +1118,7 @@ def _lightcone_disprove_large_non_clifford(
         exp_z = float(np.sum(view[:, 0, :]) - np.sum(view[:, 1, :]))
         if abs(exp_z - 1.0) > max(eff_atol, 1e-10):
             return True
-        if checked >= 16:
+        if checked >= max_probes:
             break
     return False
 
@@ -1388,7 +1393,29 @@ class CircuitEquivalenceChecker:
         atol: float = 1e-8,
         n_random_params: int = 5,
         seed: int | None = None,
+        max_memory_mb: float | None = None,
+        max_dense_work: int = 1 << 30,
+        n_probes: int = 8,
+        max_lightcone_work: int = 1 << 20,
+        max_lightcone_probes: int = 16,
     ) -> None:
+        # Dense SVD work grows cubically in the matrix dimension, not linearly
+        # in the number of wires. Work budgets are independent of RAM budgets.
+        for name, val in (
+            ("max_dense_work", max_dense_work),
+            ("n_probes", n_probes),
+            ("max_lightcone_work", max_lightcone_work),
+            ("max_lightcone_probes", max_lightcone_probes),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValidationError(f"{name} must be a positive integer.")
+        if max_memory_mb is not None:
+            resolve_memory_budget_bytes(max_memory_mb)
+        self.max_memory_mb = max_memory_mb
+        self.max_dense_work = max_dense_work
+        self.n_probes = n_probes
+        self.max_lightcone_work = max_lightcone_work
+        self.max_lightcone_probes = max_lightcone_probes
         if (
             isinstance(n_random_params, bool)
             or not isinstance(n_random_params, int)
@@ -1423,7 +1450,26 @@ class CircuitEquivalenceChecker:
         ops_a = [op for op in bound_a.operations if op.name not in _NOOP_GATES]
         ops_b = [op for op in bound_b.operations if op.name not in _NOOP_GATES]
 
-        need_full_witness = n <= _WITNESS_MAX_QUBITS
+        budget = resolve_memory_budget_bytes(self.max_memory_mb)
+        need_full_witness = _workspace_fits(n, budget, 96)
+
+        def dense_fits(width: int) -> bool:
+            return _workspace_fits(width, self.max_dense_work, 1, scale=3) and _workspace_fits(
+                width, budget, 128, scale=2
+            )
+
+        def probe_fits(width: int) -> bool:
+            return _workspace_fits(width, budget, 128 * self.n_probes)
+
+        def lightcone_disproves(nodes, width: int) -> bool:
+            return _lightcone_disprove_large_non_clifford(
+                nodes,
+                width,
+                eff_atol,
+                budget=budget,
+                max_work=self.max_lightcone_work,
+                max_probes=self.max_lightcone_probes,
+            )
 
         # Tier 1: O(G) structural prefix/suffix cancellation + 1-qubit miter fusion
         rem_a, rem_b, stripped_prefix = _strip_dag_prefix_suffix(
@@ -1450,7 +1496,7 @@ class CircuitEquivalenceChecker:
             comp_qs, comp_nodes = components[0]
             n_comp = len(comp_qs)
 
-            if n_comp <= _DENSE_COMP_LIMIT:
+            if dense_fits(n_comp):
                 _, f_pro, phase, op_norm, local_w = _eval_dense_component(
                     comp_nodes, n_comp, phase_acc, need_witness=need_full_witness
                 )
@@ -1470,31 +1516,21 @@ class CircuitEquivalenceChecker:
                 return is_equiv, f_pro, phase, op_norm, None, "pauli_propagation"
 
             # Tier 4A: Batched randomized statevector probe screening (governed by memory budget)
-            from ..compute.kernel import check_qubit_memory_budget
-            from ..errors import ResourceError
-
-            try:
-                check_qubit_memory_budget(
-                    n_comp,
-                    exponent_scale=1,
-                    itemsize=16,
-                    copies=4,
-                    label="Randomized statevector probe",
-                )
-            except ResourceError:
-                # Tier 4B: Large non-Clifford local lightcone disproof when dense probe exceeds RAM
-                if _lightcone_disprove_large_non_clifford(comp_nodes, n_comp, eff_atol):
+            if not probe_fits(n_comp):
+                if lightcone_disproves(comp_nodes, n_comp):
                     return False, 0.0, 0.0, 2.0, None, "lightcone_probe"
-                raise
+                raise ResourceError(
+                    f"Randomized statevector probes for {n_comp} qubits exceed the memory budget."
+                )
 
             is_equiv, f_pro, phase, op_norm, local_w = _probe_medium_component(
-                comp_nodes, n_comp, phase_acc, eff_atol, self.seed
+                comp_nodes, n_comp, phase_acc, eff_atol, self.seed, self.n_probes
             )
             return is_equiv, f_pro, phase, op_norm, None, "randomized_probe"
 
         # Multiple disconnected components: M = exp(i * phase_acc) * kron_j M_j
         total_active = sum(len(qs) for qs, _ in components)
-        if total_active <= _DENSE_COMP_LIMIT:
+        if dense_fits(total_active):
             # Combine active qubits into one small dense miter for exact op_norm & witness
             all_qs = tuple(sorted(q for qs, _ in components for q in qs))
             qmap = {orig_q: i for i, orig_q in enumerate(all_qs)}
@@ -1527,7 +1563,7 @@ class CircuitEquivalenceChecker:
 
         for comp_qs, comp_nodes in components:
             n_comp = len(comp_qs)
-            if n_comp <= _DENSE_COMP_LIMIT:
+            if dense_fits(n_comp):
                 norm_tr_j, _, _, op_norm_j, _ = _eval_dense_component(
                     comp_nodes, n_comp, 0.0, need_witness=False
                 )
@@ -1546,30 +1582,16 @@ class CircuitEquivalenceChecker:
                         prod_norm_tr *= math.sqrt(f_j)
                         max_comp_op_norm = max(max_comp_op_norm, op_j)
                 else:
-                    from ..compute.kernel import check_qubit_memory_budget
-                    from ..errors import ResourceError
-
-                    can_probe = True
-                    try:
-                        check_qubit_memory_budget(
-                            n_comp,
-                            exponent_scale=1,
-                            itemsize=16,
-                            copies=4,
-                            label="Tensor equivalence randomized probe",
-                        )
-                    except ResourceError:
-                        can_probe = False
-                    if can_probe:
+                    if probe_fits(n_comp):
                         eq_j, f_j, ph_j, op_j, _ = _probe_medium_component(
-                            comp_nodes, n_comp, 0.0, eff_atol, self.seed
+                            comp_nodes, n_comp, 0.0, eff_atol, self.seed, self.n_probes
                         )
                         used_method = "randomized_probe"
                         prod_norm_tr *= math.sqrt(f_j) * complex(math.cos(ph_j), math.sin(ph_j))
                         if not eq_j:
                             all_equiv = False
                         max_comp_op_norm = max(max_comp_op_norm, op_j)
-                    elif _lightcone_disprove_large_non_clifford(comp_nodes, n_comp, eff_atol):
+                    elif lightcone_disproves(comp_nodes, n_comp):
                         all_equiv = False
                         prod_norm_tr = 0.0
                         max_comp_op_norm = max(max_comp_op_norm, 2.0)

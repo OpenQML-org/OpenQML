@@ -1196,7 +1196,7 @@ def _hmm_forward_backward_scaled(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Rabiner-scaled forward-backward pass (exact equivalent of log-space forward-backward)."""
     T, K = emit_scaled.shape
-    if K <= 4:
+    if 2 <= K <= 4:
         emit_list = emit_scaled.tolist()
         tr_list = trans_safe.tolist()
         p0_list = pi0_safe.tolist()
@@ -1407,7 +1407,7 @@ class QuantumRegimeKellyAllocator:
         max_em_iters: int = 40,
         max_opt_iters: int = 250,
     ) -> None:
-        self.num_regimes = _validate_int_scalar(num_regimes, "num_regimes", min_value=2)
+        self.num_regimes = _validate_int_scalar(num_regimes, "num_regimes", min_value=1)
         self.kelly_fraction = _validate_real_scalar(
             kelly_fraction, "kelly_fraction", min_value=0.0, strict_min=True
         )
@@ -1463,7 +1463,7 @@ class QuantumRegimeKellyAllocator:
 
         pi0 = np.full(K, 1.0 / K, dtype=np.float64)
         trans = np.full((K, K), 0.1 / max(K - 1, 1), dtype=np.float64)
-        np.fill_diagonal(trans, 0.9)
+        np.fill_diagonal(trans, 1.0 if K == 1 else 0.9)
 
         gamma = np.full((T, K), 1.0 / K, dtype=np.float64)
         log_emit = np.empty((T, K), dtype=np.float64)
@@ -1523,13 +1523,23 @@ class QuantumRegimeKellyAllocator:
         if raw_r.dtype == np.bool_ or raw_r.dtype.kind not in "iuf":
             raise ValidationError("returns must be a real numeric 2D array.")
         r = np.asarray(raw_r, dtype=np.float64)
-        if r.ndim != 2 or r.shape[0] < 10 or r.shape[1] < 2:
+        min_periods = max(2, self.num_regimes)
+        if r.ndim != 2 or r.shape[0] < min_periods or r.shape[1] < 1:
             raise ValidationError(
-                "returns must be a 2D array with at least 10 periods and 2 assets."
+                f"returns must contain at least {min_periods} periods "
+                "for the selected regime count and at least one asset."
             )
         if not np.all(np.isfinite(r)):
             raise ValidationError("returns must contain only finite values.")
         T, D = r.shape
+        from ..compute.kernel import resolve_memory_budget_bytes
+        from ..errors import ResourceError
+
+        K = self.num_regimes
+        # Covariance factors, transition matrices, EM history and work arrays.
+        workspace = 8 * (4 * K * D * D + 6 * K * K + 12 * T * K + 8 * T * D)
+        if workspace > resolve_memory_budget_bytes():
+            raise ResourceError("Regime allocation workspace exceeds the memory budget.")
         pi_next, trans, means, covs, gamma = self._fit_hmm(r)
 
         # Regime-weighted sample probabilities for Kelly + CVaR objective
