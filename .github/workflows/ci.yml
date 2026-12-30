@@ -48,7 +48,9 @@ jobs:
           tests/test_v076_gpu_accelerator_fixes.py tests/test_v076_r2_gpu_ntk_fixes.py
           tests/test_v076_r3_gpu_device_fixes.py tests/test_v076_r8_gpu_triton_mps_fixes.py
           tests/test_resident_mps_and_csr_trajectories.py
-          -k 'not offline'
+          tests/test_hybrid_ai_triton_gpu.py tests/test_perf_triton_hybrid_v2.py
+          tests/test_perf_triton_fused_gemm.py
+          -k 'not offline and not benchmark'
         env:
           TRITON_INTERPRET: '1'
   tensor-distribution:

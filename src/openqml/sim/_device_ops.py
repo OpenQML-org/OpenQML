@@ -659,16 +659,23 @@ def apply_device_diagonal_phases(psi, diag_phases):
     if isinstance(diag_phases, tuple) and len(diag_phases) == 2:
         d_re = torch.as_tensor(diag_phases[0], device=psi.device, dtype=psi.real.dtype)
         d_im = torch.as_tensor(diag_phases[1], device=psi.device, dtype=psi.real.dtype)
-        diag_tensor = torch.complex(d_re, d_im)
         diag_req_grad = d_re.requires_grad or d_im.requires_grad
         diag_arg = (d_re, d_im)
+        # The device kernel already consumes split coefficients; avoid a
+        # redundant full-size complex allocation just to check eligibility.
+        eligible = supports_device_kernel(psi, None, torch) and all(
+            not _torch_capturing(part)
+            and torch.autograd.forward_ad.unpack_dual(part).tangent is None
+            for part in diag_arg
+        )
     else:
         diag_tensor = torch.as_tensor(diag_phases, device=psi.device, dtype=psi.dtype)
         diag_req_grad = diag_tensor.requires_grad
         diag_arg = diag_tensor
+        eligible = supports_device_kernel(psi, diag_tensor, torch)
 
     if (
-        supports_device_kernel(psi, diag_tensor, torch)
+        eligible
         and psi.is_contiguous()
         and not psi.is_conj()
         and not psi.is_neg()
@@ -678,6 +685,8 @@ def apply_device_diagonal_phases(psi, diag_phases):
 
         return launch_diagonal_phases_(psi, diag_arg)
 
+    if isinstance(diag_arg, tuple):
+        diag_tensor = torch.complex(*diag_arg)
     if torch.is_grad_enabled() and (psi.requires_grad or diag_req_grad):
         return psi * diag_tensor
     psi.mul_(diag_tensor)
@@ -732,8 +741,7 @@ def apply_device_kraus_1q(rho, kraus_ops, qubit, n_qubits):
 
     was_2d = rho.ndim == 2
     if (
-        1 <= k_tensor.shape[0] <= 4
-        and supports_device_kernel(rho, k_tensor, torch)
+        supports_device_kernel(rho, k_tensor, torch)
         and rho.is_contiguous()
         and not rho.is_conj()
         and not rho.is_neg()

@@ -18,6 +18,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.linalg import expm
 
+from ._density_metrics import _sld_components
+
 
 @dataclass(frozen=True, slots=True)
 class SLDGeometryResult:
@@ -71,23 +73,15 @@ class EFTQCResourceEstimate:
 def compute_sld_qfim_and_uhlmann(
     rho: np.ndarray,
     drho: np.ndarray,
-    eig_tol: float = 1e-8,
+    eig_tol: float = 0.0,
 ) -> SLDGeometryResult:
-    """Compute exact mixed-state SLD-QFIM and mean Uhlmann curvature (arXiv:2610.24686)."""
-    rho_h = 0.5 * (
-        np.asarray(rho, dtype=np.complex128) + np.asarray(rho, dtype=np.complex128).conj().T
-    )
-    drho_arr = np.asarray(drho, dtype=np.complex128)  # (m, d, d)
-    evals, evecs = np.linalg.eigh(rho_h)
-    evals = np.maximum(evals, 0.0)
+    """Compute the mixed-state SLD-QFIM and mean Uhlmann curvature.
 
-    drho_eig = np.einsum("ia,mij,jb->mab", evecs.conj(), drho_arr, evecs)
-    denom = evals[:, None] + evals[None, :]
-    mask = denom > eig_tol
-    safe_denom = np.where(mask, denom, 1.0)
-    l_eig = np.where(mask[None, :, :], 2.0 * drho_eig / safe_denom[None, :, :], 0.0)
-
-    qgt = np.einsum("a,mab,nba->mn", evals, l_eig, l_eig)
+    Positive eigenvalues are retained by default, regardless of scale.
+    Supply a positive eig_tol explicitly to truncate small denominators.
+    """
+    _, weighted = _sld_components(rho, drho, cutoff=eig_tol)
+    qgt = np.einsum("mab,nab->mn", weighted, weighted.conj())
     qfim = 0.5 * (np.real(qgt) + np.real(qgt).T)
     uhlmann = 0.5 * (np.imag(qgt) - np.imag(qgt).T)
     return SLDGeometryResult(qfim=qfim, uhlmann_curvature=uhlmann, bures_metric=0.25 * qfim)

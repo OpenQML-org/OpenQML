@@ -16,7 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.linalg import solve_continuous_lyapunov
+
+from ._density_metrics import _align_factors, _psd_eigh, _sld_components
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,7 @@ class BuresGeodesicResult:
     bures_distance_endpoints: float
     trace_error: float
     min_eigenvalue: float
+    bures_path_length: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,28 +61,14 @@ def _sym_hermitian(mat: np.ndarray) -> np.ndarray:
     return 0.5 * (mat + mat.conj().T)
 
 
-def _psd_sqrt(rho: np.ndarray, reg: float = 1e-12) -> np.ndarray:
-    evals, evecs = np.linalg.eigh(_sym_hermitian(rho))
-    evals_clipped = np.maximum(evals, reg)
-    return (evecs * np.sqrt(evals_clipped)) @ evecs.conj().T
+def bures_metric_norm(rho: np.ndarray, tangent: np.ndarray, *, reg: float = 0.0) -> float:
+    """Bures-Helstrom tangent norm sqrt(sum |X_ij|²/(2*(lambda_i+lambda_j))).
 
-
-def _psd_inv_sqrt(rho: np.ndarray, reg: float = 1e-12) -> np.ndarray:
-    evals, evecs = np.linalg.eigh(_sym_hermitian(rho))
-    evals_clipped = np.maximum(evals, reg)
-    return (evecs * (1.0 / np.sqrt(evals_clipped))) @ evecs.conj().T
-
-
-def bures_metric_norm(rho: np.ndarray, tangent: np.ndarray, *, reg: float = 1e-10) -> float:
-    """Compute the Bures Riemannian norm ||X||_{rho,B} = sqrt(0.5 * Tr(X L_rho(X)))."""
-    rho_h = _sym_hermitian(np.asarray(rho, dtype=np.complex128))
-    d = rho_h.shape[0]
-    rho_reg = rho_h + reg * np.eye(d, dtype=np.complex128)
-    X = _sym_hermitian(np.asarray(tangent, dtype=np.complex128))
-    # Solve rho L + L rho = 2 X  <=>  (-rho) L + L (-rho) = -2 X
-    L = solve_continuous_lyapunov(-rho_reg, -2.0 * X)
-    val = float(np.real(0.5 * np.trace(X @ L)))
-    return float(np.sqrt(max(val, 0.0)))
+    A positive reg explicitly adds a spectral ridge to the local metric.
+    A singular null-space tangent with no ridge has no finite SLD metric.
+    """
+    scaled, _ = _sld_components(rho, np.asarray(tangent)[None, ...], regularization=reg)
+    return float(np.linalg.norm(scaled.ravel()) / np.sqrt(2.0))
 
 
 def bures_wasserstein_geodesic(
@@ -88,65 +76,59 @@ def bures_wasserstein_geodesic(
     rho1: np.ndarray,
     t: float,
     *,
-    reg: float = 1e-12,
+    reg: float = 0.0,
 ) -> BuresGeodesicResult:
-    """Closed-form Bures-Wasserstein geodesic transport on the positive cone with trace-1
-    projection.
+    """Trace-normalized path of optimally aligned purification factors.
+
+    The default includes rank-deficient endpoints without perturbing their
+    spectrum. A positive reg explicitly floors both endpoint spectra before
+    trace normalization. The endpoint distance is the Bures chord; the path
+    length is the Bures angle, not the chord or a local QFI measurement.
     """
     if not np.isfinite(reg) or reg < 0.0:
         raise ValueError("reg must be finite and non-negative.")
     if not np.isfinite(t) or t < 0.0 or t > 1.0:
         raise ValueError("t must be finite and in [0, 1].")
-    r0 = _sym_hermitian(np.asarray(rho0, dtype=np.complex128))
-    r1 = _sym_hermitian(np.asarray(rho1, dtype=np.complex128))
-    if not np.all(np.isfinite(r0)) or not np.all(np.isfinite(r1)):
-        raise ValueError("Input density matrices must be finite.")
-    d = r0.shape[0]
-    eye = np.eye(d, dtype=np.complex128)
+    w0, v0 = _psd_eigh(rho0)
+    w1, v1 = _psd_eigh(rho1)
+    if len(w0) != len(w1):
+        raise ValueError("Geodesic endpoints must have the same dimension.")
 
-    w0, v0 = np.linalg.eigh(r0)
-    w0_pos = np.maximum(w0, reg)
-    r0_sqrt = (v0 * np.sqrt(w0_pos)[None, :]) @ v0.conj().T
-    pos_mask = w0_pos > 1e-15
-    inv_sqrt_vals = np.where(pos_mask, 1.0 / np.sqrt(np.where(pos_mask, w0_pos, 1.0)), 0.0)
-    r0_inv_sqrt = (v0 * inv_sqrt_vals[None, :]) @ v0.conj().T
-    r0_reg = _sym_hermitian((v0 * w0_pos[None, :]) @ v0.conj().T)
-    mid = _sym_hermitian(r0_sqrt @ r1 @ r0_sqrt)
-    mid_sqrt = _psd_sqrt(mid, reg=0.0)
-    T_map = _sym_hermitian(r0_inv_sqrt @ mid_sqrt @ r0_inv_sqrt)
+    def normalized_factor(values, vectors):
+        values = np.maximum(values, reg)
+        maximum = np.max(values)
+        if maximum <= 0.0 or not np.isfinite(maximum):
+            raise ValueError("Geodesic endpoint density matrices must have positive trace.")
+        values = values / maximum
+        return vectors * np.sqrt(values / values.sum())
 
-    fidelity_sqrt = float(np.real(np.trace(mid_sqrt)))
-    bures_dist = float(np.sqrt(max(2.0 * (1.0 - min(fidelity_sqrt, 1.0)), 0.0)))
-
-    M_t = (1.0 - t) * eye + t * T_map
-    rho_tilde = _sym_hermitian(M_t @ r0_reg @ M_t)
-    tr_tilde = float(np.real(np.trace(rho_tilde)))
-    if not np.isfinite(tr_tilde) or tr_tilde <= 0.0:
-        raise ValueError("Geodesic endpoint density matrices must yield positive trace.")
-    rho_t = rho_tilde / tr_tilde
-
-    # Exact derivative of normalized path rho_t = rho_tilde / Tr(rho_tilde)
-    dM = T_map - eye
-    drho_tilde = _sym_hermitian(dM @ r0_reg @ M_t + M_t @ r0_reg @ dM)
-    dtr = float(np.real(np.trace(drho_tilde)))
-    vel = _sym_hermitian((drho_tilde - dtr * rho_t) / tr_tilde)
-    vel = vel - (np.trace(vel) / d) * eye
-
-    # Single eigh(rho_t) for both min_eig and exact spectral Lyapunov norm
-    wt, vt = np.linalg.eigh(rho_t)
-    min_eig = float(wt[0])
-    wt_reg = wt + 1e-10
-    v_eig = vt.conj().T @ vel @ vt
-    l_eig = (2.0 * v_eig) / (wt_reg[:, None] + wt_reg[None, :])
-    bures_vel_norm = float(np.sqrt(max(0.0, 0.5 * float(np.sum(np.real(v_eig.conj() * l_eig))))))
-    trace_err = abs(float(np.real(np.trace(rho_t))) - 1.0)
+    a = normalized_factor(w0, v0)
+    b = normalized_factor(w1, v1)
+    if np.array_equal(a, b):
+        aligned = a
+    else:
+        aligned = _align_factors(a, b)
+    delta = aligned - a
+    bures_dist = float(np.linalg.norm(delta))
+    # The purification factors have unit Frobenius norm. Using the chord
+    # avoids cancellation in arccos(fidelity_sqrt) for nearly equal states.
+    path_length = float(2.0 * np.arcsin(np.clip(bures_dist / 2.0, 0.0, 1.0)))
+    z = (1.0 - t) * a + t * aligned
+    norm = np.linalg.norm(z)
+    x = z / norm
+    dx = (delta - x * np.vdot(x, delta).real) / norm
+    rho_t = _sym_hermitian(x @ x.conj().T)
+    vel = _sym_hermitian(dx @ x.conj().T + x @ dx.conj().T)
+    # This lift is horizontal and gives the one-sided metric speed even at
+    # a rank-changing endpoint where the density derivative alone can vanish.
     return BuresGeodesicResult(
         rho_t=rho_t,
         tangent_velocity=vel,
-        bures_velocity_norm=bures_vel_norm,
+        bures_velocity_norm=float(np.linalg.norm(dx)),
         bures_distance_endpoints=bures_dist,
-        trace_error=trace_err,
-        min_eigenvalue=min_eig,
+        trace_error=abs(float(np.trace(rho_t).real) - 1.0),
+        min_eigenvalue=float(np.linalg.eigvalsh(rho_t)[0]),
+        bures_path_length=path_length,
     )
 
 

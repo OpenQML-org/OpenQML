@@ -207,21 +207,39 @@ def _linear_bit_sums_msb(weights: Sequence[int], offset: int) -> np.ndarray:
     return out
 
 
+def _sorted_tail_contribution(energies, probs, remaining, mass):
+    """Tail contribution scaled before multiplication, including tiny alpha."""
+    cumulative = np.cumsum(probs)
+    cutoff = int(np.searchsorted(cumulative, remaining, side="left"))
+    if cutoff == len(probs):
+        return float(np.dot(probs / mass, energies))
+    previous = float(cumulative[cutoff - 1]) if cutoff else 0.0
+    last = min(float(probs[cutoff]), max(remaining - previous, 0.0))
+    return float(np.dot(probs[:cutoff] / mass, energies[:cutoff])) + (last / mass) * float(
+        energies[cutoff]
+    )
+
+
 def _weighted_cvar_partition(energies: np.ndarray, probs: np.ndarray, alpha: float) -> float:
-    """Exact O(N) weighted CVaR_alpha tail expectation via value-pivot np.partition selection."""
+    """Weighted CVaR tail mean via value-pivot partition selection."""
+    total = float(np.sum(probs))
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValidationError("CVaR requires finite positive probability mass.")
+    mass = min(float(alpha), total)
+    if not math.isfinite(mass) or mass <= 0:
+        raise ValidationError("CVaR tail mass must be finite and positive.")
     c_cur = energies
     p_cur = probs
-    rem = float(alpha)
+    rem = mass
     weighted = 0.0
 
     first_pass = True
-    while c_cur.size > 64 and rem > 1e-15:
+    while c_cur.size > 64 and rem > 0.0:
         if first_pass and rem < 0.35:
             k = min(c_cur.size - 1, max(1, int(c_cur.size * min(0.5, max(0.05, 1.5 * rem)))))
-            first_pass = False
         else:
             k = c_cur.size >> 1
-            first_pass = False
+        first_pass = False
         piv = float(np.partition(c_cur, k)[k])
         lt = c_cur < piv
         p_lt = float(np.sum(p_cur[lt]))
@@ -230,36 +248,25 @@ def _weighted_cvar_partition(energies: np.ndarray, probs: np.ndarray, alpha: flo
             p_cur = p_cur[lt]
         else:
             if p_lt > 0.0:
-                weighted += float(np.dot(p_cur[lt], c_cur[lt]))
+                weighted += float(np.dot(p_cur[lt] / mass, c_cur[lt]))
                 rem -= p_lt
             eq = c_cur == piv
             p_eq = float(np.sum(p_cur[eq]))
             if p_eq >= rem:
-                weighted += rem * piv
+                weighted += (rem / mass) * piv
                 rem = 0.0
                 break
             if p_eq > 0.0:
-                weighted += p_eq * piv
+                weighted += (p_eq / mass) * piv
                 rem -= p_eq
             gt = c_cur > piv
             c_cur = c_cur[gt]
             p_cur = p_cur[gt]
 
-    if rem > 1e-15 and c_cur.size > 0:
+    if rem > 0.0 and c_cur.size > 0:
         order = np.argsort(c_cur)
-        sc = c_cur[order]
-        sp = p_cur[order]
-        cum_p = np.cumsum(sp)
-        cutoff = int(np.searchsorted(cum_p, rem))
-        if cutoff < sc.size:
-            w_tail = sp[: cutoff + 1].copy()
-            if cum_p[cutoff] > rem:
-                w_tail[-1] -= cum_p[cutoff] - rem
-            weighted += float(np.dot(w_tail, sc[: cutoff + 1]))
-        else:
-            weighted += float(np.dot(sp, sc))
-
-    return weighted / float(alpha)
+        weighted += _sorted_tail_contribution(c_cur[order], p_cur[order], rem, mass)
+    return weighted
 
 
 def _apply_rx_layer(psi: np.ndarray, n_q: int, beta: float, tmp: np.ndarray | None = None) -> None:
@@ -520,8 +527,8 @@ class WarmStartCVaRQAOAPlan:
         norm = max(
             float(np.max(np.abs(h))) if h.size else 1.0,
             float(np.max(np.abs(J))) if J.size else 1.0,
-            1e-12,
         )
+        norm = norm if norm > 0 else 1.0
         self._h = h / norm
         self._J = J / norm
         self._num_qubits = n
@@ -532,6 +539,7 @@ class WarmStartCVaRQAOAPlan:
             exponent_scale=1,
             itemsize=16,
             copies=4,
+            max_memory_mb=problem.max_memory_mb,
             label="WS-CVaR-QAOA statevector",
         )
         self._raw_energies = _qubo_energies_msb(Q, b, problem.offset)
@@ -593,11 +601,11 @@ class WarmStartCVaRQAOAPlan:
             b = float(beta)
             # Cost unitary exp(-i gamma H_C)
             for q in range(n):
-                if abs(self._h[q]) > 1e-12:
+                if self._h[q] != 0.0:
                     c = c.rz(2.0 * g * float(self._h[q]), q)
             for i in range(n):
                 for j in range(i + 1, n):
-                    if abs(self._J[i, j]) > 1e-12:
+                    if self._J[i, j] != 0.0:
                         c = c.rzz(2.0 * g * float(self._J[i, j]), i, j)
             # Mixer unitary
             if self.mixer == "warm_start":
@@ -637,23 +645,23 @@ class WarmStartCVaRQAOAPlan:
                     _apply_xy_mixer(psi, n, b, tmp)
         probs = psi.real * psi.real + psi.imag * psi.imag
         sorted_p = probs[self._eff_order]
-        cum_p = np.cumsum(sorted_p)
-        alpha = self.cvar_alpha
-        cutoff = int(np.searchsorted(cum_p, alpha - 1e-15))
-        if cutoff < sorted_p.size:
-            cum_prev = float(cum_p[cutoff - 1]) if cutoff > 0 else 0.0
-            take_last = min(float(sorted_p[cutoff]), alpha - cum_prev)
-            weighted = float(
-                np.dot(sorted_p[:cutoff], self._sorted_eff_energies[:cutoff])
-            ) + take_last * float(self._sorted_eff_energies[cutoff])
-            cum = cum_prev + take_last
-        else:
-            weighted = float(np.dot(sorted_p, self._sorted_eff_energies))
-            cum = float(cum_p[-1]) if cum_p.size > 0 else 0.0
-        return weighted / max(cum, 1e-12), probs
+        total = float(np.sum(sorted_p))
+        if not math.isfinite(total) or total <= 0:
+            raise ValidationError("QAOA state has no finite positive probability mass.")
+        mass = min(self.cvar_alpha, total)
+        return _sorted_tail_contribution(self._sorted_eff_energies, sorted_p, mass, mass), probs
 
-    def solve(self, *, max_evals: int = 40) -> WSCAOQAResult:
-        """Optimize (gammas, betas) from Trotterized adiabatic ramp via coordinate/Powell search."""
+    def solve(self, *, max_evals: int = 40, min_probability: float | None = None) -> WSCAOQAResult:
+        """Optimize QAOA angles, then decode only feasible states with positive mass.
+
+        The default chooses the most probable feasible state (exact objective
+        breaks ties). An explicit min_probability selects the lowest-cost state
+        above that absolute probability threshold; zero-mass states never qualify.
+        """
+        if min_probability is not None:
+            min_probability = real(min_probability)
+            if not 0 <= min_probability <= 1:
+                raise ValidationError("min_probability must lie in [0, 1].")
         if (
             isinstance(max_evals, (bool, np.bool_))
             or not isinstance(max_evals, (int, np.integer))
@@ -689,20 +697,27 @@ class WarmStartCVaRQAOAPlan:
             if not improved:
                 step *= 0.5
 
-        # Pick best feasible bitstring with non-negligible support (or highest-prob feasible)
         feas_indices = self._feas_indices
         feas_probs = best_probs[feas_indices]
         feas_total = float(np.sum(feas_probs))
-        # Among feasible bitstrings with prob >= 1e-4, take minimum energy
-        supported = feas_indices[feas_probs >= 1e-4]
-        if supported.size == 0:
-            supported = feas_indices
-        best_idx = int(supported[int(np.argmin(self._raw_energies[supported]))])
+        if not math.isfinite(feas_total) or feas_total <= 0:
+            raise ValidationError("QAOA state has no feasible probability mass.")
+        if min_probability is None:
+            supported = feas_indices[feas_probs == feas_probs.max()]
+        else:
+            supported = feas_indices[(feas_probs > 0.0) & (feas_probs >= min_probability)]
+            if not supported.size:
+                raise ValidationError("No feasible QAOA outcome meets min_probability.")
         n = self._num_qubits
+
+        best_idx = int(supported[np.argmin(self._raw_energies[supported])])
         best_bits = tuple((best_idx >> (n - 1 - q)) & 1 for q in range(n))
+        # Independently recompute the objective and check hard cardinality
+        # for the selected outcome, rather than returning its cached energy.
+        best_objective = self.problem.cost(best_bits)
         return WSCAOQAResult(
             best_bitstring=best_bits,
-            best_objective=float(self._raw_energies[best_idx]),
+            best_objective=best_objective,
             cvar_energy=float(best_val),
             gammas=params[:p],
             betas=params[p:],
@@ -1927,7 +1942,7 @@ def fast_qaoa_ising_expectation(
         probs = psi.real * psi.real + psi.imag * psi.imag
         mean_e = float(np.dot(probs, c_arr))
 
-    if float(cvar_alpha) >= 1.0 - 1e-12:
+    if float(cvar_alpha) == 1.0:
         return mean_e, psi
     probs = psi.real * psi.real + psi.imag * psi.imag
     cvar_e = _weighted_cvar_partition(c_arr, probs, float(cvar_alpha))

@@ -722,3 +722,159 @@ def test_channel_training_uses_transfer_kernels_end_to_end(monkeypatch):
 
     for actual, expected in zip(fit("cuda"), fit("cpu"), strict=True):
         np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=1e-9)
+
+
+@pytest.mark.parametrize("case", ["broadcast", "alias", "negative", "per_row"])
+def test_device_diagonal_phase_broadcast_and_alias(case):
+    torch, device = _runtime()
+    from openqml.sim._triton_kernels import launch_diagonal_phases_
+
+    state = torch.arange(1024, dtype=torch.float64, device=device).reshape(2, 512)
+    state = torch.complex((state + 1) / 1024, (state + 3) / 1024)
+    if case == "alias":
+        # A singleton phase pair aliases the first amplitude in the writable
+        # state, and is read by multiple blocks and rows.
+        phase = (state[:1, :1].real, state[:1, :1].imag)
+    elif case == "negative":
+        phase = (torch.ones((1,), dtype=state.real.dtype, device=device), state[:1, :1].conj().imag)
+        phase = (phase[0].reshape(1, 1), phase[1])
+    elif case == "per_row":
+        phase = torch.tensor([[0.0 + 1.0j], [-0.5 + 0.5j]], dtype=state.dtype, device=device)
+    else:
+        phase = torch.tensor([0.5 + 0.5j], dtype=state.dtype, device=device)
+    coefficients = torch.complex(*phase) if isinstance(phase, tuple) else phase
+    expected = state.clone() * coefficients.clone()
+    actual = launch_diagonal_phases_(state, phase)
+    torch.testing.assert_close(actual, expected, rtol=1e-13, atol=1e-13)
+
+
+def test_device_kraus_arbitrary_operator_count_and_alias():
+    torch, device = _runtime()
+    from openqml.sim._triton_kernels import launch_density_kraus_1q_
+
+    rng = torch.Generator(device=device).manual_seed(51)
+    rho = torch.randn((2, 4, 4), generator=rng, dtype=torch.complex128, device=device)
+    # The operator buffer aliases the density being updated; snapshot semantics
+    # must be independent of thread/block order. More than four Kraus operators
+    # is a valid (possibly redundant) channel representation.
+    ops = rho.reshape(-1, 2, 2)[:7]
+    before, operators = rho.clone(), ops.clone()
+    expected = (
+        torch.einsum(
+            "kab,...bc,kdc->...ad",
+            operators,
+            before.reshape(2, 2, 2, 2, 2).movedim((1, 3), (-2, -1)),
+            operators.conj(),
+        )
+        .movedim((-2, -1), (1, 3))
+        .reshape_as(rho)
+    )
+    actual = launch_density_kraus_1q_(rho, ops, 0, 2)
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "pointers,columns,data,error",
+    [
+        ([0, 1], [2**32], [1.0], "out of bounds"),
+        ([0, 2**32 + 1], [0], [1.0], "row pointers"),
+        ([0, 2, 1], [0], [1.0], "row pointers"),
+        ([1, 1], [0], [1.0], "row pointers"),
+        ([0, 1], [0.5], [1.0], "integers"),
+        ([0, 1], [[0]], [1.0], "one-dimensional"),
+        ([0, 1], [0], [], "matching indices/data"),
+    ],
+)
+def test_csr_rejects_invalid_memory_access_before_launch(pointers, columns, data, error):
+    torch = pytest.importorskip("torch")
+    from openqml.sim._triton_kernels import launch_csr_complex_spmv
+
+    with pytest.raises(ValueError, match=error):
+        launch_csr_complex_spmv(pointers, columns, data, torch.ones(2))
+
+
+def test_device_pauli_masks_reject_truncation():
+    torch = pytest.importorskip("torch")
+    from openqml.sim._triton_kernels import launch_fused_batched_pauli_expectations
+
+    state = torch.ones(4, dtype=torch.complex128) / 2
+    with pytest.raises(ValueError, match="integers"):
+        launch_fused_batched_pauli_expectations(state, [0.5], [0], [0])
+    with pytest.raises(ValueError, match="z_masks"):
+        launch_fused_batched_pauli_expectations(state, [0], [4], [0])
+
+
+def test_offline_wide_hybrid_offsets_and_dynamic_kraus_cuda_compile():
+    pytest.importorskip("torch")
+    pytest.importorskip("triton", minversion="3.4")
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("Offline compilation requires the JIT frontend.")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile
+
+    from openqml.qml._triton_hybrid import _get_triton_kernels
+    from openqml.sim._triton_kernels import _density_kraus_1q_kernel
+
+    kernels = _get_triton_kernels()
+    cases = (
+        (kernels["nf4_dequant"], {"BLOCK_SIZE_Q": 33, "EVEN_Q_BLOCK": False, "BLOCK_BYTES": 64}),
+        (
+            kernels["rmsnorm_fwd"],
+            {"HAS_RESIDUAL": True, "STORE_RESIDUAL": True, "SINGLE_BLOCK": False, "BLOCK_D": 32},
+        ),
+        (
+            kernels["ssm_fwd"],
+            {"HAS_U_IM": True, "HAS_H0_RE": True, "HAS_H0_IM": True, "BLOCK_D": 32},
+        ),
+        (_density_kraus_1q_kernel, {"BLOCK": 32}),
+    )
+    for kernel, constants in cases:
+        signature = {
+            name: (
+                "*u8"
+                if name == "packed_ptr"
+                else "*fp32"
+                if name.endswith("_ptr")
+                else "fp32"
+                if name == "eps"
+                else "i32"
+            )
+            for name in kernel.arg_names
+            if name not in constants
+        }
+        compiled = compile(
+            ASTSource(kernel, signature, constants),
+            target=GPUTarget("cuda", 80, 32),
+            options={"num_warps": 4},
+        )
+        assert compiled.asm["cubin"]
+        ttir = compiled.asm["ttir"]
+        assert "i64" in ttir and "arith.muli" in ttir
+
+
+def test_device_sparse_shadow_metadata_and_mps_bonds():
+    torch, device = _runtime()
+    from openqml.sim._triton_kernels import (
+        launch_mps_overlap,
+        launch_mps_pauli_expectation_batch,
+        launch_mps_transfer_left,
+        launch_shadow_pauli_expectation,
+    )
+
+    bases = torch.zeros((3, 2), dtype=torch.int8, device=device)
+    outcomes = torch.zeros_like(bases)
+    torch.testing.assert_close(
+        launch_shadow_pauli_expectation(bases, outcomes, [0, 0, 1], [0], [0]),
+        torch.tensor([1.0, 3.0], dtype=torch.float64, device=device),
+    )
+    with pytest.raises((ValueError, RuntimeError), match="out of bounds"):
+        # Use host tensors for invalid metadata so CUDA async assertions cannot
+        # poison the process if running on a physical accelerator.
+        launch_shadow_pauli_expectation(bases.cpu(), outcomes.cpu(), [0, 1], [2**32], [0])
+    site = torch.ones((1, 2, 1), dtype=torch.complex128, device=device)
+    with pytest.raises(ValueError, match="bond"):
+        launch_mps_transfer_left(torch.ones((2, 2), dtype=site.dtype, device=device), site, 0)
+    with pytest.raises(ValueError, match="bond"):
+        launch_mps_overlap([site.expand(2, 2, 1)], [site])
+    with pytest.raises(ValueError, match="out of range"):
+        launch_mps_pauli_expectation_batch([site], [[0]], [0], [2**32 + 1])

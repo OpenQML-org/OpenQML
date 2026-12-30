@@ -683,3 +683,31 @@ def test_cardinality_wrapper_forwards_solver_configuration(monkeypatch):
     assert seen == {"depth": 3, "cutoff_size": 2, "gammas": [0.1, 0.2, 0.3]}
     assert result.selected_assets == (0, 2)
     assert result.sharpe == pytest.approx(result.expected_return / result.volatility * np.sqrt(12))
+
+
+def test_cvar_tiny_tail_mass_and_positive_probability_selection(monkeypatch):
+    from openqml.errors import ValidationError
+
+    energies = np.linspace(3.0, 5.0, 150)
+    probs = np.zeros_like(energies)
+    probs[37] = 0.2
+    probs[-1] = 0.8
+    for alpha in (1e-18, np.nextafter(0.0, 1.0)):
+        np.testing.assert_allclose(_weighted_cvar_partition(energies, probs, alpha), energies[37])
+    problem = CardinalityProblem(np.zeros((3, 3)), [-3, -2, -1], 1)
+    plan = WarmStartCVaRQAOAPlan(problem, cvar_alpha=1e-18, mixer="xy")
+    energy, state_probs = plan.cvar_energy([0.0], [0.0])
+    assert energy == pytest.approx(plan._raw_energies[np.argmax(state_probs)])
+    fake = np.zeros(8)
+    fake[1], fake[2], fake[3] = 1e-8, 1e-9, 1 - 1.1e-8
+    monkeypatch.setattr(plan, "cvar_energy", lambda *args: (0.0, fake))
+    selected = plan.solve(max_evals=1)
+    assert selected.best_bitstring == (0, 0, 1)
+    assert selected.best_objective == problem.cost(selected.best_bitstring)
+    filtered = plan.solve(max_evals=1, min_probability=0.0)
+    assert filtered.best_bitstring == (0, 1, 0)
+    with pytest.raises(ValidationError, match="min_probability"):
+        plan.solve(max_evals=1, min_probability=0.1)
+    fake[1] = fake[2] = 0
+    with pytest.raises(ValidationError, match="no feasible"):
+        plan.solve(max_evals=1)
