@@ -118,38 +118,6 @@ def build_bivariate_bicycle_code(
     )
 
 
-def _gf2_osd0_solve(H: np.ndarray, syndrome: np.ndarray, posterior_llr: np.ndarray) -> np.ndarray:
-    m, n = H.shape
-    order = np.argsort(np.abs(posterior_llr))
-    H_ord = H[:, order].astype(np.uint8) & 1
-    s = syndrome.astype(np.uint8) & 1
-    aug = np.hstack([H_ord, s[:, None]])
-
-    piv_cols: list[int] = []
-    r = 0
-    for c in range(n):
-        piv = np.flatnonzero(aug[r:, c])
-        if piv.size == 0:
-            continue
-        p = int(piv[0]) + r
-        if p != r:
-            aug[[r, p]] = aug[[p, r]]
-        mask = aug[:, c] == 1
-        mask[r] = False
-        aug[mask] ^= aug[r]
-        piv_cols.append(c)
-        r += 1
-        if r == m:
-            break
-
-    e_ord = np.zeros(n, dtype=np.uint8)
-    for row_idx, col_idx in enumerate(piv_cols):
-        e_ord[col_idx] = aug[row_idx, -1]
-    e = np.zeros(n, dtype=np.uint8)
-    e[order] = e_ord
-    return e
-
-
 def relay_bp_osd0_decode(
     h_csr: sparse.csr_matrix,
     syndrome: np.ndarray,
@@ -159,58 +127,45 @@ def relay_bp_osd0_decode(
     alpha: float,
     gamma_range: tuple[float, float],
     seed: int | None = None,
+    relay_legs: int = 1,
+    relay_solutions: int = 1,
+    backend: str = "auto",
 ) -> RelayBPDecodeResult:
-    """Min-Sum Belief Propagation with Relay-BP disordered memory strengths + OSD-0."""
+    """Decode with the shared DMem/Relay-BP engine and OSD-0 fallback.
+
+    Sample independent memory strengths per leg from a caller-chosen interval.
+    The legacy signature uses a single leg; increase relay_legs for a relay.
+    """
+    from ..interop.qldpc import BPOSDDecoder
+
     if not np.isfinite(p_err) or not (0.0 < p_err < 1.0):
         raise ValueError("p_err must be strictly in (0, 1).")
-    rng = np.random.default_rng(seed)
-    H = h_csr.toarray().astype(np.uint8) & 1
-    syn = np.asarray(syndrome, dtype=np.uint8) & 1
-    m, n = H.shape
-    s_sign = 1.0 - 2.0 * syn
-    ch_llr = np.full(n, np.log((1.0 - p_err) / p_err), dtype=np.float64)
-    gamma = rng.uniform(gamma_range[0], gamma_range[1], size=n)
-
-    c_to_v = np.zeros((m, n), dtype=np.float64)
-    v_to_c = np.where(H == 1, ch_llr[None, :], 0.0)
-    post = ch_llr.copy()
-
-    check_nbrs = [np.flatnonzero(H[c]) for c in range(m)]
-    var_nbrs = [np.flatnonzero(H[:, j]) for j in range(n)]
-
-    for _ in range(max_iter):
-        for c, nbrs in enumerate(check_nbrs):
-            vals = v_to_c[c, nbrs]
-            signs = np.where(vals >= 0.0, 1.0, -1.0)
-            abs_v = np.abs(vals)
-            prod_sign = s_sign[c] * float(np.prod(signs))
-            idx_min = int(np.argmin(abs_v))
-            min1 = float(abs_v[idx_min])
-            min2 = float(np.partition(abs_v, 1)[1]) if nbrs.size > 1 else min1
-            mags = np.full_like(abs_v, min1)
-            mags[idx_min] = min2
-            c_to_v[c, nbrs] = alpha * (prod_sign * signs) * mags
-
-        raw_post = ch_llr + c_to_v.sum(axis=0)
-        post = (1.0 - gamma) * post + gamma * raw_post
-        e_hat = (post < 0.0).astype(np.uint8)
-        if np.array_equal((H @ e_hat) % 2, syn):
-            return RelayBPDecodeResult(
-                estimated_error=e_hat,
-                bp_converged=True,
-                syndrome_matched=True,
-                error_weight=int(np.sum(e_hat)),
-            )
-        for j, nbrs in enumerate(var_nbrs):
-            v_to_c[nbrs, j] = post[j] - c_to_v[nbrs, j]
-
-    e_osd = _gf2_osd0_solve(H, syn, post)
-    matched = bool(np.array_equal((H @ e_osd) % 2, syn))
+    legs = integer(relay_legs, "relay_legs", 1)
+    low, high = gamma_range
+    if not np.isfinite([low, high]).all() or low > high:
+        raise ValueError("gamma_range must contain ordered finite strengths.")
+    m, n = h_csr.shape
+    require_bytes(
+        m * n * (h_csr.dtype.itemsize + 2) + legs * n * 8,
+        budget_bytes(None),
+        "Tanner graph and relay schedule",
+    )
+    strengths = np.random.default_rng(seed).uniform(low, high, size=(legs, n))
+    decoder = BPOSDDecoder(
+        h_csr.toarray(),
+        max_iter=max_iter,
+        osd_method="osd_0",
+        ms_scaling_factor=alpha,
+        backend=backend,
+        relay_memory=strengths,
+        relay_solutions=relay_solutions,
+    )
+    result = decoder.decode(syndrome, channel_probs=np.full(n, p_err))
     return RelayBPDecodeResult(
-        estimated_error=e_osd,
-        bp_converged=False,
-        syndrome_matched=matched,
-        error_weight=int(np.sum(e_osd)),
+        estimated_error=result.correction,
+        bp_converged=result.converged_bp,
+        syndrome_matched=result.syndrome_satisfied,
+        error_weight=result.weight,
     )
 
 

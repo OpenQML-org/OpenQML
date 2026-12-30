@@ -293,8 +293,9 @@ def test_benchmark_12q_to_16q_multi_shard() -> None:
         (6, 3, 0, (0, 1, 0, 2, 1, 2, 0, 1)),
     ],
 )
+@pytest.mark.parametrize("overlap", [False, True])
 def test_distributed_permutation_and_gates_use_shard_sized_transfers(
-    monkeypatch, n_qubits, rank_bits, node_bits, rank_nodes
+    monkeypatch, n_qubits, rank_bits, node_bits, rank_nodes, overlap
 ):
     """Exercise rank-local tensor routing without a network or accelerator."""
     import queue
@@ -447,6 +448,7 @@ def test_distributed_permutation_and_gates_use_shard_sized_transfers(
                 rank_bits - node_bits,
                 group,
                 rank_nodes=rank_nodes,
+                overlap=overlap,
             )
 
         with ThreadPoolExecutor(max_workers=size) as pool:
@@ -688,7 +690,9 @@ def _irregular_group_worker(rank, uri):
     )
     try:
         membership = (0, 1, 0, 0)
-        topology = NodeTopologyConfig.from_process_group(rank_nodes=membership)
+        topology = NodeTopologyConfig.from_process_group(
+            rank_nodes=membership, overlap_communication=True
+        )
         simulator = MultiNodeStateSimulator(topology)
         circuit = Circuit(3).h(0).rx(0.2, 1).ccx(0, 1, 2).ry(0.7, 2)
         shard, report, mapping = simulator.run_distributed_rank(circuit)
@@ -697,6 +701,15 @@ def _irregular_group_worker(rank, uri):
         )
         assert mapping == [0, 1, 2]
         assert (report.n_nodes, report.ranks_per_node, report.node_rank_counts) == (2, None, (3, 1))
+        serial = MultiNodeStateSimulator(
+            NodeTopologyConfig.from_process_group(
+                rank_nodes=membership, overlap_communication=False
+            )
+        )
+        serial_shard, serial_report, serial_map = serial.run_distributed_rank(circuit)
+        np.testing.assert_array_equal(serial_shard.numpy(), shard.numpy())
+        assert serial_map == mapping
+        assert serial_report.exchange_stats == report.exchange_stats
         readout = simulator.expectation_distributed_rank(Circuit(2), "XI")
         assert readout == pytest.approx(0.0)
         stats = simulator.last_report.exchange_stats
@@ -712,6 +725,11 @@ def _irregular_group_worker(rank, uri):
             MultiNodeStateSimulator(NodeTopologyConfig(rank_nodes=different)).run_distributed_rank(
                 circuit
             )
+        with pytest.raises(ValidationError, match="inconsistent"):
+            MultiNodeStateSimulator(
+                NodeTopologyConfig(rank_nodes=membership, overlap_communication=rank != 1)
+            ).run_distributed_rank(circuit)
+
     finally:
         dist.destroy_process_group()
 
@@ -800,7 +818,8 @@ def _tile_test_circuit(n):
         ((3, 1, 1, 3), 4, "complex128"),
     ],
 )
-def test_distributed_rank_topology_unequal_execution(monkeypatch, tiles, n, dtype):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_distributed_rank_topology_unequal_execution(monkeypatch, tiles, n, dtype, overlap):
     """Run rank-local execution and readout using a bounded in-memory message transport."""
     import queue
     import threading
@@ -812,7 +831,9 @@ def test_distributed_rank_topology_unequal_execution(monkeypatch, tiles, n, dtyp
 
     size = 3 if tiles is None else len(tiles)
     nodes = tuple(r % 2 for r in range(size))
-    topology = NodeTopologyConfig(rank_nodes=nodes, rank_tiles=tiles, dtype=dtype)
+    topology = NodeTopologyConfig(
+        rank_nodes=nodes, rank_tiles=tiles, dtype=dtype, overlap_communication=overlap
+    )
     offsets = tuple(t << (n - topology.tile_bits) for t in topology.tile_offsets)
     group = object()
     rank_ctx = threading.local()
@@ -928,7 +949,9 @@ def _unequal_tile_group_worker(rank, uri):
     )
     try:
         for tiles in (None, (1, 2, 5)):
-            topology = NodeTopologyConfig.from_process_group(rank_nodes=(0, 1, 0), rank_tiles=tiles)
+            topology = NodeTopologyConfig.from_process_group(
+                rank_nodes=(0, 1, 0), rank_tiles=tiles, overlap_communication=True
+            )
             sim = MultiNodeStateSimulator(topology)
             circuit = _tile_test_circuit(4)
             offsets = tuple(t << (4 - topology.tile_bits) for t in topology.tile_offsets)
@@ -940,6 +963,15 @@ def _unequal_tile_group_worker(rank, uri):
             )
             assert mapping == list(range(4))
             assert sum(report.rank_state_bytes) == 16 * 16
+            serial = MultiNodeStateSimulator(
+                NodeTopologyConfig.from_process_group(
+                    rank_nodes=(0, 1, 0), rank_tiles=tiles, overlap_communication=False
+                )
+            )
+            serial_shard, serial_report, serial_map = serial.run_distributed_rank(circuit)
+            np.testing.assert_array_equal(serial_shard.numpy(), shard.numpy())
+            assert serial_map == mapping
+            assert serial_report.exchange_stats == report.exchange_stats
             words = ("IXYZ", "ZYXI", "XXXX")
             np.testing.assert_allclose(
                 sim.expectation_distributed_rank(circuit, words),
@@ -1001,7 +1033,7 @@ def _physical_unequal_tile_worker(rank, uri):
     )
     try:
         topology = NodeTopologyConfig.from_process_group(
-            ranks_per_node=2, rank_tiles=(3, 5), dtype="complex64"
+            ranks_per_node=2, rank_tiles=(3, 5), dtype="complex64", overlap_communication=True
         )
         sim = MultiNodeStateSimulator(topology)
         circuit = _tile_test_circuit(5)
@@ -1040,3 +1072,76 @@ def test_distributed_rank_topology_physical_multi_gpu(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_distributed_exchange_rounds_prefetches_only_one_and_drains_on_close(overlap):
+    from contextlib import closing
+
+    from openqml.sim.multi_node import _exchange_rounds
+
+    events = []
+    in_flight = set()
+
+    def start(offset):
+        assert not in_flight
+        in_flight.add(offset)
+        events.append(("post", offset))
+
+        def complete():
+            in_flight.remove(offset)
+            events.append(("wait", offset))
+            return offset
+
+        return complete
+
+    # Stop early to check deterministic cleanup of an already posted exchange.
+    with closing(_exchange_rounds(4, start, overlap=overlap)) as rounds:
+        for offset, result in rounds:
+            assert result == offset
+            events.append(("contract", offset))
+            if offset == 1:
+                break
+
+    if overlap:
+        assert events == [
+            ("post", 0),
+            ("wait", 0),
+            ("post", 1),
+            ("contract", 0),
+            ("wait", 1),
+            ("post", 2),
+            ("contract", 1),
+            ("wait", 2),
+        ]
+    else:
+        assert events == [
+            ("post", 0),
+            ("wait", 0),
+            ("contract", 0),
+            ("post", 1),
+            ("wait", 1),
+            ("contract", 1),
+        ]
+    assert not in_flight
+
+
+def test_distributed_overlap_workspace_is_admitted_and_config_is_validated():
+    from openqml.errors import ResourceError, ValidationError
+
+    with pytest.raises(ValidationError, match="overlap_communication"):
+        NodeTopologyConfig(overlap_communication=1)
+    # 4 ranks, two rank bits, one local amplitude per shard. The additional
+    # receive slot must be included in the admission, not allocated afterwards.
+    circuit = Circuit(4).ccx(0, 1, 2)
+    serial = MultiNodeStateSimulator(
+        NodeTopologyConfig(ranks_per_node=4, overlap_communication=False)
+    )
+    pipelined = MultiNodeStateSimulator(
+        NodeTopologyConfig(ranks_per_node=4, overlap_communication=True)
+    )
+    # 7 shard copies, 4 eight-by-eight gate matrix copies, complex128.
+    budget = 16 * (7 * 4 + 4 * 64)
+    serial._validate_distributed_gate_workspace(circuit, 2, device_memory_bytes=budget)
+    with pytest.raises(ResourceError, match="gate and shard workspace"):
+        pipelined._validate_distributed_gate_workspace(circuit, 2, device_memory_bytes=budget)

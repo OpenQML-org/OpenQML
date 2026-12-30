@@ -1,6 +1,9 @@
 //! Shared CSR Tanner graph with independent, bounded message sweeps per syndrome.
 
-use std::thread;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    thread,
+};
 
 use crate::ffi::{buffer, buffer_mut};
 
@@ -32,6 +35,20 @@ pub struct Output {
     converged: *mut u8,
 }
 
+#[repr(C)]
+pub struct RelayInput {
+    strengths: *const f64,
+    iterations: *const usize,
+    legs: usize,
+    solutions: usize,
+}
+
+struct Relay<'a> {
+    strengths: &'a [f64],
+    iterations: &'a [usize],
+    solutions: usize,
+}
+
 struct Graph<'a> {
     offsets: &'a [usize],
     variables: &'a [usize],
@@ -40,6 +57,7 @@ struct Graph<'a> {
     iterations: usize,
     scale: f64,
     sum_product: bool,
+    relay: Option<Relay<'a>>,
 }
 
 struct Messages {
@@ -47,6 +65,8 @@ struct Messages {
     outgoing: Vec<f64>,
     prefixes: Vec<f64>,
     factors: Vec<f64>,
+    best_hard: Vec<u8>,
+    best_post: Vec<f64>,
 }
 
 fn min_sum(incoming: &[f64], outgoing: &mut [f64], sign: f64, scale: f64) {
@@ -137,36 +157,44 @@ impl Graph<'_> {
         })
     }
 
-    fn decode(
+    fn decode_leg(
         &self,
         syndrome: &[u8],
         messages: &mut Messages,
         hard: &mut [u8],
         posterior: &mut [f64],
-    ) -> (usize, bool) {
-        if self.variables.is_empty() {
-            posterior.copy_from_slice(self.prior);
-            for (&value, bit) in posterior.iter().zip(hard.iter_mut()) {
-                *bit = u8::from(value < 0.0);
-            }
-            return (0, self.satisfies(hard, syndrome));
-        }
+        strengths: Option<&[f64]>,
+        iterations: usize,
+    ) -> Result<(usize, bool), i32> {
         for (message, &column) in messages.incoming.iter_mut().zip(self.variables) {
             *message = self.prior[column];
         }
-        for iteration in 1..=self.iterations {
+        for iteration in 1..=iterations {
             self.check_messages(syndrome, messages);
-            posterior.fill(0.0);
+            if let Some(gamma) = strengths {
+                // Eq. (4): update the channel bias from the previous marginal.
+                for ((value, &prior), &strength) in posterior.iter_mut().zip(self.prior).zip(gamma)
+                {
+                    *value = prior + strength * (*value - prior);
+                }
+            } else {
+                posterior.fill(0.0);
+            }
             for (&column, &message) in self.variables.iter().zip(&messages.outgoing) {
                 posterior[column] += message;
             }
             for ((value, &prior), bit) in posterior.iter_mut().zip(self.prior).zip(hard.iter_mut())
             {
-                *value += prior;
+                if strengths.is_none() {
+                    *value += prior;
+                }
+                if !value.is_finite() {
+                    return Err(3);
+                }
                 *bit = u8::from(*value < 0.0);
             }
             if self.satisfies(hard, syndrome) {
-                return (iteration, true);
+                return Ok((iteration, true));
             }
             for ((message, &outgoing), &column) in messages
                 .incoming
@@ -177,7 +205,59 @@ impl Graph<'_> {
                 *message = (posterior[column] - outgoing).clamp(-MESSAGE_CAP, MESSAGE_CAP);
             }
         }
-        (self.iterations, false)
+        Ok((iterations, false))
+    }
+
+    fn decode(
+        &self,
+        syndrome: &[u8],
+        messages: &mut Messages,
+        hard: &mut [u8],
+        posterior: &mut [f64],
+    ) -> Result<(usize, bool), i32> {
+        posterior.copy_from_slice(self.prior);
+        if self.variables.is_empty() {
+            for (&value, bit) in posterior.iter().zip(hard.iter_mut()) {
+                *bit = u8::from(value < 0.0);
+            }
+            return Ok((0, self.satisfies(hard, syndrome)));
+        }
+        let Some(relay) = &self.relay else {
+            return self.decode_leg(syndrome, messages, hard, posterior, None, self.iterations);
+        };
+        let mut best_cost = f64::INFINITY;
+        let (mut count, mut found) = (0, 0);
+        for (gamma, &limit) in relay
+            .strengths
+            .chunks_exact(self.prior.len())
+            .zip(relay.iterations)
+        {
+            // Reset edge messages but pass the result marginals to the next leg.
+            let (steps, done) =
+                self.decode_leg(syndrome, messages, hard, posterior, Some(gamma), limit)?;
+            count += steps;
+            if done {
+                let cost: f64 = hard
+                    .iter()
+                    .zip(self.prior)
+                    .filter_map(|(&bit, &prior)| (bit != 0).then_some(prior))
+                    .sum();
+                if found == 0 || cost < best_cost {
+                    best_cost = cost;
+                    messages.best_hard.copy_from_slice(hard);
+                    messages.best_post.copy_from_slice(posterior);
+                }
+                found += 1;
+                if found >= relay.solutions {
+                    break;
+                }
+            }
+        }
+        if found > 0 {
+            hard.copy_from_slice(&messages.best_hard);
+            posterior.copy_from_slice(&messages.best_post);
+        }
+        Ok((count, found > 0))
     }
 
     fn run(&self, syndromes: &[u8], outputs: Rows) -> Result<(), i32> {
@@ -191,11 +271,21 @@ impl Graph<'_> {
             data.resize(len, 0.0);
             Ok(data)
         }
+        let best_len = if self.relay.is_some() {
+            self.prior.len()
+        } else {
+            0
+        };
+        let mut best_hard = Vec::new();
+        best_hard.try_reserve_exact(best_len).map_err(|_| 2)?;
+        best_hard.resize(best_len, 0);
         let mut messages = Messages {
             incoming: zeroed(edges)?,
             outgoing: zeroed(edges)?,
             prefixes: zeroed(width)?,
             factors: zeroed(width)?,
+            best_hard,
+            best_post: zeroed(best_len)?,
         };
         for (((syndrome, hard), posterior), (iterations, converged)) in syndromes
             .chunks_exact(self.offsets.len() - 1)
@@ -203,7 +293,7 @@ impl Graph<'_> {
             .zip(outputs.posterior.chunks_exact_mut(self.prior.len()))
             .zip(outputs.iterations.iter_mut().zip(outputs.converged))
         {
-            let (count, done) = self.decode(syndrome, &mut messages, hard, posterior);
+            let (count, done) = self.decode(syndrome, &mut messages, hard, posterior)?;
             *iterations = count;
             *converged = u8::from(done);
         }
@@ -218,7 +308,7 @@ struct Rows<'a> {
     converged: &'a mut [u8],
 }
 
-unsafe fn decode(input: &Input, output: &Output) -> Result<(), i32> {
+unsafe fn decode(input: &Input, output: &Output, relay: Option<&RelayInput>) -> Result<(), i32> {
     if input.checks == 0
         || input.bits == 0
         || input.shots == 0
@@ -262,6 +352,35 @@ unsafe fn decode(input: &Input, output: &Output) -> Result<(), i32> {
         .map(|pair| pair[1] - pair[0])
         .max()
         .unwrap_or(0);
+    let relay = if let Some(config) = relay {
+        if config.legs == 0 || config.solutions == 0 || config.solutions > config.legs {
+            return Err(1);
+        }
+        let strengths = unsafe {
+            buffer(
+                config.strengths,
+                config.legs.checked_mul(input.bits).ok_or(1)?,
+            )
+            .ok_or(1)?
+        };
+        let iterations = unsafe { buffer(config.iterations, config.legs).ok_or(1)? };
+        if strengths.iter().any(|v| !v.is_finite())
+            || iterations.contains(&0)
+            || iterations
+                .iter()
+                .try_fold(0usize, |acc, &v| acc.checked_add(v))
+                .is_none()
+        {
+            return Err(1);
+        }
+        Some(Relay {
+            strengths,
+            iterations,
+            solutions: config.solutions,
+        })
+    } else {
+        None
+    };
     let graph = Graph {
         offsets,
         variables,
@@ -270,6 +389,7 @@ unsafe fn decode(input: &Input, output: &Output) -> Result<(), i32> {
         iterations: input.iterations,
         scale: input.scale,
         sum_product: input.sum_product == 1,
+        relay,
     };
     let available = thread::available_parallelism().map_or(1, usize::from);
     let requested = if input.workers == 0 {
@@ -327,8 +447,306 @@ pub unsafe extern "C" fn openqml_qldpc_bp(input: *const Input, output: *const Ou
     if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
         return 1;
     }
-    match unsafe { decode(&*input, &*output) } {
+    match unsafe { decode(&*input, &*output, None) } {
         Ok(()) => 0,
         Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openqml_qldpc_relay(
+    input: *const Input,
+    output: *const Output,
+    relay: *const RelayInput,
+) -> i32 {
+    if input.is_null()
+        || !input.is_aligned()
+        || output.is_null()
+        || !output.is_aligned()
+        || relay.is_null()
+        || !relay.is_aligned()
+    {
+        return 1;
+    }
+    match unsafe { decode(&*input, &*output, Some(&*relay)) } {
+        Ok(()) => 0,
+        Err(status) => status,
+    }
+}
+
+// Serial order-zero localized statistics decoding. Each cluster owns a
+// disjoint set of detector rows; its local column-echelon basis carries a
+// witness in fault coordinates, without materializing a dense augmented matrix.
+type Indices = BTreeSet<usize>;
+type Basis = BTreeMap<usize, (Indices, Indices)>;
+
+#[derive(Default)]
+struct LsdCluster {
+    checks: Indices,
+    residual: Indices,
+    frontier: BTreeSet<(usize, usize)>,
+    basis: Basis,
+}
+
+fn xor_sets(a: &Indices, b: &Indices) -> Indices {
+    a.symmetric_difference(b).copied().collect()
+}
+
+impl LsdCluster {
+    fn solve(&self) -> Option<Indices> {
+        let mut residual = self.residual.clone();
+        let mut faults = Indices::new();
+        while let Some(&pivot) = residual.last() {
+            let (column, witness) = self.basis.get(&pivot)?;
+            residual = xor_sets(&residual, column);
+            faults = xor_sets(&faults, witness);
+        }
+        Some(faults)
+    }
+}
+
+fn lsd_zero(
+    offsets: &[usize],
+    variables: &[usize],
+    residual: &[u8],
+    order: &[usize],
+    budget: usize,
+    correction: &mut [u8],
+) -> Result<(), i32> {
+    let (m, n) = (residual.len(), order.len());
+    if offsets.len() != m.saturating_add(1)
+        || correction.len() != n
+        || offsets.first() != Some(&0)
+        || offsets.last() != Some(&variables.len())
+        || offsets.windows(2).any(|p| p[0] > p[1])
+        || variables.iter().any(|&v| v >= n)
+        || residual.iter().any(|&s| s > 1)
+    {
+        return Err(1);
+    }
+    let base = m
+        .saturating_add(n)
+        .saturating_add(1)
+        .saturating_mul(512)
+        .saturating_add(variables.len().saturating_mul(128));
+    if base > budget {
+        return Err(2);
+    }
+    let missing = usize::MAX;
+    let mut rank = vec![missing; n];
+    for (r, &f) in order.iter().enumerate() {
+        if f >= n || rank[f] != missing {
+            return Err(1);
+        }
+        rank[f] = r;
+    }
+    let mut by_fault = vec![Vec::new(); n];
+    for row in 0..m {
+        let faults = &variables[offsets[row]..offsets[row + 1]];
+        for &f in faults {
+            if by_fault[f].last() == Some(&row) {
+                return Err(1);
+            }
+            by_fault[f].push(row);
+        }
+    }
+    let mut clusters: Vec<Option<LsdCluster>> = (0..m).map(|_| None).collect();
+    let mut owner = vec![missing; m];
+    let mut selected = vec![false; n];
+    for row in 0..m {
+        if residual[row] == 0 {
+            continue;
+        }
+        owner[row] = row;
+        let mut cluster = LsdCluster::default();
+        cluster.checks.insert(row);
+        cluster.residual.insert(row);
+        cluster.frontier.extend(
+            variables[offsets[row]..offsets[row + 1]]
+                .iter()
+                .map(|&f| (rank[f], f)),
+        );
+        clusters[row] = Some(cluster);
+    }
+    let mut fill = 0usize;
+    for root in 0..m {
+        let Some(mut cluster) = clusters[root].take() else {
+            continue;
+        };
+        while cluster.solve().is_none() {
+            let Some((_, fault)) = cluster.frontier.pop_first() else {
+                break;
+            };
+            if selected[fault] {
+                continue;
+            }
+            selected[fault] = true;
+            let mut column: Indices = by_fault[fault].iter().copied().collect();
+            for &row in &by_fault[fault] {
+                let other = owner[row];
+                if other == root {
+                    continue;
+                }
+                if other == missing {
+                    owner[row] = root;
+                    cluster.checks.insert(row);
+                    cluster.frontier.extend(
+                        variables[offsets[row]..offsets[row + 1]]
+                            .iter()
+                            .filter(|&&f| !selected[f])
+                            .map(|&f| (rank[f], f)),
+                    );
+                } else {
+                    let Some(mut merged) = clusters[other].take() else {
+                        return Err(1);
+                    };
+                    for &r in &merged.checks {
+                        owner[r] = root;
+                    }
+                    cluster.checks.append(&mut merged.checks);
+                    cluster.residual.append(&mut merged.residual);
+                    cluster.basis.append(&mut merged.basis);
+                    cluster.frontier.append(&mut merged.frontier);
+                }
+            }
+            let mut witness = Indices::from([fault]);
+            while let Some(&pivot) = column.last() {
+                if let Some((existing, combination)) = cluster.basis.get(&pivot) {
+                    column = xor_sets(&column, existing);
+                    witness = xor_sets(&witness, combination);
+                } else {
+                    fill = fill
+                        .saturating_add(column.len())
+                        .saturating_add(witness.len());
+                    if base.saturating_add(fill.saturating_mul(256)) > budget {
+                        return Err(2);
+                    }
+                    cluster.basis.insert(pivot, (column, witness));
+                    break;
+                }
+            }
+        }
+        clusters[root] = Some(cluster);
+    }
+    correction.fill(0);
+    for cluster in clusters.iter().flatten() {
+        if let Some(solution) = cluster.solve() {
+            for fault in solution {
+                correction[fault] = 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[repr(C)]
+pub struct LsdInput {
+    offsets: *const usize,
+    variables: *const usize,
+    residual: *const u8,
+    order: *const usize,
+    checks: usize,
+    edges: usize,
+    bits: usize,
+    budget: usize,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openqml_qldpc_lsd(input: *const LsdInput, correction: *mut u8) -> i32 {
+    let Some(input) = (unsafe { buffer(input, 1) }).and_then(|a| a.first()) else {
+        return 1;
+    };
+    let Some(n_offsets) = input.checks.checked_add(1) else {
+        return 1;
+    };
+    let Some(offsets) = (unsafe { buffer(input.offsets, n_offsets) }) else {
+        return 1;
+    };
+    let Some(variables) = (unsafe { buffer(input.variables, input.edges) }) else {
+        return 1;
+    };
+    let Some(residual) = (unsafe { buffer(input.residual, input.checks) }) else {
+        return 1;
+    };
+    let Some(order) = (unsafe { buffer(input.order, input.bits) }) else {
+        return 1;
+    };
+    let Some(correction) = (unsafe { buffer_mut(correction, input.bits) }) else {
+        return 1;
+    };
+    match lsd_zero(
+        offsets,
+        variables,
+        residual,
+        order,
+        input.budget,
+        correction,
+    ) {
+        Ok(()) => 0,
+        Err(status) => status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_elimination_merges_checks_and_returns_a_syndrome_witness() {
+        let mut out = [0u8; 4];
+        let offsets = [0, 2, 4, 5, 5];
+        let variables = [0, 1, 0, 2, 3];
+        let order = [0, 3, 1, 2];
+        lsd_zero(
+            &offsets,
+            &variables,
+            &[1, 1, 1, 0],
+            &order,
+            100_000,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [1, 0, 0, 1]);
+        assert_eq!(
+            lsd_zero(&offsets, &variables, &[1, 1, 1, 0], &order, 1, &mut out),
+            Err(2)
+        );
+    }
+
+    #[test]
+    fn relay_keeps_lowest_cost_valid_candidate() {
+        let graph = Graph {
+            offsets: &[0, 2],
+            variables: &[0, 1],
+            prior: &[2.0, 1.0],
+            max_degree: 2,
+            iterations: 1,
+            scale: 1.0,
+            sum_product: false,
+            relay: Some(Relay {
+                strengths: &[0.0, 0.0, -0.5, 0.25],
+                iterations: &[1, 1],
+                solutions: 2,
+            }),
+        };
+        let mut hard = [0; 2];
+        let mut posterior = [0.0; 2];
+        let mut iterations = [0];
+        let mut converged = [0];
+        graph
+            .run(
+                &[1],
+                Rows {
+                    hard: &mut hard,
+                    posterior: &mut posterior,
+                    iterations: &mut iterations,
+                    converged: &mut converged,
+                },
+            )
+            .unwrap();
+        assert_eq!(hard, [0, 1]);
+        assert_eq!(posterior, [1.0, -1.0]);
+        assert_eq!(iterations, [2]);
+        assert_eq!(converged, [1]);
     }
 }

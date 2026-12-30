@@ -8,6 +8,7 @@ import os
 import threading
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from itertools import accumulate
 
@@ -25,7 +26,7 @@ from ..ir.observables import (
     _dense_word,
     _pauli_terms,
 )
-from ..runtime.environment import _distributed_rank_device
+from ..runtime.environment import _distributed_rank_device, _torch_free_device_memory
 from ._device_ops import matrix_cotangent
 from .dense import _apply_matrix, _gate_matrix, _TensorOps
 from .distributed_state import _require_unitary_circuit
@@ -711,6 +712,7 @@ class NodeTopologyConfig:
     the modeled workspace in the current process: total state for in-process
     execution, local shard workspace for distributed ranks. Unequal rank_tiles
     specify contiguous tile counts in group-rank order with a power-of-two sum.
+    overlap_communication posts one next XOR exchange before local contraction.
     """
 
     n_nodes: int | None = None
@@ -723,6 +725,7 @@ class NodeTopologyConfig:
     max_memory_mb: float | None = None
     rank_nodes: tuple[int, ...] | None = None
     rank_tiles: tuple[int, ...] | None = None
+    overlap_communication: bool = False
 
     def __post_init__(self) -> None:
         if self.rank_nodes is None:
@@ -796,6 +799,8 @@ class NodeTopologyConfig:
                 raise ValidationError(f"{name} must be a positive finite number or None.")
         if not isinstance(self.enable_swap_coalescing, bool):
             raise ValidationError("enable_swap_coalescing must be a bool.")
+        if not isinstance(self.overlap_communication, bool):
+            raise ValidationError("overlap_communication must be a bool.")
         try:
             dt = np.dtype(self.dtype)
         except (TypeError, ValueError) as exc:
@@ -1124,6 +1129,7 @@ def _distributed_signature(circuit, resolved, topology, restore_order):
                 topology.bandwidth_inter_gbps,
                 topology.dtype,
                 topology.enable_swap_coalescing,
+                topology.overlap_communication,
                 restore_order,
             )
         ).encode()
@@ -1157,6 +1163,26 @@ def _collective_admit(dist, torch, error, signature, device, group) -> None:
         raise ValidationError("Distributed ranks supplied inconsistent execution inputs.")
 
 
+def _exchange_rounds(rounds, start, *, overlap):
+    """Yield completed exchanges in order, with at most one exchange in flight.
+
+    start returns a completion callback that owns its requests and buffers.
+    Closing the iterator drains an outstanding request even if contraction fails.
+    """
+    pending = None
+    try:
+        for offset in range(rounds):
+            complete = pending if pending is not None else start(offset)
+            pending = None
+            value = complete()
+            if overlap and offset + 1 < rounds:
+                pending = start(offset + 1)
+            yield offset, value
+    finally:
+        if pending is not None:
+            pending()
+
+
 def _distributed_apply_gate_rank(
     local_shard,
     matrix,
@@ -1166,6 +1192,8 @@ def _distributed_apply_gate_rank(
     local_rank_bits: int,
     group=None,
     rank_nodes: tuple[int, ...] | None = None,
+    *,
+    overlap: bool = False,
 ):
     """Apply a gate spanning rank/local axes with bounded peer-shard exchanges.
 
@@ -1198,40 +1226,58 @@ def _distributed_apply_gate_rank(
         rank_index = (rank_index << 1) | int(bool(my_rank & mask))
     local_perm = local_wires + tuple(w for w in range(local_qubits) if w not in local_wires)
     inverse = tuple(sorted(range(local_qubits), key=local_perm.__getitem__))
-    send_real = torch.view_as_real(local_shard.contiguous())
-    recv_real = torch.empty_like(send_real) if rank_dim > 1 else None
+    send_real = torch.view_as_real(local_shard.contiguous()) if rank_dim > 1 else None
+    # Alternate two receive slots only when the next round may be in flight
+    # while a previous received shard is still contributing to the result.
+    receive_slots = [
+        torch.empty_like(send_real) for _ in range(min(rank_dim - 1, 2 if overlap else 1))
+    ]
     result = torch.zeros(
         (gate_local_dim, spectator_dim), dtype=local_shard.dtype, device=local_shard.device
     )
     intra_rounds = inter_rounds = intra_bytes = inter_bytes = 0
     total_ranks = 1 << rank_bits
     shard_bytes = local_shard.numel() * local_shard.element_size()
-    for offset in range(rank_dim):
+
+    def start(offset):
         if offset == 0:
-            peer_shard = local_shard
-        else:
-            flip = sum(mask for i, mask in enumerate(masks) if offset & (1 << (len(masks) - 1 - i)))
-            partner = my_rank ^ flip
-            peer = _global_peer(dist, group, partner)
-            for req in dist.batch_isend_irecv(
-                [
-                    dist.P2POp(dist.isend, send_real, peer, group=group),
-                    dist.P2POp(dist.irecv, recv_real, peer, group=group),
-                ]
-            ):
-                req.wait()
-            peer_shard = torch.view_as_complex(recv_real)
-            same = _xor_same_node_count(flip, total_ranks, local_rank_bits, rank_nodes)
-            intra_rounds += int(same > 0)
-            inter_rounds += int(same < total_ranks)
-            intra_bytes += same * shard_bytes
-            inter_bytes += (total_ranks - same) * shard_bytes
-        input_block = (
-            peer_shard.reshape((2,) * local_qubits)
-            .permute(local_perm)
-            .reshape(gate_local_dim, spectator_dim)
+            return lambda: (local_shard, 0, 0, 0, 0)
+        flip = sum(mask for i, mask in enumerate(masks) if offset & (1 << (len(masks) - 1 - i)))
+        peer = _global_peer(dist, group, my_rank ^ flip)
+        recv_real = receive_slots[(offset - 1) % len(receive_slots)]
+        requests = dist.batch_isend_irecv(
+            [
+                dist.P2POp(dist.isend, send_real, peer, group=group),
+                dist.P2POp(dist.irecv, recv_real, peer, group=group),
+            ]
         )
-        result.add_(blocks[rank_index, :, rank_index ^ offset, :] @ input_block)
+        same = _xor_same_node_count(flip, total_ranks, local_rank_bits, rank_nodes)
+
+        def complete():
+            for request in requests:
+                request.wait()
+            return (
+                torch.view_as_complex(recv_real),
+                int(same > 0),
+                int(same < total_ranks),
+                same * shard_bytes,
+                (total_ranks - same) * shard_bytes,
+            )
+
+        return complete
+
+    with closing(_exchange_rounds(rank_dim, start, overlap=overlap)) as rounds:
+        for offset, (peer_shard, ir, er, ib, eb) in rounds:
+            intra_rounds += ir
+            inter_rounds += er
+            intra_bytes += ib
+            inter_bytes += eb
+            input_block = (
+                peer_shard.reshape((2,) * local_qubits)
+                .permute(local_perm)
+                .reshape(gate_local_dim, spectator_dim)
+            )
+            result.add_(blocks[rank_index, :, rank_index ^ offset, :] @ input_block)
     output = result.reshape((2,) * local_qubits).permute(inverse).contiguous().reshape(-1)
     return output, intra_rounds, inter_rounds, intra_bytes, inter_bytes
 
@@ -1249,7 +1295,7 @@ def _xor_intervals(start: int, stop: int, flip: int):
     return sorted(intervals)
 
 
-def _exchange_rank_tiles(tiles, flip: int, topology: NodeTopologyConfig, group=None):
+def _start_rank_tile_exchange(tiles, flip: int, topology: NodeTopologyConfig, group=None):
     """Route the XOR partner of each local tile using only point-to-point slices.
 
     Dyadic intervals describe transfers without constructing a table of all tile
@@ -1259,7 +1305,7 @@ def _exchange_rank_tiles(tiles, flip: int, topology: NodeTopologyConfig, group=N
     import torch.distributed as dist
 
     if not flip:
-        return tiles, 0, 0, 0, 0
+        return lambda: (tiles, 0, 0, 0, 0)
     rank = dist.get_rank(group=group)
     offsets = topology.tile_offsets
     own_start = offsets[rank]
@@ -1309,13 +1355,21 @@ def _exchange_rank_tiles(tiles, flip: int, topology: NodeTopologyConfig, group=N
             exchanges.append(dist.P2POp(dist.isend, torch.view_as_real(buf), peer, group=group))
         for _, _, buf in receives.get(peer_rank, ()):
             exchanges.append(dist.P2POp(dist.irecv, torch.view_as_real(buf), peer, group=group))
-    if exchanges:
-        for req in dist.batch_isend_irecv(exchanges):
-            req.wait()
-    for transfers in receives.values():
-        for start, end, buf in transfers:
-            place(start, end, buf)
-    return result, int(intra_bytes > 0), int(inter_bytes > 0), intra_bytes, inter_bytes
+    requests = dist.batch_isend_irecv(exchanges) if exchanges else ()
+
+    def complete():
+        for request in requests:
+            request.wait()
+        for transfers in receives.values():
+            for start, end, buf in transfers:
+                place(start, end, buf)
+        return result, int(intra_bytes > 0), int(inter_bytes > 0), intra_bytes, inter_bytes
+
+    return complete
+
+
+def _exchange_rank_tiles(tiles, flip: int, topology: NodeTopologyConfig, group=None):
+    return _start_rank_tile_exchange(tiles, flip, topology, group)()
 
 
 def _distributed_apply_gate_tiles(local_shard, matrix, wires, n, topology, group=None):
@@ -1373,16 +1427,22 @@ def _distributed_apply_gate_tiles(local_shard, matrix, wires, n, topology, group
             (count, gate_dim, spectator_dim), dtype=tiles.dtype, device=tiles.device
         )
         totals = [0, 0, 0, 0]
-        for offset in range(rank_dim):
+
+        def start(offset):
             flip = sum(mask for i, mask in enumerate(masks) if offset & (rank_dim >> (i + 1)))
-            partner, *stats = _exchange_rank_tiles(tiles, flip, topology, group)
-            totals = [a + b for a, b in zip(totals, stats, strict=True)]
-            inputs = reorder(partner)
-            for gate_id, indices in groups:
-                block = blocks[gate_id, :, gate_id ^ offset, :]
-                values = inputs.index_select(0, indices).transpose(1, 2) @ block.T
-                updated = result.index_select(0, indices) + values.transpose(1, 2)
-                result.index_copy_(0, indices, updated)
+            return _start_rank_tile_exchange(tiles, flip, topology, group)
+
+        with closing(
+            _exchange_rounds(rank_dim, start, overlap=topology.overlap_communication)
+        ) as rounds:
+            for offset, (partner, *stats) in rounds:
+                totals = [a + b for a, b in zip(totals, stats, strict=True)]
+                inputs = reorder(partner)
+                for gate_id, indices in groups:
+                    block = blocks[gate_id, :, gate_id ^ offset, :]
+                    values = inputs.index_select(0, indices).transpose(1, 2) @ block.T
+                    updated = result.index_select(0, indices) + values.transpose(1, 2)
+                    result.index_copy_(0, indices, updated)
         stats = totals
     output = result.reshape(tile_shape).permute(batched_inverse).contiguous().reshape(-1)
     return output, *stats
@@ -2818,10 +2878,8 @@ class MultiNodeStateSimulator:
             n = circuit.num_qubits
             free_device_memory = None
             if device_module is not None:
-                mem_get_info = getattr(device_module, "mem_get_info", None)
-                if callable(mem_get_info):
-                    free_device_memory, _ = mem_get_info(device)
-                elif self.topology.max_memory_mb is None:
+                free_device_memory = _torch_free_device_memory(torch, device, device_module)
+                if free_device_memory is None and self.topology.max_memory_mb is None:
                     raise ValidationError(
                         "Specify max_memory_mb when the accelerator cannot report free memory."
                     )
@@ -2992,6 +3050,7 @@ class MultiNodeStateSimulator:
                     local_rank_bits,
                     group=process_group,
                     rank_nodes=self.topology.rank_nodes,
+                    overlap=self.topology.overlap_communication,
                 )
                 intra_rounds += ir
                 inter_rounds += er
@@ -3082,9 +3141,15 @@ class MultiNodeStateSimulator:
         # A rank-spanning block contraction retains input/output shards, a peer
         # receive buffer and reordered operands. Gate construction/transpose
         # can retain several 4**arity matrices; account for them as well.
-        shard_copies = 7 if max_arity > local_qubits else 4
+        # Even a narrow gate can span ranks when coalescing is disabled or
+        # the active layout places its wires on rank bits.
+        shard_copies = 7 if self.topology.tile_bits else 4
         if self.topology.rank_tiles is not None:
             shard_copies = 16
+        # With at least two rank bits in one gate, a second exchange can
+        # retain a receive shard (and, for tiled routing, an assembly shard).
+        if self.topology.overlap_communication and self.topology.tile_bits > 1 and max_arity > 1:
+            shard_copies += 2 if self.topology.rank_tiles is not None else 1
         required = itemsize * (
             shard_copies * (tile_count << local_qubits) + 4 * (1 << (2 * max_arity))
         )

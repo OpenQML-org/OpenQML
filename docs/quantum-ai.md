@@ -417,3 +417,23 @@ in the [QuTiP 5.4 release notes](https://github.com/qutip/qutip/releases/tag/v5.
 `run_loopy_quantum_bp` takes a simple undirected graph, one Hermitian two-dimensional Hamiltonian per node and one four-dimensional Hamiltonian per edge. The edge matrix follows the supplied endpoint order. By default it includes exact Gibbs diagnostics; pass `exact_diagnostics=False` to run only local message passing and avoid creating a full-system density matrix. Exact free energy and marginal-error diagnostics are then `None`. Use `max_memory_mb` to bound the workspace.
 
 `HolographicHyperbolicMERA` accepts one pair of isometry angles per layer and one swap angle between successive layers. A hierarchy of depth `d` has `2**d` leaves. Its isometry is built by local tensor contractions, and pairwise information metrics use pure-state reductions rather than full density matrices. The statevector still grows exponentially with the number of leaves; the memory policy rejects configurations that exceed the admitted workspace.
+
+### Dense channel device selection
+
+The dense complex128 channel engine accepts explicit PyTorch accelerator
+device identifiers, including a device index. It checks the actual registered
+device, queries its available memory, and checks complex128 matrix arithmetic
+before execution. Vendor-specific Triton optimizations are used only when the
+CUDA capability checks pass; other admitted devices use tensor operations.
+Explicit accelerator requests do not silently substitute CPU execution. This
+path does not imply support on devices without complex128 or a free-memory
+query; these devices require a separate numerical or memory contract.
+
+
+The truncated Kerr-cat engine accepts any Fock dimension that contains both
+parity sectors and an excited level, subject to the memory budget.
+`coherent_tail_bound(alpha)` bounds the omitted ideal reference-cat
+probability; it does not bound detuned eigenvalue errors. Choose the cutoff
+for the requested amplitude and accuracy. The cat eigenvectors are obtained
+in separate even and odd parity sectors to avoid accidental mixing near
+degeneracy.

@@ -123,3 +123,25 @@ def test_cost_and_contrast_profiles_avoid_unproductive_deep_circuits():
 def test_adaptive_domain_errors(kwargs):
     with pytest.raises(oq.ValidationError):
         oq.AdaptiveAmplitudeEstimationPlan(**kwargs)
+
+
+def test_compiled_depth_costs_and_direct_sampling_admission():
+    from openqml.errors import ResourceError, ValidationError
+
+    plan = oq.AdaptiveAmplitudeEstimationPlan.from_compiled_depths(
+        12, 31, max_coherent_depth=110, max_power=10, max_rounds=100
+    )
+    if plan.powers[-1] != 3 or plan.costs != tuple(12 + 31 * m for m in plan.powers):
+        pytest.fail("Depth cap or weighted costs were not applied.")
+    direct = oq.AdaptiveAmplitudeEstimationPlan.from_compiled_depths(
+        12, 31, max_coherent_depth=42, max_power=100
+    )
+    if direct.powers != (0,):
+        pytest.fail("A depth-limited job must use direct sampling.")
+    result = direct.fit_counts({0: {"0": 600, "1": 400}})
+    if result.depth_weighted_cost(12, 31) != 12_000:
+        pytest.fail("Shot-weighted depth is incorrect.")
+    with pytest.raises(ResourceError, match="preparation"):
+        oq.AdaptiveAmplitudeEstimationPlan.from_compiled_depths(12, 31, max_coherent_depth=11)
+    with pytest.raises(ValidationError, match="explicit costs"):
+        oq.AdaptiveAmplitudeEstimationPlan.from_compiled_depths(12, 31, costs=1)

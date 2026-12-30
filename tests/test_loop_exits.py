@@ -452,3 +452,24 @@ def test_qiskit_mixed_loop_exits_match_aer(readout):
             == {("11" if readout else "10"): 31}
         ):
             pytest.fail("Unexpected result.")
+
+
+@pytest.mark.parametrize("limit", [None, 1, 100_000])
+def test_explicit_loop_budget_retains_native_break_semantics(limit):
+    circuit = oq.Circuit(1).while_loop(None, oq.Circuit(1).x(0).break_loop())
+    np.testing.assert_allclose(
+        oq.density_matrix(circuit, max_loop_steps=limit), np.diag([0, 1]), atol=1e-14
+    )
+    np.testing.assert_allclose(
+        oq.expectations(circuit, ["Z"], backend="numpy", max_loop_steps=limit), [-1], atol=1e-14
+    )
+
+
+def test_explicit_default_sized_loop_budget_cannot_be_ignored_on_external_backend(monkeypatch):
+    from openqml.errors import ValidationError
+    from openqml.runtime import backends
+
+    circuit = oq.Circuit(1).while_loop(None, oq.Circuit(1).x(0).break_loop())
+    monkeypatch.setattr(backends, "get_backend", lambda backend: object())
+    with pytest.raises(ValidationError, match="loop limits"):
+        oq.expectations(circuit, ["Z"], backend="external", max_loop_steps=100_000)

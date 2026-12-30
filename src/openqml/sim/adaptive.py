@@ -634,7 +634,12 @@ def _gpu_status(device=None):
     except (RuntimeError, OSError, ValueError):
         return False, 0
     try:
-        free, _ = torch.cuda.mem_get_info(device)
+        from ..runtime.environment import _torch_free_device_memory
+
+        target = torch.device("cuda", torch.cuda.current_device()) if device is None else device
+        free = _torch_free_device_memory(torch, target)
+        if free is None:
+            return False, 0
     except Exception:
         return False, 0
     return True, int(free)

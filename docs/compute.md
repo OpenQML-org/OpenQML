@@ -318,7 +318,9 @@ logical tiles, balanced across ranks. For unequal memory capacities, supply
 positive integer tile counts with a power-of-two sum:
 
 ```python
-topology = NodeTopologyConfig.from_process_group(
+from openqml.sim.multi_node import NodeTopologyConfig
+
+topology = NodeTopologyConfig(
     rank_nodes=(0, 1, 1),
     rank_tiles=(1, 2, 5),
     dtype="complex64",
@@ -326,6 +328,8 @@ topology = NodeTopologyConfig.from_process_group(
 ```
 
 This assigns 1/8, 2/8 and 5/8 of the state to ranks 0, 1 and 2 respectively.
+Inside an initialized three-rank process group, pass the same arguments to
+`NodeTopologyConfig.from_process_group` to validate the membership against the group.
 The caller selects these proportions; the library does not infer capacity
 weights from device names. The circuit must have at least `tile_bits` qubits.
 `tile_offsets` gives each rank's half-open logical tile interval; multiply by
@@ -337,6 +341,17 @@ zero in the local convenience launcher). For unequal shards, use
 `run_distributed_rank`, `expectation_distributed_rank` or `run_distributed`.
 The in-process NumPy shard simulator and its differentiation methods still
 require equal binary shards.
+
+Enable `overlap_communication=True` in the topology on every rank to
+pipeline rank-local gate contraction. The default remains serial.
+The executor posts one next XOR exchange before contracting the current
+matrix block, for both equal and unequal state shards. Two receive slots
+are admitted when needed; the byte counts and order of numerical accumulation
+are unchanged. The serial schedule uses a smaller workspace. This is a transport-independent
+request pipeline; actual overlap depends on the process-group backend,
+hardware, and gate structure. It does not require NVSHMEM and does not
+imply a measured multi-GPU speedup. Layout permutations and Pauli readout
+still use their existing communication schedules.
 
 Equal binary shards use local execution and rank/local permutations; wide gates
 use block contractions with XOR peer exchanges. Unequal shards use dyadic
@@ -408,6 +423,19 @@ calibrated measurements support those ratios. The weights are scheduling
 inputs, not hardware detection or performance guarantees. Work is reported by
 rank; a job with insufficient independent tasks may legitimately leave
 some ranks without contractions.
+
+When constructing `DistributedTensorPlan` directly, set
+`slices_per_rank` above one to ask for finer independent tasks before
+weighted partitioning. The memory, work and maximum-slice budgets still
+apply. On binary tensor meshes, `overlap_communication=True` submits the
+two operand layout requests asynchronously before local matrix preparation
+in inference under `torch.no_grad()`. Data-dependent operations wait for
+their inputs. Gradient-enabled execution retains synchronous layout
+exchanges. Both options enter the rank-agreement fingerprint. This opt-in scheduling is not an NVSHMEM
+implementation and does not guarantee concurrent device execution.
+NVIDIA CUDA/NCCL remains the primary accelerator path. Other registered
+device/transport pairs are supplementary and must support the operations
+used by the selected strategy.
 
 Slices are evaluated with rank-local tensors and combined with one
 readout reduction across the mesh axes. For replicated training inputs and

@@ -41,10 +41,7 @@ class QuantumChannelReadout:
         k = self._kernels = classifier._kernels
         self.classes_ = classifier.classes_.copy()
         dim = self._dim = classifier._centers.shape[-1]
-        self._budget = budget_bytes(classifier.max_memory_mb)
-        if k.device is not None:
-            available, _ = k.xp.cuda.mem_get_info(k.device)
-            self._budget = min(self._budget, available)
+        self._budget = k.memory_limit(budget_bytes(classifier.max_memory_mb))
         if program is None:
             if unitaries is None or kraus is None:
                 raise ValidationError(

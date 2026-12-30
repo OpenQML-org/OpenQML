@@ -23,6 +23,7 @@ from ..runtime.environment import (
     _distributed_rank_device,
     _distributed_transports,
     _torch_autocast_dtype,
+    _torch_free_device_memory,
 )
 from ._contraction import TensorNetworkPlan
 from .kernel import compute_context, compute_operation, get_compute_kernel, memory_budget
@@ -549,6 +550,8 @@ class DistributedTensorPlan:
     rematerialize: bool = True
     strategy: str = "auto"
     rank_weights: tuple[float, ...] | None = None
+    slices_per_rank: int = 1
+    overlap_communication: bool = False
     _slice_boundaries: tuple = field(init=False, repr=False)
     _slice_work: tuple = field(init=False, repr=False)
     _automatic_memory: bool = field(init=False, repr=False)
@@ -568,14 +571,25 @@ class DistributedTensorPlan:
         size = integer(self.world_size, "world_size", 2)
         if not isinstance(self.strategy, str) or self.strategy not in ("auto", "tensor", "slices"):
             raise ValidationError("strategy must be auto, tensor or slices.")
+        slices_per_rank = integer(self.slices_per_rank, "slices_per_rank", 1)
+        if type(self.overlap_communication) is not bool:
+            raise ValidationError("overlap_communication must be a boolean.")
         binary = not (size & (size - 1))
         strategy = (
-            ("tensor" if binary and self.rank_weights is None else "slices")
+            (
+                "tensor"
+                if binary and self.rank_weights is None and slices_per_rank == 1
+                else "slices"
+            )
             if self.strategy == "auto"
             else self.strategy
         )
         if strategy == "tensor" and not binary:
             raise ValidationError("Binary-mode distribution requires a power-of-two world_size.")
+        if strategy == "tensor" and slices_per_rank != 1:
+            raise ValidationError("slices_per_rank requires slice distribution.")
+        if strategy == "slices" and self.overlap_communication:
+            raise ValidationError("overlap_communication requires tensor distribution.")
         if self.rank_weights is not None:
             if strategy != "slices":
                 raise ValidationError("rank_weights require slice distribution.")
@@ -616,7 +630,7 @@ class DistributedTensorPlan:
                 self.circuit,
                 observables,
                 max_memory_mb=total_mib,
-                _parallel_workers=size if strategy == "slices" else 1,
+                _parallel_workers=size * slices_per_rank if strategy == "slices" else 1,
                 **options,
             )
         available = budget - plan._metadata_bytes
@@ -673,6 +687,8 @@ class DistributedTensorPlan:
                     size,
                     boundaries,
                     weights,
+                    slices_per_rank,
+                    self.overlap_communication,
                 )
             ).encode()
         ).digest()
@@ -712,6 +728,9 @@ class DistributedTensorPlan:
             if self.strategy == "slices"
             else None,
             "rank_weights": self.rank_weights,
+            "slices_per_rank": self.slices_per_rank,
+            "overlap_communication": self.overlap_communication,
+            "overlap_scope": "inference_only" if self.overlap_communication else None,
             "estimated_work_by_rank": self._slice_work if self.strategy == "slices" else None,
             "working_bytes_per_rank": self.working_bytes_per_rank,
             "estimated_communication_bytes": self.estimated_communication_bytes,
@@ -763,9 +782,8 @@ class DistributedTensorPlan:
         required = metadata + rows * (self.working_bytes_per_rank - metadata + io_bytes)
         available = memory_budget(self.max_memory_mb) * 2**20
         if device_module is not None:
-            query = getattr(device_module, "mem_get_info", None)
-            if callable(query):
-                free, _ = query(device)
+            free = _torch_free_device_memory(torch, device, device_module)
+            if free is not None:
                 available = min(available, free)
             elif self._automatic_memory and get_compute_kernel().policy.max_memory_mb is None:
                 raise ValidationError(
@@ -1085,6 +1103,13 @@ class _DTensorExecutor:
     def input(self, value, labels):
         return self.tensor_type.from_local(value, self.mesh, self._replicated_list, run_check=False)
 
+    def _request_layout(self, value, placements):
+        if tuple(value.placements) != placements:
+            if self.plan.overlap_communication and not self._torch.is_grad_enabled():
+                return value.redistribute(placements=placements, async_op=True)
+            return value.redistribute(placements=placements)
+        return value
+
     def _matrix_fast(
         self,
         value,
@@ -1240,10 +1265,8 @@ class _DTensorExecutor:
 
         if is_replicated:
             replicated = self._replicated
-            if tuple(left.placements) != replicated:
-                left = left.redistribute(placements=replicated)
-            if tuple(right.placements) != replicated:
-                right = right.redistribute(placements=replicated)
+            left = self._request_layout(left, replicated)
+            right = self._request_layout(right, replicated)
             ll = left.to_local(grad_placements=replicated)
             lr = right.to_local(grad_placements=replicated)
             l_prefix = ll.ndim - n_la
@@ -1269,6 +1292,17 @@ class _DTensorExecutor:
                 lo, self.mesh, self._replicated_list, run_check=False
             )
 
+        # Submit both independent operand redistributions before either local
+        # reshape/GEMM. DTensor waits for the collective on first dependent use.
+        # Async redistribution also changes DTensor's backward collective;
+        # preserve the synchronous gradient contract until that path is verified.
+        if self.plan.overlap_communication and not self._torch.is_grad_enabled():
+            left = self._request_layout(
+                left, self._placements_from_offsets(left_place_offsets, left.ndim - n_la)
+            )
+            right = self._request_layout(
+                right, self._placements_from_offsets(right_place_offsets, right.ndim - n_lb)
+            )
         m_left = self._matrix_fast(
             left,
             n_la,

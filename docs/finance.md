@@ -43,6 +43,17 @@ The risk estimator can evaluate cumulative probabilities and excess loss through
 
 These formulations define the numerical problem rather than guaranteeing a speedup. Actual runtime and oracle cost depend on scenario representation and circuit depth plus readout budget and execution backend.
 
+When compiled preparation and Grover-iteration depths are available,
+`AdaptiveAmplitudeEstimationPlan.from_compiled_depths` assigns shot cost
+`D_A + m * D_Q` to power `m`. Supply an optional `max_coherent_depth`
+to disallow longer circuits. If only preparation fits, the same confidence
+sequence runs on direct sampling at power zero. Pass the plan to the
+existing payoff-estimation interface. On the resulting amplitude estimate,
+`depth_weighted_cost(D_A, D_Q)` reports the sum of shot-weighted depths.
+This is a compiled-depth proxy, not a runtime estimate. The importance of
+coherent depth alongside query counts is discussed in
+[The Cost of Local Readout in Amplitude-Encoded Quantum Simulations](https://arxiv.org/abs/2612.35380).
+
 ### Jump-diffusion and variance swaps
 
 `QuantumJumpDiffusionPricer` and `QuantumVarianceSwapPricer` select the
@@ -62,6 +73,13 @@ Set risk aversion, the lower and upper asset weight bounds and the turnover pena
 
 
 Pass arithmetic returns of shape `(observations, assets)` in decimal units (for example, `0.01` for 1%) to `QuantPortfolioOptimizer.optimize(returns)`. You can also supply prices or an explicit covariance matrix with expected returns. Configure `cardinality` to fix the number of holdings and set `min_weight` and `max_weight` to bound position sizes.
+
+The default net exposure is one. Pass `net_exposure=0.0` with signed
+`asset_bounds` for a market-neutral allocation, a scalar for another net
+exposure, a pair `(lower, upper)` for an interval, or `None` to omit the
+net exposure constraint. Per-asset bounds and custom linear constraints
+remain independent. Effective holdings use gross-normalized absolute
+positions, so the measure remains meaningful for long-short allocations.
 
 In `mode="auto"`:
 
@@ -196,3 +214,10 @@ A width-`w` wavepacket has positions starting at `-(w // 2)` and evolves on
 the full `w + 2 * steps` reachable grid. A point-source default returns only
 the reachable parity. Memory and arithmetic work are admitted from this
 actual shape; custom `max_memory_mb` and `max_work` are optional.
+
+The American and barrier PDE solver accepts caller-selected grid sizes.
+Its space minimum is three intervals (four nodes for interpolation and
+Greek stencils), with at least one time step. Such a coarse grid is a
+valid discretization, not an accuracy guarantee; refine the grid for the
+required pricing and Greek tolerances. Projected SOR requires a relaxation
+factor strictly between zero and two.

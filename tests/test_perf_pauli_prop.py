@@ -271,7 +271,7 @@ def test_certified_error_bounds_and_depolarizing_damping() -> None:
 
 @pytest.mark.parametrize("n_qubits", [50, 100])
 def test_large_scale_kicked_ising_subsecond_and_certified(n_qubits: int) -> None:
-    """50q & 100q kicked-Ising circuits propagate in sub-second time with finite certified bounds."""
+    """Wide kicked-Ising circuits propagate in sub-second time with finite bounds."""
     layers = 6
     c = Circuit(n_qubits)
     for _ in range(layers):
@@ -323,3 +323,23 @@ def test_large_scale_heisenberg_subsecond_and_certified(n_qubits: int) -> None:
     assert math.isfinite(res.eps_trunc_hs) and res.eps_trunc_hs >= 0.0
     assert math.isfinite(res.eps_trunc_op) and res.eps_trunc_op >= 0.0
     assert math.isfinite(res.hs_norm_deficit) and res.hs_norm_deficit >= 0.0
+
+
+@pytest.mark.parametrize("width", [65, 129, 257, 513])
+@pytest.mark.parametrize("backend", ["c99", "rust"])
+def test_wide_native_pauli_word_boundaries(width, backend):
+    from openqml.errors import BackendError
+
+    circuit = Circuit(width).ry(0.37, 0).rx(-0.21, width // 2).rxx(0.52, 0, width - 1)
+    circuit = circuit.rz(0.13, width - 1).ry(0.24, width - 1)
+    observable = "Z" * width
+    reference = PauliPropagationPlan(circuit, observable, backend="python").run()
+    try:
+        plan = PauliPropagationPlan(circuit, observable, backend=backend)
+    except BackendError as exc:
+        pytest.skip(str(exc))
+    if len(plan.active_wires) != width:
+        pytest.fail("Test failed to retain the wide multiword representation.")
+    actual = plan.run()
+    np.testing.assert_allclose(actual.expectation, reference.expectation, atol=1e-12)
+    np.testing.assert_allclose(actual.eps_trunc_op, reference.eps_trunc_op, atol=1e-12)

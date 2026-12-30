@@ -2782,32 +2782,28 @@ class UniversalHybridBridge:
         param_values: Sequence[float] | np.ndarray | Mapping[str, Any],
         *,
         partition_a: Sequence[int],
+        max_subcircuit_pairs: int | None = 100_000,
+        max_memory_mb: float | None = None,
+        verify: bool = True,
     ) -> dict[str, Any]:
-        r"""Cut circuits using the quasiprobability expansion of inter-partition gates.
+        """Evaluate a unitary circuit through exact local CZ/CX channel expansions.
 
-                Splits an imported :math:`n`-qubit circuit (from Qiskit, PennyLane, Cirq,
-                OpenQASM 3.0, or native OpenQML) into two independent subcircuits on
-                disjoint partitions :math:`A` (:math:`n_A` qubits) and :math:`B`
-                (:math:`n_B` qubits) by cutting every cross-partition ``CZ`` or ``CX``
-                gate via its exact 6-channel local quasiprobability decomposition
-                (:math:`\gamma = 3` per cut):
-
-                .. math::
-                    \mathcal{U}_{\mathrm{CZ}}(
-        ho) = \sum_{k=1}^{6} c_k \,
-                    (\mathcal{E}_{A,k} \otimes \mathcal{E}_{B,k})(
-        ho), \qquad
-                    \sum_{k=1}^{6} |c_k| = 3.
-
-                Executes the :math:`n_A`-qubit and :math:`n_B`-qubit subcircuits
-                completely independently and reconstructs the exact global expectation
-                :math:`\langle O_A \otimes O_B
-        angle` to machine precision.
+        Each cross-partition gate contributes six terms with total absolute
+        coefficient three. Enumeration is streamed. max_subcircuit_pairs is
+        a caller-controlled resource limit, not a limit on cut count.
+        Set verify=False to avoid evaluating the original full state.
         """
         from itertools import product as _it_product
 
+        from ..compute.kernel import check_qubit_memory_budget
         from ..ir.observables import _pauli_sites, _pauli_terms
         from ..sim.dense import _numpy_gate_matrix
+        from ..sim.density import _density_pauli_expectation
+
+        if max_subcircuit_pairs is not None:
+            max_subcircuit_pairs = integer(max_subcircuit_pairs, "max_subcircuit_pairs", 1)
+        if not isinstance(verify, bool):
+            raise ValidationError("verify must be a bool.")
 
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
@@ -2818,7 +2814,9 @@ class UniversalHybridBridge:
             raise ValidationError("cut_and_evaluate requires a pure unitary circuit.")
 
         n_q = self.circuit.num_qubits
-        part_a = tuple(sorted(set(int(q) for q in partition_a)))
+        part_a = tuple(sorted(integer(q, "partition_a index", 0) for q in partition_a))
+        if len(set(part_a)) != len(part_a):
+            raise ValidationError("partition_a must not contain repeated indices.")
         if not part_a or len(part_a) >= n_q or any(q < 0 or q >= n_q for q in part_a):
             raise ValidationError(f"partition_a must be a non-empty proper subset of range({n_q}).")
         part_a_set = set(part_a)
@@ -2830,7 +2828,7 @@ class UniversalHybridBridge:
         bound = self.circuit.bind(bind)
 
         expanded_ops = []
-        cut_positions: list[int] = []
+        num_cuts = 0
         for op in bound.operations:
             if op.name == "barrier":
                 continue
@@ -2847,36 +2845,67 @@ class UniversalHybridBridge:
                 q0, q1 = qs
                 if op.name == "cx":
                     expanded_ops.append(("h_single", q1))
-                    cut_positions.append(len(expanded_ops))
+                    num_cuts += 1
                     expanded_ops.append(("cut_cz", (q0, q1)))
                     expanded_ops.append(("h_single", q1))
                 else:
-                    cut_positions.append(len(expanded_ops))
+                    num_cuts += 1
                     expanded_ops.append(("cut_cz", (q0, q1)))
 
-        num_cuts = len(cut_positions)
-        if num_cuts > 4:
-            raise ValidationError(
-                f"cut_and_evaluate caps exact enumeration at 4 cuts (got {num_cuts})."
+        if max_subcircuit_pairs is not None:
+            pairs = 1
+            for _ in range(num_cuts):
+                if pairs > max_subcircuit_pairs // 6:
+                    raise ResourceError(
+                        "Exact circuit cutting exceeds max_subcircuit_pairs; "
+                        "increase the caller's enumeration budget or reduce the cuts."
+                    )
+                pairs *= 6
+        else:
+            pairs = 6**num_cuts
+        # A partition contraction retains the other partition's density, local
+        # gate matrices and transpose/contraction scratch. Pauli readout below
+        # uses structured words rather than dense observable matrices.
+        budget = check_qubit_memory_budget(
+            max(len(part_a), len(part_b)),
+            exponent_scale=2,
+            itemsize=16,
+            copies=8,
+            max_memory_mb=max_memory_mb,
+            label="Circuit cutting workspace",
+        )
+        matrix_bytes = sum(
+            16 * (1 << (2 * len(op.qubits))) for kind, op in expanded_ops if kind == "local"
+        )
+        density_bytes = 16 * ((1 << (2 * len(part_a))) + (1 << (2 * len(part_b))))
+        if matrix_bytes + 4 * density_bytes > budget:
+            raise ResourceError("Circuit cutting gate and density workspace exceeds memory budget.")
+        # Evaluate each local matrix once, not once per term of the cut expansion.
+        local_matrices = {
+            position: _numpy_gate_matrix(
+                op.name, [float(p.evaluate({})) for p in op.params], op.matrix
             )
-
+            for position, (kind, op) in enumerate(expanded_ops)
+            if kind == "local"
+        }
+        if verify:
+            check_qubit_memory_budget(
+                n_q,
+                itemsize=16,
+                copies=4,
+                max_memory_mb=max_memory_mb,
+                label="Circuit cutting verification",
+            )
         obs = self.observables[0]
         terms = list(_pauli_terms(obs))
-        pauli_mats = {
-            "I": np.eye(2, dtype=np.complex128),
-            "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-            "Y": np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128),
-            "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-        }
 
-        def _local_pauli_op(n_sub: int, local_sites: list[tuple[int, str]]) -> np.ndarray:
-            site_map = dict(local_sites)
-            op_m = np.array([[1.0]], dtype=np.complex128)
-            for q in range(n_sub):
-                op_m = np.kron(op_m, pauli_mats[site_map.get(q, "I")])
-            return op_m
+        def _local_pauli_word(n_sub, local_sites):
+            word = ["I"] * n_sub
+            for q, ch in local_sites:
+                word[q] = ch
+            return "".join(word)
 
-        term_ops: list[tuple[float, np.ndarray, np.ndarray]] = []
+        term_ops: list[tuple[float, str, str]] = []
         for t in terms:
             coeff = float(np.real(getattr(t, "coefficient", getattr(t, "coeff", 1.0))))
             sites = _pauli_sites(t)
@@ -2885,8 +2914,8 @@ class UniversalHybridBridge:
             term_ops.append(
                 (
                     coeff,
-                    _local_pauli_op(len(part_a), sites_a),
-                    _local_pauli_op(len(part_b), sites_b),
+                    _local_pauli_word(len(part_a), sites_a),
+                    _local_pauli_word(len(part_b), sites_b),
                 )
             )
 
@@ -2938,11 +2967,10 @@ class UniversalHybridBridge:
             rho = np.zeros((dim_s, dim_s), dtype=np.complex128)
             rho[0, 0] = 1.0
             cut_idx = 0
-            for kind, payload in expanded_ops:
+            for position, (kind, payload) in enumerate(expanded_ops):
                 if kind == "local":
                     if payload.qubits[0] in part_map:
-                        vals = [float(p.evaluate({})) for p in payload.params]
-                        mat = _numpy_gate_matrix(payload.name, vals, payload.matrix)
+                        mat = local_matrices[position]
                         local_qs = tuple(part_map[q] for q in payload.qubits)
                         rho = _apply_gate_dm(rho, mat, local_qs, n_sub)
                 elif kind == "h_single":
@@ -2961,30 +2989,31 @@ class UniversalHybridBridge:
                         rho = _apply_mz_dm(rho, local_q, n_sub)
             return rho
 
-        reconstructed = 0.0
-        n_pairs = 0
-        for combo in _it_product(range(6), repeat=num_cuts):
-            w_combo = 1.0
-            for ch_k in combo:
-                w_combo *= cz_channels[ch_k][0]
-            rho_a = _run_partition(map_a, len(part_a), True, combo)
-            rho_b = _run_partition(map_b, len(part_b), False, combo)
-            n_pairs += 1
-            term_sum = 0.0
-            for coeff, oa, ob in term_ops:
-                ea = float(np.real(np.trace(oa @ rho_a)))
-                eb = float(np.real(np.trace(ob @ rho_b)))
-                term_sum += coeff * ea * eb
-            reconstructed += w_combo * term_sum
+        def contributions():
+            for combo in _it_product(range(len(cz_channels)), repeat=num_cuts):
+                w_combo = math.prod(cz_channels[ch_k][0] for ch_k in combo)
+                rho_a = _run_partition(map_a, len(part_a), True, combo)
+                rho_b = _run_partition(map_b, len(part_b), False, combo)
+                yield w_combo * math.fsum(
+                    coeff
+                    * float(_density_pauli_expectation(rho_a, oa, len(part_a), _NUMPY_OPS))
+                    * float(_density_pauli_expectation(rho_b, ob, len(part_b), _NUMPY_OPS))
+                    for coeff, oa, ob in term_ops
+                )
 
-        exact_val = float(np.real(expectation(bound, obs, {})))
+        reconstructed = math.fsum(contributions())
+        exact_val = (
+            float(np.real(expectation(bound, obs, {}, max_memory_mb=max_memory_mb)))
+            if verify
+            else None
+        )
         return {
-            "reconstructed_value": float(reconstructed),
+            "reconstructed_value": reconstructed,
             "exact_value": exact_val,
-            "abs_error": float(abs(reconstructed - exact_val)),
+            "abs_error": None if exact_val is None else float(abs(reconstructed - exact_val)),
             "num_cuts": num_cuts,
-            "sampling_overhead_gamma": float(3.0**num_cuts),
-            "num_subcircuit_pairs": n_pairs,
+            "sampling_overhead_gamma": 3**num_cuts,
+            "num_subcircuit_pairs": pairs,
             "partition_a": part_a,
             "partition_b": part_b,
         }

@@ -131,6 +131,14 @@ class AmplitudeEstimate:
     def oracle_queries(self):
         return sum(n * (2 * m + 1) for n, m in zip(self.shots, self.powers, strict=True))
 
+    def depth_weighted_cost(self, preparation_depth, grover_depth):
+        """Shot-weighted coherent depth using caller-supplied compiled depths."""
+        preparation = integer(preparation_depth, "preparation_depth", 1)
+        grover = integer(grover_depth, "grover_depth", 1)
+        return sum(
+            n * (preparation + m * grover) for n, m in zip(self.shots, self.powers, strict=True)
+        )
+
 
 def _merge(intervals):
     merged = []
@@ -270,10 +278,17 @@ class AmplitudeEstimationPlan:
         if ratio <= 1:
             raise ValidationError("A geometric schedule needs ratio > 1.")
         powers = [0]
+        work = integer(options.get("max_work", 100_000_000), "max_work", 1)
+        memory = memory_budget(options.get("max_memory_mb"))
+        # Every level uses at least the base likelihood grid. Use the same
+        # admission budget as resource_profile before constructing the schedule.
+        levels = min(work // (1025 * 128), int(memory * 2**20) // (64 * 1025))
         while powers[-1] < maximum:
-            powers.append(min(maximum, max(powers[-1] + 1, round(max(1, powers[-1]) * ratio))))
-            if len(powers) > 4096:
-                raise ResourceError("Geometric schedule exceeds the depth-level budget.")
+            if len(powers) >= levels:
+                raise ResourceError("Geometric schedule exceeds memory or arithmetic budgets.")
+            current = max(1, powers[-1])
+            next_power = maximum if current >= maximum / ratio else round(current * ratio)
+            powers.append(min(maximum, max(powers[-1] + 1, next_power)))
         return cls(tuple(powers), shots=shots, **options)
 
     def resource_profile(self, oracle=None):

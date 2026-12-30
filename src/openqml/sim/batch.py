@@ -419,7 +419,7 @@ def execute_batch(
     max_qubits=None,
     max_memory_mb=None,
     max_branches=None,
-    max_loop_steps=100_000,
+    max_loop_steps=None,
     classical_bits=None,
     like=None,
 ):
@@ -436,7 +436,8 @@ def execute_batch(
     options = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
     max_branches = options.max_branches
     max_memory_mb = options.max_memory_mb
-    max_loop_steps = integer(max_loop_steps, "max_loop_steps", 1)
+    if max_loop_steps is not None:
+        max_loop_steps = integer(max_loop_steps, "max_loop_steps", 1)
     if shots is not None:
         shots = validate_shots(shots)
     classical_bits = validate_classical_bits(None, classical_bits)
@@ -516,7 +517,7 @@ def execute_batch(
         and not isinstance(device, StabilizerBackend)
         and not (classical_bits is not None and isinstance(device, MPSBackend))
     ):
-        if max_loop_steps != 100_000 and any(c.has_runtime_control for c in values):
+        if max_loop_steps is not None and any(c.has_runtime_control for c in values):
             raise ValidationError("max_loop_steps applies to local NumPy execution.")
         counts = invoke(device, "sample_batch", _lower(values, device), shots, options=options)
         if not isinstance(counts, (list, tuple)) or len(counts) != len(values):

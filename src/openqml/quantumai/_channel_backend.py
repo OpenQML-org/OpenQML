@@ -40,13 +40,19 @@ def resolve_device(backend):
 def gpu_batch(paths, device, budget, d, count):
     import torch
 
+    from ..runtime.environment import _torch_free_device_memory
     from ._transfer_triton import TransferBatch
 
-    available, _ = torch.cuda.mem_get_info(device)
+    device = torch.device(device)
+    # CPU tensors (including Triton's interpreter) share the admitted host
+    # workspace. Only an accelerator needs a separate device-memory limit.
+    available = budget if device.type == "cpu" else _torch_free_device_memory(torch, device)
+    if available is None:
+        raise BackendError(f"{device} does not expose available memory.")
     require_bytes(
         64 * count * d * d + sum(map(len, paths)) * (128 * d + 64),
         min(available, budget),
-        "CUDA transfer workspace",
+        "Transfer workspace",
     )
     return TransferBatch(paths, device)
 

@@ -45,7 +45,7 @@ def run_control(
     max_qubits=None,
     max_memory_mb=None,
     max_branches=None,
-    max_loop_steps=100_000,
+    max_loop_steps=None,
     retain_classical=False,
     classical_bits=None,
     input_operator=None,
@@ -54,7 +54,8 @@ def run_control(
     from .dense import _apply_matrix, _gate_matrix
     from .density import _apply_channel, _conjugate
 
-    limit = integer(max_loop_steps, "max_loop_steps", 1)
+    # The local safety default is distinct from an explicit caller limit.
+    limit = 100_000 if max_loop_steps is None else integer(max_loop_steps, "max_loop_steps", 1)
     max_branches = resolve_branch_limit(max_branches, max_memory_mb)
     if ops.backend != "numpy":
         raise ValidationError("Runtime control uses NumPy or a native control-flow sampler.")
