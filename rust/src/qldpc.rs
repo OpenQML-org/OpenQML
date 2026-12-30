@@ -170,8 +170,7 @@ impl Graph<'_> {
             self.check_messages(syndrome, messages);
             if let Some(gamma) = strengths {
                 // Eq. (4): update the channel bias from the previous marginal.
-                for ((value, &prior), &strength) in
-                    posterior.iter_mut().zip(self.prior).zip(gamma)
+                for ((value, &prior), &strength) in posterior.iter_mut().zip(self.prior).zip(gamma)
                 {
                     *value = prior + strength * (*value - prior);
                 }
