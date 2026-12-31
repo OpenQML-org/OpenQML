@@ -57,8 +57,25 @@ class SingleFlightCache:
     def __reduce__(self):
         return type(self), (self.capacity, self.max_bytes, self.size)
 
+    def _get_if_present(self, key):
+        """Look up a validated entry without starting a new compilation."""
+        try:
+            lookup = _cache_key(key)
+            with self.lock:
+                hit = self.values.get(lookup)
+                if hit is not None:
+                    self.hits += 1
+                    self.values.move_to_end(lookup)
+                    return hit[0]
+        except TypeError:
+            # Unnormalized caller inputs can be unhashable.
+            pass
+        return None
+
     def get(self, key, build):
-        lookup = _cache_key(key)
+        return self._get(key, _cache_key(key), build)
+
+    def _get(self, key, lookup, build):
         with self.lock:
             if lookup in self.values:
                 self.hits += 1

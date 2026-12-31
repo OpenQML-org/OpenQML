@@ -882,3 +882,40 @@ def test_device_sparse_shadow_metadata_and_mps_bonds():
         launch_mps_overlap([site.expand(2, 2, 1)], [site])
     with pytest.raises(ValueError, match="out of range"):
         launch_mps_pauli_expectation_batch([site], [[0]], [0], [2**32 + 1])
+
+
+def test_transfer_launch_on_noncurrent_nvidia_device():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton", minversion="3.4")
+    if (
+        os.environ.get("TRITON_INTERPRET") == "1"
+        or torch.version.cuda is None
+        or not torch.cuda.is_available()
+        or torch.cuda.device_count() < 2
+    ):
+        pytest.skip("Requires two physical NVIDIA GPUs.")
+    from openqml.quantumai._transfer_triton import accumulate, product
+
+    current = torch.cuda.current_device()
+    other = next(
+        (
+            torch.device("cuda", i)
+            for i in range(torch.cuda.device_count())
+            if i != current and torch.cuda.get_device_capability(i)[0] >= 8
+        ),
+        None,
+    )
+    if other is None:
+        pytest.skip("Requires a noncurrent GPU with Triton support.")
+    w = torch.arange(18, device=other, dtype=torch.float64).reshape(2, 3, 3)
+    w = torch.complex(w, w / 3)
+    x = torch.ones((2, 3), device=other, dtype=torch.complex128)
+    indices = torch.tensor([1, 0], device=other)
+    result = product(w, x, indices)
+    torch.testing.assert_close(result, torch.einsum("bi,bij->bj", x, w[indices]))
+    gradient = torch.zeros_like(w)
+    accumulate(gradient, x, result, indices)
+    expected = torch.zeros_like(w)
+    expected.index_add_(0, indices, x.conj().unsqueeze(-1) * result.unsqueeze(-2))
+    torch.testing.assert_close(gradient, expected)
+    assert torch.cuda.current_device() == current

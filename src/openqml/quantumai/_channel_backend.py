@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from importlib import import_module
 
 import numpy as np
 
@@ -12,27 +13,57 @@ from ._state_workspace import require_bytes
 
 
 def resolve_device(backend):
+    """Select an admitted NVIDIA Triton device without changing the current GPU."""
+    if not isinstance(backend, str):
+        raise ValidationError("Choose 'auto', 'cpu' or 'cuda[:index]'.")
     if backend == "cpu":
         return None
-    if backend not in ("cuda", "auto"):
-        raise ValidationError("Choose 'auto', 'cpu' or 'cuda'.")
+    kind, sep, ordinal = backend.partition(":")
+    if kind not in ("cuda", "auto") or (
+        sep and (kind != "cuda" or not ordinal.isascii() or not ordinal.isdigit())
+    ):
+        raise ValidationError("Choose 'auto', 'cpu' or 'cuda[:index]'.")
+    automatic = kind == "auto"
     try:
         import torch
 
-        if (
-            torch.cuda.is_available()
-            and torch.version.cuda is not None
-            and torch.cuda.get_device_capability()[0] >= 8
-        ):
-            from . import _transfer_triton  # noqa: F401
-
-            return torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.is_available() and torch.version.cuda is not None:
+            count = torch.cuda.device_count()
+            if count <= 0:
+                if automatic:
+                    return None
+                raise BackendError("No NVIDIA CUDA device is visible.")
+            if sep:
+                # Bound the conversion by the enumerated devices, not Python's
+                # arbitrary integer-literal limit or a fixed hardware count.
+                ordinal = ordinal.lstrip("0") or "0"
+                if len(ordinal) > len(str(count - 1)):
+                    raise BackendError("Requested CUDA device is not visible.")
+                index = int(ordinal)
+            else:
+                index = torch.cuda.current_device()
+            if not 0 <= index < count:
+                raise BackendError(f"CUDA device {index} is not visible.")
+            choices = (
+                (index,)
+                if not automatic
+                else (
+                    index,
+                    *(i for i in range(count) if i != index),
+                )
+            )
+            for selected in choices:
+                device = torch.device("cuda", selected)
+                if torch.cuda.get_device_capability(device)[0] >= 8:
+                    import_module("._transfer_triton", __package__)
+                    return device
     except ImportError as exc:
-        if backend == "cuda":
+        if not automatic:
             raise BackendError("Install openqml[gpu] for CUDA channel training.") from exc
-    if backend == "cuda":
+    if not automatic:
         raise BackendError(
-            "CUDA channel training requires compute capability 8.0 or later and Triton."
+            "CUDA channel training requires a selected NVIDIA device with "
+            "compute capability 8.0 or later and Triton."
         )
     return None
 

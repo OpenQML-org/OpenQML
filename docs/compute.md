@@ -260,13 +260,13 @@ PyTorch Gaussian attention prepares augmented keys and padded values along with 
 
 The shared LRU cache defaults to 256 entries and 8 MiB of conservatively counted metadata and immutable host execution tables, further limited by the configured memory ceiling:
 
-- NumPy `einsum` paths key on equation and shapes plus memory policy.
+- NumPy `einsum` paths key on equation and shapes plus memory policy. Equation parsing and NumPy `tensordot` descriptors use the same cache.
 - Shape-specialized contraction descriptors are interned across plans.
 - Binary NumPy contractions lower to batched GEMMs with broadcast-copy admission (falling back to strided direct contraction if copies exceed budget).
 - Per-key futures prevent duplicate compilation while unrelated keys compile concurrently under lock-protected updates.
 - Oversized entries bypass the cache; setting entries or bytes to zero disables caching. Call `clear_cache()` to release stored metadata and reset counters.
 
-The cache stores immutable metadata and explicitly admitted read-only host index, phase and fixed-gate tables. Adaptive circuit profiles use weak circuit keys and do not keep their source circuits or gate matrices alive. Parameter values, activation arrays, device tensors and autograd graphs stay outside the cache. Tensor networks can separately reuse intermediate tensors within one forward pass under their local reuse budget.
+The cache stores immutable metadata and explicitly admitted read-only host index, phase and fixed-gate tables. Adaptive execution plans and MPS runners share these entry and byte ceilings, including the structural source IR they retain. Adaptive circuit profiles use weak circuit keys. Plans containing unrecognized or mutable numerical buffers are executed without retention. Cached plans do not hold live activations, runtime parameter arrays, device tensors or autograd graphs. When an adaptive call specifies a memory budget but no operation-count limit, the default operation metadata allowance derives from that budget. Cache accounting estimates retained host structures, not total process memory. Tensor networks can separately reuse intermediate tensors within one forward pass under their local reuse budget.
 
 Native PyTorch and JAX contractions bypass the Python path cache so TorchInductor and XLA keep full control over fusion and gradients.
 

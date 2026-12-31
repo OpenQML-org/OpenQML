@@ -2,15 +2,12 @@
 
 import json
 import math
-from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
-from threading import RLock
 from weakref import ref
 
 import numpy as np
 
-from ..compute._cache import SingleFlightCache
 from ..compute.kernel import (
     _available_memory,
     get_compute_kernel,
@@ -55,13 +52,8 @@ _ALLOWED_METHODS = frozenset(
 _ALLOWED_DEVICES = frozenset(("CPU", "GPU", "auto"))
 _EVAL_BACKENDS = frozenset(("numpy", "torch", "jax"))
 _T_GATES = frozenset(("t", "tdg"))
-_PLAN_CACHE_MAXSIZE = 256
-_MPS_RUNNER_CACHE_MAXSIZE = 32
 _FP_MASK = 0xFFFFFFFFFFFFFFFF
 
-_PLAN_CACHE = SingleFlightCache(_PLAN_CACHE_MAXSIZE)
-_MPS_RUNNER_CACHE: OrderedDict = OrderedDict()
-_MPS_RUNNER_LOCK = RLock()
 _NUMPY_TENSOR_OPS = None
 
 
@@ -79,33 +71,22 @@ def _get_numpy_tensor_ops():
 
 def _get_mps_runner(max_bond_dimension, max_operations, max_work):
     """Reuse stateless MPSBackend instances for matching policy tuples."""
-    key = (max_bond_dimension, max_operations, max_work)
-    with _MPS_RUNNER_LOCK:
-        runner = _MPS_RUNNER_CACHE.get(key)
-        if runner is not None:
-            _MPS_RUNNER_CACHE.move_to_end(key)
-            return runner
     from ._mps import MPSBackend
 
-    runner = MPSBackend(
-        max_bond_dimension=max_bond_dimension,
-        max_operations=max_operations,
-        max_work=max_work,
+    return get_compute_kernel().plan(
+        "adaptive-mps-runner",
+        (max_bond_dimension, max_operations, max_work),
+        lambda: MPSBackend(
+            max_bond_dimension=max_bond_dimension,
+            max_operations=max_operations,
+            max_work=max_work,
+        ),
     )
-    with _MPS_RUNNER_LOCK:
-        _MPS_RUNNER_CACHE[key] = runner
-        _MPS_RUNNER_CACHE.move_to_end(key)
-        while len(_MPS_RUNNER_CACHE) > _MPS_RUNNER_CACHE_MAXSIZE:
-            _MPS_RUNNER_CACHE.popitem(last=False)
-    return runner
 
 
 def _clear_adaptive_caches():
-    """Clear internal circuit-profile, plan, and runner caches."""
+    """Clear the active kernel's circuit-profile, plan and runner caches."""
     get_compute_kernel().clear_cache()
-    _PLAN_CACHE._reset()
-    with _MPS_RUNNER_LOCK:
-        _MPS_RUNNER_CACHE.clear()
 
 
 @dataclass(frozen=True)
@@ -1312,7 +1293,9 @@ def plan_execution(
     ):
         raise ValidationError("Unknown execution method or device (CPU, GPU, auto).")
     _require_circuit(circuit)
-    max_operations = resolve_operation_limit(max_operations)
+    automatic_operations = max_operations is None
+    if not automatic_operations:
+        max_operations = resolve_operation_limit(max_operations)
     integer(max_work, "max_work", 1)
     integer(max_pauli_terms, "max_pauli_terms", 1)
     if max_bond_dimension is not None:
@@ -1337,6 +1320,10 @@ def plan_execution(
     # the caller requests a stricter rank. An explicit width rejection needs
     # no memory query and does not execute.
     budget_bytes = get_compute_kernel()._prepare_budget(budget).max_bytes if budget else 0
+    # An explicit execution budget also bounds its operation descriptors.
+    # Do not key that plan on unrelated fluctuations in free host memory.
+    if max_operations is None:
+        max_operations = max(1, budget_bytes // 256) if budget else resolve_operation_limit()
     budget_rank = max(1, math.isqrt(budget_bytes // 256))
     max_bond_dimension = (
         budget_rank if max_bond_dimension is None else min(budget_rank, max_bond_dimension)
@@ -1357,26 +1344,21 @@ def plan_execution(
             max_pauli_terms,
             max_bond_dimension,
         )
-        from ..compute._cache import _cache_key
+        hit = get_compute_kernel()._cached_execution_plan("adaptive", fast_key)
+        if hit is not None:
+            return hit
 
-        try:
-            lookup = _cache_key(fast_key)
-        except TypeError:
-            lookup = None
-        if lookup is not None:
-            with _PLAN_CACHE.lock:
-                hit = _PLAN_CACHE.values.get(lookup)
-                if hit is not None:
-                    _PLAN_CACHE.hits += 1
-                    _PLAN_CACHE.values.move_to_end(lookup)
-                    return hit[0]
-
-    if explicit_width:
-        _check_circuit_limits(circuit, max_operations=max_operations)
-    else:
-        profile = analyze_circuit(circuit)
-        if profile.has_classical_control or profile.num_operations > max_operations:
+    try:
+        if explicit_width:
             _check_circuit_limits(circuit, max_operations=max_operations)
+        else:
+            profile = analyze_circuit(circuit)
+            if profile.has_classical_control or profile.num_operations > max_operations:
+                _check_circuit_limits(circuit, max_operations=max_operations)
+    except ConversionError as exc:
+        if automatic_operations and any(d.code == "DECOMPOSITION_LIMIT" for d in exc.diagnostics):
+            raise ResourceError("Circuit metadata exceeds the working-memory budget.") from exc
+        raise
 
     from .batch import _observables
 
@@ -1408,7 +1390,8 @@ def plan_execution(
             max_pauli_terms,
             max_bond_dimension,
         )
-        return _PLAN_CACHE.get(
+        return get_compute_kernel()._execution_plan(
+            "adaptive",
             cache_key,
             lambda: _build_execution_plan(
                 circuit,

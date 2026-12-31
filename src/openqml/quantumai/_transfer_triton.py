@@ -1,9 +1,13 @@
 """Indexed complex transfer products and tied-state gradients for CUDA."""
 
+from contextlib import nullcontext
+
 import numpy as np
 import torch
 import triton
 import triton.language as tl
+
+from ..errors import ValidationError
 
 
 @triton.jit
@@ -66,35 +70,47 @@ def _accumulate(G, Left, Right, Index, D, BLOCK: tl.constexpr):
         tile += tl.num_programs(1) * BLOCK
 
 
+def _launch_device(*tensors):
+    device = tensors[0].device
+    if any(tensor.device != device for tensor in tensors):
+        raise ValidationError("Transfer operands must reside on the same device.")
+    # Triton selects its launch stream from the current device. Enter a
+    # scoped context for the selected tensor device and restore the caller's
+    # device afterwards. CPU interpreter execution needs no CUDA context.
+    return torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+
+
 def product(weights, vector, indices, *, reverse=False):
     batch, d = vector.shape
-    out = torch.empty_like(vector, memory_format=torch.contiguous_format)
-    tile = min(256, triton.next_power_of_2(d))
-    _product[(batch * d,)](
-        weights.view(torch.float64),
-        vector.resolve_conj().contiguous().view(torch.float64),
-        indices,
-        out.view(torch.float64),
-        d,
-        reverse,
-        tile,
-        num_warps=1 if tile <= 32 else 4,
-    )
+    with _launch_device(weights, vector, indices):
+        out = torch.empty_like(vector, memory_format=torch.contiguous_format)
+        tile = min(256, triton.next_power_of_2(d))
+        _product[(batch * d,)](
+            weights.view(torch.float64),
+            vector.resolve_conj().contiguous().view(torch.float64),
+            indices,
+            out.view(torch.float64),
+            d,
+            reverse,
+            tile,
+            num_warps=1 if tile <= 32 else 4,
+        )
     return out
 
 
 def accumulate(gradient, left, right, indices):
     batch, d = left.shape
-    tile = min(256, triton.next_power_of_2(d * d))
-    _accumulate[(batch, min(65535, triton.cdiv(d * d, tile)))](
-        gradient.view(torch.float64),
-        left.contiguous().view(torch.float64),
-        right.resolve_conj().contiguous().view(torch.float64),
-        indices,
-        d,
-        tile,
-        num_warps=1 if tile <= 32 else 4,
-    )
+    with _launch_device(gradient, left, right, indices):
+        tile = min(256, triton.next_power_of_2(d * d))
+        _accumulate[(batch, min(65535, triton.cdiv(d * d, tile)))](
+            gradient.view(torch.float64),
+            left.contiguous().view(torch.float64),
+            right.resolve_conj().contiguous().view(torch.float64),
+            indices,
+            d,
+            tile,
+            num_warps=1 if tile <= 32 else 4,
+        )
 
 
 class TransferBatch:

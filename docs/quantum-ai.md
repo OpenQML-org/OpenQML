@@ -84,9 +84,9 @@ def continue_training(path, read_rows, features, target, rows, iterations, desti
 
 ### CPU and CUDA execution
 
-The CPU path uses OpenQML's compiled transfer sweep where available, with NumPy for other shapes and source builds without a compiler. `backend="auto"` selects CUDA when PyTorch, Triton and an NVIDIA device with compute capability 8.0 or later are available. On Linux x86-64, install `openqml[gpu]` with a CUDA-enabled PyTorch build. `backend="cuda"` requires that path. `report.backend` identifies the training backend.
+The CPU path uses OpenQML's compiled transfer sweep where available, with NumPy for other shapes and source builds without a compiler. `backend="auto"` selects CUDA when PyTorch, Triton and an NVIDIA device with compute capability 8.0 or later are available. It checks the current device first, then other visible compatible devices. On Linux x86-64, install `openqml[gpu]` with a CUDA-enabled PyTorch build. `backend="cuda"` requires that path on the current device; `backend="cuda:1"` selects a specific visible GPU. Transfer launches use the selected device context without changing the caller’s current GPU. `report.backend` identifies the training backend.
 
-The CUDA path groups examples by path length. OpenQML's Triton kernels contract the indexed complex matrices, accumulate gradients of shared amplitudes and compute class probabilities. SciPy optimization, polar decompositions and output MPS factorization run on the CPU. The position-aligned `QuantumStateTransducer` also accepts `backend="cuda"` in `fit` when `trace_preserving=True`. Its early output sites only depend on earlier input positions. Choose `QuantumChannelLearner` for targets that require the entire observation.
+The CUDA path groups examples by path length. OpenQML's Triton kernels contract the indexed complex matrices, accumulate gradients of shared amplitudes and compute class probabilities. SciPy optimization, polar decompositions and output MPS factorization run on the CPU. The position-aligned `QuantumStateTransducer` also accepts `backend="cuda"` or an indexed CUDA device in `fit` when `trace_preserving=True`. Its early output sites only depend on earlier input positions. Choose `QuantumChannelLearner` for targets that require the entire observation.
 
 ### Custom quantum process learning
 

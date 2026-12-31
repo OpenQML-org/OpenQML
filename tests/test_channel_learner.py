@@ -264,3 +264,53 @@ def test_training_archive_budgets_only_selected_fields(tmp_path):
     assert result.samples == len(data)
     with pytest.raises(oq.ValidationError):
         model.fit_records(archive, features="v", target="absent", iterations=2)
+
+
+def test_channel_backend_selection_uses_requested_nvidia_device(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from openqml.errors import BackendError, ValidationError
+    from openqml.quantumai import _channel_backend
+    from openqml.quantumai._channel_backend import resolve_device
+
+    # Exercise the selection contract independently of the optional kernel
+    # dependency. Device execution has a separate real-kernel test.
+    monkeypatch.setattr(_channel_backend, "import_module", lambda *args: None)
+    seen = []
+    monkeypatch.setattr(torch.version, "cuda", "12.0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def capability(device):
+        seen.append(device.index)
+        return (7, 5) if device.index == 0 else (8, 0)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Device discovery must not change the active device.")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(torch.cuda, "set_device", forbidden)
+    assert resolve_device("cuda:1") == torch.device("cuda", 1)
+    assert seen == [1]
+    with pytest.raises(BackendError):
+        resolve_device("cuda:0")
+    assert resolve_device("auto") == torch.device("cuda", 1)
+    assert seen == [1, 0, 0, 1]
+    for invalid in ("cuda:2", "cuda:99999999999999999"):
+        with pytest.raises(BackendError, match="not visible"):
+            resolve_device(invalid)
+    for invalid in ("cuda:-1", "cuda:", "auto:1", "xpu:0", None):
+        with pytest.raises(ValidationError):
+            resolve_device(invalid)
+
+    def missing_kernel(*args):
+        raise ImportError("optional transfer kernel unavailable")
+
+    monkeypatch.setattr(_channel_backend, "import_module", missing_kernel)
+    assert resolve_device("auto") is None
+    with pytest.raises(BackendError, match="Install openqml"):
+        resolve_device("cuda:1")
+    monkeypatch.setattr(torch.version, "cuda", None)
+    assert resolve_device("auto") is None
+    with pytest.raises(BackendError):
+        resolve_device("cuda:1")

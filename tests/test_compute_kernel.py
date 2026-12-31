@@ -507,3 +507,27 @@ def test_memory_discovery_uses_mounted_cgroup_hierarchies(
 
     monkeypatch.setattr(Path, "read_text", read)
     assert _cgroup_available_memory(10000) == expected
+
+
+def test_numpy_tensor_plans_and_equation_parser_share_byte_ceiling():
+    from openqml.compute.kernel import ComputeKernel, ComputePolicy
+
+    # Small tensor contractions still perform valid work whether caching is
+    # disabled or the plans compete for a very small shared cache.
+    shapes = ((2, 3, 4), (4, 5))
+    a = np.arange(np.prod(shapes[0]), dtype=float).reshape(shapes[0])
+    b = np.arange(np.prod(shapes[1]), dtype=float).reshape(shapes[1])
+    expected = np.tensordot(a, b, axes=1)
+    for cache_bytes in (0, 256, 16384):
+        kernel = ComputeKernel(ComputePolicy(max_memory_mb=1, cache_bytes=cache_bytes))
+        for _ in range(2):
+            np.testing.assert_allclose(kernel.tensordot(a, b, axes=1), expected)
+            np.testing.assert_allclose(kernel.einsum("ijk,kl->ijl", a, b), expected)
+        info = kernel.cache_info()
+        assert info["bytes"] <= cache_bytes
+        if cache_bytes == 16384:
+            assert info["entries"] == 2 and info["hits"] >= 2
+        else:
+            assert info["entries"] == 0
+        kernel.clear_cache()
+        assert kernel.cache_info()["entries"] == 0

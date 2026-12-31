@@ -312,3 +312,63 @@ def test_trajectory_observable_tile_size_tracks_state_shape_and_budget():
         large_tile = _CompiledObservables._tile_rows(large)
     with compute_context(policy=ComputePolicy(max_memory_mb=0.01)):
         assert 0 < _CompiledObservables._tile_rows(large) < large_tile
+
+
+def test_adaptive_execution_plan_cache_respects_active_kernel_and_byte_budget():
+    from openqml.compute.kernel import ComputePolicy, compute_context
+    from openqml.sim.adaptive import plan_execution
+
+    circuit = Circuit(3).h(0).cx(0, 2).ry(0.2, 1)
+    obs = (PauliString("ZII"), PauliString("IZZ"))
+    expected = np.array([0.0, 0.0])
+    with compute_context(policy=ComputePolicy(cache_entries=16, cache_bytes=1 << 20)) as kernel:
+        first = plan_execution(circuit, obs, method="pauli", max_memory_mb=16)
+        assert plan_execution(circuit, obs, method="pauli", max_memory_mb=16) is first
+        np.testing.assert_allclose(first.evaluate(), expected, atol=1e-12)
+        retained = kernel.cache_info()["bytes"]
+        assert 0 < retained <= 1 << 20
+        with compute_context(policy=ComputePolicy(cache_entries=0, cache_bytes=0)) as disabled:
+            a = plan_execution(circuit, obs, method="pauli", max_memory_mb=16)
+            b = plan_execution(circuit, obs, method="pauli", max_memory_mb=16)
+            assert a is not b and a is not first
+            np.testing.assert_allclose(b.evaluate(), expected, atol=1e-12)
+            assert disabled.cache_info()["entries"] == disabled.cache_info()["bytes"] == 0
+        assert plan_execution(circuit, obs, method="pauli", max_memory_mb=16) is first
+        kernel.clear_cache()
+        assert kernel.cache_info()["entries"] == 0
+    with compute_context(policy=ComputePolicy(cache_bytes=1024)) as limited:
+        a = plan_execution(circuit, obs, method="pauli", max_memory_mb=16)
+        b = plan_execution(circuit, obs, method="pauli", max_memory_mb=16)
+        assert a is not b
+        np.testing.assert_allclose(a.evaluate(), b.evaluate(), atol=1e-12)
+        assert limited.cache_info()["bytes"] <= 1024
+
+
+def test_adaptive_mps_runner_uses_shared_compute_policy():
+    from openqml.compute.kernel import ComputePolicy, compute_context
+    from openqml.sim.adaptive import _get_mps_runner
+
+    with compute_context(policy=ComputePolicy(cache_entries=4, cache_bytes=16384)) as kernel:
+        first = _get_mps_runner(12, 20, 100)
+        assert _get_mps_runner(12, 20, 100) is first
+        assert kernel.cache_info()["entries"] == 1
+        with compute_context(policy=ComputePolicy(cache_bytes=0)) as disabled:
+            second = _get_mps_runner(12, 20, 100)
+            assert second is not first
+            assert second is not _get_mps_runner(12, 20, 100)
+            assert disabled.cache_info()["entries"] == 0
+        assert _get_mps_runner(12, 20, 100) is first
+
+
+def test_execution_structure_cache_does_not_retain_mutable_arrays():
+    from openqml.compute.kernel import ComputeKernel, ComputePolicy
+
+    kernel = ComputeKernel(ComputePolicy(cache_bytes=16384))
+    numeric = np.arange(16)
+    a = kernel._execution_plan("test-structure", ("shape",), lambda: numeric)
+    assert a is numeric
+    assert kernel.cache_info()["entries"] == 0
+    numeric.flags.writeable = False
+    b = kernel._execution_plan("test-structure", ("shape",), lambda: numeric)
+    assert kernel._execution_plan("test-structure", ("shape",), lambda: None) is b
+    assert kernel.cache_info()["bytes"] >= numeric.nbytes

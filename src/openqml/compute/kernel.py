@@ -18,6 +18,7 @@ from functools import lru_cache, wraps
 from numbers import Integral, Real
 from pathlib import Path, PurePosixPath
 from threading import RLock
+from types import MappingProxyType
 from typing import NamedTuple
 from weakref import ReferenceType
 
@@ -315,13 +316,13 @@ def _broadcast_shape(shapes):
     return result
 
 
-_EINSUM_EQ_CACHE = {}
+def _parse_einsum_equation(equation, plans=None):
+    if plans is None:
+        return _build_einsum_equation(equation)
+    return plans.get_direct(("einsum-equation", equation), lambda: _build_einsum_equation(equation))
 
 
-def _parse_einsum_equation(equation):
-    cached = _EINSUM_EQ_CACHE.get(equation)
-    if cached is not None:
-        return cached
+def _build_einsum_equation(equation):
     compact = equation.replace(" ", "") if " " in equation else equation
     source, arrow, output = compact.partition("->")
     terms = tuple(source.split(","))
@@ -334,16 +335,12 @@ def _parse_einsum_equation(equation):
         if not arrow
         else None
     )
-    result = (parsed_terms, arrow, out_parts, out_labels, out_unique, single_labels)
-    if len(_EINSUM_EQ_CACHE) >= 512:
-        _EINSUM_EQ_CACHE.clear()
-    _EINSUM_EQ_CACHE[equation] = result
-    return result
+    return parsed_terms, arrow, out_parts, out_labels, out_unique, single_labels
 
 
-def _einsum_shape(equation, shapes):
+def _einsum_shape(equation, shapes, plans=None):
     parsed_terms, arrow, out_parts, out_labels, out_unique, single_labels = _parse_einsum_equation(
-        equation
+        equation, plans
     )
     if len(parsed_terms) != len(shapes):
         raise ValidationError("Contraction operands do not match the equation.")
@@ -386,6 +383,8 @@ def _einsum_shape(equation, shapes):
 
 
 _HOST_TABLE_NAMESPACE = object()
+_EXECUTION_PLAN_NAMESPACE = object()
+_DIRECT_PLAN_LOOKUP = object()
 
 
 def _host_table_size(value):
@@ -404,9 +403,69 @@ def _host_table_size(value):
     return max(sys.getsizeof(value), value.nbytes)
 
 
-def _plan_entry_size(key, value):
+def _execution_plan_size(key, value, limit):
+    """Bound the owned structural graph without touching model/device state.
+
+    Unlike public metadata plans, an adaptive plan retains its immutable IR,
+    nested subplans and occasionally owned host tables. Unknown objects and
+    mutable numerical buffers bypass the cache instead of breaking execution.
+    """
+    pending, seen, size = [key, value], {}, 256
+    while pending and size <= limit:
+        current = pending.pop()
+        identity = id(current)
+        if identity in seen:
+            continue
+        seen[identity] = current
+        size += sys.getsizeof(current)
+        if size > limit:
+            return size
+        cls = type(current)
+        if current is None or cls in _METADATA_SCALAR_TYPES or cls is ReferenceType:
+            continue
+        if isinstance(current, np.generic) and not current.dtype.hasobject:
+            continue
+        if cls is np.ndarray:
+            if current.flags.writeable or current.dtype.hasobject:
+                return limit + 1
+            if current.base is not None:
+                # A borrowed buffer can be writable even when its view is not.
+                # Only an inspectable immutable NumPy base is eligible.
+                if type(current.base) is not np.ndarray:
+                    return limit + 1
+                pending.append(current.base)
+            continue
+        if isinstance(current, (tuple, frozenset)) or cls is list:
+            pending.extend(current)
+            continue
+        if cls is dict or cls is MappingProxyType:
+            if cls is MappingProxyType:
+                size += 96 * len(current)
+                if size > limit:
+                    return size
+            for k, v in current.items():
+                pending.extend((k, v))
+            continue
+        if (
+            not cls.__module__.startswith("openqml.")
+            or not is_dataclass(current)
+            or not current.__dataclass_params__.frozen
+        ):
+            return limit + 1
+        data = getattr(current, "__dict__", None)
+        if data is not None:
+            pending.append(data)
+        for spec in fields(current):
+            if data is None or spec.name not in data:
+                pending.append(getattr(current, spec.name))
+    return size
+
+
+def _plan_entry_size(key, value, limit):
     if key[0] is _HOST_TABLE_NAMESPACE:
         return 256 + _metadata_size(key[1:]) + _host_table_size(value)
+    if key[0] is _EXECUTION_PLAN_NAMESPACE:
+        return _execution_plan_size(key[1:], value, limit)
     return 256 + _metadata_size(key) + _metadata_size(value)
 
 
@@ -415,10 +474,16 @@ class _PlanCache(SingleFlightCache):
         max_bytes = policy.cache_bytes
         if policy.max_memory_mb is not None:
             max_bytes = min(max_bytes, _byte_budget(policy.max_memory_mb).max_bytes)
-        super().__init__(policy.cache_entries, max_bytes, _plan_entry_size)
+        super().__init__(
+            policy.cache_entries,
+            max_bytes,
+            lambda key, value: _plan_entry_size(key, value, max_bytes),
+        )
 
     def get_direct(self, key, build):
-        return self.get(key, build)
+        # These private callers use normalized, immutable shape keys. Keep
+        # their hot lookup out of recursive generic key canonicalization.
+        return self._get(key, (_DIRECT_PLAN_LOOKUP, key), build)
 
 
 class _ByteBudget(NamedTuple):
@@ -605,14 +670,16 @@ def _fast_tiny_binary_einsum(equation, left, right):
     return None
 
 
-_TENSORDOT_PLAN_CACHE = {}
+def _tensordot_plan(left_shape, right_shape, axes_key, plans=None):
+    if plans is None:
+        return _build_tensordot_plan(left_shape, right_shape, axes_key)
+    return plans.get_direct(
+        ("tensordot", (left_shape, right_shape, axes_key)),
+        lambda: _build_tensordot_plan(left_shape, right_shape, axes_key),
+    )
 
 
-def _tensordot_plan(left_shape, right_shape, axes_key):
-    cache_key = (left_shape, right_shape, axes_key)
-    cached = _TENSORDOT_PLAN_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+def _build_tensordot_plan(left_shape, right_shape, axes_key):
     """Precompute permutation and GEMM reshape metadata for NumPy tensordot."""
     na = len(left_shape)
     nb = len(right_shape)
@@ -648,11 +715,7 @@ def _tensordot_plan(left_shape, right_shape, axes_key):
     m = math.prod(left_shape[i] for i in free_a)
     n = math.prod(right_shape[i] for i in free_b)
     out_shape = tuple(left_shape[i] for i in free_a) + tuple(right_shape[i] for i in free_b)
-    plan = (perm_a, (m, n2), perm_b, (n2, n), out_shape, need_ta, need_tb)
-    if len(_TENSORDOT_PLAN_CACHE) >= 512:
-        _TENSORDOT_PLAN_CACHE.clear()
-    _TENSORDOT_PLAN_CACHE[cache_key] = plan
-    return plan
+    return perm_a, (m, n2), perm_b, (n2, n), out_shape, need_ta, need_tb
 
 
 def _normalize_tensordot_axes(axes):
@@ -960,6 +1023,19 @@ class ComputeKernel:
         """Reuse read-only CPU index/phase tables within the same metadata budget."""
         return self._plans.get((_HOST_TABLE_NAMESPACE, namespace, key), build)
 
+    def _execution_plan(self, namespace, key, build):
+        """Cache only admitted structural execution graphs under the shared ceiling."""
+        plans = getattr(self, "_plans", None)
+        if plans is None:
+            return build()
+        return plans.get((_EXECUTION_PLAN_NAMESPACE, namespace, key), build)
+
+    def _cached_execution_plan(self, namespace, key):
+        plans = getattr(self, "_plans", None)
+        if plans is None:
+            return None
+        return plans._get_if_present((_EXECUTION_PLAN_NAMESPACE, namespace, key))
+
     def _workspace(self, values, output_shape, *, buffers=1, scratch_shapes=()):
         limit = self._memory_bytes
         if limit is None or not values:
@@ -1104,7 +1180,7 @@ class ComputeKernel:
         ):
             axes_key = _normalize_tensordot_axes(axes)
             perm_a, shape_a, perm_b, shape_b, out_shape, need_ta, need_tb = _tensordot_plan(
-                left.shape, right.shape, axes_key
+                left.shape, right.shape, axes_key, getattr(self, "_plans", None)
             )
             if self._memory_bytes is not None:
                 self._workspace((left, right), out_shape)
@@ -1212,7 +1288,11 @@ class ComputeKernel:
             elif backend == "torch":
                 operands = self._torch_operands(operands, xp)
         if self._memory_bytes is not None:
-            shape = _einsum_shape(equation, tuple(tuple(v.shape) for v in operands))
+            shape = _einsum_shape(
+                equation,
+                tuple(tuple(v.shape) for v in operands),
+                getattr(self, "_plans", None) if backend == "numpy" else None,
+            )
             self._workspace(operands, shape)
         if self._telemetry_enabled:
             nbytes = sum(math.prod(v.shape) * v.dtype.itemsize for v in operands)
