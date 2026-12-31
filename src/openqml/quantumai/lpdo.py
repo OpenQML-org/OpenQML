@@ -379,5 +379,75 @@ class LPDOState:
             )
         return rho
 
+    def hilbert_schmidt_overlap(self, other: LPDOState) -> float:
+        """Compute Tr(rho sigma) by contracting local purification double layers.
+
+        The contraction is exact for the represented states to numerical
+        precision. Its workspace depends on their actual virtual bonds, not
+        the global density-matrix dimension.
+        """
+        if not isinstance(other, LPDOState) or other.num_qubits != self.num_qubits:
+            raise ValidationError("LPDO overlap requires states on the same qubit register.")
+        limit = min(self._budget, other._budget)
+        resident = state_bytes(self.tensors)
+        if self is not other:
+            resident += state_bytes(other.tensors)
+        env = np.ones((1, 1, 1, 1), dtype=complex)
+        for a, b in zip(self.tensors, other.tensors, strict=True):
+            la, ra = a.shape[0] ** 2, a.shape[-1] ** 2
+            lb, rb = b.shape[0] ** 2, b.shape[-1] ** 2
+            middle = 4 * min(lb * ra, la * rb)
+            # The matrix products retain the local density cores, both
+            # environments and one intermediate. Account for layout copies.
+            workspace = 128 * (
+                a.size + b.size + 4 * la * ra + 4 * lb * rb + la * lb + ra * rb + middle
+            )
+            require_bytes(resident + workspace, limit, "LPDO Hilbert-Schmidt contraction")
+            rho = np.einsum("apkc,bqkd->abpqcd", a, a.conj(), optimize=True)
+            sigma = rho if a is b else np.einsum("epkg,fqkh->efpqgh", b, b.conj(), optimize=True)
+            if lb * ra <= la * rb:
+                mid = np.einsum("abef,abpqcd->efpqcd", env, rho, optimize=True)
+                env = np.einsum("efpqcd,efqpgh->cdgh", mid, sigma, optimize=True)
+            else:
+                mid = np.einsum("abef,efqpgh->abpqgh", env, sigma, optimize=True)
+                env = np.einsum("abpqgh,abpqcd->cdgh", mid, rho, optimize=True)
+            del mid, rho, sigma
+        value = float(env[0, 0, 0, 0].real)
+        if not math.isfinite(value):
+            raise NumericalError("Non-finite LPDO Hilbert-Schmidt overlap.")
+        return max(0.0, value)
+
+    def purity(self) -> float:
+        """Return Tr(rho squared) without expanding the density matrix."""
+        return self.hilbert_schmidt_overlap(self)
+
+    def bures_distance_bounds(self, other: LPDOState) -> tuple[float, float]:
+        """Return lower and upper Bures chord distance bounds for normalized LPDOs.
+
+        Hilbert-Schmidt overlap lower-bounds squared Uhlmann fidelity;
+        adding the geometric mean of the two linear entropies gives the
+        superfidelity upper bound. They coincide for a pure endpoint. These
+        are mathematical bounds on the represented states, not a certificate
+        for truncation error or a tight estimate for every mixed state.
+        """
+        if not isinstance(other, LPDOState) or other.num_qubits != self.num_qubits:
+            raise ValidationError("LPDO Bures bounds require states on the same qubit register.")
+        if self is other:
+            return 0.0, 0.0
+        trace_a, trace_b = self.trace(), other.trace()
+        if min(trace_a, trace_b) <= 0 or not all(math.isfinite(v) for v in (trace_a, trace_b)):
+            raise NumericalError("Bures bounds require finite nonzero state traces.")
+        overlap = self.hilbert_schmidt_overlap(other) / (trace_a * trace_b)
+        purity_a = min(1.0, self.purity() / trace_a**2)
+        purity_b = min(1.0, other.purity() / trace_b**2)
+        lower = min(1.0, max(0.0, overlap))
+        upper = min(1.0, lower + math.sqrt((1.0 - purity_a) * (1.0 - purity_b)))
+
+        # Stable equivalent of sqrt(2-2*sqrt(F)) near identical states.
+        def distance(fidelity):
+            return math.sqrt(2 * (1 - fidelity) / (1 + math.sqrt(fidelity)))
+
+        return distance(upper), distance(lower)
+
     def memory_bytes(self) -> int:
         return sum(t.nbytes for t in self.tensors)

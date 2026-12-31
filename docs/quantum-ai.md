@@ -146,12 +146,50 @@ updates. The returned program is independent of the original. Its
 Use `evolve` to evaluate a new state and `pullback` to propagate an output
 observable through the learned network.
 
-The fit uses exact dense density matrices for the live registers. The memory
+The dense fit uses exact density matrices for the live registers. The memory
 budget controls batch size and whether intermediate states are retained or
 recomputed. It does not introduce a fixed register-count or channel-depth
 limit. Optimization is local, and sharing numerical isometry parameters does
 not imply the ability to reuse an unknown physical quantum state without
 disturbance.
+
+For width-preserving one- and two-qubit stages, pass a qubit `TensorTrainState`
+or `LPDOState` to `evolve` (or use `evolve_lpdo` to specify memory, rank,
+truncation and factorization-device options). Named register changes are mapped
+to sites; the returned LPDO follows the declared output order. Dimension-changing
+or higher-arity stages still use the dense process interface.
+
+`fit_local_records` accepts structured input states and normalized targets on
+a named output subsystem. It contracts only that reduced density matrix and
+trains the selected local Stinespring isometries with projector parameter shifts.
+Each tied occurrence contributes separately. Local unitary updates preserve CPTP
+constraints. The number of shifts scales with the square of the local
+Stinespring row count; this is not a constant-cost gradient algorithm for large
+Kraus ranks. The gradient is exact for untruncated contractions up to numerical
+precision, and approximate when LPDO compression discards weight. The report
+includes the largest cumulative discarded weight over all evaluations, along
+with the forward evaluation count. The local objective does not constrain
+unmeasured global correlations.
+
+```python
+trained, report = program.fit_local_records(
+    pairs,
+    readout_registers=output_names,
+    trainable_steps=trainable,
+    iterations=iterations,
+    max_memory_mb=memory_mb,
+)
+state = trained.evolve_lpdo(input_state, max_memory_mb=memory_mb)
+```
+
+Two LPDOs of equal width also support `hilbert_schmidt_overlap`, `purity`,
+and `bures_distance_bounds` using local density transfer contractions.
+The latter brackets the Bures chord distance using the Hilbert–Schmidt
+fidelity lower bound and superfidelity upper bound. The interval can be
+loose for mixed states and is not an exact global Uhlmann fidelity solver.
+When a state is pure, both fidelity bounds coincide. Rank-dependent memory
+admission applies to these contractions; reported bounds concern the
+represented states and exclude compression error.
 
 ### Memory recovery and retrodiction
 

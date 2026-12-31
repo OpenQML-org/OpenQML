@@ -424,3 +424,187 @@ def test_wide_reservoir_auto_uses_mps_and_local_readout():
     np.testing.assert_allclose(
         independent.extract_parallel_td_qelm(windows)[0], expected, atol=2e-7
     )
+
+
+def test_named_lpdo_program_ordered_noisy_channels():
+    from openqml import QuantumChannelProgram, QuantumChannelStep
+    from openqml.quantumai import LPDOState
+    from openqml.sim.tensor_train import tt_from_dense
+
+    rng = np.random.default_rng(609)
+    v = rng.normal(size=16) + 1j * rng.normal(size=16)
+    v /= np.linalg.norm(v)
+    gamma = 0.31
+    noise = np.array([[[1, 0], [0, np.sqrt(1 - gamma)]], [[0, np.sqrt(gamma)], [0, 0]]])
+    process = QuantumChannelProgram(
+        {"a": 2, "b": 2, "c": 2, "d": 2},
+        [
+            QuantumChannelStep(("d", "a"), {"right": 2, "left": 2}, [_FIXED["cx"]]),
+            QuantumChannelStep(("c",), {"noisy": 2}, noise),
+            QuantumChannelStep(("left", "b"), {"b": 2, "left": 2}, [_FIXED["cz"]]),
+        ],
+        output_order=("noisy", "left", "right", "b"),
+        max_memory_mb=32,
+    )
+    source = LPDOState.from_mps(tt_from_dense(v, cutoff=0), max_memory_mb=32)
+    before = source.reduced_density_matrix(range(4))
+    out = process.evolve(source)
+    assert isinstance(out, LPDOState)
+    np.testing.assert_allclose(out.reduced_density_matrix(range(4)), process.evolve(v), atol=2e-12)
+    np.testing.assert_array_equal(source.reduced_density_matrix(range(4)), before)
+    other = process.evolve_lpdo(tt_from_dense(v, cutoff=0), max_discarded_weight=1e-12)
+    np.testing.assert_allclose(
+        other.reduced_density_matrix(range(4)), process.evolve(v), atol=2e-12
+    )
+    with pytest.raises(ValidationError, match="Structured inputs"):
+        process.evolve(source, backend="cpu")
+    discard = QuantumChannelProgram(
+        {"a": 2}, [QuantumChannelStep(("a",), {}, np.eye(2).reshape(2, 1, 2))]
+    )
+    with pytest.raises(ValidationError, match="width-preserving"):
+        discard.evolve(LPDOState(1))
+
+
+def test_lpdo_stinespring_projector_gradient_and_tied_channel_occurrences():
+    from scipy.linalg import expm
+
+    from openqml import QuantumChannelProgram, QuantumChannelStep
+    from openqml.quantumai._channel_lpdo import _LocalTraining
+    from openqml.sim.tensor_train import tt_from_dense
+
+    rng = np.random.default_rng(912)
+    w = rng.normal(size=(4, 2)) + 1j * rng.normal(size=(4, 2))
+    w = np.linalg.qr(w)[0].reshape(2, 2, 2)
+    p = QuantumChannelProgram(
+        {"a": 2, "b": 2},
+        [QuantumChannelStep(("a",), {"a": 2}, w), QuantumChannelStep(("a",), {"a": 2}, w)],
+        output_order=("a", "b"),
+        max_memory_mb=16,
+    )
+    v = rng.normal(size=4) + 1j * rng.normal(size=4)
+    v /= np.linalg.norm(v)
+    target = np.array([1, 1j]) / np.sqrt(2)
+    source = tt_from_dense(v, cutoff=0)
+    model = _LocalTraining(p, lambda: iter(((source, target),)), ("a",), {0: "w", 1: "w"}, {})
+    loss, (g,) = model.objective(model.weights, differentiate=True)
+    dense = p.evolve(v)
+    reduced = np.trace(dense.reshape(2, 2, 2, 2), axis1=1, axis2=3)
+    assert loss == pytest.approx(np.linalg.norm(reduced - np.outer(target, target.conj())) ** 2 / 2)
+    h = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
+    h = (h + h.conj().T) / 2
+    eps = 1e-5
+    plus = (expm(1j * eps * h) @ w.reshape(4, 2)).reshape(w.shape)
+    minus = (expm(-1j * eps * h) @ w.reshape(4, 2)).reshape(w.shape)
+    fp = model.objective((plus,), differentiate=False)[0]
+    fm = model.objective((minus,), differentiate=False)[0]
+    assert np.trace(g @ h).real == pytest.approx((fp - fm) / (2 * eps), abs=2e-9)
+    trained, report = p.fit_local_records(
+        lambda: iter(((source, target),)),
+        readout_registers=("a",),
+        trainable_steps={0: "w", 1: "w"},
+        iterations=2,
+    )
+    assert report.loss_history[-1] < report.loss_history[0]
+    np.testing.assert_allclose(trained.weight_state(0), trained.weight_state(1), atol=2e-12)
+    ops = trained._nodes[0].operators
+    np.testing.assert_allclose(np.einsum("kij,kil->jl", ops.conj(), ops), np.eye(2), atol=2e-12)
+
+
+def test_wide_lpdo_program_local_training():
+    from openqml import QuantumChannelProgram, QuantumChannelStep
+    from openqml.quantumai import LPDOState
+
+    n = 129
+    registers = {f"q{i}": 2 for i in range(n)}
+    source = LPDOState(n, max_memory_mb=16, max_discarded_weight=1e-12)
+    source.apply_gate_1q(0, _FIXED["h"])
+    for i in range(n - 1):
+        source.apply_gate_2q(i, _FIXED["cx"])
+    program = QuantumChannelProgram(
+        registers,
+        [QuantumChannelStep(("q128",), {"answer": 2}, [np.eye(2)])],
+        output_order=tuple(registers)[:-1] + ("answer",),
+        max_memory_mb=16,
+    )
+    plus = np.array([1, 1, 0, 0]) / np.sqrt(2)
+    minus = np.array([0, 0, 1, -1]) / np.sqrt(2)
+    target = (np.outer(plus, plus) + np.outer(minus, minus)) / 2
+    trained, report = program.fit_local_records(
+        lambda: iter(((source, target),)),
+        readout_registers=("q0", "answer"),
+        iterations=8,
+        learning_rate=2.0,
+    )
+    assert report.backend == "lpdo" and report.readout_registers == ("q0", "answer")
+    assert report.loss_history[0] == pytest.approx(0.25)
+    assert report.loss_history[-1] < 1e-9 and report.max_trajectory_discarded_weight == 0
+    assert report.forward_evaluations > 0
+    result = trained.evolve(source)
+    np.testing.assert_allclose(result.reduced_density_matrix((0, 128)), target, atol=4e-6)
+    assert result.trace() == pytest.approx(1)
+    assert source.born_probability([0] * n) == pytest.approx(0.5)
+    with pytest.raises(ResourceError, match="Local target density"):
+        program.fit_local_records(
+            lambda: iter(((source, target),)),
+            readout_registers=tuple(program._final[i][0] for i in range(n)),
+            iterations=0,
+        )
+
+
+def test_lpdo_mixed_geometry_against_dense():
+    from openqml.quantumai import LPDOState
+    from openqml.quantumai._density_metrics import bures_distance
+    from openqml.sim.tensor_train import tt_from_dense
+
+    rng = np.random.default_rng(713)
+    states = []
+    for k in range(2):
+        v = rng.normal(size=16) + 1j * rng.normal(size=16)
+        v /= np.linalg.norm(v)
+        state = LPDOState.from_mps(tt_from_dense(v, cutoff=0), max_memory_mb=32)
+        gamma = 0.2 + 0.2 * k
+        damping = np.array([[[1, 0], [0, np.sqrt(1 - gamma)]], [[0, np.sqrt(gamma)], [0, 0]]])
+        state.apply_kraus_1q(k, damping)
+        state.apply_gate_2q(k + 1, _FIXED["cx"])
+        states.append(state)
+    a, b = states
+    rho, sigma = a.reduced_density_matrix(range(4)), b.reduced_density_matrix(range(4))
+    assert a.hilbert_schmidt_overlap(b) == pytest.approx(np.trace(rho @ sigma).real, abs=2e-12)
+    assert b.hilbert_schmidt_overlap(a) == pytest.approx(np.trace(rho @ sigma).real, abs=2e-12)
+    assert a.purity() == pytest.approx(np.trace(rho @ rho).real, abs=2e-12)
+    low, high = a.bures_distance_bounds(b)
+    exact = bures_distance(rho, sigma)
+    assert low - 2e-12 <= exact <= high + 2e-12
+    pure = LPDOState(4)
+    expected = bures_distance(pure.reduced_density_matrix(range(4)), rho)
+    low, high = pure.bures_distance_bounds(a)
+    assert low == pytest.approx(expected, abs=2e-12)
+    assert high == pytest.approx(expected, abs=2e-12)
+
+
+def test_wide_lpdo_geometry_without_dense_expansion():
+    from openqml.quantumai import LPDOState
+
+    n = 257
+    a = LPDOState(n, max_memory_mb=8)
+    b = LPDOState(n, max_memory_mb=8)
+    p, q = 0.2, 0.35
+    x = _FIXED["x"]
+    for i in (0, n // 2, n - 1):
+        a.apply_kraus_1q(i, [np.sqrt(1 - p) * np.eye(2), np.sqrt(p) * x])
+        b.apply_kraus_1q(i, [np.sqrt(1 - q) * np.eye(2), np.sqrt(q) * x])
+    assert a.purity() == pytest.approx(((1 - p) ** 2 + p**2) ** 3)
+    assert a.hilbert_schmidt_overlap(b) == pytest.approx(((1 - p) * (1 - q) + p * q) ** 3)
+    exact_fidelity = (np.sqrt((1 - p) * (1 - q)) + np.sqrt(p * q)) ** 6
+    expected = np.sqrt(2 - 2 * np.sqrt(exact_fidelity))
+    low, high = a.bures_distance_bounds(b)
+    assert low <= expected <= high
+    assert a.bures_distance_bounds(a) == (0, 0)
+
+
+def test_enormous_dense_channel_admission_stays_resource_error():
+    from openqml import QuantumChannelProgram
+
+    process = QuantumChannelProgram({f"q{i}": 2 for i in range(15000)}, [], max_memory_mb=8)
+    with pytest.raises(ResourceError, match="Quantum channel program"):
+        process.evolve(np.array([1.0, 0.0]))

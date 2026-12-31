@@ -14,6 +14,7 @@ from ..sim.qinfo_bottleneck import _to_complex_array
 from ._channel_validation import _density
 from ._native_dense import DenseQuantumKernels, adjoint, hermitian
 from ._state_workspace import budget_bytes, require_bytes
+from .lpdo import LPDOState
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +27,9 @@ class QuantumChannelFitReport:
     converged: bool
     backend: str
     trainable_groups: tuple[tuple[int, ...], ...]
+    readout_registers: tuple[str, ...] = ()
+    max_trajectory_discarded_weight: float | None = None
+    forward_evaluations: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,11 +251,87 @@ class QuantumChannelProgram:
     def _bind(self, kernels, budget, batch=1):
         return _BoundChannel(self, kernels, min(budget, self._budget), batch)
 
-    def evolve(self, state, *, backend: str = "auto") -> np.ndarray:
-        """Apply the process to one normalized statevector or density matrix."""
+    def evolve(self, state, *, backend: str = "auto") -> np.ndarray | LPDOState:
+        """Apply the process to a dense state or a structured qubit input."""
+        from ..sim.tensor_train import TensorTrainState
+
+        if isinstance(state, (TensorTrainState, LPDOState)) or backend == "lpdo":
+            if backend not in ("auto", "lpdo"):
+                raise ValidationError("Structured inputs require backend='auto' or 'lpdo'.")
+            return self.evolve_lpdo(state)
         kernels = DenseQuantumKernels(backend)
         program = self._bind(kernels, self._budget)
         return kernels.host(program.forward(kernels.array(_density(state, self.input_dim))))
+
+    def evolve_lpdo(
+        self,
+        state,
+        *,
+        max_memory_mb: float | None = None,
+        chi_max: int | None = None,
+        kappa_max: int | None = None,
+        max_discarded_weight: float | None = None,
+        factorization_device: str | None = None,
+    ) -> LPDOState:
+        """Evolve a qubit MPS or LPDO through width-preserving local CPTP steps.
+
+        Existing LPDO rank, truncation and device options are inherited unless
+        overridden. The returned tensors follow the declared output register
+        order. Input tensors are not modified. Use the dense interface for
+        dimension-changing channels or higher-arity local steps.
+        """
+        from ._channel_lpdo import evolve_lpdo
+
+        return evolve_lpdo(
+            self,
+            state,
+            max_memory_mb=max_memory_mb,
+            chi_max=chi_max,
+            kappa_max=kappa_max,
+            max_discarded_weight=max_discarded_weight,
+            factorization_device=factorization_device,
+        )
+
+    def fit_local_records(
+        self,
+        records,
+        *,
+        readout_registers: Sequence[str],
+        trainable_steps=None,
+        iterations: int = 100,
+        learning_rate: float = 1.0,
+        tolerance: float = 1e-10,
+        max_memory_mb: float | None = None,
+        chi_max: int | None = None,
+        kappa_max: int | None = None,
+        max_discarded_weight: float | None = 1e-12,
+        factorization_device: str | None = None,
+    ) -> tuple[QuantumChannelProgram, QuantumChannelFitReport]:
+        """Fit local target states while retaining the entire register as LPDO.
+
+        Records supply MPS/LPDO inputs and normalized target states on the
+        named readout subsystem. Projector parameter shifts through local
+        Stinespring isometries differentiate the reduced-state objective.
+        With truncation these gradients approximate the untruncated evolution;
+        the report exposes the largest cumulative discarded weight over all
+        forward evaluations. Tied stages use the sum of occurrence derivatives.
+        """
+        from ._channel_lpdo import fit_local_records
+
+        return fit_local_records(
+            self,
+            records,
+            readout_registers=readout_registers,
+            trainable_steps=trainable_steps,
+            iterations=iterations,
+            learning_rate=learning_rate,
+            tolerance=tolerance,
+            max_memory_mb=max_memory_mb,
+            chi_max=chi_max,
+            kappa_max=kappa_max,
+            max_discarded_weight=max_discarded_weight,
+            factorization_device=factorization_device,
+        )
 
     def pullback(self, effects, *, backend: str = "auto") -> np.ndarray:
         """Apply the adjoint channel to a Hermitian observable or batch."""

@@ -22,8 +22,14 @@ def state_bytes(sites: Sequence[np.ndarray]) -> int:
 
 def require_bytes(required: int, budget: int, operation: str) -> None:
     if required > budget:
+        # Exception formatting must not hit Python's integer-to-decimal
+        # conversion limit on exponentially large rejected allocations.
+        try:
+            estimate = f"{required:,}"
+        except ValueError:
+            estimate = f"at least 2**{required.bit_length() - 1}"
         raise ResourceError(
-            f"{operation} requires an estimated {required:,} bytes; "
+            f"{operation} requires an estimated {estimate} bytes; "
             f"the quantum-state memory budget is {budget:,} bytes."
         )
 
