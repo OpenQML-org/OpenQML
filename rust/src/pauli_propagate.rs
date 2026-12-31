@@ -3,7 +3,7 @@
 use std::thread;
 
 use crate::{
-    ffi::{buffer, buffer_mut},
+    ffi::{buffer, buffer_mut, filled, reserved},
     pauli_state::{Gate, Loss, StateError, Support},
     pauli_words::{anticommutes, digit, fingerprint, xor_digits},
 };
@@ -91,11 +91,11 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(stride: usize, capacity: usize) -> Self {
-        Self {
-            support: Support::new(stride, capacity.min(64)),
-            live: vec![0; stride],
-        }
+    fn new(stride: usize, capacity: usize) -> Result<Self, Error> {
+        Ok(Self {
+            support: Support::new(stride, capacity.min(64))?,
+            live: filled(stride, 0).ok_or(Error::Capacity)?,
+        })
     }
 
     fn load(
@@ -177,7 +177,7 @@ impl Program<'_> {
         result.record(
             scratch
                 .support
-                .prune(self.tau, self.max_weight, self.max_terms),
+                .prune(self.tau, self.max_weight, self.max_terms)?,
         );
         scratch.collect_live();
         let damp = 1.0 - self.noise;
@@ -208,13 +208,13 @@ impl Program<'_> {
                 result.record(
                     scratch
                         .support
-                        .prune(self.tau, self.max_weight, self.max_terms),
+                        .prune(self.tau, self.max_weight, self.max_terms)?,
                 );
             }
         }
         result.terms = scratch.support.values.len();
         result.expectation = if self.overlap {
-            scratch.support.words.ensure_index();
+            scratch.support.words.ensure_index().ok_or(Error::Capacity)?;
             let seed = self.word(start);
             scratch
                 .support
@@ -244,7 +244,7 @@ impl Program<'_> {
             .min(available);
         let capacity = slots.min(per_row);
         if workers <= 1 || batch < 4 {
-            let mut scratch = Scratch::new(self.stride, capacity);
+            let mut scratch = Scratch::new(self.stride, capacity)?;
             for (index, output) in results.iter_mut().enumerate() {
                 *output = self.row(index, &mut scratch, capacity)?;
             }
@@ -252,12 +252,12 @@ impl Program<'_> {
         }
         let chunk = batch.div_ceil(workers);
         thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
+            let mut handles = reserved(workers).ok_or(Error::Capacity)?;
             for (part, output) in results.chunks_mut(chunk).enumerate() {
                 handles.push(
                     thread::Builder::new()
                         .spawn_scoped(scope, move || -> Result<(), Error> {
-                            let mut scratch = Scratch::new(self.stride, capacity);
+                            let mut scratch = Scratch::new(self.stride, capacity)?;
                             for (offset, row) in output.iter_mut().enumerate() {
                                 *row = self.row(part * chunk + offset, &mut scratch, capacity)?;
                             }
@@ -312,22 +312,25 @@ unsafe fn prepare(input: &Input) -> Result<Program<'_>, Error> {
         || gates
             .iter()
             .any(|gate| gate.inverse(input.blocks).is_none())
+        || steps.windows(2).any(|p| {
+            let group = &gates[p[0]..p[1]];
+            group
+                .first()
+                .is_some_and(|first| group.iter().any(|gate| gate.wires() != first.wires()))
+        })
         || coefficients.iter().chain(angles).any(|v| !v.is_finite())
         || (input.overlap == 1 && observables.windows(2).any(|p| p[1] - p[0] != 1))
     {
         return Err(Error::Input);
     }
-    let factors = gates
-        .iter()
-        .zip(angles)
-        .map(|(gate, angle)| {
-            if gate.axis == 0 {
-                (0.0, 1.0)
-            } else {
-                angle.sin_cos()
-            }
-        })
-        .collect();
+    let mut factors = reserved(gates.len()).ok_or(Error::Capacity)?;
+    factors.extend(gates.iter().zip(angles).map(|(gate, angle)| {
+        if gate.axis == 0 {
+            (0.0, 1.0)
+        } else {
+            angle.sin_cos()
+        }
+    }));
     Ok(Program {
         words,
         coefficients,
@@ -373,11 +376,11 @@ fn shaded(
     observable_bound: f64,
     bounds: &mut [f64],
 ) -> Result<(), Error> {
-    let mut scratch = Scratch::new(program.stride, capacity);
+    let mut scratch = Scratch::new(program.stride, capacity)?;
     scratch.load(program, 0..program.coefficients.len(), capacity)?;
     scratch.finite()?;
     scratch.collect_live();
-    let mut discarded = scratch.support.prune(0.0, usize::MAX, program.max_terms).l1;
+    let mut discarded = scratch.support.prune(0.0, usize::MAX, program.max_terms)?.l1;
     let mut cursor = channels.len();
     let mut detailed = true;
     for (step, interval) in program.steps.windows(2).enumerate() {
@@ -432,7 +435,7 @@ fn shaded(
                 }
                 scratch.support.forward(gate, sine, cosine, capacity)?;
                 scratch.finite()?;
-                let loss = scratch.support.prune(0.0, usize::MAX, program.max_terms).l1;
+                let loss = scratch.support.prune(0.0, usize::MAX, program.max_terms)?.l1;
                 discarded += loss;
                 if loss > 0.0 {
                     discarded *= 1.0 + (size as f64 + 4.0) * f64::EPSILON;
@@ -506,5 +509,61 @@ pub unsafe extern "C" fn openqml_shaded_lightcone(
     } {
         Ok(()) => 0,
         Err(error) => error as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_step_groups_with_incompatible_wires() {
+        let words = [0, 1_u64];
+        let coefficients = [1.0];
+        let observables = [0, 1_usize];
+        let gates = [
+            Gate {
+                wires: [0, 0],
+                table: [0; 16],
+                arity: 1,
+                axis: 1,
+            },
+            Gate {
+                wires: [1, 0],
+                table: [0; 16],
+                arity: 1,
+                axis: 1,
+            },
+        ];
+        let angles = [0.3, 0.4];
+        let grouped = [0, 2_usize];
+        let input = Input {
+            words: words.as_ptr(),
+            coefficients: coefficients.as_ptr(),
+            observables: observables.as_ptr(),
+            gates: gates.as_ptr(),
+            angles: angles.as_ptr(),
+            steps: grouped.as_ptr(),
+            term_count: 1,
+            observable_count: 1,
+            gate_count: 2,
+            step_count: 1,
+            blocks: 1,
+            max_terms: 8,
+            max_weight: 2,
+            capacity: 16,
+            scratch_slots: 16,
+            tau: 0.0,
+            noise: 1.0,
+            overlap: 0,
+        };
+        assert!(unsafe { prepare(&input) }.is_err());
+        let separate = [0, 1, 2_usize];
+        let valid = Input {
+            steps: separate.as_ptr(),
+            step_count: 2,
+            ..input
+        };
+        assert!(unsafe { prepare(&valid) }.is_ok());
     }
 }

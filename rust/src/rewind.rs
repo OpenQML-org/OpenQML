@@ -2,7 +2,7 @@
 
 use std::thread;
 
-use crate::ffi::{buffer, buffer_mut};
+use crate::ffi::{buffer, buffer_mut, filled, reserved};
 use crate::pauli_state::{Gate, StateError, Support};
 
 #[repr(C)]
@@ -65,16 +65,17 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(program: &Program, capacity: usize, reverse: bool) -> Self {
+    fn new(program: &Program, capacity: usize, reverse: bool) -> Result<Self, Error> {
         let initial = (program.words.len() / program.stride)
             .saturating_mul(2)
             .min(capacity)
             .min(1024);
-        Self {
-            support: Support::new(program.stride, initial),
-            factors: Vec::with_capacity(program.gates.len()),
-            checkpoints: Vec::with_capacity(if reverse { program.gates.len() } else { 0 }),
-        }
+        Ok(Self {
+            support: Support::new(program.stride, initial)?,
+            factors: reserved(program.gates.len()).ok_or(Error::Support)?,
+            checkpoints: reserved(if reverse { program.gates.len() } else { 0 })
+                .ok_or(Error::Support)?,
+        })
     }
 
     fn reset(&mut self) {
@@ -244,7 +245,7 @@ impl Batch<'_> {
         let workers = rows.min(slots / minimum).min(requested);
         let capacity = max_terms.min(slots - scratch_slots);
         if workers <= 1 {
-            let mut scratch = Scratch::new(&self.program, capacity, self.cotangents.is_some());
+            let mut scratch = Scratch::new(&self.program, capacity, self.cotangents.is_some())?;
             for (index, row) in output.chunks_exact_mut(stride).enumerate() {
                 self.row(index, &mut scratch, capacity, row)?;
             }
@@ -254,10 +255,10 @@ impl Batch<'_> {
         // Split temporary support across workers. A row that needs more space
         // can be retried at the full limit after the other workspaces are freed.
         let parallel_capacity = max_terms.min(slots / workers - scratch_slots);
-        let mut status = vec![Ok(()); rows];
+        let mut status = filled(rows, Ok(())).ok_or(Error::Support)?;
         let per_worker = rows.div_ceil(workers);
         thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
+            let mut handles = reserved(workers).ok_or(Error::Support)?;
             for (worker, (chunk, results)) in output
                 .chunks_mut(per_worker * stride)
                 .zip(status.chunks_mut(per_worker))
@@ -265,11 +266,17 @@ impl Batch<'_> {
             {
                 let handle = thread::Builder::new()
                     .spawn_scoped(scope, move || {
-                        let mut scratch = Scratch::new(
+                        let mut scratch = match Scratch::new(
                             &self.program,
                             parallel_capacity,
                             self.cotangents.is_some(),
-                        );
+                        ) {
+                            Ok(scratch) => scratch,
+                            Err(error) => {
+                                results.fill(Err(error));
+                                return;
+                            }
+                        };
                         for (offset, (row, status)) in
                             chunk.chunks_exact_mut(stride).zip(results).enumerate()
                         {
@@ -289,10 +296,22 @@ impl Batch<'_> {
             }
             Ok::<(), Error>(())
         })?;
-        let mut scratch = Scratch::new(&self.program, capacity, self.cotangents.is_some());
+        let mut scratch = None;
         for (index, (row, outcome)) in output.chunks_exact_mut(stride).zip(status).enumerate() {
             if outcome == Err(Error::Support) && parallel_capacity < capacity {
-                self.row(index, &mut scratch, capacity, row)?;
+                if scratch.is_none() {
+                    scratch = Some(Scratch::new(
+                        &self.program,
+                        capacity,
+                        self.cotangents.is_some(),
+                    )?);
+                }
+                self.row(
+                    index,
+                    scratch.as_mut().ok_or(Error::Support)?,
+                    capacity,
+                    row,
+                )?;
             } else {
                 outcome?;
             }
@@ -358,6 +377,10 @@ unsafe fn run(input: &Input, output: *mut f64) -> Result<(), Error> {
     {
         return Err(Error::Input);
     }
+    let mut inverse = reserved(gates.len()).ok_or(Error::Support)?;
+    for gate in gates {
+        inverse.push(gate.inverse(input.blocks).ok_or(Error::Input)?);
+    }
     let program = Program {
         words,
         stride: word_stride,
@@ -365,10 +388,7 @@ unsafe fn run(input: &Input, output: *mut f64) -> Result<(), Error> {
         ids,
         coefficients,
         gates,
-        inverse: gates
-            .iter()
-            .map(|gate| gate.inverse(input.blocks).ok_or(Error::Input))
-            .collect::<Result<_, _>>()?,
+        inverse,
     };
     Batch {
         program,

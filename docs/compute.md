@@ -122,6 +122,18 @@ For an observable at split `j`, let `A_j` be the sum of absolute coefficients of
 
 The simulator distributes the remaining error allowance across remaining splits and picks each bond rank from the measured singular spectrum. It reports the tighter of this observable bound and the state-distance bound. If a hard bond cap exhausts the requested tolerance, the default raises `ResourceError` (pass `strict=False` to return the achieved bounds). Setting tolerance to zero requests zero discarded contribution to declared outputs. These deterministic bounds cover Schmidt truncation in exact arithmetic. See [Schollwöck, Reviews of Modern Physics](https://doi.org/10.1103/RevModPhys.77.259).
 
+## Sparse native CPU kernels
+
+The Rust Pauli propagation, reverse sweep, bitstring Krylov and Lindblad
+orbit kernels share a contiguous multiword mask arena. Local rotations update
+only the fingerprint contributions of the affected words; wide mask copies
+and exact equality checks still depend on mask width. General XOR transitions
+compute their fingerprints in the same traversal that writes the partner mask.
+Hash collisions are resolved by comparing complete masks. AVX2 on x86-64 and
+NEON on AArch64 accelerate symplectic parity when supported by the CPU, with
+a portable scalar fallback. Arena growth and the associated work buffers in
+these paths return resource failures when allocation cannot be reserved.
+
 ## Tensor contraction planning
 
 In the `portfolio` planner, each binary contraction tree has two child evaluation orders at every join. OpenQML tracks peak live elements and net storage change for each subtree. A bottom-up pass picks the depth-first child order with minimum estimated peak memory without changing arithmetic count. Tree search remains bounded by `search_trials` and `max_work`.

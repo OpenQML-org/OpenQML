@@ -284,7 +284,7 @@ def _library():
             version = library.openqml_rust_abi_version
             version.argtypes = []
             version.restype = c_uint32
-            if version() != 9:
+            if version() != 10:
                 continue
         except (OSError, AttributeError):
             continue
@@ -791,6 +791,8 @@ def krylov_project(model, limit, time):
         )
     )
     diagonal_masks, diagonal_values, flips, phase_masks, phase_values, group_offsets, seeds = arrays
+    if seeds.ndim != 2 or flips.ndim != 2 or phase_values.ndim != 2:
+        raise ValidationError("Invalid packed bitstring Krylov model.")
     seed_count, blocks = seeds.shape
     degree, terms = len(flips), len(phase_values)
     if (
@@ -821,13 +823,19 @@ def krylov_project(model, limit, time):
     )
     response = _KrylovOutput(*(array.ctypes.data for array in outputs), 0)
     status = krylov_kernel()(byref(request), byref(response))
+    if status == 2:
+        raise ResourceError("Could not allocate the Rust bitstring Krylov workspace.")
     if status == 3:
         raise NumericalError("Bitstring Krylov matrix elements or scores exceed finite precision.")
     if status:
         raise ValidationError("Rust bitstring Krylov received an invalid model.")
     basis, diagonal, offsets, targets, couplings = outputs
     count = response.count
-    edges = offsets[count]
+    if not 0 < count <= limit:
+        raise NumericalError("Rust bitstring Krylov returned an invalid basis size.")
+    edges = int(offsets[count])
+    if edges > len(targets):
+        raise NumericalError("Rust bitstring Krylov returned an invalid edge count.")
     return basis[:count], diagonal[:count], offsets[: count + 1], targets[:edges], couplings[:edges]
 
 

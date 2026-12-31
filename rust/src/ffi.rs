@@ -22,3 +22,16 @@ pub(crate) unsafe fn buffer_mut<'a, T>(pointer: *mut T, len: usize) -> Option<&'
     }
     Some(unsafe { slice::from_raw_parts_mut(pointer, len) })
 }
+
+/// Allocate without invoking the process-wide allocation failure handler.
+pub(crate) fn reserved<T>(capacity: usize) -> Option<Vec<T>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(capacity).ok()?;
+    Some(values)
+}
+
+pub(crate) fn filled<T: Clone>(length: usize, value: T) -> Option<Vec<T>> {
+    let mut values = reserved(length)?;
+    values.resize(length, value);
+    Some(values)
+}

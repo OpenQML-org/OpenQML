@@ -1,8 +1,8 @@
 //! Contiguous multiword basis and frontier for sparse BARK projection.
 
 use crate::{
-    ffi::{buffer, buffer_mut},
-    pauli_words::{fingerprint, WordArena},
+    ffi::{buffer, buffer_mut, filled},
+    pauli_words::{fingerprint, xor_words_into, WordArena},
 };
 
 #[repr(C)]
@@ -140,7 +140,8 @@ impl Candidate {
 struct Frontier(Vec<Candidate>);
 
 impl Frontier {
-    fn push(&mut self, candidate: Candidate, words: &WordArena) {
+    fn push(&mut self, candidate: Candidate, words: &WordArena) -> Result<(), i32> {
+        self.0.try_reserve(1).map_err(|_| 2)?;
         self.0.push(candidate);
         let mut i = self.0.len() - 1;
         while i > 0 {
@@ -151,6 +152,7 @@ impl Frontier {
             self.0.swap(i, parent);
             i = parent;
         }
+        Ok(())
     }
 
     fn pop(&mut self, words: &WordArena) -> Option<Candidate> {
@@ -203,8 +205,7 @@ struct Projection<'a> {
 }
 
 impl Search<'_> {
-    fn intern(&mut self) -> Result<usize, i32> {
-        let hash = fingerprint(&self.scratch);
+    fn intern(&mut self, hash: u64) -> Result<usize, i32> {
         if let Some(index) = self.words.find(&self.scratch, hash) {
             return Ok(index);
         }
@@ -212,18 +213,22 @@ impl Search<'_> {
         if !diagonal.is_finite() {
             return Err(3);
         }
+        self.states.try_reserve(1).map_err(|_| 2)?;
+        let index = self.words.push(&self.scratch, hash).ok_or(2)?;
         self.states.push(State {
             diagonal,
             best: -1.0,
             rank: None,
         });
-        Ok(self.words.push(&self.scratch, hash))
+        Ok(index)
     }
 
-    fn push_basis(&mut self, state: usize) {
+    fn push_basis(&mut self, state: usize) -> Result<(), i32> {
+        self.basis.try_reserve(1).map_err(|_| 2)?;
         self.anchor = self.anchor.min(self.states[state].diagonal);
         self.states[state].rank = Some(self.basis.len());
         self.basis.push(state);
+        Ok(())
     }
 
     fn project_column(
@@ -247,10 +252,8 @@ impl Search<'_> {
                 return Err(3);
             }
             let flip = &self.model.flips[group * blocks..(group + 1) * blocks];
-            for (target, (word, flip)) in self.scratch.iter_mut().zip(word.iter().zip(flip)) {
-                *target = word ^ flip;
-            }
-            let other = self.intern()?;
+            let hash = xor_words_into(word, flip, &mut self.scratch);
+            let other = self.intern(hash)?;
             output.targets[output.used] = other as isize;
             output.couplings[output.used] = value;
             output.used += 1;
@@ -268,7 +271,7 @@ impl Search<'_> {
                             score: weight,
                         },
                         &self.words,
-                    );
+                    )?;
                 }
             }
         }
@@ -279,11 +282,11 @@ impl Search<'_> {
     fn solve(&mut self, seeds: &[u64], mut output: Projection) -> Result<usize, i32> {
         for seed in seeds.chunks_exact(self.model.blocks) {
             self.scratch.copy_from_slice(seed);
-            let state = self.intern()?;
+            let state = self.intern(fingerprint(seed))?;
             if self.states[state].rank.is_some() {
                 return Err(1);
             }
-            self.push_basis(state);
+            self.push_basis(state)?;
         }
         let limit = output.diagonal.len();
         output.offsets[0] = 0;
@@ -299,7 +302,7 @@ impl Search<'_> {
                 continue;
             }
             let rank = self.basis.len();
-            self.push_basis(candidate.state);
+            self.push_basis(candidate.state)?;
             self.project_column(candidate.state, rank, limit, &mut output)?;
         }
         for target in &mut output.targets[..output.used] {
@@ -368,11 +371,11 @@ unsafe fn project(input: &Input, output: &mut Output) -> Result<(), i32> {
     }
     let mut search = Search {
         model,
-        words: WordArena::new(blocks, limit.min(512)),
+        words: WordArena::new(blocks, limit.min(512)).ok_or(2)?,
         states: Vec::new(),
         basis: Vec::new(),
         frontier: Frontier::default(),
-        scratch: vec![0; blocks],
+        scratch: filled(blocks, 0).ok_or(2)?,
         anchor: f64::INFINITY,
     };
     output.count = search.solve(seeds, projection)?;

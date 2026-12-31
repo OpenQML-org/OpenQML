@@ -1,7 +1,7 @@
 use super::Error;
 use crate::{
-    ffi::buffer,
-    pauli_words::{diagonal, fingerprint, WordArena},
+    ffi::{buffer, filled, reserved},
+    pauli_words::{anticommutes, diagonal, fingerprint, xor_words_into, WordArena},
 };
 
 const ALIAS_MIN_DEGREE: usize = 32;
@@ -97,6 +97,18 @@ impl Orbit {
         }
     }
 
+    fn push_edge(&mut self, target: usize, sign: i8, cumulative: f64) -> Result<(), Error> {
+        self.targets.try_reserve(1).map_err(|_| Error::OrbitLimit)?;
+        self.signs.try_reserve(1).map_err(|_| Error::OrbitLimit)?;
+        self.cumulative
+            .try_reserve(1)
+            .map_err(|_| Error::OrbitLimit)?;
+        self.targets.push(target);
+        self.signs.push(sign);
+        self.cumulative.push(cumulative);
+        Ok(())
+    }
+
     fn finish_row(
         &mut self,
         potential: f64,
@@ -110,16 +122,28 @@ impl Orbit {
         if !total.is_finite() || !potential.is_finite() {
             return Err(Error::NonFinite);
         }
+        self.alias_starts
+            .try_reserve(1)
+            .map_err(|_| Error::OrbitLimit)?;
+        self.offsets.try_reserve(1).map_err(|_| Error::OrbitLimit)?;
+        self.potential.try_reserve(1).map_err(|_| Error::OrbitLimit)?;
+        self.moments.try_reserve(1).map_err(|_| Error::OrbitLimit)?;
         if cumulative.len() >= ALIAS_MIN_DEGREE {
             let first = self.aliases.len();
+            let size = first
+                .checked_add(cumulative.len())
+                .ok_or(Error::OrbitLimit)?;
+            self.aliases
+                .try_reserve(cumulative.len())
+                .map_err(|_| Error::OrbitLimit)?;
             self.aliases.resize(
-                first + cumulative.len(),
+                size,
                 Alias {
                     probability: 1.0,
                     other: 0,
                 },
             );
-            work.build(cumulative, total, &mut self.aliases[first..]);
+            work.build(cumulative, total, &mut self.aliases[first..])?;
             self.alias_starts.push(Some(first));
         } else {
             self.alias_starts.push(None);
@@ -141,10 +165,19 @@ struct AliasBuilder {
 }
 
 impl AliasBuilder {
-    fn build(&mut self, cumulative: &[f64], total: f64, aliases: &mut [Alias]) {
+    fn build(&mut self, cumulative: &[f64], total: f64, aliases: &mut [Alias]) -> Result<(), Error> {
         self.low.clear();
         self.high.clear();
         self.masses.clear();
+        self.masses
+            .try_reserve(cumulative.len())
+            .map_err(|_| Error::OrbitLimit)?;
+        self.low
+            .try_reserve(cumulative.len())
+            .map_err(|_| Error::OrbitLimit)?;
+        self.high
+            .try_reserve(cumulative.len())
+            .map_err(|_| Error::OrbitLimit)?;
         let scale = cumulative.len() as f64;
         let mut previous = 0.0;
         for (index, &prefix) in cumulative.iter().enumerate() {
@@ -173,6 +206,7 @@ impl AliasBuilder {
             }
         }
         // Columns left over after roundoff keep unit probability.
+        Ok(())
     }
 }
 
@@ -214,11 +248,7 @@ pub(super) fn decay_rate(word: &[u64], local: &[f64]) -> f64 {
 }
 
 pub(super) fn transition_sign(word: &[u64], generator: &[u64], generator_phase: u32) -> Option<i8> {
-    let mut parity = 0_u64;
-    for (p, g) in word.chunks_exact(2).zip(generator.chunks_exact(2)) {
-        parity ^= (g[0] & p[1]) ^ (g[1] & p[0]);
-    }
-    if parity.count_ones() % 2 == 0 {
+    if !anticommutes(word, generator) {
         return None;
     }
     let mut phase = generator_phase.wrapping_add(1);
@@ -239,19 +269,17 @@ pub(super) fn compile(
     limit: usize,
 ) -> Result<Orbit, Error> {
     let stride = seed.len();
-    let mut arena = WordArena::new(stride, limit.min(16));
-    arena.push(seed, fingerprint(seed));
+    let mut arena = WordArena::new(stride, limit.min(16)).ok_or(Error::OrbitLimit)?;
+    arena.push(seed, fingerprint(seed)).ok_or(Error::OrbitLimit)?;
     let mut orbit = Orbit::empty();
     let mut alias_work = AliasBuilder::default();
-    let mut partner = vec![0; stride];
-    let phases: Vec<_> = terms
-        .chunks_exact(stride)
-        .map(|word| {
-            word.chunks_exact(2).fold(0_u32, |phase, pair| {
-                phase.wrapping_add((pair[0] & pair[1]).count_ones())
-            })
+    let mut partner = filled(stride, 0_u64).ok_or(Error::OrbitLimit)?;
+    let mut phases = reserved(coefficients.len()).ok_or(Error::OrbitLimit)?;
+    phases.extend(terms.chunks_exact(stride).map(|word| {
+        word.chunks_exact(2).fold(0_u32, |phase, pair| {
+            phase.wrapping_add((pair[0] & pair[1]).count_ones())
         })
-        .collect();
+    }));
     let mut row = 0;
     while row < arena.len() {
         let mut cumulative = 0.0;
@@ -263,27 +291,24 @@ pub(super) fn compile(
             let Some(sign) = transition_sign(word, generator, phase) else {
                 continue;
             };
-            for ((out, &p), &g) in partner.iter_mut().zip(word).zip(generator) {
-                *out = p ^ g;
-            }
-            let hash = fingerprint(&partner);
+            let hash = xor_words_into(word, generator, &mut partner);
             let target = match arena.find(&partner, hash) {
                 Some(index) => index,
                 None => {
                     if arena.len() == limit {
                         return Err(Error::OrbitLimit);
                     }
-                    arena.push(&partner, hash)
+                    arena.push(&partner, hash).ok_or(Error::OrbitLimit)?
                 }
             };
             let magnitude = 2.0 * coefficient.abs();
             coherent.add(magnitude);
             cumulative += magnitude;
-            orbit.targets.push(target);
-            orbit
-                .signs
-                .push(if coefficient > 0.0 { sign } else { -sign });
-            orbit.cumulative.push(cumulative);
+            orbit.push_edge(
+                target,
+                if coefficient > 0.0 { sign } else { -sign },
+                cumulative,
+            )?;
         }
         let word = arena.word(row);
         let coherent = coherent.value();
@@ -293,9 +318,7 @@ pub(super) fn compile(
         }
         let flip = 0.5 * (decay - coherent).max(0.0);
         if flip > 0.0 {
-            orbit.targets.push(row);
-            orbit.signs.push(-1);
-            orbit.cumulative.push(cumulative + flip);
+            orbit.push_edge(row, -1, cumulative + flip)?;
         }
         orbit.finish_row(
             (coherent - decay).max(0.0),
@@ -432,7 +455,7 @@ mod tests {
             };
             weights.len()
         ];
-        AliasBuilder::default().build(&cumulative, sum, &mut aliases);
+        assert!(AliasBuilder::default().build(&cumulative, sum, &mut aliases).is_ok());
         let mut recovered = vec![0.0; weights.len()];
         for (slot, entry) in aliases.iter().enumerate() {
             recovered[slot] += entry.probability;

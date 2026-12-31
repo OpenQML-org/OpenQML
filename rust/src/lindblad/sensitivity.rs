@@ -2,8 +2,8 @@
 
 use super::orbit::{decay_rate, transition_sign};
 use crate::{
-    ffi::buffer,
-    pauli_words::{fingerprint, WordArena},
+    ffi::{buffer, filled},
+    pauli_words::{fingerprint, xor_words_into, WordArena},
 };
 
 #[repr(C)]
@@ -79,6 +79,8 @@ impl Builder {
             return Err(3);
         }
         self.edges_left = self.edges_left.checked_sub(1).ok_or(2)?;
+        row.targets.try_reserve(1).map_err(|_| 2)?;
+        row.values.try_reserve(1).map_err(|_| 2)?;
         row.targets.push(target as i32);
         row.values.push(value);
         Ok(())
@@ -91,7 +93,11 @@ impl Builder {
         decay: &[f64],
         output: &mut Csr,
     ) -> Result<(), i32> {
-        let cost = (terms.len() + 1).checked_mul(self.partner.len()).ok_or(2)?;
+        let cost = terms
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(self.partner.len()))
+            .ok_or(2)?;
         self.work_left = self.work_left.checked_sub(cost).ok_or(2)?;
         let decay = decay_rate(self.arena.word(row), decay);
         if decay != 0.0 {
@@ -102,19 +108,17 @@ impl Builder {
             let Some(sign) = transition_sign(word, term.mask, term.phase) else {
                 continue;
             };
-            for (target, (&a, &b)) in self.partner.iter_mut().zip(word.iter().zip(term.mask)) {
-                *target = a ^ b;
-            }
-            let hash = fingerprint(&self.partner);
+            let hash = xor_words_into(word, term.mask, &mut self.partner);
             let target = match self.arena.find(&self.partner, hash) {
                 Some(index) => index,
                 None => {
                     self.rows_left = self.rows_left.checked_sub(1).ok_or(2)?;
-                    self.arena.push(&self.partner, hash)
+                    self.arena.push(&self.partner, hash).ok_or(2)?
                 }
             };
             self.push_edge(output, target, f64::from(sign) * (2.0 * term.weight))?;
         }
+        output.offsets.try_reserve(1).map_err(|_| 2)?;
         output.offsets.push(output.targets.len());
         Ok(())
     }
@@ -155,6 +159,7 @@ unsafe fn compile(model: &Input) -> Result<Output, i32> {
         });
         for (&weight, target) in weight.iter().zip([&mut base_terms, &mut tangent_terms]) {
             if weight != 0.0 {
+                target.try_reserve(1).map_err(|_| 2)?;
                 target.push(Term {
                     mask,
                     phase,
@@ -164,13 +169,13 @@ unsafe fn compile(model: &Input) -> Result<Output, i32> {
         }
     }
     let mut builder = Builder {
-        arena: WordArena::new(stride, model.row_limit.min(16)),
-        partner: vec![0; stride],
+        arena: WordArena::new(stride, model.row_limit.min(16)).ok_or(2)?,
+        partner: filled(stride, 0_u64).ok_or(2)?,
         rows_left: model.row_limit - 1,
         edges_left: model.edge_limit,
         work_left: model.work_limit,
     };
-    builder.arena.push(seed, fingerprint(seed));
+    builder.arena.push(seed, fingerprint(seed)).ok_or(2)?;
     let mut base = Csr::new();
     let mut tangent = Csr::new();
     let mut row = 0;

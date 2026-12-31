@@ -1,6 +1,9 @@
 //! Shared sparse state updates for Pauli propagation and reverse sweeps.
 
-use crate::pauli_words::{diagonal, digit, fingerprint, xor_digits, WordArena};
+use crate::{
+    ffi::{filled, reserved},
+    pauli_words::{diagonal, digit, fingerprint, xor_digits, xor_digits_hashed, WordArena},
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -53,7 +56,12 @@ impl Gate {
         f64::from(target.signum())
     }
 
-    pub(crate) fn partner(&self, word: &[u64], partner: &mut [u64]) -> Option<f64> {
+    pub(crate) fn partner(
+        &self,
+        word: &[u64],
+        hash: u64,
+        partner: &mut [u64],
+    ) -> Option<(f64, u64)> {
         let axis = usize::from(self.axis);
         let wires = self.wires();
         let mut exponent = 1;
@@ -70,14 +78,33 @@ impl Gate {
             return None;
         }
         partner.copy_from_slice(word);
-        xor_digits(partner, wires, &[axis, axis]);
+        // For a mask no wider than the maximum number of modified words,
+        // a full fingerprint has fewer contributions than an incremental update.
+        let hash = if word.len() <= 2 * wires.len() {
+            xor_digits(partner, wires, &[axis, axis]);
+            fingerprint(partner)
+        } else {
+            xor_digits_hashed(partner, wires, &[axis, axis], hash)
+        };
         let sign = if exponent.rem_euclid(4) == 0 {
             1.0
         } else {
             -1.0
         };
-        Some(sign)
+        Some((sign, hash))
     }
+}
+
+fn weight_exceeds(word: &[u64], limit: usize) -> bool {
+    let mut remaining = limit;
+    for pair in word.chunks_exact(2) {
+        let count = (pair[0] | pair[1]).count_ones() as usize;
+        if count > remaining {
+            return true;
+        }
+        remaining -= count;
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -103,14 +130,20 @@ pub(crate) struct Support {
 }
 
 impl Support {
-    pub(crate) fn new(stride: usize, capacity: usize) -> Self {
-        Self {
-            words: WordArena::new(stride, capacity),
-            values: Vec::with_capacity(capacity),
-            adjoints: Vec::with_capacity(capacity),
-            partner: vec![0; stride],
+    pub(crate) fn new(stride: usize, capacity: usize) -> Result<Self, StateError> {
+        Ok(Self {
+            words: WordArena::new(stride, capacity).ok_or(StateError::Support)?,
+            values: reserved(capacity).ok_or(StateError::Support)?,
+            adjoints: reserved(capacity).ok_or(StateError::Support)?,
+            partner: filled(stride, 0).ok_or(StateError::Support)?,
             order: Vec::new(),
-        }
+        })
+    }
+
+    fn reserve_coefficient(&mut self) -> Result<(), StateError> {
+        self.values.try_reserve(1).map_err(|_| StateError::Support)?;
+        self.adjoints.try_reserve(1).map_err(|_| StateError::Support)?;
+        Ok(())
     }
 
     pub(crate) fn clear(&mut self) {
@@ -132,7 +165,8 @@ impl Support {
             if self.values.len() == capacity {
                 return Err(StateError::Support);
             }
-            self.words.push(word, hash);
+            self.reserve_coefficient()?;
+            self.words.push(word, hash).ok_or(StateError::Support)?;
             self.values.push(value);
             self.adjoints.push(0.0);
         }
@@ -158,12 +192,15 @@ impl Support {
         cosine: f64,
         capacity: usize,
     ) -> Result<(), StateError> {
-        self.words.ensure_index();
+        self.words.ensure_index().ok_or(StateError::Support)?;
         for index in 0..self.values.len() {
-            let Some(sign) = gate.partner(self.words.word(index), &mut self.partner) else {
+            let Some((sign, hash)) = gate.partner(
+                self.words.word(index),
+                self.words.hash_at(index),
+                &mut self.partner,
+            ) else {
                 continue;
             };
-            let hash = fingerprint(&self.partner);
             let other = self.words.find(&self.partner, hash);
             if other.is_some_and(|j| j < index) {
                 continue;
@@ -179,7 +216,8 @@ impl Support {
                 if self.values.len() == capacity {
                     return Err(StateError::Support);
                 }
-                self.words.push(&self.partner, hash);
+                self.reserve_coefficient()?;
+                self.words.push(&self.partner, hash).ok_or(StateError::Support)?;
                 self.values.push(updated);
                 self.adjoints.push(0.0);
             }
@@ -194,15 +232,19 @@ impl Support {
         cosine: f64,
         original: usize,
     ) -> Result<f64, StateError> {
-        self.words.ensure_index();
+        self.words.ensure_index().ok_or(StateError::Support)?;
         let mut derivative = 0.0;
         for index in 0..self.values.len() {
-            let Some(sign) = gate.partner(self.words.word(index), &mut self.partner) else {
+            let Some((sign, hash)) = gate.partner(
+                self.words.word(index),
+                self.words.hash_at(index),
+                &mut self.partner,
+            ) else {
                 continue;
             };
             let other = self
                 .words
-                .find(&self.partner, fingerprint(&self.partner))
+                .find(&self.partner, hash)
                 .ok_or(StateError::Input)?;
             if other < index {
                 continue;
@@ -242,7 +284,12 @@ impl Support {
         self.adjoints.truncate(count);
     }
 
-    pub(crate) fn prune(&mut self, tau: f64, weight: usize, cap: usize) -> Loss {
+    pub(crate) fn prune(
+        &mut self,
+        tau: f64,
+        weight: usize,
+        cap: usize,
+    ) -> Result<Loss, StateError> {
         let mut loss = Loss::default();
         let mut scale = 0.0;
         let mut square = 0.0;
@@ -266,13 +313,7 @@ impl Support {
             }
             if value.abs() < tau
                 || (weight != usize::MAX
-                    && self
-                        .words
-                        .word(index)
-                        .chunks_exact(2)
-                        .map(|pair| (pair[0] | pair[1]).count_ones() as usize)
-                        .sum::<usize>()
-                        > weight)
+                    && weight_exceeds(self.words.word(index), weight))
             {
                 record(*value);
                 *value = 0.0;
@@ -282,6 +323,7 @@ impl Support {
         }
         if count > cap {
             self.order.clear();
+            self.order.try_reserve(count).map_err(|_| StateError::Support)?;
             self.order.extend(
                 self.values
                     .iter()
@@ -303,7 +345,7 @@ impl Support {
         if count != self.values.len() || count > cap {
             self.compact_nonzero();
         }
-        loss
+        Ok(loss)
     }
 
     pub(crate) fn seed_adjoint(&mut self) -> f64 {
