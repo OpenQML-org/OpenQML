@@ -21,7 +21,7 @@ from types import MappingProxyType
 import numpy as np
 
 from ..compute._program import lower_program
-from ..compute.kernel import get_compute_kernel, memory_budget
+from ..compute.kernel import get_compute_kernel, memory_budget, resolve_memory_budget_bytes
 from ..errors import ConversionError, Diagnostic, ResourceError, ValidationError, conversion_error
 from ..ir._clifford import CLIFFORD_GATES
 from ..ir.compiler import _check_circuit_limits, circuit_stats
@@ -149,7 +149,11 @@ def analyze_circuit(circuit: Circuit) -> CircuitAnalysis:
             is_clifford = False
 
     active_wire_count = len(wire_lists)
-    if num_qubits <= min(4096, 4 * active_wire_count + 64):
+    # Dense wire offsets are useful when the active register is sufficiently
+    # populated and the additional index fits the metadata workspace.
+    dense_bytes = 8 * num_qubits
+    sparse_bytes = 96 * active_wire_count
+    if dense_bytes <= min(sparse_bytes, resolve_memory_budget_bytes()):
         wire_positions = tuple(tuple(wire_lists.get(q, ())) for q in range(num_qubits))
     else:
         wire_positions = MappingProxyType({q: tuple(pos) for q, pos in wire_lists.items()})

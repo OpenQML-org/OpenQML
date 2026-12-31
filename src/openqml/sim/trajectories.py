@@ -61,8 +61,6 @@ _CX_GT = np.array([[1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [0, 1, 0, 0]], dtyp
 _CZ_MAT = np.diag([1.0, 1.0, 1.0, -1.0]).astype(np.complex128)
 _SWAP_MAT = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.complex128)
 
-_OBS_TILE_SIZE = 16384
-
 
 @dataclass(frozen=True)
 class ChannelSpec:
@@ -1402,9 +1400,20 @@ class _CompiledObservables:
             self.table_bytes += retained
             del base_idx, re_rows, im_rows, w
 
+    @staticmethod
+    def _tile_rows(states: np.ndarray) -> int:
+        """Derive readout block size from actual state payload and lane count."""
+        # A tiled complex Pauli readout has paired indices, parity/weight
+        # vectors, two gathers and a product. Keep these temporaries within
+        # one state-sized slice of the admitted trajectory lane workspace.
+        per_row = 64 + 3 * states.shape[1] * states.dtype.itemsize
+        available = min(states.nbytes, resolve_memory_budget_bytes())
+        return max(1, min(states.shape[0], available // per_row))
+
     def evaluate_nb(self, states: np.ndarray, prob_buf: np.ndarray) -> np.ndarray:
         """Return (B, n_obs) float64 array of expectation values for (2^n, B) states."""
         b = states.shape[1]
+        tile_rows = self._tile_rows(states) if self.diag_multi_z or self.tiled_flip_groups else 1
         out = np.broadcast_to(self.const_terms[:, None], (self.n_obs, b)).copy()
 
         if self.has_diag:
@@ -1422,8 +1431,8 @@ class _CompiledObservables:
                         out[obs_idx] += c * val
                 if self.diag_multi_z:
                     dim = states.shape[0]
-                    for start in range(0, dim, _OBS_TILE_SIZE):
-                        end = min(dim, start + _OBS_TILE_SIZE)
+                    for start in range(0, dim, tile_rows):
+                        end = min(dim, start + tile_rows)
                         idx = np.arange(start, end, dtype=np.int64)
                         p_tile = prob_buf[start:end]
                         for sign, entries in self.diag_multi_z:
@@ -1465,8 +1474,8 @@ class _CompiledObservables:
             half_dim = states.shape[0] >> 1
             for flip, items in self.tiled_flip_groups:
                 pivot = 1 << (flip.bit_length() - 1)
-                for start in range(0, half_dim, _OBS_TILE_SIZE):
-                    end = min(half_dim, start + _OBS_TILE_SIZE)
+                for start in range(0, half_dim, tile_rows):
+                    end = min(half_dim, start + tile_rows)
                     base = np.arange(start, end, dtype=np.int64)
                     idx = ((base & -pivot) << 1) | (base & (pivot - 1))
                     prod = np.conj(states[idx ^ flip]) * states[idx]

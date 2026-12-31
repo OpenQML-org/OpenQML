@@ -163,9 +163,27 @@ jobs:
         if: github.event_name == 'push' || inputs.index == 'pypi'
         run: |
           remote="https://github.com/${GITHUB_REPOSITORY}.git"
-          head="$(git ls-remote --exit-code "$remote" "$GITHUB_REF" "$GITHUB_REF^{}" | tail -n 1 | cut -f 1)"
-          if [ "$head" != "$GITHUB_SHA" ]; then
-            echo "The release ref has changed since this build started."
+          status=0
+          refs="$(git ls-remote --exit-code "$remote" "$GITHUB_REF" "$GITHUB_REF^{}")" || status=$?
+          if [ "$status" -eq 0 ]; then
+            head="$(printf '%s\n' "$refs" | tail -n 1 | cut -f 1)"
+            if [ "$head" != "$GITHUB_SHA" ]; then
+              echo "The release ref has changed since this build started."
+              exit 1
+            fi
+          elif [ "$status" -eq 2 ] && [[ "$GITHUB_REF" == refs/heads/release/* ]]; then
+            # Repository settings may delete a merged release branch. The
+            # original build remains valid only if its exact commit is in main.
+            tmp_repo="$(mktemp -d)"
+            trap 'rm -rf "$tmp_repo"' EXIT
+            git -C "$tmp_repo" init -q
+            git -C "$tmp_repo" fetch --quiet --no-tags "$remote" refs/heads/main
+            if ! git -C "$tmp_repo" merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+              echo "The deleted release branch was not merged into main."
+              exit 1
+            fi
+          else
+            echo "Cannot verify the public release ref."
             exit 1
           fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

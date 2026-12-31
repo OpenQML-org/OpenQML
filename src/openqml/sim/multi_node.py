@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import threading
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from contextlib import closing
@@ -16,6 +15,7 @@ import numpy as np
 
 from ..autodiff._common import _binding_columns, _names, _observables, _real_array
 from ..autodiff.adjoint import _derivative_matrix
+from ..compute.kernel import get_compute_kernel, resolve_memory_budget_bytes
 from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit
 from ..ir.observables import (
@@ -28,13 +28,9 @@ from ..ir.observables import (
 )
 from ..runtime.environment import _distributed_rank_device, _torch_free_device_memory
 from ._device_ops import matrix_cotangent
-from .dense import _apply_matrix, _gate_matrix, _TensorOps
+from .dense import _apply_matrix, _gate_matrix, _numpy_parity, _TensorOps
 from .distributed_state import _require_unitary_circuit
 from .subspace_sim import _normalize_scalar_bindings
-
-_MAX_CACHE_ENTRIES = 256
-_RANK_GROUP_CACHE_LOCK = threading.Lock()
-_RANK_GROUP_CACHE: dict[tuple[int, tuple[int, ...]], np.ndarray] = {}
 
 
 def _global_peer(dist, group, local_rank: int) -> int:
@@ -80,12 +76,19 @@ def _shards_as_matrix(shards: Sequence[np.ndarray]) -> np.ndarray:
 
 def _rank_group_table(rank_bits: int, rank_wires: tuple[int, ...]) -> np.ndarray:
     "Return cached (num_groups, group_size) rank index table for vectorized distributed slicing."
-    key = (rank_bits, rank_wires)
-    with _RANK_GROUP_CACHE_LOCK:
-        cached = _RANK_GROUP_CACHE.get(key)
-    if cached is not None:
-        return cached
+    return get_compute_kernel()._host_table(
+        "distributed-rank-groups",
+        (rank_bits, rank_wires),
+        lambda: _build_rank_group_table(rank_bits, rank_wires),
+    )
 
+
+def _build_rank_group_table(rank_bits: int, rank_wires: tuple[int, ...]) -> np.ndarray:
+    # The table retains one index per virtual binary rank. Bound the table
+    # and construction vectors before any exponential allocation.
+    budget = resolve_memory_budget_bytes()
+    if rank_bits >= (budget // (5 * np.dtype(np.intp).itemsize)).bit_length():
+        raise ResourceError("Rank-group index workspace exceeds the memory budget.")
     k_r = len(rank_wires)
     rank_bit_positions = [rank_bits - 1 - p for p in rank_wires]
     free_rank_positions = [pos for pos in range(rank_bits) if pos not in rank_bit_positions]
@@ -103,10 +106,7 @@ def _rank_group_table(rank_bits: int, rank_wires: tuple[int, ...]) -> np.ndarray
         sub_offsets |= ((sub_idx >> (k_r - 1 - w_idx)) & 1) << pos
 
     table = base_ranks[:, None] | sub_offsets[None, :]
-    with _RANK_GROUP_CACHE_LOCK:
-        if len(_RANK_GROUP_CACHE) >= _MAX_CACHE_ENTRIES:
-            _RANK_GROUP_CACHE.clear()
-        _RANK_GROUP_CACHE[key] = table
+    table.flags.writeable = False
     return table
 
 
@@ -128,21 +128,22 @@ def _rank_phase_factors(rank_pauli: str, rank_bits: int, rank_flip: int) -> np.n
     return phases
 
 
-_LOCAL_PAULI_PLAN_CACHE_LOCK = threading.Lock()
-_LOCAL_PAULI_PLAN_CACHE: dict[str, tuple[np.ndarray | None, np.ndarray | None]] = {}
-
-
 def _local_pauli_plan(local_pauli: str) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Return cached (src_index, phase) arrays for applying a local Pauli string."""
-    with _LOCAL_PAULI_PLAN_CACHE_LOCK:
-        cached = _LOCAL_PAULI_PLAN_CACHE.get(local_pauli)
-    if cached is not None:
-        return cached
+    return get_compute_kernel()._host_table(
+        "distributed-local-pauli", local_pauli, lambda: _build_local_pauli_plan(local_pauli)
+    )
 
+
+def _build_local_pauli_plan(local_pauli: str) -> tuple[np.ndarray | None, np.ndarray | None]:
     local_n = len(local_pauli)
     if local_n == 0 or all(p == "I" for p in local_pauli):
         plan: tuple[np.ndarray | None, np.ndarray | None] = (None, None)
     else:
+        budget = resolve_memory_budget_bytes()
+        # Index, paired index, parity and complex phase temporaries.
+        if local_n >= (budget // 64).bit_length():
+            raise ResourceError("Local Pauli index workspace exceeds the memory budget.")
         dim = 1 << local_n
         flip = 0
         yz_mask = 0
@@ -161,18 +162,7 @@ def _local_pauli_plan(local_pauli: str) -> tuple[np.ndarray | None, np.ndarray |
             phase = None
         else:
             ref = src if src is not None else idx
-            x = ref & yz_mask
-            if local_n > 16:
-                x ^= x >> 16
-            if local_n > 8:
-                x ^= x >> 8
-            if local_n > 4:
-                x ^= x >> 4
-            if local_n > 2:
-                x ^= x >> 2
-            if local_n > 1:
-                x ^= x >> 1
-            parity = x & 1
+            parity = _numpy_parity(ref, yz_mask)
             if y_count % 2 == 0:
                 sign_factor = 1.0 if (y_count // 2) % 2 == 0 else -1.0
                 phase = np.where(parity, -sign_factor, sign_factor).astype(np.float64, copy=False)
@@ -181,10 +171,9 @@ def _local_pauli_plan(local_pauli: str) -> tuple[np.ndarray | None, np.ndarray |
                 phase = np.where(parity, -y_factor, y_factor).astype(np.complex128, copy=False)
         plan = (src, phase)
 
-    with _LOCAL_PAULI_PLAN_CACHE_LOCK:
-        if len(_LOCAL_PAULI_PLAN_CACHE) >= _MAX_CACHE_ENTRIES:
-            _LOCAL_PAULI_PLAN_CACHE.clear()
-        _LOCAL_PAULI_PLAN_CACHE[local_pauli] = plan
+    for array in plan:
+        if array is not None:
+            array.flags.writeable = False
     return plan
 
 
@@ -1662,30 +1651,27 @@ class MultiNodeStateSimulator:
         self.topology = topology or NodeTopologyConfig()
         self.last_report: MultiNodeSimReport | None = None
         self._ops = _TensorOps()
-        self._cache_lock = threading.Lock()
-        self._fixed_gate_cache: dict[tuple[str, np.dtype], tuple[np.ndarray, np.ndarray]] = {}
 
     def _get_fixed_gate_and_inverse(
         self, op_name: str, op_matrix, dt: np.dtype
     ) -> tuple[np.ndarray, np.ndarray]:
-        if op_matrix is None:
-            key = (op_name, dt)
-            with self._cache_lock:
-                cached = self._fixed_gate_cache.get(key)
-            if cached is not None:
-                return cached
-        mat = _gate_matrix(op_name, [], self._ops, op_matrix)
-        if mat.dtype != dt:
-            mat = mat.astype(dt, copy=False)
-        if not mat.flags.c_contiguous:
-            mat = np.ascontiguousarray(mat)
-        inv = np.ascontiguousarray(mat.conj().swapaxes(-1, -2))
-        if op_matrix is None:
-            with self._cache_lock:
-                if len(self._fixed_gate_cache) >= _MAX_CACHE_ENTRIES:
-                    self._fixed_gate_cache.clear()
-                self._fixed_gate_cache[(op_name, dt)] = (mat, inv)
-        return mat, inv
+        def build():
+            mat = np.array(
+                _gate_matrix(op_name, [], self._ops, op_matrix), dtype=dt, order="C", copy=True
+            )
+            inv = np.array(mat.conj().swapaxes(-1, -2), order="C", copy=True)
+            mat.flags.writeable = False
+            inv.flags.writeable = False
+            return mat, inv
+
+        if op_matrix is not None:
+            # User-supplied matrices are not shared cache entries. Preserve
+            # an already compatible contiguous input instead of copying it.
+            mat = np.ascontiguousarray(_gate_matrix(op_name, [], self._ops, op_matrix), dtype=dt)
+            return mat, np.ascontiguousarray(mat.conj().swapaxes(-1, -2))
+        return get_compute_kernel()._host_table(
+            "distributed-fixed-gates", (op_name, np.dtype(dt).str), build
+        )
 
     def _validate_circuit_width(
         self,

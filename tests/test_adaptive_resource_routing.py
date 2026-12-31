@@ -208,3 +208,107 @@ def test_metrology_odd_spins_and_deterministic_parity(n):
     assert result.parity_classical_fisher_info == pytest.approx(n**2)
     assert result.post_collapse_norm == pytest.approx(1.0)
     assert sum(result.born_parity_probs) == pytest.approx(1.0)
+
+
+def test_distributed_host_tables_share_cache_budget_and_are_immutable():
+    from openqml.compute.kernel import ComputePolicy, compute_context
+    from openqml.sim.multi_node import (
+        MultiNodeStateSimulator,
+        _local_pauli_plan,
+        _rank_group_table,
+    )
+
+    with compute_context(policy=ComputePolicy(cache_entries=3, cache_bytes=4096)) as kernel:
+        table = _rank_group_table(3, (0, 2))
+        np.testing.assert_array_equal(table, [[0, 1, 4, 5], [2, 3, 6, 7]])
+        assert _rank_group_table(3, (0, 2)) is table
+        assert not table.flags.writeable
+        source, phase = _local_pauli_plan("YZ")
+        assert source is not None and phase is not None
+        assert not source.flags.writeable and not phase.flags.writeable
+        mat, inverse = MultiNodeStateSimulator()._get_fixed_gate_and_inverse(
+            "h", None, np.dtype("complex128")
+        )
+        assert not mat.flags.writeable and not inverse.flags.writeable
+        np.testing.assert_allclose(mat @ inverse, np.eye(2), atol=1e-12)
+        assert kernel.cache_info()["entries"] == 3
+        assert 0 < kernel.cache_info()["bytes"] <= 4096
+        # These larger tables can be computed but cannot be retained.
+        large = _rank_group_table(12, (0, 1))
+        assert _rank_group_table(12, (0, 1)) is not large
+        assert kernel.cache_info()["bytes"] <= 4096
+        kernel.clear_cache()
+        assert kernel.cache_info()["bytes"] == 0
+
+    with compute_context(policy=ComputePolicy(cache_entries=0, cache_bytes=0)) as kernel:
+        first = _rank_group_table(3, (0,))
+        assert _rank_group_table(3, (0,)) is not first
+        assert kernel.cache_info()["entries"] == 0
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.001)):
+        from openqml.errors import ResourceError
+
+        with pytest.raises(ResourceError, match="Rank-group index workspace"):
+            _rank_group_table(10, (0,))
+        with pytest.raises(ResourceError, match="Local Pauli index workspace"):
+            _local_pauli_plan("Y" * 10)
+
+
+def test_adaptive_profile_cache_is_weak_and_respects_byte_limit():
+    import gc
+    import weakref
+
+    from openqml.compute.kernel import ComputePolicy, compute_context
+    from openqml.sim.adaptive import analyze_circuit
+
+    with compute_context(policy=ComputePolicy(cache_entries=8, cache_bytes=8192)) as kernel:
+        circ = Circuit(4).h(0).cx(0, 3)
+        profile = analyze_circuit(circ)
+        assert analyze_circuit(circ) is profile
+        assert kernel.cache_info()["bytes"] > 0
+        weak = weakref.ref(circ)
+        del circ
+        gc.collect()
+        assert weak() is None
+        kernel.clear_cache()
+        assert kernel.cache_info()["entries"] == 0
+    with compute_context(policy=ComputePolicy(cache_bytes=1)) as kernel:
+        circ = Circuit(4).h(0)
+        assert analyze_circuit(circ) is not analyze_circuit(circ)
+        assert kernel.cache_info()["bytes"] == 0
+
+
+def test_causal_wire_index_routes_by_active_density_and_budget():
+    from collections.abc import Mapping
+
+    from openqml import CircuitBuilder
+    from openqml.compute.kernel import ComputePolicy, compute_context
+    from openqml.sim.execution import _indexed_backward_cone, analyze_circuit
+
+    builder = CircuitBuilder(6000)
+    for wire in range(6000):
+        builder.h(wire)
+    builder.cx(0, 5999)
+    circuit = builder.build()
+    with compute_context(policy=ComputePolicy(max_memory_mb=2)):
+        dense = analyze_circuit(circuit)
+        assert isinstance(dense.wire_positions, tuple)
+        cone = _indexed_backward_cone(dense, 1 << 5999)
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.01)):
+        sparse = analyze_circuit(circuit)
+        assert isinstance(sparse.wire_positions, Mapping)
+        assert _indexed_backward_cone(sparse, 1 << 5999) == cone
+    huge = analyze_circuit(Circuit(10**7).h(0).cx(0, 10**7 - 1))
+    assert isinstance(huge.wire_positions, Mapping)
+    assert len(huge.wire_positions) == 2
+
+
+def test_trajectory_observable_tile_size_tracks_state_shape_and_budget():
+    from openqml.compute.kernel import ComputePolicy, compute_context
+
+    small = np.empty((128, 2), dtype=np.complex128)
+    large = np.empty((4096, 2), dtype=np.complex128)
+    with compute_context(policy=ComputePolicy(max_memory_mb=64)):
+        assert _CompiledObservables._tile_rows(large) > _CompiledObservables._tile_rows(small)
+        large_tile = _CompiledObservables._tile_rows(large)
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.01)):
+        assert 0 < _CompiledObservables._tile_rows(large) < large_tile

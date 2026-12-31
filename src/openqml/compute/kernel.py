@@ -19,6 +19,7 @@ from numbers import Integral, Real
 from pathlib import Path, PurePosixPath
 from threading import RLock
 from typing import NamedTuple
+from weakref import ReferenceType
 
 import numpy as np
 
@@ -260,7 +261,7 @@ def _metadata_size(value):
         seen[identity] = current
         size += getsizeof(current)
         cls = type(current)
-        if current is None or cls in scalar_types:
+        if current is None or cls in scalar_types or cls is ReferenceType:
             continue
         if cls is tuple or cls is frozenset or isinstance(current, (tuple, frozenset)):
             pending.extend(current)
@@ -384,13 +385,37 @@ def _einsum_shape(equation, shapes):
     )
 
 
+_HOST_TABLE_NAMESPACE = object()
+
+
+def _host_table_size(value):
+    """Account only immutable, owned numeric host tables, never live tensors."""
+    if value is None:
+        return sys.getsizeof(value)
+    if isinstance(value, tuple):
+        return sys.getsizeof(value) + sum(_host_table_size(item) for item in value)
+    if (
+        type(value) is not np.ndarray
+        or value.flags.writeable
+        or not value.flags.owndata
+        or value.dtype.hasobject
+    ):
+        raise ValidationError("Host execution tables must be immutable owned numeric arrays.")
+    return max(sys.getsizeof(value), value.nbytes)
+
+
+def _plan_entry_size(key, value):
+    if key[0] is _HOST_TABLE_NAMESPACE:
+        return 256 + _metadata_size(key[1:]) + _host_table_size(value)
+    return 256 + _metadata_size(key) + _metadata_size(value)
+
+
 class _PlanCache(SingleFlightCache):
     def __init__(self, policy):
-        super().__init__(
-            policy.cache_entries,
-            policy.cache_bytes,
-            lambda key, value: 256 + _metadata_size(key) + _metadata_size(value),
-        )
+        max_bytes = policy.cache_bytes
+        if policy.max_memory_mb is not None:
+            max_bytes = min(max_bytes, _byte_budget(policy.max_memory_mb).max_bytes)
+        super().__init__(policy.cache_entries, max_bytes, _plan_entry_size)
 
     def get_direct(self, key, build):
         return self.get(key, build)
@@ -930,6 +955,10 @@ class ComputeKernel:
     def plan(self, namespace, key, build):
         """Intern immutable structural metadata; bound values stay in each forward."""
         return self._plans.get((namespace, key), build)
+
+    def _host_table(self, namespace, key, build):
+        """Reuse read-only CPU index/phase tables within the same metadata budget."""
+        return self._plans.get((_HOST_TABLE_NAMESPACE, namespace, key), build)
 
     def _workspace(self, values, output_shape, *, buffers=1, scratch_shapes=()):
         limit = self._memory_bytes

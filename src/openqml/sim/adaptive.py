@@ -6,6 +6,7 @@ from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from threading import RLock
+from weakref import ref
 
 import numpy as np
 
@@ -54,13 +55,10 @@ _ALLOWED_METHODS = frozenset(
 _ALLOWED_DEVICES = frozenset(("CPU", "GPU", "auto"))
 _EVAL_BACKENDS = frozenset(("numpy", "torch", "jax"))
 _T_GATES = frozenset(("t", "tdg"))
-_PROFILE_CACHE_MAXSIZE = 512
 _PLAN_CACHE_MAXSIZE = 256
 _MPS_RUNNER_CACHE_MAXSIZE = 32
 _FP_MASK = 0xFFFFFFFFFFFFFFFF
 
-_PROFILE_CACHE: OrderedDict = OrderedDict()
-_PROFILE_CACHE_LOCK = RLock()
 _PLAN_CACHE = SingleFlightCache(_PLAN_CACHE_MAXSIZE)
 _MPS_RUNNER_CACHE: OrderedDict = OrderedDict()
 _MPS_RUNNER_LOCK = RLock()
@@ -104,8 +102,7 @@ def _get_mps_runner(max_bond_dimension, max_operations, max_work):
 
 def _clear_adaptive_caches():
     """Clear internal circuit-profile, plan, and runner caches."""
-    with _PROFILE_CACHE_LOCK:
-        _PROFILE_CACHE.clear()
+    get_compute_kernel().clear_cache()
     _PLAN_CACHE._reset()
     with _MPS_RUNNER_LOCK:
         _MPS_RUNNER_CACHE.clear()
@@ -191,15 +188,12 @@ def _compute_cutwidth(edges, min_edge_q, max_edge_q, budget):
 def analyze_circuit(circuit) -> CircuitProfile:
     """Analyze circuit structure and qubit interaction graph in a single O(G) pass."""
     _require_circuit(circuit)
-    policy = get_compute_kernel().policy
-    # The optional bitmask depends on the active memory ceiling.
-    cache_key = (circuit, policy.max_memory_mb, policy.cache_bytes)
-    with _PROFILE_CACHE_LOCK:
-        cached = _PROFILE_CACHE.get(cache_key)
-        if cached is not None and policy.cache_entries:
-            _PROFILE_CACHE.move_to_end(cache_key)
-            return cached
+    kernel = get_compute_kernel()
+    # Weak keys do not keep entire circuits and their gate matrices resident.
+    return kernel.plan("adaptive-circuit-profile", ref(circuit), lambda: _analyze_circuit(circuit))
 
+
+def _analyze_circuit(circuit) -> CircuitProfile:
     budget = resolve_memory_budget_bytes()
     num_qubits = circuit.num_qubits
     ops = circuit.operations
@@ -552,12 +546,6 @@ def analyze_circuit(circuit) -> CircuitProfile:
         structural_fingerprint=fp,
     )
 
-    with _PROFILE_CACHE_LOCK:
-        if policy.cache_entries and policy.cache_bytes:
-            _PROFILE_CACHE[cache_key] = profile
-            _PROFILE_CACHE.move_to_end(cache_key)
-        while len(_PROFILE_CACHE) > min(_PROFILE_CACHE_MAXSIZE, policy.cache_entries):
-            _PROFILE_CACHE.popitem(last=False)
     return profile
 
 
@@ -1039,7 +1027,7 @@ def _build_execution_plan(
                         raise ResourceError("Pauli propagation requires a unitary circuit.")
                     numerator, denominator = budget.as_integer_ratio()
                     available_bytes = (numerator << 20) // denominator
-                    nodes = min(max_work, 100_000, available_bytes // 1024)
+                    nodes = min(max_work, available_bytes // 1024)
                     term_limit = min(
                         max_pauli_terms,
                         available_bytes // (2 * (512 + 2 * ((width + 7) // 8))),

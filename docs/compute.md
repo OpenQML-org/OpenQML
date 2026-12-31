@@ -218,14 +218,14 @@ Place gradient and batching transforms inside `function`. Each compiled callable
 
 ### Shape-dependent routing
 
-Adaptive circuit profiling chooses dense or sparse connectivity storage
-from the active-wire estimate and the current budget. The same policy
+Adaptive circuit profiling and causal-cone wire indexing choose dense or sparse connectivity storage
+from active-wire density and the current budget. The same policy
 controls whether to allocate an activity bitmap and a cutwidth array.
 Adjoint gate blocking estimates the fused matrix, state workspace, and
 arithmetic cost using the actual gate widths and state shape.
 MPS orthogonality-center movement selects the native QR path by estimated
 factorization work rather than bond dimension alone.
-These choices select execution paths; they do not impose fixed model widths.
+These choices select execution paths; they do not impose fixed model widths. Trajectory readout tiles use the actual state shape, batched lane count and available workspace rather than one fixed tile size. Distributed rank and Pauli tables share the host cache budget and are not retained when their size exceeds it.
 
 ## Numerical contracts
 
@@ -258,7 +258,7 @@ PyTorch Gaussian attention prepares augmented keys and padded values along with 
 
 ### Shared LRU metadata cache
 
-The shared LRU cache defaults to 256 entries and 8 MiB of conservatively counted Python metadata:
+The shared LRU cache defaults to 256 entries and 8 MiB of conservatively counted metadata and immutable host execution tables, further limited by the configured memory ceiling:
 
 - NumPy `einsum` paths key on equation and shapes plus memory policy.
 - Shape-specialized contraction descriptors are interned across plans.
@@ -266,7 +266,7 @@ The shared LRU cache defaults to 256 entries and 8 MiB of conservatively counted
 - Per-key futures prevent duplicate compilation while unrelated keys compile concurrently under lock-protected updates.
 - Oversized entries bypass the cache; setting entries or bytes to zero disables caching. Call `clear_cache()` to release stored metadata and reset counters.
 
-The cache stores immutable metadata only. Parameter values and activation arrays along with device tensors and autograd graphs stay outside the cache. Tensor networks can separately reuse intermediate tensors within one forward pass under their local reuse budget.
+The cache stores immutable metadata and explicitly admitted read-only host index, phase and fixed-gate tables. Adaptive circuit profiles use weak circuit keys and do not keep their source circuits or gate matrices alive. Parameter values, activation arrays, device tensors and autograd graphs stay outside the cache. Tensor networks can separately reuse intermediate tensors within one forward pass under their local reuse budget.
 
 Native PyTorch and JAX contractions bypass the Python path cache so TorchInductor and XLA keep full control over fusion and gradients.
 
