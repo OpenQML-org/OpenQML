@@ -263,3 +263,24 @@ def test_quantum_metric_plan_matrix_shared_param_memory_fallback():
     m_full = QuantumMetricPlan(c).matrix(binds)
     m_low = QuantumMetricPlan(c, max_memory_mb=0.072).matrix(binds)
     np.testing.assert_allclose(m_low, m_full, atol=1e-12)
+
+
+def test_dense_qgt_routing_uses_memory_and_work_not_parameter_ceiling():
+    from types import SimpleNamespace
+
+    from openqml.autodiff.native_geometry import _can_assemble_dense_qgt
+
+    count = 600
+    circuit = SimpleNamespace(
+        num_qubits=8,
+        operations=(SimpleNamespace(name="ry", qubits=(0,)),) * 6000,
+    )
+    plan = SimpleNamespace(
+        parameters=tuple(range(count)),
+        _plans=((SimpleNamespace(circuit=circuit), tuple(range(count))),),
+        max_memory_mb=128,
+    )
+    assert _can_assemble_dense_qgt(plan, iterations=600)
+    assert not _can_assemble_dense_qgt(plan, iterations=1)
+    plan.max_memory_mb = 1
+    assert not _can_assemble_dense_qgt(plan, iterations=600)

@@ -192,3 +192,27 @@ def test_device_memory_query_uses_selected_device_and_never_guesses():
     assert _torch_free_device_memory(torch, "mps", SimpleNamespace()) is None
     with pytest.raises(ValidationError, match="invalid memory"):
         _torch_free_device_memory(torch, "xpu:3", SimpleNamespace(mem_get_info=lambda _: (33, 32)))
+
+
+def test_hardware_summary_prefers_nvidia_then_reports_secondary_accelerators(monkeypatch):
+    import sys
+
+    # Selection metadata only; no tensors or accelerator execution are mocked.
+    cuda = SimpleNamespace(is_available=lambda: True)
+    xpu = SimpleNamespace(is_available=lambda: True)
+    mps = SimpleNamespace(is_available=lambda: True)
+    torch = SimpleNamespace(
+        cuda=cuda,
+        xpu=xpu,
+        backends=SimpleNamespace(mps=mps),
+        version=SimpleNamespace(cuda="12", hip=None),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(environment, "_package_installed", lambda name: name == "torch")
+    for expected, module in (("cuda", cuda), ("xpu", xpu), ("mps", mps)):
+        report = environment.hardware_summary()
+        assert report["gpu_detection_mode"] == "verified"
+        assert report["gpu_device_type"] == expected
+        assert report["gpu_detected"]
+        module.is_available = lambda: False
+    assert not environment.hardware_summary()["gpu_detected"]

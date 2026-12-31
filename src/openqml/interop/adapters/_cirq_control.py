@@ -5,8 +5,9 @@ No caller-defined Condition.resolve method or generated Python is evaluated.
 """
 
 from dataclasses import replace
-from itertools import product
+from itertools import groupby, product
 from math import prod
+from sys import getsizeof
 
 from ...compute.kernel import resolve_memory_budget_bytes
 from ...errors import conversion_error
@@ -14,12 +15,20 @@ from ...ir.core import Circuit, ClassicalCondition, Operation
 from ._common import dependency
 
 
-def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth, location):
+def lower_controls(
+    operation, body, keys, *, max_bits, max_operations, max_depth, location, max_work=None
+):
     cirq = dependency("cirq", "cirq")
     sp = dependency("sympy", "cirq")
     expressions = []
     symbols = set()
     nodes = 0
+    literal_bytes = 0
+    workspace = resolve_memory_budget_bytes()
+    # Metadata, traversal stacks and compiled predicate instructions share
+    # the active compute workspace. Do not impose a fixed expression size.
+    node_budget = workspace // 256
+    work_budget = workspace // 64 if max_work is None else min(max_work, workspace // 64)
     allowed = {
         sp.And,
         sp.Or,
@@ -36,7 +45,18 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
         sp.Add,
         sp.Mul,
     }
-    for condition in sorted(operation.classical_controls, key=str):
+    controls = operation.classical_controls
+    if len(controls) > min(node_budget, work_budget):
+        raise conversion_error(
+            "CONDITION_RESOURCE_LIMIT", "Too many classical predicates for the workspace.", location
+        )
+    if any(
+        type(condition) not in {cirq.KeyCondition, cirq.SympyCondition} for condition in controls
+    ):
+        raise conversion_error(
+            "CLASSICAL_CONDITION", "Custom Cirq conditions cannot be converted.", location
+        )
+    for condition in sorted(controls, key=str):
         if type(condition) is cirq.KeyCondition:
             if condition.index not in {-1, 0}:
                 raise conversion_error(
@@ -55,7 +75,7 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
         while pending:
             node = pending.pop()
             nodes += 1
-            if nodes > 4096:
+            if (nodes + len(pending)) * 256 + literal_bytes > workspace or nodes > work_budget:
                 raise conversion_error(
                     "CONDITION_RESOURCE_LIMIT",
                     "Classical predicate exceeds the node budget.",
@@ -63,9 +83,23 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
                 )
             if type(node) is sp.Symbol:
                 symbols.add(node)
-            elif isinstance(node, sp.Integer) or node is sp.true or node is sp.false:
+            elif isinstance(node, sp.Integer):
+                literal_bytes += getsizeof(int(node))
+                if literal_bytes > workspace - nodes * 256:
+                    raise conversion_error(
+                        "CONDITION_RESOURCE_LIMIT",
+                        "Predicate integer exceeds the memory budget.",
+                        location,
+                    )
+            elif node is sp.true or node is sp.false:
                 pass
             elif node.func in allowed:
+                if nodes + len(pending) + len(node.args) > min(node_budget, work_budget):
+                    raise conversion_error(
+                        "CONDITION_RESOURCE_LIMIT",
+                        "Classical predicate exceeds the node or work budget.",
+                        location,
+                    )
                 pending.extend(node.args)
             else:
                 raise conversion_error(
@@ -80,7 +114,16 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
         raise conversion_error(
             "CLASSICAL_KEY_UNDEFINED", f"Keys have not been measured: {missing}.", location
         )
+    bit_visits = sum(len(keys[str(symbol)]) for symbol in symbols)
+    metadata_bytes = nodes * 256 + literal_bytes
+    if nodes + bit_visits > work_budget or bit_visits > max(0, workspace - metadata_bytes) // 64:
+        raise conversion_error(
+            "CONDITION_RESOURCE_LIMIT",
+            "Predicate bit storage exceeds the work or memory budget.",
+            location,
+        )
     bits = tuple(sorted({bit for symbol in symbols for bit in keys[str(symbol)]}))
+    metadata_bytes += 64 * len(bits)
     if max_bits is not None and len(bits) > max_bits:
         raise conversion_error(
             "CONDITION_RESOURCE_LIMIT",
@@ -164,51 +207,183 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
             width,
         ), work
 
+    # A comparison with a constant can be decided lexicographically. Group
+    # runs of equal threshold bits into atomic IR predicates, avoiding an
+    # exponential truth table and avoiding rechecking after body side effects.
+    def ordered_comparison():
+        if len(terms) != 1 or terms[0].func not in {sp.Lt, sp.Le, sp.Gt, sp.Ge}:
+            return None
+        expr = terms[0]
+        kind = expr.func
+        symbol, value = expr.args
+        if isinstance(symbol, sp.Integer):
+            symbol, value = value, symbol
+            kind = {sp.Lt: sp.Gt, sp.Le: sp.Ge, sp.Gt: sp.Lt, sp.Ge: sp.Le}[kind]
+        if type(symbol) is not sp.Symbol or not isinstance(value, sp.Integer):
+            return None
+        wires = keys[str(symbol)]  # Cirq measures the word MSB first.
+        threshold = int(value) + int(kind in {sp.Le, sp.Gt})
+        invert = kind in {sp.Ge, sp.Gt}
+        n = len(wires)
+        if threshold <= 0:
+            return (), invert
+        if threshold.bit_length() > n:
+            return (), not invert
+        # Trailing zero bits cannot alter a strict less-than comparison.
+        digits = format(threshold, f"0{n}b").rstrip("0")
+        wires = wires[: len(digits)]
+        groups = []
+        terminal = invert
+        suffix = ()
+        if digits.endswith("01"):
+            # A final single one after a run of zeros can be checked as
+            # one all-zero equality: any differing suffix is not smaller.
+            start = len(digits) - 2
+            while start > 0 and digits[start - 1] == "0":
+                start -= 1
+            suffix = wires[start:]
+            wires, digits = wires[:start], digits[:start]
+            terminal = not invert
+        for digit, grouped in groupby(zip(wires, digits, strict=True), key=lambda pair: pair[1]):
+            selected = tuple(wire for wire, _ in grouped)
+            expected = (1 << len(selected)) - 1 if digit == "1" else 0
+            # A first differing digit is smaller exactly when the threshold
+            # digit is one. The all-equal terminal is not strictly smaller.
+            groups.append((ClassicalCondition(selected, expected), (digit == "1") != invert))
+            if len(groups) > max_depth or len(groups) > max_operations:
+                raise conversion_error(
+                    "CONTROL_DEPTH_LIMIT" if len(groups) > max_depth else "EXPANSION_LIMIT",
+                    "Classical comparison exceeds the decision expansion budget.",
+                    location,
+                )
+        if suffix:
+            groups.append((ClassicalCondition(suffix, 0), invert))
+        if len(groups) > max_depth or len(groups) > max_operations:
+            raise conversion_error(
+                "CONTROL_DEPTH_LIMIT" if len(groups) > max_depth else "EXPANSION_LIMIT",
+                "Classical comparison exceeds the decision expansion budget.",
+                location,
+            )
+        return tuple(groups), terminal
+
+    comparison = ordered_comparison()
+    if comparison is not None:
+        groups, terminal = comparison
+        depth = len(groups)
+        leaves = int(terminal) + sum(int(on_difference) for _, on_difference in groups)
+        child = body(max_depth - depth)
+        work = depth + leaves * max(1, sum(1 for _ in child.walk_operations()))
+        if work > max_operations:
+            raise conversion_error(
+                "EXPANSION_LIMIT", "Classical comparison exceeds max_operations.", location
+            )
+        width = max(child.num_clbits, max(bits, default=-1) + 1)
+        empty = Circuit(child.num_qubits, num_clbits=width)
+        result = child if terminal else empty
+        for condition, on_difference in reversed(groups):
+            result = Circuit(
+                child.num_qubits,
+                (
+                    Operation(
+                        "if_else",
+                        (),
+                        condition=condition,
+                        blocks=(result, child if on_difference else empty),
+                    ),
+                ),
+                width,
+            )
+        return result, work
+
     # For general expressions the existing truth-table lowering remains exact,
     # but its work must fit the caller's budget before allocating the table.
-    table_budget = min(max_operations, resolve_memory_budget_bytes() // 32)
+    # Work grows with the expression size as well as assignment count.
+    # Reserve traversal metadata before the truth table; count each visit and
+    # each measured-bit extraction rather than only counting emitted branches.
+    row_work = max(1, nodes + bit_visits)
+    table_budget = min(
+        max_operations,
+        max(0, workspace - metadata_bytes) // 32,
+        max(0, work_budget - nodes) // row_work,
+    )
     if table_budget < 1 or len(bits) >= table_budget.bit_length():
         raise conversion_error(
-            "EXPANSION_LIMIT", "Classical predicate truth table exceeds max_operations.", location
+            "EXPANSION_LIMIT",
+            "Classical predicate truth table exceeds the operation, work or memory budget.",
+            location,
         )
 
-    def evaluate(node, values):
-        if type(node) is sp.Symbol:
-            return values[node]
-        if isinstance(node, sp.Integer):
-            return int(node)
-        if node is sp.true or node is sp.false:
-            return node is sp.true
-        args = [evaluate(arg, values) for arg in node.args]
-        kind = node.func
-        if kind is sp.And:
-            return all(args)
-        if kind is sp.Or:
-            return any(args)
-        if kind is sp.Not:
-            return not args[0]
-        if kind is sp.Xor:
-            return sum(bool(arg) for arg in args) % 2 == 1
-        if kind is sp.Equivalent:
-            return len({bool(arg) for arg in args}) < 2
-        if kind is sp.Implies:
-            return not args[0] or bool(args[1])
-        if kind is sp.Add:
-            return sum(args)
-        if kind is sp.Mul:
-            return prod(args)
-        a, b = args
-        if kind is sp.Eq:
-            return a == b
-        if kind is sp.Ne:
-            return a != b
-        if kind is sp.Lt:
-            return a < b
-        if kind is sp.Le:
-            return a <= b
-        if kind is sp.Gt:
-            return a > b
-        return a >= b
+    evaluation_bytes = workspace - metadata_bytes - 32 * (1 << len(bits))
+    programs = []
+    for expr in expressions:
+        pending, instructions = [(expr, False)], []
+        while pending:
+            node, ready = pending.pop()
+            if not ready and node.args:
+                pending.append((node, True))
+                pending.extend((arg, False) for arg in reversed(node.args))
+            else:
+                instructions.append(node)
+        programs.append(tuple(instructions))
+
+    def evaluate(program, values):
+        stack = []
+        for node in program:
+            if type(node) is sp.Symbol:
+                stack.append(values[node])
+                continue
+            if isinstance(node, sp.Integer):
+                stack.append(int(node))
+                continue
+            if node is sp.true or node is sp.false:
+                stack.append(node is sp.true)
+                continue
+            count = len(node.args)
+            args = stack[-count:]
+            del stack[-count:]
+            kind = node.func
+            if kind is sp.And:
+                result = all(args)
+            elif kind is sp.Or:
+                result = any(args)
+            elif kind is sp.Not:
+                result = not args[0]
+            elif kind is sp.Xor:
+                result = sum(bool(arg) for arg in args) % 2 == 1
+            elif kind is sp.Equivalent:
+                result = len({bool(arg) for arg in args}) < 2
+            elif kind is sp.Implies:
+                result = not args[0] or bool(args[1])
+            elif kind in {sp.Add, sp.Mul}:
+                # Bound intermediate arbitrary-precision integer storage
+                # before constructing it, including adversarial products.
+                lengths = [int(arg).bit_length() for arg in args]
+                result_bits = (
+                    max(lengths, default=0) + count.bit_length() if kind is sp.Add else sum(lengths)
+                )
+                if (result_bits + 7) // 8 > evaluation_bytes // 4:
+                    raise conversion_error(
+                        "CONDITION_RESOURCE_LIMIT",
+                        "Predicate arithmetic exceeds the memory budget.",
+                        location,
+                    )
+                result = sum(args) if kind is sp.Add else prod(args)
+            else:
+                a, b = args
+                if kind is sp.Eq:
+                    result = a == b
+                elif kind is sp.Ne:
+                    result = a != b
+                elif kind is sp.Lt:
+                    result = a < b
+                elif kind is sp.Le:
+                    result = a <= b
+                elif kind is sp.Gt:
+                    result = a > b
+                else:
+                    result = a >= b
+            stack.append(result)
+        return stack[0]
 
     table = []
     for assignment in product((0, 1), repeat=len(bits)):
@@ -217,7 +392,7 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
             symbol: sum(storage[bit] << i for i, bit in enumerate(reversed(keys[str(symbol)])))
             for symbol in symbols
         }
-        table.append(all(bool(evaluate(expr, values)) for expr in expressions))
+        table.append(all(bool(evaluate(program, values)) for program in programs))
 
     # Count expanded IR work before constructing any decision Circuits. Shared
     # leaf objects do not hide their repeated cost from walkers/serializers.

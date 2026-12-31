@@ -487,12 +487,12 @@ def test_lazy_hardware_report_distinguishes_hints_from_runtime(monkeypatch):
 
     monkeypatch.setattr(environment, "_c_simd_available", lambda: True)
     monkeypatch.setattr(environment, "_package_installed", lambda name: name == "torch")
-    monkeypatch.setattr(environment, "_detect_gpu_hint", lambda: (True, "hint"))
+    monkeypatch.setattr(environment, "_detect_gpu_hint", lambda: (True, "hint", "cuda"))
     report = environment.hardware_summary()
     assert report["resolved_default_engine"] == "gpu candidate (unverified)"
     assert _gpu_detection_label(report) == "unverified candidate"
 
-    monkeypatch.setattr(environment, "_detect_gpu_hint", lambda: (True, "verified"))
+    monkeypatch.setattr(environment, "_detect_gpu_hint", lambda: (True, "verified", "cuda"))
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=SimpleNamespace(hip="6.0")))
     report = environment.hardware_summary()
     assert report["resolved_default_engine"] == "gpu (PyTorch ROCm)"

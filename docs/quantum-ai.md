@@ -420,7 +420,7 @@ in the [QuTiP 5.4 release notes](https://github.com/qutip/qutip/releases/tag/v5.
 
 ### Dense channel device selection
 
-The dense complex128 channel engine accepts explicit PyTorch accelerator
+The dense complex128 channel engine tries CUDA first in auto mode, then other available PyTorch accelerators that pass the same memory and precision checks. It accepts explicit PyTorch accelerator
 device identifiers, including a device index. It checks the actual registered
 device, queries its available memory, and checks complex128 matrix arithmetic
 before execution. Vendor-specific Triton optimizations are used only when the

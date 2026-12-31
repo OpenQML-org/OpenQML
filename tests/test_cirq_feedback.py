@@ -457,3 +457,105 @@ def test_repeat_until_import_can_read_an_outer_measurement():
     circuit = from_cirq(source, measurement_map={"outer": (0,), "stop": (1,)})
     if sample(circuit, shots=5) != {"11": 5}:
         pytest.fail("The loop must retain the measurement imported from its parent.")
+
+
+@pytest.mark.parametrize("width", [17, 65, 129])
+@pytest.mark.parametrize("relation", ["lt", "le", "gt", "ge"])
+def test_wide_unsigned_cirq_comparison_uses_grouped_decisions(width, relation):
+    import operator
+
+    cirq = pytest.importorskip("cirq")
+    sp = pytest.importorskip("sympy")
+    q = cirq.LineQubit.range(width + 1)
+    threshold = (1 << (width - 1)) | 3
+    compare = getattr(operator, relation)
+    native = cirq.Circuit(
+        cirq.measure(*q[:-1], key="wide"),
+        cirq.X(q[-1]).with_classical_controls(compare(sp.Symbol("wide"), threshold)),
+    )
+    # Map the measurement in reversed storage order. The comparator must
+    # use Cirq's MSB-first word order rather than numerical bit positions.
+    wires = tuple(reversed(range(width)))
+    options = {"measurement_map": {"wide": wires}, "max_operations": width + 12}
+    circuit = convert(native, target="ir", source_options=options).circuit
+    assert sum(op.name == "if_else" for _, op in circuit.walk_operations()) <= 5
+
+    def runs_x(block, storage):
+        for op in block.operations:
+            if op.name == "x" and op.qubits == (width,):
+                return True
+            if op.name == "if_else":
+                actual = sum(storage[bit] << i for i, bit in enumerate(op.condition.bits))
+                if runs_x(op.blocks[0 if actual == op.condition.value else 1], storage):
+                    return True
+        return False
+
+    for value in (0, 1, threshold - 1, threshold, threshold + 1, (1 << width) - 1):
+        storage = {bit: (value >> (width - 1 - i)) & 1 for i, bit in enumerate(wires)}
+        assert runs_x(circuit, storage) == compare(value, threshold)
+    with pytest.raises(ConversionError, match="CONDITION_RESOURCE_LIMIT"):
+        convert(native, target="ir", source_options={**options, "max_condition_work": 3})
+    with pytest.raises(ConversionError, match="CONTROL_DEPTH_LIMIT"):
+        convert(native, target="ir", source_options={**options, "max_depth": 1})
+
+
+def test_cirq_predicate_node_budget_is_not_fixed_at_4096():
+    cirq = pytest.importorskip("cirq")
+    sp = pytest.importorskip("sympy")
+    q = cirq.LineQubit.range(2)
+    symbol = sp.Symbol("a")
+    arithmetic = sp.Add(symbol, *([sp.Integer(1)] * 4200), evaluate=False)
+    condition = sp.Eq(arithmetic, 4201, evaluate=False)
+    native = cirq.Circuit(
+        cirq.X(q[0]),
+        cirq.measure(q[0], key="a"),
+        cirq.X(q[1]).with_classical_controls(condition),
+    )
+    result = convert(
+        native,
+        target="ir",
+        source_options={"max_condition_work": 20_000, "measurement_map": {"a": (0,)}},
+    )
+    assert result.circuit.operations[-1].name == "if_else"
+    with pytest.raises(ConversionError, match="CONDITION_RESOURCE_LIMIT"):
+        convert(
+            native,
+            target="ir",
+            source_options={"max_condition_work": 1000, "measurement_map": {"a": (0,)}},
+        )
+
+
+def test_cirq_comparison_matches_all_small_unsigned_words():
+    from types import SimpleNamespace
+
+    from openqml.interop.adapters._cirq_control import lower_controls
+
+    cirq = pytest.importorskip("cirq")
+    sp = pytest.importorskip("sympy")
+    width = 4
+    symbol = sp.Symbol("bits")
+    wires = (2, 0, 3, 1)
+    for kind in (sp.Lt, sp.Le, sp.Gt, sp.Ge):
+        for threshold in range(-1, (1 << width) + 2):
+            for reverse in (False, True):
+                args = (threshold, symbol) if reverse else (symbol, threshold)
+                expression = kind(*args, evaluate=False)
+                control = cirq.SympyCondition(expression)
+                block, _ = lower_controls(
+                    SimpleNamespace(classical_controls=(control,)),
+                    lambda depth: Circuit(1, num_clbits=width).x(0),
+                    {"bits": wires},
+                    max_bits=None,
+                    max_operations=32,
+                    max_depth=width,
+                    location="test",
+                )
+                for value in range(1 << width):
+                    storage = {bit: (value >> (width - 1 - i)) & 1 for i, bit in enumerate(wires)}
+                    current = block
+                    while current.operations and current.operations[0].name == "if_else":
+                        op = current.operations[0]
+                        actual = sum(storage[b] << i for i, b in enumerate(op.condition.bits))
+                        current = op.blocks[int(actual != op.condition.value)]
+                    expected = bool(expression.subs(symbol, value))
+                    assert bool(current.operations) == expected

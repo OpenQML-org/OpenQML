@@ -11,7 +11,7 @@ Dense statevectors scale as `2^n` complex amplitudes and dense density matrices 
 | Measurement counts on full or selected wires | `sample(circuit, shots=1024, qubits=(0, 1))` |
 | Expectation values of observables | `expectation` or `expectations` |
 
-Run `python -m openqml doctor` to inspect local runtimes. For HQ-QID backend selection, see [Quantum AI backend options](quantum-ai.md#choose-a-backend).
+Run `python -m openqml doctor` to inspect local runtimes. Hardware reporting checks loaded PyTorch CUDA/ROCm, XPU and Metal interfaces in that order, without importing a framework solely to probe it. A verified presence report is not a capability guarantee for an individual kernel. For HQ-QID backend selection, see [Quantum AI backend options](quantum-ai.md#choose-a-backend).
 
 ## Sparse readouts on large registers
 

@@ -12,7 +12,6 @@ from ..compute.kernel import (
     _torch_capturing,
     compute_operation,
     get_compute_kernel,
-    memory_budget,
 )
 from ..errors import ConvergenceError, ValidationError
 from ..ir.core import integer
@@ -340,18 +339,43 @@ def _component_qgt_single(child_plan, comp_local):
     return gram, active_order
 
 
-def _can_assemble_dense_qgt(plan):
-    """Return True when the explicit real Fubini-Study metric fits comfortably in budget."""
+def _can_assemble_dense_qgt(plan, *, iterations, reducer=False, samples=1):
+    """Compare admitted dense Gram/factorization work with repeated adjoint sweeps."""
     count = len(plan.parameters)
-    if count == 0 or count > 512:
+    if count == 0:
         return False
-    budget_bytes = memory_budget(plan.max_memory_mb) * (1 << 20)
-    metric_bytes = count * count * 8
-    max_tan_bytes = 0
+    budget_bytes = get_compute_kernel()._prepare_budget(plan.max_memory_mb).max_bytes
+    # Metric, symmetrized system, factor, native transfer and a temporary.
+    metric_bytes = 5 * count * count * 8
+    if metric_bytes >= budget_bytes:
+        return False
+    tangent_peak = 0
+    gram_work = 0
+    sweep_work = 0
     for child_plan, indices in plan._plans:
-        dim = 1 << int(child_plan.circuit.num_qubits)
-        max_tan_bytes = max(max_tan_bytes, 2 * len(indices) * dim * 16)
-    return (metric_bytes + max_tan_bytes) <= 0.5 * budget_bytes
+        active = len(indices)
+        if not active:
+            continue
+        circuit = child_plan.circuit
+        dim = 1 << circuit.num_qubits
+        # Include state/tangent ping-pong, packed operands and the local Gram.
+        tangent_peak = max(tangent_peak, (3 * active + 4) * dim * 16 + 3 * active * active * 8)
+        gate_work = dim * sum(
+            1 << len(op.qubits) for op in circuit.operations if op.name != "barrier"
+        )
+        gate_work = max(dim, gate_work)
+        sweep_work += gate_work
+        gram_work += (active + 1) * gate_work + 2 * active * active * dim
+    if metric_bytes + tangent_peak > budget_bytes:
+        return False
+    # One forward tangent and reverse pass per matrix-free iteration.
+    # CG needs no more than the parameter-space dimension in exact arithmetic;
+    # the caller's iteration budget can be tighter.
+    steps = min(count, iterations)
+    iterative_work = samples * (3 * steps * sweep_work) + steps * count
+    solve_work = steps * count * count if reducer else count**3 // 3
+    dense_work = samples * gram_work + solve_work
+    return count == 1 or dense_work <= iterative_work
 
 
 def _collect_qgt_cpu(plan, local_np, mass_np):
@@ -875,7 +899,11 @@ def _natural_solve(
 
     if _can_use_cpu_adjoint(plan, local, mass, backend, vector=gradient, check_vector_grad=False):
         local_np, mass_np = _bindings_to_numpy(local, mass, backend)
-        if _can_assemble_dense_qgt(plan):
+        iterations = integer(options.get("max_iterations", 256), "max_iterations", 1)
+        samples = int(mass_np.size)
+        if _can_assemble_dense_qgt(
+            plan, iterations=iterations, reducer=metric_reducer is not None, samples=samples
+        ):
             metric_np = _collect_qgt_cpu(plan, local_np, mass_np)
             if metric_reducer is None:
                 return _solve_dense_qgt_direct(
@@ -911,7 +939,7 @@ def _natural_solve(
             )
             return NativeMetricResult(result.direction["coordinates"], *result[1:])
 
-        # Large-P matrix-free CG backed by single-pass CPU adjoint matvecs.
+        # Matrix-free CG backed by single-pass CPU adjoint matvecs.
         _grad_is_eager = not getattr(gradient, "requires_grad", False)
         if _grad_is_eager and backend == "jax":
             import jax

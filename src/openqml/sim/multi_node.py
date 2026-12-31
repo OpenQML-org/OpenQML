@@ -2865,7 +2865,11 @@ class MultiNodeStateSimulator:
             free_device_memory = None
             if device_module is not None:
                 free_device_memory = _torch_free_device_memory(torch, device, device_module)
-                if free_device_memory is None and self.topology.max_memory_mb is None:
+                if (
+                    free_device_memory is None
+                    and self.topology.max_memory_mb is None
+                    and get_compute_kernel().policy.max_memory_mb is None
+                ):
                     raise ValidationError(
                         "Specify max_memory_mb when the accelerator cannot report free memory."
                     )

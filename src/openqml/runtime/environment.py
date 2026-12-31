@@ -188,7 +188,9 @@ def _distributed_rank_device(torch, dist, group, requested):
         raise ValidationError(f"No actual {device.type!r} accelerator is available.")
     count = module.device_count()
     if device.index is None:
-        local_rank = os.environ.get("LOCAL_RANK") if requested is None else None
+        # An unindexed accelerator request selects its type, not rank
+        # zero. Explicit indices and a bound process group still win.
+        local_rank = os.environ.get("LOCAL_RANK")
         try:
             index = int(local_rank) if local_rank is not None else module.current_device()
         except ValueError as exc:
@@ -207,28 +209,49 @@ def _distributed_rank_device(torch, dist, group, requested):
     return device, module
 
 
-def _detect_gpu_hint() -> tuple[bool, str]:
+def _torch_visible_accelerators(torch):
+    """Return available accelerator types in preferred order and probe coverage."""
+    available = []
+    checked = False
+    backends = getattr(torch, "backends", None)
+    for kind, module in (
+        ("cuda", getattr(torch, "cuda", None)),
+        ("xpu", getattr(torch, "xpu", None)),
+        ("mps", getattr(backends, "mps", None)),
+    ):
+        query = getattr(module, "is_available", None)
+        if callable(query):
+            try:
+                ready = bool(query())
+            except (RuntimeError, OSError, TypeError, ValueError):
+                continue
+            checked = True
+            if ready:
+                available.append(kind)
+    return tuple(available), checked
+
+
+def _detect_gpu_hint() -> tuple[bool, str, str | None]:
     """Lightweight GPU presence check without eagerly importing torch or jax."""
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
-        cuda = getattr(torch_mod, "cuda", None)
-        is_avail = getattr(cuda, "is_available", None)
-        if callable(is_avail):
-            try:
-                return bool(is_avail()), "verified"
-            except Exception:
-                return False, "verified"
+        available, checked = _torch_visible_accelerators(torch_mod)
+        if available:
+            return True, "verified", available[0]
+        if checked:
+            return False, "verified", None
     cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if cuda_visible is not None and cuda_visible.strip() in {"", "-1", "none", "None"}:
-        return False, "hint"
-    return shutil.which("nvidia-smi") is not None, "hint"
+        return False, "hint", None
+    hint = shutil.which("nvidia-smi") is not None
+    return hint, "hint", "cuda" if hint else None
 
 
 def hardware_summary() -> dict:
     "Return a fast, lazy-import-safe summary of local compute readiness and auto-backend advice."
     c_simd = _c_simd_available()
     ml_ready = {pkg: _package_installed(pkg) for pkg in _ML_FRAMEWORKS}
-    gpu_hint, gpu_mode = _detect_gpu_hint()
+    gpu_hint, gpu_mode, gpu_type = _detect_gpu_hint()
     gpu_runtime_ready = (
         ml_ready.get("torch", False)
         or ml_ready.get("jax", False)
@@ -242,10 +265,14 @@ def hardware_summary() -> dict:
             resolved_engine = "gpu candidate (unverified)"
         else:
             version = getattr(sys.modules.get("torch"), "version", None)
-            if getattr(version, "hip", None):
+            if gpu_type == "cuda" and getattr(version, "hip", None):
                 resolved_engine = "gpu (PyTorch ROCm)"
-            elif getattr(version, "cuda", None):
+            elif gpu_type == "cuda" and getattr(version, "cuda", None):
                 resolved_engine = "gpu (CUDA)"
+            elif gpu_type == "xpu":
+                resolved_engine = "gpu (PyTorch XPU)"
+            elif gpu_type == "mps":
+                resolved_engine = "gpu (PyTorch Metal)"
             else:
                 resolved_engine = "gpu (PyTorch runtime)"
         fallback_chain = ["gpu", "cpu", "numpy"]
@@ -260,6 +287,7 @@ def hardware_summary() -> dict:
         "c_simd_kernel": c_simd,
         "gpu_detected": gpu_detected,
         "gpu_detection_mode": gpu_mode,
+        "gpu_device_type": gpu_type if gpu_detected else None,
         "ml_frameworks": ml_ready,
         "recommended_backend": "auto",
         "resolved_default_engine": resolved_engine,

@@ -210,6 +210,7 @@ def from_cirq(
     max_operations=100_000,
     max_depth=64,
     max_condition_bits=None,
+    max_condition_work=None,
     _incoming_keys=None,
 ) -> Circuit:
     from ...ir.core import integer
@@ -221,6 +222,8 @@ def from_cirq(
     max_depth = integer(max_depth, "max_depth")
     if max_condition_bits is not None:
         max_condition_bits = integer(max_condition_bits, "max_condition_bits")
+    if max_condition_work is not None:
+        max_condition_work = integer(max_condition_work, "max_condition_work", 1)
     if measurement_map is not None and not isinstance(measurement_map, Mapping):
         raise conversion_error("MEASUREMENT_MAP", "measurement_map must map keys to ordered bits.")
     key_map = {}
@@ -548,6 +551,7 @@ def from_cirq(
                     max_operations=max_operations - work,
                     max_depth=max_depth - 1,
                     max_condition_bits=max_condition_bits,
+                    max_condition_work=max_condition_work,
                     _incoming_keys=incoming_keys,
                 )
                 work += sum(1 for _ in body.walk_operations())
@@ -556,6 +560,7 @@ def from_cirq(
                     lambda _depth: Circuit(len(order)).break_loop(),
                     measured,
                     max_bits=max_condition_bits,
+                    max_work=max_condition_work,
                     max_operations=max_operations - work,
                     max_depth=max_depth - 1,
                     location=location,
@@ -598,6 +603,7 @@ def from_cirq(
                         max_operations=available,
                         max_depth=depth,
                         max_condition_bits=max_condition_bits,
+                        max_condition_work=max_condition_work,
                         _incoming_keys=keys,
                     )
 
@@ -606,6 +612,7 @@ def from_cirq(
                     body,
                     keys,
                     max_bits=max_condition_bits,
+                    max_work=max_condition_work,
                     max_operations=max_operations - work + 1,
                     max_depth=max_depth,
                     location=location,

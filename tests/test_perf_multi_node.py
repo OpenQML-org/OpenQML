@@ -648,7 +648,8 @@ def test_distributed_rank_device_binding(monkeypatch):
     monkeypatch.setattr(dist, "get_backend_config", lambda group: "cpu:gloo,cuda:nccl,xpu:xccl")
     monkeypatch.setenv("LOCAL_RANK", "2")
     assert _distributed_rank_device(torch, dist, group, None) == (torch.device("cpu"), None)
-    assert _distributed_rank_device(torch, dist, group, "cuda")[0] == torch.device("cuda", 1)
+    assert _distributed_rank_device(torch, dist, group, "cuda")[0] == torch.device("cuda", 2)
+    assert _distributed_rank_device(torch, dist, group, "cuda:1")[0] == torch.device("cuda", 1)
     assert _distributed_rank_device(torch, dist, group, "xpu:3")[0] == torch.device("xpu", 3)
     group.bound_device_id = torch.device("xpu", 2)
     assert _distributed_rank_device(torch, dist, group, None)[0] == torch.device("xpu", 2)
@@ -669,6 +670,7 @@ def test_distributed_rank_device_binding(monkeypatch):
     with pytest.raises(ValidationError, match="no real transport"):
         _distributed_rank_device(torch, dist, group, "cpu")
     assert selected == [
+        torch.device("cuda", 2),
         torch.device("cuda", 1),
         torch.device("xpu", 3),
         torch.device("xpu", 2),

@@ -256,7 +256,7 @@ Distributed plans account for workspace per rank and check inputs collectively a
 
 Selected provider failures propagate directly. Each quantum job submits once after the runtime selects an eligible device under the active cost and capability policy.
 
-Iterative factor and natural-gradient solvers recompute the true system residual. Missing a tolerance raises `ConvergenceError` including across checked compiled boundaries. Native metric solves can return nonconvergence diagnostics via `require_convergence=False`. Converged iterations stop issuing extra metric products.
+Native CPU geometry selects dense Gram assembly or matrix-free adjoint products from estimated gate, Gram and solve work under the active memory budget, without a fixed parameter-count cutoff. Iterative factor and natural-gradient solvers recompute the true system residual. Missing a tolerance raises `ConvergenceError` including across checked compiled boundaries. Native metric solves can return nonconvergence diagnostics via `require_convergence=False`. Converged iterations stop issuing extra metric products.
 
 ## Bounded reuse and metadata caching
 
@@ -421,7 +421,7 @@ With an uneven topology one exchange can use both fabrics.
 
 The rank-local path binds to the process group's actual registered device
 transport, using a bound device when present and selecting a visible accelerator
-via `LOCAL_RANK` or its current device. An explicit `device` can select a
+via `LOCAL_RANK` or its current device. An unindexed accelerator such as `cuda` follows the same rank-local rule; an explicit index or a process-group binding takes precedence. An explicit `device` can select a
 transport in a multi-backend group. Free memory is queried when the device module
 provides it; otherwise an explicit `max_memory_mb` is required for accelerators.
 All ranks must select devices compatible with the same communication path and

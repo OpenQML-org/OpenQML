@@ -3,7 +3,7 @@
 import numpy as np
 
 from ..errors import BackendError, MissingDependencyError, ValidationError
-from ..runtime.environment import _torch_free_device_memory
+from ..runtime.environment import _torch_free_device_memory, _torch_visible_accelerators
 
 
 def adjoint(matrix):
@@ -40,53 +40,57 @@ class DenseQuantumKernels:
             raise MissingDependencyError(
                 "Install 'openqml[torch]' for accelerator execution."
             ) from exc
-        if backend == "auto":
-            if not torch.cuda.is_available():
-                self._select_cpu(required=False)
-                return
-            requested = "cuda"
-        else:
-            requested = backend
-        try:
-            device = torch.device(requested)
-        except (RuntimeError, ValueError, TypeError) as exc:
-            raise ValidationError(f"Unknown dense quantum backend {backend!r}.") from exc
-        if device.type == "cpu":
-            raise ValidationError("Use backend='cpu' or 'numpy' for host execution.")
-        try:
-            getter = getattr(torch, "get_device_module", None)
-            module = (
-                getter(device.type) if getter is not None else getattr(torch, device.type, None)
-            )
-            available = getattr(module, "is_available", None)
-            if not callable(available) or not available():
-                raise BackendError(f"No actual {device.type!r} accelerator is available.")
-            if device.index is None:
-                current = getattr(module, "current_device", None)
-                if callable(current):
-                    device = torch.device(device.type, current())
-            # Actual capability checks, not vendor-name assumptions. In
-            # particular Metal does not support this exact complex128 path.
-            free = _torch_free_device_memory(torch, device, module)
-            if free is None:
-                raise BackendError(f"{device} does not expose device-local free memory.")
-            if free < 256:
-                raise BackendError(f"Insufficient free memory on {device}.")
-            probe = torch.ones((1, 1), device=device, dtype=torch.complex128)
-            if (probe @ probe).dtype != torch.complex128:
-                raise BackendError(f"{device} does not preserve complex128 arithmetic.")
-        except (RuntimeError, TypeError, ValueError) as exc:
-            if backend == "auto":
-                self._select_cpu(required=False)
-                return
-            raise BackendError(
-                f"Cannot initialize complex128 quantum execution on {device}."
-            ) from exc
-        except BackendError:
-            if backend == "auto":
-                self._select_cpu(required=False)
-                return
-            raise
+        automatic = backend == "auto"
+        kinds, _ = _torch_visible_accelerators(torch) if automatic else ((), False)
+        requested = kinds if automatic else (backend,)
+        device = None
+        for kind in requested:
+            try:
+                candidate = torch.device(kind)
+            except (RuntimeError, ValueError, TypeError) as exc:
+                if automatic:
+                    continue
+                raise ValidationError(f"Unknown dense quantum backend {backend!r}.") from exc
+            if candidate.type == "cpu":
+                raise ValidationError("Use backend='cpu' or 'numpy' for host execution.")
+            try:
+                getter = getattr(torch, "get_device_module", None)
+                module = (
+                    getter(candidate.type)
+                    if getter is not None
+                    else getattr(torch, candidate.type, None)
+                )
+                available = getattr(module, "is_available", None)
+                if not callable(available) or not available():
+                    raise BackendError(f"No actual {candidate.type!r} accelerator is available.")
+                if candidate.index is None:
+                    current = getattr(module, "current_device", None)
+                    if callable(current):
+                        candidate = torch.device(candidate.type, current())
+                # Do not route a complex128 workload to an accelerator only
+                # because it advertises a generic GPU interface.
+                free = _torch_free_device_memory(torch, candidate, module)
+                if free is None:
+                    raise BackendError(f"{candidate} does not expose device-local free memory.")
+                probe_bytes = 2 * np.dtype(np.complex128).itemsize
+                if free < probe_bytes:
+                    raise BackendError(f"Insufficient free memory on {candidate}.")
+                probe = torch.ones((1, 1), device=candidate, dtype=torch.complex128)
+                if (probe @ probe).dtype != torch.complex128:
+                    raise BackendError(f"{candidate} does not preserve complex128 arithmetic.")
+                device = candidate
+                break
+            except (RuntimeError, TypeError, ValueError, BackendError) as exc:
+                if automatic:
+                    continue
+                if isinstance(exc, BackendError):
+                    raise
+                raise BackendError(
+                    f"Cannot initialize complex128 quantum execution on {candidate}."
+                ) from exc
+        if device is None:
+            self._select_cpu(required=False)
+            return
         self.xp, self.device = torch, device
         self.backend = device.type if backend in ("auto", device.type) else str(device)
         if device.type == "cuda" and torch.version.cuda is not None:
