@@ -101,8 +101,14 @@ def _local_elements(labels, layout):
     return 1 << (len(labels) - sharded)
 
 
-@lru_cache(maxsize=4096)
 def _layouts_cached(la, lb, shared, old_a, old_b, bits, limit):
+    key = (la, lb, shared, old_a, old_b, bits, limit)
+    return get_compute_kernel().plan(
+        "distributed-layout-candidates", key, lambda: _build_layouts(*key)
+    )
+
+
+def _build_layouts(la, lb, shared, old_a, old_b, bits, limit):
     shared_set = frozenset(shared)
     ab_set = frozenset(la) | frozenset(lb)
     retained = tuple(x for x in la + lb if x not in shared_set)

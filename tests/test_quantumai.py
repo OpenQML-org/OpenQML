@@ -3109,3 +3109,19 @@ def test_continuum_wider_logical_register_and_odd_metrology():
     assert sum(hyper.born_probabilities) == pytest.approx(1.0)
     assert hyper.all_couplings_verified
     assert hyper.heisenberg_qfi == pytest.approx(25.0)
+
+
+def test_native_token_rotation_plan_does_not_retain_raw_text():
+    from openqml.compute import ComputePolicy, compute_context
+    from openqml.quantumai.native_quantumai import _token_gate_spec
+
+    unit = "多语言 test token: γ"
+    with compute_context(policy=ComputePolicy(cache_bytes=16384)) as kernel:
+        first = _token_gate_spec(unit, 12)
+        assert _token_gate_spec(unit, 12) is first
+        assert kernel.cache_info()["entries"] == 1
+        assert unit not in repr(tuple(kernel._plans.values))
+        with compute_context(policy=ComputePolicy(cache_bytes=0)) as disabled:
+            second = _token_gate_spec(unit, 12)
+            assert second == first and second is not first
+            assert disabled.cache_info()["entries"] == 0

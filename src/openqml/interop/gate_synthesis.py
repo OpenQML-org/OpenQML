@@ -4,7 +4,6 @@ semantics.
 
 from __future__ import annotations
 
-import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -12,8 +11,12 @@ from typing import Any
 
 import numpy as np
 
-from ..compute.kernel import check_qubit_memory_budget
-from ..errors import ValidationError
+from ..compute.kernel import (
+    check_qubit_memory_budget,
+    get_compute_kernel,
+    resolve_memory_budget_bytes,
+)
+from ..errors import ConvergenceError, ResourceError, ValidationError
 from ..ir.core import Circuit, Expression, Operation
 
 SUPPORTED_DIALECTS: tuple[str, ...] = (
@@ -995,8 +998,13 @@ def _demultiplex(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
     return v_mat, -phi, w_mat
 
 
-@functools.lru_cache(maxsize=32)
 def _gray_code_tables(k: int) -> tuple[np.ndarray, tuple[int, ...]]:
+    return get_compute_kernel()._execution_plan(
+        "synthesis-gray-code", (k,), lambda: _build_gray_code_tables(k)
+    )
+
+
+def _build_gray_code_tables(k: int) -> tuple[np.ndarray, tuple[int, ...]]:
     """Cached Gray-code index permutation and flipped-bit schedule for k controls."""
     n = 1 << k
     idx = np.arange(n, dtype=np.intp)
@@ -1007,6 +1015,7 @@ def _gray_code_tables(k: int) -> tuple[np.ndarray, tuple[int, ...]]:
         lsb = (i + 1) & -(i + 1)
         ctrl_pos.append(k - 1 - (lsb.bit_length() - 1))
     ctrl_pos.append(0)
+    gray.setflags(write=False)
     return gray, tuple(ctrl_pos)
 
 
@@ -1246,8 +1255,13 @@ def _quat_canon_key(q: tuple[float, float, float, float]) -> tuple[float, float,
     return (round(w, 6), round(x, 6), round(y, 6), round(z, 6))
 
 
-@functools.lru_cache(maxsize=8)
 def _build_sk_basic_net(basis_depth: int) -> tuple[np.ndarray, tuple[tuple[str, ...], ...]]:
+    return get_compute_kernel()._execution_plan(
+        "synthesis-clifford-net", (basis_depth,), lambda: _generate_sk_basic_net(basis_depth)
+    )
+
+
+def _generate_sk_basic_net(basis_depth: int) -> tuple[np.ndarray, tuple[tuple[str, ...], ...]]:
     """Build cached C-contiguous (N, 4) float64 quaternion table for Clifford+T basic search."""
     z_quats: list[tuple[tuple[str, ...], tuple[float, float, float, float]]] = []
     for p in range(1, 8):
@@ -1258,55 +1272,50 @@ def _build_sk_basic_net(basis_depth: int) -> tuple[np.ndarray, tuple[tuple[str, 
         z_quats.append((seq, q))
     hq = _SK_GATE_QUAT["h"]
 
-    seen: dict[tuple[float, float, float, float], int] = {}
-    quats: list[tuple[float, float, float, float]] = [(1.0, 0.0, 0.0, 0.0)]
-    words: list[tuple[str, ...]] = [()]
-    seen[_quat_canon_key(quats[0])] = 0
+    budget = resolve_memory_budget_bytes()
+    seen: set[tuple[float, float, float, float]] = set()
+    quats: list[tuple[float, float, float, float]] = []
+    words: list[tuple[str, ...]] = []
+    used = 0
 
-    frontier: list[tuple[tuple[str, ...], tuple[float, float, float, float], bool]] = [
-        ((), (1.0, 0.0, 0.0, 0.0), False)
-    ]
-    seen[_quat_canon_key(hq)] = 1
-    quats.append(hq)
-    words.append(("h",))
-    frontier.append((("h",), hq, True))
+    def insert(word, q, last_h, frontier):
+        nonlocal used
+        key = _quat_canon_key(q)
+        if key in seen:
+            return
+        # Charge quaternion rows, hash keys/sets, gate words, frontier
+        # descriptors and the final dense search table before retention.
+        cost = 512 + 8 * len(word)
+        if used + cost > budget:
+            raise ResourceError("Clifford+T basis search exceeds the working-memory budget.")
+        used += cost
+        seen.add(key)
+        quats.append(q)
+        words.append(word)
+        frontier.append((word, q, last_h))
 
+    frontier = []
+    insert((), (1.0, 0.0, 0.0, 0.0), False, frontier)
+    insert(("h",), hq, True, frontier)
     for _ in range(basis_depth):
-        next_frontier: list[tuple[tuple[str, ...], tuple[float, float, float, float], bool]] = []
+        next_frontier = []
         for word, q, last_h in frontier:
             if not last_h:
                 if word:
-                    qn = _quat_mul(hq, q)
-                    kn = _quat_canon_key(qn)
-                    if kn not in seen:
-                        seen[kn] = len(quats)
-                        quats.append(qn)
-                        wn = word + ("h",)
-                        words.append(wn)
-                        next_frontier.append((wn, qn, True))
+                    insert(word + ("h",), _quat_mul(hq, q), True, next_frontier)
                 else:
                     for zseq, zq in z_quats:
-                        kn = _quat_canon_key(zq)
-                        if kn not in seen:
-                            seen[kn] = len(quats)
-                            quats.append(zq)
-                            words.append(zseq)
-                            next_frontier.append((zseq, zq, False))
+                        insert(zseq, zq, False, next_frontier)
             else:
                 for zseq, zq in z_quats:
-                    qn = _quat_mul(zq, q)
-                    kn = _quat_canon_key(qn)
-                    if kn not in seen:
-                        seen[kn] = len(quats)
-                        quats.append(qn)
-                        wn = word + zseq
-                        words.append(wn)
-                        next_frontier.append((wn, qn, False))
+                    insert(word + zseq, _quat_mul(zq, q), False, next_frontier)
         frontier = next_frontier
         if not frontier:
             break
 
-    return np.ascontiguousarray(quats, dtype=np.float64), tuple(words)
+    table = np.ascontiguousarray(quats, dtype=np.float64)
+    table.setflags(write=False)
+    return table, tuple(words)
 
 
 def _gc_factor_quat(
@@ -1413,6 +1422,53 @@ def _sk_recurse(
     return word, q_approx
 
 
+def _check_sk_depth(depth, name):
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        raise ValidationError(f"{name} must be a non-negative integer; got {depth!r}.")
+
+
+def _check_sk_refinement(depth, net_quats, net_words, budget):
+    # A level produces at most five subwords; reserve construction, recursive
+    # intermediate word storage, final circuit metadata and BLAS search data.
+    word_bound = max(map(len, net_words), default=1)
+    table_bytes = net_quats.nbytes + 80 * len(net_quats) + 8 * sum(map(len, net_words))
+    available = budget - table_bytes
+    if available <= 0:
+        raise ResourceError("Clifford+T refinement exceeds the working-memory budget.")
+    for _ in range(depth):
+        if word_bound > available // (5 * 256):
+            raise ResourceError("Clifford+T refinement exceeds the working-memory budget.")
+        word_bound *= 5
+    if 256 * word_bound > available:
+        raise ResourceError("Clifford+T refinement exceeds the working-memory budget.")
+
+
+def _word_quaternion(word):
+    q = (1.0, 0.0, 0.0, 0.0)
+    for gate in word:
+        q = _quat_mul(_SK_GATE_QUAT[gate], q)
+    return q
+
+
+def _refine_sk(target, net_quats, net_words, *, depth, epsilon, max_depth):
+    budget = resolve_memory_budget_bytes()
+    levels = (depth,) if depth is not None else range(max_depth + 1)
+    error = math.inf
+    for level in levels:
+        _check_sk_refinement(level, net_quats, net_words, budget)
+        word, _ = _sk_recurse(target, level, net_quats, net_words)
+        if epsilon is None:
+            return word
+        # Check the emitted (cancelled) word, not merely the recursive approximation.
+        error = _quat_frob_dist(target, _word_quaternion(word))
+        if error <= epsilon:
+            return word
+    raise ConvergenceError(
+        f"Clifford+T synthesis did not attain epsilon={epsilon:g}; "
+        f"last Frobenius error={error:g}. Increase basis_depth or max_depth."
+    )
+
+
 def solovay_kitaev_decompose(
     unitary_1q: Any,
     *,
@@ -1420,11 +1476,13 @@ def solovay_kitaev_decompose(
     epsilon: float | None = None,
     basis_depth: int = 10,
     qubit: int = 0,
+    max_depth: int = 5,
 ) -> Circuit:
-    """Synthesize an arbitrary 1Q unitary into {h, s, sdg, t, tdg, z} via Solovay-Kitaev.
+    """Synthesize a 1Q unitary using a budgeted quaternion basis and refinement.
 
-    Uses a cached C-contiguous (N, 4) quaternion basic-approximation table with vectorized BLAS
-    Hilbert-Schmidt trace-distance search and closed-form balanced group-commutator factorization.
+    With epsilon, return only an emitted gate word meeting the floating-point
+    phase-insensitive Frobenius tolerance; otherwise raise ConvergenceError.
+    max_depth controls automatic refinement. An explicit depth selects one level.
     """
     u2 = _validate_unitary(unitary_1q, name="unitary_1q")
     if u2.shape != (2, 2):
@@ -1433,8 +1491,9 @@ def solovay_kitaev_decompose(
         raise ValidationError(f"qubit must be a non-negative integer; got {qubit!r}.")
     if isinstance(basis_depth, bool) or not isinstance(basis_depth, int) or basis_depth < 1:
         raise ValidationError(f"basis_depth must be an integer >= 1; got {basis_depth!r}.")
-    if depth is not None and (isinstance(depth, bool) or not isinstance(depth, int) or depth < 0):
-        raise ValidationError(f"depth must be a non-negative integer; got {depth!r}.")
+    if depth is not None:
+        _check_sk_depth(depth, "depth")
+    _check_sk_depth(max_depth, "max_depth")
     if epsilon is not None and (
         isinstance(epsilon, bool)
         or not isinstance(epsilon, (int, float, np.integer, np.floating))
@@ -1445,57 +1504,48 @@ def solovay_kitaev_decompose(
 
     net_quats, net_words = _build_sk_basic_net(basis_depth)
     target_q = _su2_to_quat(u2)
-
-    if depth is not None:
-        word, _ = _sk_recurse(target_q, depth, net_quats, net_words)
-    elif epsilon is not None:
-        eps = float(epsilon)
-        word = ()
-        for d in range(6):
-            word, approx_q = _sk_recurse(target_q, d, net_quats, net_words)
-            if _quat_frob_dist(target_q, approx_q) <= eps:
-                break
-    else:
-        word, _ = _sk_recurse(target_q, 2, net_quats, net_words)
-
-    ops = tuple(_op(g, (qubit,)) for g in word)
-    return Circuit(qubit + 1, operations=ops)
+    word = _refine_sk(
+        target_q,
+        net_quats,
+        net_words,
+        depth=2 if depth is None and epsilon is None else depth,
+        epsilon=None if epsilon is None else float(epsilon),
+        max_depth=max_depth,
+    )
+    return Circuit(qubit + 1, operations=tuple(_op(g, (qubit,)) for g in word))
 
 
-@functools.lru_cache(maxsize=256)
 def _synthesize_rz_exact_circuit(k_oct_mod8: int, qubit: int) -> Circuit:
-    word = _Z_POWER_TO_SEQ[k_oct_mod8]
-    ops = tuple(_op(g, (qubit,)) for g in word)
-    return Circuit(qubit + 1, operations=ops)
+    return get_compute_kernel()._execution_plan(
+        "synthesis-exact-rz",
+        (k_oct_mod8, qubit),
+        lambda: Circuit(
+            qubit + 1,
+            operations=tuple(_op(g, (qubit,)) for g in _Z_POWER_TO_SEQ[k_oct_mod8]),
+        ),
+    )
 
 
-@functools.lru_cache(maxsize=2048)
-def _synthesize_rz_clifford_t_circuit(
-    angle_quantized: float,
-    epsilon: float,
-    basis_depth: int,
-    qubit: int,
-) -> Circuit:
-    word = _synthesize_rz_clifford_t_words(angle_quantized, epsilon, basis_depth)
-    ops = tuple(_op(g, (qubit,)) for g in word)
-    return Circuit(qubit + 1, operations=ops)
+def _synthesize_rz_clifford_t_circuit(target, epsilon, basis_depth, qubit, max_depth):
+    def build():
+        word = _synthesize_rz_clifford_t_words(target, epsilon, basis_depth, max_depth)
+        return Circuit(qubit + 1, operations=tuple(_op(g, (qubit,)) for g in word))
+
+    return get_compute_kernel()._execution_plan(
+        "synthesis-approximate-rz", (target, epsilon, basis_depth, qubit, max_depth), build
+    )
 
 
-@functools.lru_cache(maxsize=2048)
-def _synthesize_rz_clifford_t_words(
-    angle_quantized: float,
-    epsilon: float,
-    basis_depth: int,
-) -> tuple[str, ...]:
-    half = 0.5 * angle_quantized
-    target_q = (math.cos(half), 0.0, 0.0, math.sin(half))
-    net_quats, net_words = _build_sk_basic_net(basis_depth)
-    word: tuple[str, ...] = ()
-    for d in range(6):
-        word, approx_q = _sk_recurse(target_q, d, net_quats, net_words)
-        if _quat_frob_dist(target_q, approx_q) <= epsilon:
-            break
-    return word
+def _synthesize_rz_clifford_t_words(target, epsilon, basis_depth, max_depth):
+    def build():
+        net_quats, net_words = _build_sk_basic_net(basis_depth)
+        return _refine_sk(
+            target, net_quats, net_words, depth=None, epsilon=epsilon, max_depth=max_depth
+        )
+
+    return get_compute_kernel().plan(
+        "synthesis-rz-word", (target, epsilon, basis_depth, max_depth), build
+    )
 
 
 def synthesize_rz_clifford_t(
@@ -1504,8 +1554,9 @@ def synthesize_rz_clifford_t(
     epsilon: float = 1e-2,
     basis_depth: int = 10,
     qubit: int = 0,
+    max_depth: int = 5,
 ) -> Circuit:
-    """Synthesize Rz(angle) into Clifford+T with LRU memoization for repeated discrete angles."""
+    """Synthesize Rz(angle) into Clifford+T under the shared cache and accuracy budget."""
     if (
         isinstance(angle, bool)
         or not isinstance(angle, (int, float, np.integer, np.floating))
@@ -1523,15 +1574,21 @@ def synthesize_rz_clifford_t(
         raise ValidationError(f"basis_depth must be an integer >= 1; got {basis_depth!r}.")
     if isinstance(qubit, bool) or not isinstance(qubit, int) or qubit < 0:
         raise ValidationError(f"qubit must be a non-negative integer; got {qubit!r}.")
+    _check_sk_depth(max_depth, "max_depth")
 
-    two_pi = 2.0 * math.pi
-    wrapped = float(angle) % two_pi
-    # Fast exact check for integer multiples of pi/4 (exact Clifford+T Z-powers).
-    k_oct = round(wrapped / (0.25 * math.pi))
-    if abs(wrapped - k_oct * 0.25 * math.pi) <= 1e-12:
-        return _synthesize_rz_exact_circuit(k_oct & 7, qubit)
-    angle_key = round(wrapped, 12)
-    return _synthesize_rz_clifford_t_circuit(angle_key, float(epsilon), basis_depth, qubit)
+    # libm reduces the original half-angle; taking a floating-point remainder
+    # by 2*pi first can produce incorrect targets for very large finite angles.
+    half = 0.5 * float(angle)
+    cosine, sine = math.cos(half), math.sin(half)
+    # Canonicalize the physically irrelevant SU(2) sign for cache reuse.
+    if cosine < 0.0:
+        cosine, sine = -cosine, -sine
+    target = (cosine, 0.0, 0.0, sine)
+    k_oct = round(8 * math.atan2(sine, cosine) / math.pi) & 7
+    word = _Z_POWER_TO_SEQ[k_oct]
+    if _quat_frob_dist(target, _word_quaternion(word)) <= min(float(epsilon), 1e-12):
+        return _synthesize_rz_exact_circuit(k_oct, qubit)
+    return _synthesize_rz_clifford_t_circuit(target, float(epsilon), basis_depth, qubit, max_depth)
 
 
 # Multi-controlled X (decompose_mcx) and Multi-controlled U (decompose_mcu)

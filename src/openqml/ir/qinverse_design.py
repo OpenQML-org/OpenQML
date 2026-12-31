@@ -31,7 +31,6 @@ Core components:
 
 from __future__ import annotations
 
-import functools
 import itertools
 import math
 from collections.abc import Mapping, Sequence
@@ -41,6 +40,7 @@ from typing import Any
 import numpy as np
 
 from .._random import resolve_seed
+from ..compute.kernel import check_qubit_memory_budget, get_compute_kernel
 from ..errors import ResourceError, ValidationError, _require_choice
 from ..sim.dense import statevector as dense_statevector
 from .core import Circuit, CircuitBuilder, _require_circuit, integer
@@ -178,8 +178,15 @@ def _parity_array(indices: np.ndarray) -> np.ndarray:
     return x & 1
 
 
-@functools.lru_cache(maxsize=4096)
 def _pauli_action_tables(
+    word: str,
+) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
+    return get_compute_kernel()._execution_plan(
+        "inverse-design-pauli-action", (word,), lambda: _build_pauli_action_tables(word)
+    )
+
+
+def _build_pauli_action_tables(
     word: str,
 ) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
     """Return precomputed permutation and phase tables for a Pauli string.
@@ -193,6 +200,7 @@ def _pauli_action_tables(
       already folded in for fast real-valued expectation evaluation.
     """
     n = len(word)
+    check_qubit_memory_budget(n, itemsize=96, label="Inverse-design Pauli tables")
     dim = 1 << n
     x_mask = 0
     z_mask = 0
@@ -207,6 +215,8 @@ def _pauli_action_tables(
             y_count += 1
         elif ch == "Z":
             z_mask |= bit
+        elif ch != "I":
+            raise ValidationError(f"Invalid Pauli label {ch!r}.")
 
     y_mod4 = y_count & 3
     idx = np.arange(dim, dtype=np.intp)

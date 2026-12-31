@@ -366,3 +366,27 @@ def test_qsvt_iqpe_and_kfac_exact_equivalence():
     )
     np.testing.assert_allclose(nat, nat_ref, atol=1e-12, rtol=0.0)
     assert abs(norm_sq - float(np.sum(w_grad * nat_ref))) < 1e-12
+
+
+def test_pauli_action_cache_admits_by_bytes_not_fixed_width():
+    from openqml.compute import ComputePolicy, compute_context
+    from openqml.errors import ResourceError
+    from openqml.qml.training import _fast_pauli_matrix, _pauli_action_plan
+
+    word = "XYZ" + "I" * 10
+    with compute_context(policy=ComputePolicy(cache_bytes=1 << 20)) as kernel:
+        first = _pauli_action_plan(word)
+        assert _pauli_action_plan(word) is first
+        assert kernel.cache_info()["entries"] == 1
+        assert all(not value.flags.writeable for value in first)
+        with compute_context(policy=ComputePolicy(cache_bytes=1024)) as limited:
+            second = _pauli_action_plan(word)
+            assert second is not first
+            for a, b in zip(first, second, strict=True):
+                np.testing.assert_array_equal(a, b)
+            assert limited.cache_info()["entries"] == 0
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.01)):
+        with pytest.raises(ResourceError, match="Pauli action"):
+            _pauli_action_plan(word)
+        with pytest.raises(ResourceError, match="Dense Pauli"):
+            _fast_pauli_matrix(word)

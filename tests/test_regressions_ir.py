@@ -179,11 +179,14 @@ def test_expression_derivative_does_not_cache_missing_parameters():
 
 
 def test_pauli_action_tables_arrays_are_read_only():
-    for word in ("ZZ", "II", "XY", "XZ", "YZX"):
-        _pauli_action_tables.cache_clear()
-        tables = _pauli_action_tables(word)
-        for item in tables:
-            if isinstance(item, np.ndarray):
-                assert item.flags.writeable is False
-                with pytest.raises(ValueError):
-                    item.flat[0] = 0
+    from openqml.compute import ComputePolicy, compute_context
+
+    with compute_context(policy=ComputePolicy(cache_bytes=16384)):
+        for word in ("ZZ", "II", "XY", "XZ", "YZX"):
+            tables = _pauli_action_tables(word)
+            assert _pauli_action_tables(word) is tables
+            for item in tables:
+                if isinstance(item, np.ndarray):
+                    assert item.flags.writeable is False
+                    with pytest.raises(ValueError):
+                        item.flat[0] = 0

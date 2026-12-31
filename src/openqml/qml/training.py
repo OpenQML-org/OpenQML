@@ -3,20 +3,26 @@
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from .._random import resolve_seed
+from ..compute.kernel import check_qubit_memory_budget, get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 
 
-@lru_cache(maxsize=512)
-def _cached_pauli_action_plan(pauli_str: str) -> tuple[np.ndarray, np.ndarray]:
+def _pauli_action_plan(pauli_str: str) -> tuple[np.ndarray, np.ndarray]:
+    return get_compute_kernel()._host_table(
+        "training-pauli-action", (pauli_str,), lambda: _build_pauli_action_plan(pauli_str)
+    )
+
+
+def _build_pauli_action_plan(pauli_str: str) -> tuple[np.ndarray, np.ndarray]:
     """Precompute (partner_indices, phase_signs) for P|psi> = phase_signs * psi[partner]."""
     n = len(pauli_str)
+    check_qubit_memory_budget(n, itemsize=80, label="Pauli action tables")
     dim = 1 << n
     x_mask = 0
     z_mask = 0
@@ -54,15 +60,15 @@ def _cached_pauli_action_plan(pauli_str: str) -> tuple[np.ndarray, np.ndarray]:
     return partner, coeff
 
 
-def _pauli_action_plan(pauli_str: str) -> tuple[np.ndarray, np.ndarray]:
-    if len(pauli_str) <= 12:
-        return _cached_pauli_action_plan(pauli_str)
-    return _cached_pauli_action_plan.__wrapped__(pauli_str)
-
-
 def _fast_pauli_matrix(pauli_str: str) -> np.ndarray:
+    n = len(pauli_str)
+    budget = check_qubit_memory_budget(n, exponent_scale=2, label="Dense Pauli matrix")
+    dim = 1 << n
+    if 16 * dim * dim + 32 * dim > budget:
+        raise ResourceError(
+            "Dense Pauli matrix and action tables exceed the working-memory budget."
+        )
     partner, coeff = _pauli_action_plan(pauli_str)
-    dim = partner.shape[0]
     mat = np.zeros((dim, dim), dtype=np.complex128)
     mat[np.arange(dim, dtype=np.int64), partner] = coeff
     return mat

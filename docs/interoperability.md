@@ -37,6 +37,28 @@ Circuit conversion is a semantic translation rather than a text-level gate renam
 
 Separating topology analysis from parameter binding lets sweeps and training loops reuse the same program structure without re-importing on every point. Static unitary circuits and circuits with mid-circuit measurements plus dynamic feedback programs have distinct semantics so compatibility on one class does not imply support for the others on every SDK.
 
+## Budgeted gate synthesis and pulse waveforms
+
+`openqml.interop.gate_synthesis.solovay_kitaev_decompose` and
+`synthesize_rz_clifford_t` use the shared compute cache for their basis tables
+and reusable gate sequences. Setting `epsilon` requests a floating-point,
+global-phase-insensitive Frobenius error bound on the emitted word; if
+refinement exhausts its configured depth without meeting the target, the
+functions raise `ConvergenceError` rather than returning an uncertified
+approximation. Automatic refinement defaults to `max_depth=5`, which can be
+changed by the caller. Explicit `depth` selects one level. Basis construction
+and recursive gate-word expansion also enforce the active compute memory
+budget using conservative host workspace estimates.
+
+`PulseSchedule.synthesize_waveforms(dt_ns=..., max_memory_mb=...)` and
+`synthesize_instruction_waveform` admit their complex IQ output and temporary
+envelope arrays before allocating samples. The per-call memory limit is
+subject to the configured compute ceiling; if omitted, available host memory
+determines the workspace allowance. When a rounded pulse extends one sample
+past the rounded schedule end, the original envelope is truncated rather
+than rescaled. Pulse templates share the compute cache and can be cleared
+independently through `clear_waveform_cache()`.
+
 ## Readouts in source measurement order
 
 `program.certified_readout(absolute_error=1e-3)` returns expectation values and Schmidt truncation bounds for each terminal classical bit in ascending IR bit order. Pass `classical_bits=[0, 1]` to select and order marginal probabilities of bit value `1`. Unwritten bits start at `0` and the last measurement or unconditional assignment wins. Explicitly supplied quantum observables read the post-measurement state including dephasing from measurements whose classical bits were later overwritten.

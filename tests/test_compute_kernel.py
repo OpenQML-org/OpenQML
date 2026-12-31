@@ -531,3 +531,38 @@ def test_numpy_tensor_plans_and_equation_parser_share_byte_ceiling():
             assert info["entries"] == 0
         kernel.clear_cache()
         assert kernel.cache_info()["entries"] == 0
+
+
+def test_scoped_waveform_clear_does_not_retain_inflight_or_remove_other_plans():
+    from threading import Event
+
+    kernel = oq.ComputeKernel(oq.ComputePolicy(cache_bytes=16384))
+    started, release = Event(), Event()
+
+    def table(value):
+        result = np.full(10, value, dtype=float)
+        result.flags.writeable = False
+        return result
+
+    def slow():
+        started.set()
+        assert release.wait(timeout=5)
+        return table(1)
+
+    unrelated = kernel.plan("other-domain", (1,), lambda: (42,))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(kernel._waveform_table, "Square", (10,), slow)
+        try:
+            assert started.wait(timeout=5)
+            kernel._clear_waveform_cache()
+            current = kernel._waveform_table("Square", (10,), lambda: table(2))
+        finally:
+            release.set()
+        np.testing.assert_array_equal(pending.result(timeout=5), np.ones(10))
+    assert kernel._waveform_table("Square", (10,), lambda: table(3)) is current
+    assert kernel._waveform_cache_info()["Square"]["hits"] == 1
+    assert kernel._waveform_cache_info()["Square"]["misses"] == 1
+    assert kernel.plan("other-domain", (1,), lambda: None) is unrelated
+    kernel._clear_waveform_cache()
+    assert kernel._waveform_cache_info()["Square"]["currsize"] == 0
+    assert kernel.cache_info()["entries"] == 1

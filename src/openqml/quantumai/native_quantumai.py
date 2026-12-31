@@ -25,12 +25,12 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ..compute.kernel import get_compute_kernel
 from ..errors import ValidationError
 from ..ir.core import Circuit, Operation, integer
 from ..qml._archive import atomic_write, checked_npz
@@ -73,17 +73,24 @@ def _extract_tokens(text: str):
         yield "<empty>"
 
 
-@lru_cache(maxsize=16384)
 def _token_gate_spec(
     unit: str, num_qubits: int
 ) -> tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...], tuple[tuple[int, float], ...]]:
     """Use the UTF-8 length to size a sparse set of non-commuting rotations."""
     content = unit.encode("utf-8")
     digest = hashlib.blake2b(content, digest_size=32).digest()
+    return get_compute_kernel().plan(
+        "quantumai-token-rotations",
+        (digest, len(content), num_qubits),
+        lambda: _token_gate_spec_from_digest(digest, len(content), num_qubits),
+    )
+
+
+def _token_gate_spec_from_digest(digest, length, num_qubits):
     seed = int.from_bytes(digest[:8], "little")
     rng = np.random.default_rng(seed)
 
-    k_active = min(max(len(content).bit_length(), 1), num_qubits)
+    k_active = min(max(length.bit_length(), 1), num_qubits)
     # Bound the squared rotation norm independently of token length.
     angle = math.pi / math.sqrt(2 * k_active)
     wires = tuple(int(w) for w in rng.choice(num_qubits, size=k_active, replace=False))

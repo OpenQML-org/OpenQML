@@ -235,9 +235,7 @@ def test_grape_2q_unitary_and_state_exact_gradient_equivalence() -> None:
     # Unitary mode
     opt_u = GRAPEOptimizer(h0, hc, num_steps=12, total_time=2.4, target_unitary=_CNOT)
     fid_fast, grad_fast = opt_u.evaluate_fidelity_and_gradient(pulses)
-    fid_ref, grad_ref = _reference_grape_eval_expm_frechet(
-        h0, hc, pulses, dt, target_unitary=_CNOT
-    )
+    fid_ref, grad_ref = _reference_grape_eval_expm_frechet(h0, hc, pulses, dt, target_unitary=_CNOT)
     assert abs(fid_fast - fid_ref) < 1e-13
     assert float(np.max(np.abs(grad_fast - grad_ref))) < 1e-12
 
@@ -348,11 +346,24 @@ def test_grape_validation_errors() -> None:
             target_state=np.array([0.0, 1.0]),
         )
     with pytest.raises(ValidationError):
-        GRAPEOptimizer(np.array([[1.0, 1.0], [0.0, 1.0]]), [_X], num_steps=10, total_time=1.0, target_unitary=_H_GATE)
+        GRAPEOptimizer(
+            np.array([[1.0, 1.0], [0.0, 1.0]]),
+            [_X],
+            num_steps=10,
+            total_time=1.0,
+            target_unitary=_H_GATE,
+        )
     with pytest.raises(ValidationError):
         GRAPEOptimizer(_Z, [_X], num_steps=10, total_time=1.0, target_unitary=2.0 * _I2)
     with pytest.raises(ValidationError):
-        GRAPEOptimizer(_Z, [_X], num_steps=10, total_time=1.0, target_unitary=_H_GATE, amplitude_bounds=(2.0, -2.0))
+        GRAPEOptimizer(
+            _Z,
+            [_X],
+            num_steps=10,
+            total_time=1.0,
+            target_unitary=_H_GATE,
+            amplitude_bounds=(2.0, -2.0),
+        )
 
 
 # 4. Ehrenfest QuantumHamiltonianDiscovery & InverseCircuitDesigner correctness
@@ -431,3 +442,24 @@ def _median_ms(fn, repeats: int = 5) -> float:
         fn()
         samples.append((time.perf_counter() - t0) * 1e3)
     return statistics.median(samples)
+
+
+def test_inverse_pauli_tables_follow_shared_resource_policy():
+    from openqml.compute import ComputePolicy, compute_context
+    from openqml.errors import ResourceError
+    from openqml.ir.qinverse_design import _pauli_action_tables
+
+    word = "XYZ" + "I" * 10
+    with compute_context(policy=ComputePolicy(cache_bytes=1 << 20)) as kernel:
+        first = _pauli_action_tables(word)
+        assert _pauli_action_tables(word) is first
+        assert 0 < kernel.cache_info()["bytes"] <= 1 << 20
+        with compute_context(policy=ComputePolicy(cache_bytes=0)) as disabled:
+            second = _pauli_action_tables(word)
+            assert second is not first
+            for a, b in zip(first, second, strict=True):
+                np.testing.assert_array_equal(a, b)
+            assert disabled.cache_info()["entries"] == 0
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.01)):
+        with pytest.raises(ResourceError, match="Pauli tables"):
+            _pauli_action_tables(word)

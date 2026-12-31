@@ -19,7 +19,9 @@ def _haar_unitary(dim: int, rng: np.random.Generator) -> np.ndarray:
     z = (rng.standard_normal((dim, dim)) + 1j * rng.standard_normal((dim, dim))) / math.sqrt(2.0)
     q, r = np.linalg.qr(z)
     diag = np.diag(r)
-    phases = np.where(np.abs(diag) > 0.0, diag / np.where(np.abs(diag) > 0.0, np.abs(diag), 1.0), 1.0)
+    phases = np.where(
+        np.abs(diag) > 0.0, diag / np.where(np.abs(diag) > 0.0, np.abs(diag), 1.0), 1.0
+    )
     return q * phases[None, :]
 
 
@@ -102,9 +104,7 @@ def test_kak_decompose_100_random_su4_and_special_gates() -> None:
 
     u1a, u1b = _haar_unitary(2, rng), _haar_unitary(2, rng)
     u1c, u1d = _haar_unitary(2, rng), _haar_unitary(2, rng)
-    cx_mat = np.array(
-        [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=np.complex128
-    )
+    cx_mat = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=np.complex128)
     cz_mat = np.diag([1.0, 1.0, 1.0, -1.0]).astype(np.complex128)
     swap_mat = np.array(
         [[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.complex128
@@ -352,3 +352,44 @@ def test_companion_apis_mcx_mcu_pauli_report() -> None:
 
 
 # 7. Performance guardrails
+
+
+def test_clifford_t_refinement_reports_unmet_accuracy_and_admits_basis():
+    from openqml.compute import ComputePolicy, compute_context
+    from openqml.errors import ConvergenceError, ResourceError
+
+    with pytest.raises(ConvergenceError, match="did not attain"):
+        gs.synthesize_rz_clifford_t(0.19, epsilon=1e-7, basis_depth=1, max_depth=0)
+    with pytest.raises(ConvergenceError):
+        gs.solovay_kitaev_decompose(
+            gs._gate_matrix_1q("rz", (0.19,)), depth=0, epsilon=1e-7, basis_depth=1
+        )
+    # An angle near a Clifford+T grid point is not exact at tighter tolerance.
+    with pytest.raises(ConvergenceError):
+        gs.synthesize_rz_clifford_t(math.pi / 4 + 5e-13, epsilon=1e-14, max_depth=0)
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.001)):
+        with pytest.raises(ResourceError, match="basis search"):
+            gs.solovay_kitaev_decompose(np.eye(2), depth=0, basis_depth=10)
+    with pytest.raises(ResourceError, match="refinement"):
+        gs.solovay_kitaev_decompose(np.eye(2), depth=10**10, basis_depth=1)
+
+
+def test_clifford_t_large_angle_precision_and_shared_cache():
+    from openqml.compute import ComputePolicy, compute_context
+
+    angle = 1e16
+    with compute_context(policy=ComputePolicy(cache_bytes=8 * 2**20)) as kernel:
+        first = gs.synthesize_rz_clifford_t(angle, epsilon=0.02)
+        assert gs.synthesize_rz_clifford_t(angle, epsilon=0.02) is first
+        target = gs._gate_matrix_1q("rz", (angle,))
+        assert _unitary_error_up_to_phase(target, gs.circuit_to_unitary(first)) <= 0.02
+        table, _ = gs._build_sk_basic_net(10)
+        assert not table.flags.writeable
+        assert gs._build_sk_basic_net(10)[0] is table
+        assert kernel.cache_info()["bytes"] <= 8 * 2**20
+        with compute_context(policy=ComputePolicy(cache_bytes=0)) as disabled:
+            a = gs.synthesize_rz_clifford_t(angle, epsilon=0.02)
+            b = gs.synthesize_rz_clifford_t(angle, epsilon=0.02)
+            assert a is not b and a is not first
+            assert a.operations == b.operations == first.operations
+            assert disabled.cache_info()["entries"] == 0

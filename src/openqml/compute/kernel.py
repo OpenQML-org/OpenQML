@@ -385,6 +385,7 @@ def _einsum_shape(equation, shapes, plans=None):
 _HOST_TABLE_NAMESPACE = object()
 _EXECUTION_PLAN_NAMESPACE = object()
 _DIRECT_PLAN_LOOKUP = object()
+_WAVEFORM_CACHE_SCOPES = ("GaussianDRAG", "CosineTapered", "Square")
 
 
 def _host_table_size(value):
@@ -478,6 +479,7 @@ class _PlanCache(SingleFlightCache):
             policy.cache_entries,
             max_bytes,
             lambda key, value: _plan_entry_size(key, value, max_bytes),
+            scopes=_WAVEFORM_CACHE_SCOPES,
         )
 
     def get_direct(self, key, build):
@@ -1022,6 +1024,17 @@ class ComputeKernel:
     def _host_table(self, namespace, key, build):
         """Reuse read-only CPU index/phase tables within the same metadata budget."""
         return self._plans.get((_HOST_TABLE_NAMESPACE, namespace, key), build)
+
+    def _waveform_table(self, scope, key, build):
+        return self._plans.get_scoped(
+            scope, (_HOST_TABLE_NAMESPACE, ("pulse-waveform", scope), key), build
+        )
+
+    def _waveform_cache_info(self):
+        return {scope: self._plans.scope_info(scope) for scope in _WAVEFORM_CACHE_SCOPES}
+
+    def _clear_waveform_cache(self):
+        self._plans.clear_scopes(_WAVEFORM_CACHE_SCOPES)
 
     def _execution_plan(self, namespace, key, build):
         """Cache only admitted structural execution graphs under the shared ceiling."""

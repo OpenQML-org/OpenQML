@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import cmath
-import functools
 import math
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -13,7 +12,8 @@ from typing import Literal
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..compute.kernel import get_compute_kernel, resolve_memory_budget_bytes
+from ..errors import ResourceError, ValidationError
 from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, Circuit, Operation
 from ..ir.parameters import Expression
 from ..sim.dense import statevector
@@ -123,8 +123,15 @@ def _normalize_per_qubit_float(
     return {q: scalar for q in range(num_qubits)}
 
 
-@functools.lru_cache(maxsize=512)
-def _cached_gaussian_drag_template(
+def _cached_gaussian_drag_template(n_samples, sigma_samples):
+    return get_compute_kernel()._waveform_table(
+        "GaussianDRAG",
+        (n_samples, sigma_samples),
+        lambda: _build_gaussian_drag_template(n_samples, sigma_samples),
+    )
+
+
+def _build_gaussian_drag_template(
     n_samples: int,
     sigma_samples: float,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -139,8 +146,15 @@ def _cached_gaussian_drag_template(
     return gauss, deriv
 
 
-@functools.lru_cache(maxsize=512)
-def _cached_cosine_tapered_template(
+def _cached_cosine_tapered_template(n_samples, risefall_samples):
+    return get_compute_kernel()._waveform_table(
+        "CosineTapered",
+        (n_samples, risefall_samples),
+        lambda: _build_cosine_tapered_template(n_samples, risefall_samples),
+    )
+
+
+def _build_cosine_tapered_template(
     n_samples: int,
     risefall_samples: float,
 ) -> np.ndarray:
@@ -158,8 +172,13 @@ def _cached_cosine_tapered_template(
     return env
 
 
-@functools.lru_cache(maxsize=256)
-def _cached_square_template(n_samples: int) -> np.ndarray:
+def _cached_square_template(n_samples):
+    return get_compute_kernel()._waveform_table(
+        "Square", (n_samples,), lambda: _build_square_template(n_samples)
+    )
+
+
+def _build_square_template(n_samples: int) -> np.ndarray:
     """Return cached read-only unit square envelope."""
     env = np.ones(n_samples, dtype=np.float64)
     env.setflags(write=False)
@@ -167,28 +186,35 @@ def _cached_square_template(n_samples: int) -> np.ndarray:
 
 
 def clear_waveform_cache() -> None:
-    """Clear all cached normalized pulse envelope templates."""
-    _cached_gaussian_drag_template.cache_clear()
-    _cached_cosine_tapered_template.cache_clear()
-    _cached_square_template.cache_clear()
+    """Clear the active compute kernel's normalized pulse templates only."""
+    get_compute_kernel()._clear_waveform_cache()
 
 
 def waveform_cache_info() -> dict[str, dict[str, int | None]]:
-    """Return cache hit/miss statistics for normalized envelope templates."""
-    out: dict[str, dict[str, int | None]] = {}
-    for label, fn in (
-        ("GaussianDRAG", _cached_gaussian_drag_template),
-        ("CosineTapered", _cached_cosine_tapered_template),
-        ("Square", _cached_square_template),
-    ):
-        info = fn.cache_info()
-        out[label] = {
-            "hits": info.hits,
-            "misses": info.misses,
-            "maxsize": info.maxsize,
-            "currsize": info.currsize,
-        }
-    return out
+    """Return per-envelope statistics within the active shared cache budget."""
+    return get_compute_kernel()._waveform_cache_info()
+
+
+def _sample_count(duration, dt):
+    samples = duration / dt
+    if not math.isfinite(samples):
+        raise ResourceError("Pulse sampling grid exceeds addressable workspace.")
+    return int(round(samples))
+
+
+def _waveform_workspace(inst, n_samples):
+    # Complex output plus the peak simultaneously live float64 envelope
+    # arrays/temporaries. Cached templates still occupy host memory.
+    if inst.envelope == "GaussianDRAG":
+        return 64 * n_samples
+    if inst.envelope == "CosineTapered":
+        return 48 * n_samples
+    return 24 * n_samples
+
+
+def _check_waveform_workspace(required, budget):
+    if required > budget or required > np.iinfo(np.intp).max:
+        raise ResourceError("Pulse waveform samples exceed the working-memory budget.")
 
 
 def synthesize_instruction_waveform(
@@ -196,15 +222,22 @@ def synthesize_instruction_waveform(
     *,
     dt_ns: float = 0.25,
     frame_phase: float = 0.0,
+    max_memory_mb: float | None = None,
 ) -> np.ndarray:
-    """Synthesize complex IQ waveform samples for a single pulse instruction."""
+    """Synthesize complex IQ samples under the active or explicit workspace budget."""
     dt = _validate_positive_float(dt_ns, "dt_ns")
     if inst.envelope == "FrameChange" or inst.duration_ns <= 0.0:
         return np.empty(0, dtype=np.complex128)
-    n_samples = int(round(inst.duration_ns / dt))
+    n_samples = _sample_count(inst.duration_ns, dt)
     if n_samples <= 0:
         return np.empty(0, dtype=np.complex128)
+    _check_waveform_workspace(
+        _waveform_workspace(inst, n_samples), resolve_memory_budget_bytes(max_memory_mb)
+    )
+    return _render_waveform(inst, dt, frame_phase, n_samples)
 
+
+def _render_waveform(inst, dt, frame_phase, n_samples):
     params = inst.params
     amp = params.get("amp", 0.0)
     phase = params.get("phase", 0.0) + frame_phase
@@ -759,22 +792,32 @@ class PulseSchedule:
         *,
         dt_ns: float = 0.25,
         apply_virtual_z: bool = True,
+        max_memory_mb: float | None = None,
     ) -> dict[str, np.ndarray]:
-        """Synthesize per-channel complex IQ waveforms with cached templates and O(G) frame
-        tracking.
-        """
+        """Synthesize per-channel IQ samples, admitting resident output and pulse workspace."""
         dt = _validate_positive_float(dt_ns, "dt_ns")
         if not self.instructions:
             return {}
-        total_dur = self.total_duration_ns
-        total_samples = int(round(total_dur / dt))
+        total_samples = _sample_count(self.total_duration_ns, dt)
         channels = self.channels()
-        buffers: dict[str, np.ndarray] = {
-            ch: np.zeros(total_samples, dtype=np.complex128) for ch in channels
-        }
-        frame_phases: dict[str, float] = {ch: 0.0 for ch in channels}
+        budget = resolve_memory_budget_bytes(max_memory_mb)
+        output_bytes = total_samples * len(channels) * np.dtype(np.complex128).itemsize
+        _check_waveform_workspace(output_bytes, budget)
 
-        # Process instructions in chronological order per channel for exact virtual-Z tracking
+        # Count the original pulse samples, not just the clipped output slice.
+        # Rounding start and duration independently can overshoot the grid by
+        # one sample. Clipping must not change the shape of the pulse itself.
+        scratch = 0
+        for inst in self.instructions:
+            if inst.envelope == "FrameChange":
+                continue
+            if _sample_count(inst.start_ns, dt) < total_samples:
+                scratch = max(
+                    scratch, _waveform_workspace(inst, _sample_count(inst.duration_ns, dt))
+                )
+        _check_waveform_workspace(output_bytes + scratch, budget)
+        buffers = {ch: np.zeros(total_samples, dtype=np.complex128) for ch in channels}
+        frame_phases = {ch: 0.0 for ch in channels}
         ordered = sorted(
             range(len(self.instructions)),
             key=lambda i: (
@@ -783,55 +826,22 @@ class PulseSchedule:
                 i,
             ),
         )
-        inv_dt = 1.0 / dt
-        insts = self.instructions
         for idx in ordered:
-            inst = insts[idx]
+            inst = self.instructions[idx]
             ch = inst.channel
-            env_kind = inst.envelope
-            if env_kind == "FrameChange":
+            if inst.envelope == "FrameChange":
                 if apply_virtual_z:
                     frame_phases[ch] += inst.params.get("phase", 0.0)
                 continue
-            if inst.duration_ns <= 0.0:
+            start = _sample_count(inst.start_ns, dt)
+            count = _sample_count(inst.duration_ns, dt)
+            length = min(count, total_samples - start)
+            if length <= 0:
                 continue
-            n_samples = int(round(inst.duration_ns * inv_dt))
-            if n_samples <= 0:
-                continue
-            start_idx = int(round(inst.start_ns * inv_dt))
-            end_idx = start_idx + n_samples
-            if end_idx > total_samples:
-                n_samples = total_samples - start_idx
-                if n_samples <= 0:
-                    continue
-                end_idx = total_samples
-
-            params = inst.params
-            amp = params.get("amp", 0.0)
-            phase = params.get("phase", 0.0) + (frame_phases[ch] if apply_virtual_z else 0.0)
-            scale = amp * cmath.exp(1.0j * phase)
-            buf = buffers[ch]
-
-            if env_kind == "GaussianDRAG":
-                sigma_ns = params.get("sigma_ns", inst.duration_ns * 0.25)
-                sigma_samples = max(sigma_ns * inv_dt, 1e-9)
-                beta = params.get("beta", 0.0)
-                gauss, deriv = _cached_gaussian_drag_template(n_samples, sigma_samples)
-                if beta == 0.0:
-                    buf[start_idx:end_idx] += scale * gauss
-                else:
-                    buf[start_idx:end_idx] += scale * gauss + (1.0j * beta * scale) * deriv
-            elif env_kind == "CosineTapered":
-                rf_ns = params.get("risefall_ns", min(0.15 * inst.duration_ns, 30.0))
-                rf_samples = max(rf_ns * inv_dt, 0.0)
-                base = _cached_cosine_tapered_template(n_samples, rf_samples)
-                buf[start_idx:end_idx] += scale * base
-            elif env_kind in ("Square", "Acquire"):
-                base = _cached_square_template(n_samples)
-                buf[start_idx:end_idx] += scale * base
-            else:
-                raise ValidationError(f"Unsupported pulse envelope {env_kind!r}.")
-
+            values = _render_waveform(inst, dt, frame_phases[ch], count)
+            buffers[ch][start : start + length] += values[:length]
+            # Do not keep the preceding pulse alive during the next render.
+            del values
         return buffers
 
     def to_openpulse_qasm(self) -> str:
@@ -1209,16 +1219,21 @@ def _emit_1q_zyz(
         append(_fast_1p_op("rz", q, phi))
 
 
-@functools.lru_cache(maxsize=2048)
 def _cached_fixed_ops(basis: NativeBasis, gate_name: str, q: int) -> tuple[Operation, ...]:
-    template = _FIXED_NATIVE_TEMPLATES[basis][gate_name]
-    q_tup = (q,)
-    return tuple(Operation(gname, q_tup, params) for gname, params in template)
+    return get_compute_kernel().plan(
+        "pulse-fixed-ops",
+        (basis, gate_name, q),
+        lambda: tuple(
+            Operation(gname, (q,), params)
+            for gname, params in _FIXED_NATIVE_TEMPLATES[basis][gate_name]
+        ),
+    )
 
 
-@functools.lru_cache(maxsize=2048)
 def _cached_0p_op(gate_name: str, qubits: tuple[int, ...]) -> Operation:
-    return Operation(gate_name, qubits)
+    return get_compute_kernel().plan(
+        "pulse-fixed-gate", (gate_name, qubits), lambda: Operation(gate_name, qubits)
+    )
 
 
 def _fast_1p_op(gate_name: str, q: int, angle: float) -> Operation:

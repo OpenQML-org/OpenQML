@@ -100,7 +100,9 @@ def _naive_synthesize_waveforms(
                 buf[s0 + k] += scale * complex(g, beta * dg)
         elif inst.envelope == "CosineTapered":
             rf = min(
-                max(inst.params.get("risefall_ns", min(0.15 * inst.duration_ns, 30.0)) / dt_ns, 0.0),
+                max(
+                    inst.params.get("risefall_ns", min(0.15 * inst.duration_ns, 30.0)) / dt_ns, 0.0
+                ),
                 0.5 * n_s,
             )
             n_edge = int(math.floor(rf)) if rf > 0.0 else 0
@@ -118,7 +120,9 @@ def _naive_synthesize_waveforms(
     return bufs
 
 
-def _statevector_equal_up_to_phase(psi_a: np.ndarray, psi_b: np.ndarray, atol: float = 1e-13) -> bool:
+def _statevector_equal_up_to_phase(
+    psi_a: np.ndarray, psi_b: np.ndarray, atol: float = 1e-13
+) -> bool:
     overlap = np.vdot(psi_a, psi_b)
     if abs(overlap) < 1e-15:
         return False
@@ -328,8 +332,18 @@ def test_asap_vs_alap_scheduling_and_barriers() -> None:
 
 def test_vectorized_overlap_and_amplitude_clip_validation() -> None:
     insts = (
-        PulseInstruction("d0", 0.0, 35.0, "GaussianDRAG", {"amp": 0.5, "sigma_ns": 8.75, "beta": 0.5}, (0,), "x"),
-        PulseInstruction("d0", 20.0, 35.0, "GaussianDRAG", {"amp": 1.25, "sigma_ns": 8.75, "beta": 0.5}, (0,), "x"),
+        PulseInstruction(
+            "d0", 0.0, 35.0, "GaussianDRAG", {"amp": 0.5, "sigma_ns": 8.75, "beta": 0.5}, (0,), "x"
+        ),
+        PulseInstruction(
+            "d0",
+            20.0,
+            35.0,
+            "GaussianDRAG",
+            {"amp": 1.25, "sigma_ns": 8.75, "beta": 0.5},
+            (0,),
+            "x",
+        ),
         PulseInstruction("d1", 0.0, 35.0, "Square", {"amp": -1.10}, (1,), "reset"),
     )
     sched = PulseSchedule(instructions=insts, num_qubits=2)
@@ -388,3 +402,64 @@ def test_performance_compilation_and_waveform_synthesis_benchmark() -> None:
     for ch in wf_ref:
         assert float(np.max(np.abs(wf_ref[ch] - wf_fast[ch]))) < 1e-13
     assert statistics.median(fast_times) < statistics.median(naive_times)
+
+
+def test_waveform_cache_shares_policy_and_clears_only_templates():
+    from openqml.compute import ComputePolicy, compute_context
+
+    inst = PulseInstruction("d0", 0.0, 64.0, "Square", {"amp": 0.7})
+    with compute_context(policy=ComputePolicy(cache_bytes=4096, cache_entries=4)) as kernel:
+        sentinel = kernel.plan("other", (1,), lambda: ("retained",))
+        expected = synthesize_instruction_waveform(inst, dt_ns=1.0)
+        np.testing.assert_allclose(synthesize_instruction_waveform(inst, dt_ns=1.0), expected)
+        stats = waveform_cache_info()["Square"]
+        assert stats["hits"] == 1 and stats["currsize"] == 1
+        assert 0 < stats["bytes"] <= kernel.cache_info()["bytes"] <= 4096
+        # A legal large waveform is executed, but its shape cannot fit the LRU.
+        wide = PulseInstruction("d0", 0.0, 2048.0, "Square", {"amp": 0.2})
+        np.testing.assert_allclose(synthesize_instruction_waveform(wide, dt_ns=1.0), 0.2)
+        assert waveform_cache_info()["Square"]["currsize"] == 1
+        with compute_context(policy=ComputePolicy(cache_bytes=0)) as disabled:
+            np.testing.assert_allclose(synthesize_instruction_waveform(inst, dt_ns=1.0), expected)
+            assert waveform_cache_info()["Square"]["currsize"] == 0
+            assert disabled.cache_info()["entries"] == 0
+        clear_waveform_cache()
+        assert all(row["currsize"] == row["hits"] == 0 for row in waveform_cache_info().values())
+        assert kernel.plan("other", (1,), lambda: None) is sentinel
+        assert kernel.cache_info()["entries"] == 1
+
+
+def test_pulse_grid_clipping_does_not_rescale_envelope():
+    inst = PulseInstruction("d0", 0.6, 2.6, "GaussianDRAG", {"amp": 0.8, "beta": 0.4})
+    schedule = PulseSchedule((inst,), 1)
+    standalone = synthesize_instruction_waveform(inst, dt_ns=1.0)
+    assert standalone.shape == (3,)
+    actual = schedule.synthesize_waveforms(dt_ns=1.0)["d0"]
+    assert actual.shape == (3,)
+    np.testing.assert_allclose(actual, np.r_[0j, standalone[:2]], atol=1e-13)
+
+
+def test_waveform_allocation_admission_precedes_render_and_schedule_buffers(monkeypatch):
+    from openqml.compute import ComputePolicy, compute_context
+    from openqml.errors import ResourceError
+    from openqml.interop import pulse_lowering as pulse
+
+    inst = PulseInstruction("d0", 0.0, 100.0, "GaussianDRAG", {"amp": 0.7})
+    schedule = PulseSchedule((inst,), 1)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Rejected waveform must not allocate or render.")
+
+    monkeypatch.setattr(pulse, "_render_waveform", forbidden)
+    # Output alone fits, but the pulse construction workspace does not.
+    with pytest.raises(ResourceError, match="working-memory"):
+        synthesize_instruction_waveform(inst, dt_ns=1.0, max_memory_mb=0.002)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pulse.np, "zeros", forbidden)
+        with pytest.raises(ResourceError, match="working-memory"):
+            schedule.synthesize_waveforms(dt_ns=1.0, max_memory_mb=0.002)
+    with compute_context(policy=ComputePolicy(max_memory_mb=0.002)):
+        with pytest.raises(ResourceError):
+            synthesize_instruction_waveform(inst, dt_ns=1.0, max_memory_mb=1.0)
+    with pytest.raises(ResourceError, match="sampling grid"):
+        synthesize_instruction_waveform(inst, dt_ns=1e-320)

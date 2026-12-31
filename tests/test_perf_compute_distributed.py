@@ -375,3 +375,18 @@ def test_perf_plan_graph_and_layout_cache_speed():
         _layouts(*args)
     per_call_us = (time.perf_counter() - t0) * 1e6 / 2000.0
     assert per_call_us < 20.0, f"_layouts cache regression: {per_call_us:.2f} us/call"
+
+
+def test_layout_candidates_share_compute_policy():
+    from openqml.compute import ComputePolicy, compute_context
+
+    args = ((0, 1, 2), (2, 3, 4), (2,), (0, None), (None, 3), 2, 10)
+    with compute_context(policy=ComputePolicy(cache_bytes=16384)) as kernel:
+        first = _layouts(*args)
+        assert _layouts(*args) is first
+        assert kernel.cache_info()["entries"] == 1
+        with compute_context(policy=ComputePolicy(cache_bytes=0)) as disabled:
+            second = _layouts(*args)
+            assert second == first and second is not first
+            assert disabled.cache_info()["entries"] == 0
+        assert _layouts(*args) is first
