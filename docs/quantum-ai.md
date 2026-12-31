@@ -182,6 +182,18 @@ trained, report = program.fit_local_records(
 state = trained.evolve_lpdo(input_state, max_memory_mb=memory_mb)
 ```
 
+For full-register supervision, use `fit_state_records` or
+`fit_records(backend="lpdo")` with MPS/LPDO input-target pairs. Targets
+follow the declared output register order. The objective is half the squared
+Hilbert–Schmidt norm of the complete density-operator difference; it can
+distinguish global correlations that local reduced states do not identify.
+The same local Stinespring shifts differentiate the global overlap objective.
+Each shifted state is contracted and released before the next. No dense
+residual is formed. This objective can become insensitive for highly mixed
+large-register states with very small purity, and near identical states
+floating-point cancellation limits resolution. The report distinguishes
+`global_state` and `local_state` objective scopes.
+
 Two LPDOs of equal width also support `hilbert_schmidt_overlap`, `purity`,
 and `bures_distance_bounds` using local density transfer contractions.
 The latter brackets the Bures chord distance using the Hilbert–Schmidt

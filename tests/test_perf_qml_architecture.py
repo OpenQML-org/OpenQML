@@ -410,3 +410,49 @@ def test_linear_scaling_and_perf_budget():
     dt_arch = time.perf_counter() - t2
     assert dt_arch < 0.25
     assert len(arch.cells) == 200
+
+
+def test_generalized_quantum_activation_readouts_and_topology():
+    from openqml import QuantumActivationPlan, QuantumCellSpec
+    from openqml.errors import ResourceError, ValidationError
+    from openqml.sim.dense import expectation
+
+    original = QuantumActivationPlan(depth=2, num_outputs=3)
+    assert original.num_qubits == 1 and len(original.spec.circuit.operations) == 6
+    assert tuple(o.paulis for o in original.spec.observables) == ("X", "Y", "Z")
+    assert original.initialization_values == (
+        (0, 1.0),
+        (2, 1.0),
+        (4, 1.0),
+        (6, 2.0),
+        (8, 2.0),
+        (10, 2.0),
+    )
+    auto = QuantumActivationPlan(depth=1, num_outputs=10)
+    assert auto.num_qubits == 4 and len(auto.spec.observables) == 10
+    plan = QuantumActivationPlan(
+        depth=2,
+        num_outputs=15,
+        num_qubits=2,
+        entangling_edges=((1, 0),),
+        initial_frequencies=(0.25, 3.0),
+        max_memory_mb=8,
+    )
+    assert len(plan.spec.circuit.operations) == 14
+    assert len(plan.spec.weight_parameters) == 24
+    assert len(set(o.sites for o in plan.spec.observables)) == 15
+    assert len(plan.spec.observables[-1].sites) == 2
+    assert plan.initialization_values[:6] == tuple((i, 0.25) for i in range(0, 12, 2))
+    bind = {name: 0.3 for name in plan.spec.circuit.parameters}
+    readouts = np.array([expectation(plan.spec.circuit, o, bind) for o in plan.spec.observables])
+    assert readouts.shape == (15,) and np.max(np.abs(readouts)) <= 1 + 1e-12
+    # The complete nonidentity Pauli basis of a normalized 2q pure state.
+    assert np.sum(readouts**2) == pytest.approx(3.0, abs=2e-12)
+    cell = QuantumCellSpec(kind="activation", num_qubits=3, num_outputs=20, depth=1).compile()
+    assert cell.spec.circuit.num_qubits == 3 and len(cell.spec.observables) == 20
+    with pytest.raises(ValidationError, match="Pauli basis"):
+        QuantumActivationPlan(num_qubits=2, num_outputs=16)
+    with pytest.raises(ValidationError, match="max_operations"):
+        QuantumActivationPlan(num_qubits=2, num_outputs=5, depth=2, max_operations=13)
+    with pytest.raises(ResourceError, match="memory budget"):
+        QuantumActivationPlan(num_qubits=1000, num_outputs=3000, max_memory_mb=0.01)

@@ -386,9 +386,21 @@ It exports OpenQASM 3.
 
 ### Exact circuit cutting
 
-`UniversalHybridBridge.cut_and_evaluate` streams the six-term quasiprobability
-decomposition per cross-partition CX or CZ. Set `max_subcircuit_pairs` to
-bound the exponential enumeration and `max_memory_mb` to bound the partition
-state workspace. Use `verify=False` to reconstruct the observable without a
-full-system state calculation; the exact reference and absolute error fields
-then return `None`. The number of cuts is not capped separately.
+`UniversalHybridBridge.cut_and_evaluate` streams exact bipartition contractions
+for scalar or batched parameter bindings and multiple Pauli observables. CX,
+CZ and RZZ use the common six-term gate-cut decomposition. Other crossing
+unitaries use an operator-Schmidt decomposition on the ordered local wire
+groups. The latter contracts Hermitian linear maps, which need not be physical
+quantum subcircuits: `sampling_overhead_gamma` is then `None` for that
+parameter point. The separate `expansion_coefficient_l1` is a numerical
+coefficient norm, not a hardware shot-overhead estimate.
+
+Set `max_subcircuit_pairs` to bound the total exponential enumeration across
+the batch, and `max_memory_mb` to bound partition workspace and matrix
+factorizations. The number of cut terms depends on each local operator's
+Schmidt rank; no singular-value threshold silently discards weak interactions.
+Local readouts are reused across observables. Use `verify=False` to avoid
+full-system verification. The exact reference and absolute error fields then
+return `None`. The number of cuts is not capped separately. For hardware
+subcircuit export and sampling, use `CircuitCutter` with its physical
+decomposition support.

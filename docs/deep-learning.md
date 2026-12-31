@@ -140,6 +140,20 @@ Supported `OperatorSpec` compositions (see [model interfaces](models.md)):
 - **Attention**
 - **Graph**
 
+### Multi-qubit activation cells
+
+`QuantumActivationPlan` accepts a scalar input and trainable rotation
+frequencies across an explicit or automatically sized qubit register.
+Readouts include X/Y/Z on individual sites followed by Pauli correlations in
+increasing support size. The explicit register admits up to its complete
+nonidentity Pauli basis. Default sizing keeps the requested readouts local.
+Supply `entangling_edges` to choose connectivity (an empty tuple disables
+entanglers) and `initial_frequencies` to initialize each reuploading layer.
+The operation and memory budgets account for the resulting gates and
+observable metadata. `QuantumCellSpec(kind="activation")` uses its declared
+register and readout dimensions; existing one-qubit plans keep their original
+rotation and readout order.
+
 ### Depth and resource profiling
 
 `HybridArchitecture.depth` sets the allocated hybrid block count. `QuantumCellSpec.depth` sets the internal quantum circuit depth inside a cell. These two capacity controls are independent.

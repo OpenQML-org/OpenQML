@@ -1,4 +1,4 @@
-"""Named-qubit process execution and local state fitting through LPDO contractions."""
+"""Named-qubit process execution and structured state fitting through LPDO contractions."""
 
 from __future__ import annotations
 
@@ -128,8 +128,8 @@ class _LPDOProgram:
                 state.apply_kraus(wires, matrices)
         return state
 
-    def ordered(self, source):
-        state = self.run(source)
+    def ordered(self, source, operators=None, *, override=None, restore_budget=True):
+        state = self.run(source, operators, override=override)
         # Relabeling at each stage is free. Only the public output order may
         # require physical swaps; local readout can contract mapped sites directly.
         current = list(range(self.width))
@@ -142,9 +142,10 @@ class _LPDOProgram:
             displaced = current[target]
             current[target], current[position] = desired, displaced
             inverse[desired], inverse[displaced] = target, position
-        state._budget = (
-            min(self.budget, source._budget) if isinstance(source, LPDOState) else self.budget
-        )
+        if restore_budget:
+            state._budget = (
+                min(self.budget, source._budget) if isinstance(source, LPDOState) else self.budget
+            )
         return state
 
     def readout_wires(self, registers):
@@ -212,18 +213,26 @@ class _LocalTraining:
         initial = tuple(program._nodes[g[0]].operators for g in self.groups)
         self.index = {i: g for g, group in enumerate(self.groups) for i in group}
         self.execution = _LPDOProgram(program, **options)
-        self.names, self.wires = self.execution.readout_wires(registers)
-        if not dense_fits(2 * len(self.wires), self.execution.budget, copies=16):
-            raise ResourceError("Local target density exceeds the training memory budget.")
-        self.dim = 1 << len(self.wires)
-        # Each shift uses a local Stinespring matrix and a reduced readout.
-        # No parameter allocation scales with the number of spectator qubits.
+        self.global_target = registers is None
+        if self.global_target:
+            self.names = tuple(name for name, _ in program.output_registers)
+            self.wires = None
+            self.dim = None
+            target_workspace = 0
+        else:
+            self.names, self.wires = self.execution.readout_wires(registers)
+            if not dense_fits(2 * len(self.wires), self.execution.budget, copies=16):
+                raise ResourceError("Local target density exceeds the training memory budget.")
+            self.dim = 1 << len(self.wires)
+            target_workspace = 256 * self.dim**2
+        # Stinespring gradients are local. Global targets use only resident
+        # LPDO cores and bond-dependent overlap workspaces.
         fixed = (
             16 * program._operator_bytes
             + 256 * sum((w.shape[0] * w.shape[1]) ** 2 for w in initial)
-            + 256 * self.dim**2
+            + target_workspace
         )
-        require_bytes(fixed, self.execution.budget, "LPDO local channel training")
+        require_bytes(fixed, self.execution.budget, "LPDO structured channel training")
         self.execution.reserved += fixed
         self.weights = tuple(w.copy() for w in initial)
         self.signature = None
@@ -237,11 +246,104 @@ class _LocalTraining:
         )
 
     def evaluate(self, source, operators, override=None):
-        state = self.execution.run(source, operators, override=override)
+        if self.global_target:
+            state = self.execution.ordered(
+                source, operators, override=override, restore_budget=False
+            )
+        else:
+            state = self.execution.run(source, operators, override=override)
         prior = source.discarded_weight if isinstance(source, LPDOState) else 0.0
         self.max_loss = max(self.max_loss, max(0.0, state.discarded_weight - prior))
         self.evaluations += 1
-        return state.reduced_density_matrix(self.wires)
+        return state if self.global_target else state.reduced_density_matrix(self.wires)
+
+    @staticmethod
+    def _fingerprint(digest, arrays):
+        for a in arrays:
+            digest.update(str((a.shape, a.dtype.str)).encode())
+            digest.update(np.ascontiguousarray(a))
+
+    def _global_record(self, source, target, operators, gradients, weights, digest, cores):
+        execution = self.execution
+        target_cores = execution._sites(target)
+        original_reserve = execution.reserved
+        original_budget = execution.budget
+        if isinstance(target, LPDOState):
+            execution.budget = min(execution.budget, target._budget)
+        execution.reserved += state_bytes(target_cores)
+        try:
+            require_bytes(
+                execution.reserved + 2 * state_bytes(cores),
+                execution.budget,
+                "LPDO global training records",
+            )
+            self._fingerprint(digest, (*cores, *target_cores))
+            # The target is in the declared output register order. Keep a
+            # separate immutable reference to its purified representation.
+            if isinstance(target, TensorTrainState):
+                available = execution.budget - execution.reserved - state_bytes(cores)
+                require_bytes(1024 * execution.width, available, "LPDO target conversion")
+                target = LPDOState.from_mps(
+                    target,
+                    max_memory_mb=available / 2**20,
+                    factorization_device="cpu" if execution.device is None else execution.device,
+                )
+                execution.reserved += state_bytes(target.tensors)
+            else:
+                target = copy.copy(target)
+                target._budget = execution.budget
+            rho = self.evaluate(source, operators)
+            target._budget = min(target._budget, rho._budget)
+            pp, tt, pt = rho.purity(), target.purity(), rho.hilbert_schmidt_overlap(target)
+            loss = math.fsum((pp, tt, -2 * pt)) / 2
+            # Cancellation near identical states can yield a negative value
+            # consistent with floating-point rounding. Do not mask larger errors.
+            scale = max(pp, tt, pt, np.finfo(float).tiny)
+            if loss < -64 * execution.width * np.finfo(float).eps * scale:
+                raise NumericalError("LPDO global Hilbert-Schmidt loss became negative.")
+            if gradients is None:
+                return max(0.0, loss)
+            execution.reserved += state_bytes(rho.tensors)
+
+            def linear_value(shifted):
+                return rho.hilbert_schmidt_overlap(shifted) - target.hilbert_schmidt_overlap(
+                    shifted
+                )
+
+            for stage, group in self.index.items():
+
+                def response(plus, minus, stage=stage):
+                    # The two shifted states never coexist. Differentiate the
+                    # linearized loss, not the squared shifted losses.
+                    a = linear_value(self.evaluate(source, operators, (stage, plus)))
+                    b = linear_value(self.evaluate(source, operators, (stage, minus)))
+                    return (a - b) / 2
+
+                gradients[group] += _projector_gradient(weights[group], response)
+            return max(0.0, loss)
+        finally:
+            execution.reserved = original_reserve
+            execution.budget = original_budget
+
+    def _local_record(self, source, target, operators, gradients, weights, digest, cores):
+        require_bytes(
+            self.execution.reserved + 2 * state_bytes(cores),
+            self.execution.budget,
+            "LPDO local training records",
+        )
+        target = _density(target, self.dim)
+        self._fingerprint(digest, (*cores, target))
+        residual = self.evaluate(source, operators) - target
+        if gradients is not None:
+            for stage, group in self.index.items():
+
+                def response(plus, minus, stage=stage):
+                    a = self.evaluate(source, operators, (stage, plus))
+                    b = self.evaluate(source, operators, (stage, minus))
+                    return float(np.vdot(residual, a - b).real) / 2
+
+                gradients[group] += _projector_gradient(weights[group], response)
+        return float(np.vdot(residual, residual).real) / 2
 
     def objective(self, weights, *, differentiate):
         operators = self.operators(weights)
@@ -252,44 +354,26 @@ class _LocalTraining:
         )
         count, loss = 0, 0.0
         digest = hashlib.sha256()
+        record_objective = self._global_record if self.global_target else self._local_record
         for record in self.records():
             try:
                 source, target = record
             except (TypeError, ValueError) as exc:
                 raise ValidationError(
-                    "Each record must contain a structured input and local target."
+                    "Each record must contain a structured input and target."
                 ) from exc
             cores = self.execution._sites(source)
-            require_bytes(
-                self.execution.reserved + 2 * state_bytes(cores),
-                self.execution.budget,
-                "LPDO local training records",
-            )
-            target = _density(target, self.dim)
-            for a in (*cores, target):
-                digest.update(str((a.shape, a.dtype.str)).encode())
-                digest.update(np.ascontiguousarray(a))
-            residual = self.evaluate(source, operators) - target
-            loss += float(np.vdot(residual, residual).real) / 2
-            if differentiate:
-                for stage, group in self.index.items():
-
-                    def response(plus, minus, source=source, stage=stage, residual=residual):
-                        a = self.evaluate(source, operators, (stage, plus))
-                        b = self.evaluate(source, operators, (stage, minus))
-                        return float(np.vdot(residual, a - b).real) / 2
-
-                    gradients[group] += _projector_gradient(weights[group], response)
+            loss += record_objective(source, target, operators, gradients, weights, digest, cores)
             count += 1
         if not count:
-            raise ValidationError("Provide nonempty local state training records.")
+            raise ValidationError("Provide nonempty quantum state training records.")
         signature = digest.digest()
         if self.signature is not None and (signature != self.signature or count != self.samples):
             raise ValidationError("Training records changed between optimization passes.")
         self.signature, self.samples = signature, count
         loss /= count
         if not math.isfinite(loss):
-            raise NumericalError("Non-finite LPDO local channel training loss.")
+            raise NumericalError("Non-finite LPDO structured channel training loss.")
         return loss, None if gradients is None else tuple(g / count for g in gradients)
 
     def trained_program(self, weights):
@@ -372,5 +456,6 @@ def fit_local_records(
         model.names,
         model.max_loss,
         model.evaluations,
+        "global_state" if model.global_target else "local_state",
     )
     return model.trained_program(weights), report

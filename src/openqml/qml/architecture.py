@@ -512,7 +512,13 @@ def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
     if kind == "activation":
         from .activations import QuantumActivationPlan
 
-        return QuantumActivationPlan(spec.depth, spec.num_outputs, limit)
+        return QuantumActivationPlan(
+            spec.depth,
+            spec.num_outputs,
+            limit,
+            num_qubits=spec.num_qubits,
+            max_memory_mb=effective_max_memory_mb,
+        )
     if kind == "memory":
         from .channels import QuantumChannelPlan
 
@@ -663,8 +669,8 @@ class QuantumCellSpec:
         _obj_setattr(self, "max_operations", mo)
         _obj_setattr(self, "memory_qubits", mq)
         _obj_setattr(self, "visible_qubits", vq)
-        if kind == "activation" and nq != 1:
-            raise ValidationError("Univariate quantum activations use one qubit.")
+        if kind == "activation" and no.bit_length() > 2 * nq:
+            raise ValidationError("Activation readouts exceed the nonidentity Pauli basis.")
         if kind == "memory" and not 0 < mq < nq:
             raise ValidationError(
                 "Quantum memory requires a memory and fresh environment register."

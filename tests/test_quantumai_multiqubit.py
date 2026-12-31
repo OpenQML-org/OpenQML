@@ -608,3 +608,79 @@ def test_enormous_dense_channel_admission_stays_resource_error():
     process = QuantumChannelProgram({f"q{i}": 2 for i in range(15000)}, [], max_memory_mb=8)
     with pytest.raises(ResourceError, match="Quantum channel program"):
         process.evolve(np.array([1.0, 0.0]))
+
+
+def test_global_lpdo_loss_and_gradient_match_dense_mixed_targets():
+    from scipy.linalg import expm
+
+    from openqml import QuantumChannelProgram, QuantumChannelStep
+    from openqml.quantumai import LPDOState
+    from openqml.quantumai._channel_lpdo import _LocalTraining
+    from openqml.sim.tensor_train import tt_from_dense
+
+    rng = np.random.default_rng(329)
+    raw = rng.normal(size=(4, 2)) + 1j * rng.normal(size=(4, 2))
+    w = np.linalg.qr(raw)[0].reshape(2, 2, 2)
+    program = QuantumChannelProgram(
+        {"a": 2, "b": 2},
+        [QuantumChannelStep(("a",), {"renamed": 2}, w)],
+        output_order=("b", "renamed"),
+        max_memory_mb=16,
+    )
+    v = rng.normal(size=4) + 1j * rng.normal(size=4)
+    v /= np.linalg.norm(v)
+    source = tt_from_dense(v, cutoff=0)
+    target = LPDOState(2, max_memory_mb=16)
+    target.apply_gate_1q(0, _FIXED["h"])
+    target.apply_gate_2q(0, _FIXED["cx"])
+    target.apply_kraus_1q(0, [np.sqrt(0.7) * np.eye(2), np.sqrt(0.3) * _FIXED["x"]])
+    model = _LocalTraining(program, lambda: iter(((source, target),)), None, None, {})
+    loss, (g,) = model.objective(model.weights, differentiate=True)
+    exact = program.evolve(v) - target.reduced_density_matrix(range(2))
+    assert loss == pytest.approx(np.vdot(exact, exact).real / 2, abs=2e-12)
+    h = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
+    h = (h + h.conj().T) / 2
+    eps = 1e-5
+    p = (expm(1j * eps * h) @ w.reshape(4, 2)).reshape(w.shape)
+    m = (expm(-1j * eps * h) @ w.reshape(4, 2)).reshape(w.shape)
+    assert np.trace(g @ h).real == pytest.approx(
+        (
+            model.objective((p,), differentiate=False)[0]
+            - model.objective((m,), differentiate=False)[0]
+        )
+        / (2 * eps),
+        abs=3e-9,
+    )
+
+
+def test_wide_lpdo_global_training_resolves_invisible_local_phase():
+    from openqml import QuantumChannelProgram, QuantumChannelStep
+    from openqml.quantumai import LPDOState
+
+    n = 129
+    names = tuple(f"q{i}" for i in range(n))
+    source = LPDOState(n, max_memory_mb=32, max_discarded_weight=1e-12)
+    source.apply_gate_1q(0, _FIXED["h"])
+    for q in range(n - 1):
+        source.apply_gate_2q(q, _FIXED["cx"])
+    program = QuantumChannelProgram(
+        dict.fromkeys(names, 2),
+        [QuantumChannelStep((names[-1],), {names[-1]: 2}, [np.eye(2)])],
+        output_order=names,
+        max_memory_mb=32,
+    )
+    target = program.evolve(source)
+    target.apply_gate_1q(n - 1, _FIXED["s"])
+    # The global GHZ phase does not change any one- or two-qubit reduced state.
+    np.testing.assert_allclose(
+        source.reduced_density_matrix((0, n - 1)), target.reduced_density_matrix((0, n - 1))
+    )
+    trained, report = program.fit_records(
+        lambda: iter(((source, target),)), backend="lpdo", iterations=6
+    )
+    assert report.objective_scope == "global_state"
+    assert report.loss_history[0] == pytest.approx(0.5)
+    assert report.loss_history[-1] < 1e-9
+    assert report.max_trajectory_discarded_weight == 0
+    assert trained.evolve(source).hilbert_schmidt_overlap(target) == pytest.approx(1, abs=1e-9)
+    assert source.hilbert_schmidt_overlap(target) == pytest.approx(0.5)

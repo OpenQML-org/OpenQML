@@ -30,6 +30,7 @@ class QuantumChannelFitReport:
     readout_registers: tuple[str, ...] = ()
     max_trajectory_discarded_weight: float | None = None
     forward_evaluations: int | None = None
+    objective_scope: str = "global_state"
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +334,45 @@ class QuantumChannelProgram:
             factorization_device=factorization_device,
         )
 
+    def fit_state_records(
+        self,
+        records,
+        *,
+        trainable_steps=None,
+        iterations: int = 100,
+        learning_rate: float = 1.0,
+        tolerance: float = 1e-10,
+        max_memory_mb: float | None = None,
+        chi_max: int | None = None,
+        kappa_max: int | None = None,
+        max_discarded_weight: float | None = 1e-12,
+        factorization_device: str | None = None,
+    ) -> tuple[QuantumChannelProgram, QuantumChannelFitReport]:
+        """Fit complete MPS/LPDO target states using Hilbert-Schmidt contractions.
+
+        Both inputs and targets are structured states. Targets follow the
+        declared output register order. Gradients use local Stinespring shifts
+        and full-register overlaps rather than dense residual matrices.
+        Memory depends on actual bond dimensions; the objective can become
+        insensitive at very small purities or near floating-point precision.
+        """
+        from ._channel_lpdo import fit_local_records
+
+        return fit_local_records(
+            self,
+            records,
+            readout_registers=None,
+            trainable_steps=trainable_steps,
+            iterations=iterations,
+            learning_rate=learning_rate,
+            tolerance=tolerance,
+            max_memory_mb=max_memory_mb,
+            chi_max=chi_max,
+            kappa_max=kappa_max,
+            max_discarded_weight=max_discarded_weight,
+            factorization_device=factorization_device,
+        )
+
     def pullback(self, effects, *, backend: str = "auto") -> np.ndarray:
         """Apply the adjoint channel to a Hermitian observable or batch."""
         values = _to_complex_array(effects, "effects")
@@ -382,6 +422,16 @@ class QuantumChannelProgram:
         and positivity at each accepted update. Returns a new program and
         a loss history; the original process is not modified.
         """
+        if backend == "lpdo":
+            if batch_size is not None and integer(batch_size, "batch_size", 1) != 1:
+                raise ValidationError("LPDO global training streams one record at a time.")
+            return self.fit_state_records(
+                records,
+                trainable_steps=trainable_steps,
+                iterations=iterations,
+                learning_rate=learning_rate,
+                tolerance=tolerance,
+            )
         from ._channel_training import fit_program
 
         return fit_program(

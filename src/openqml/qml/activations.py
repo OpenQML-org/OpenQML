@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from itertools import combinations, product
 from typing import Any
 
 import numpy as np
 
-from ..errors import MissingDependencyError, ValidationError
+from ..compute.kernel import resolve_memory_budget_bytes
+from ..errors import MissingDependencyError, ResourceError, ValidationError, _as_tuple
 from ..ir._serialization import resolve_operation_limit
 from ..ir.core import CircuitBuilder, integer
-from ..ir.observables import PauliString
+from ..ir.observables import PauliString, SparsePauliString
 from ..ir.parameters import Parameter
 from .layers import LayerSpec
 
@@ -55,7 +57,10 @@ def _validate_real_scalar(
         value, (int, float, np.integer, np.floating)
     ):
         raise ValidationError(f"{name} must be a real number; got {type(value).__name__}.")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValidationError(f"{name} must be finite.") from exc
     if not math.isfinite(val):
         raise ValidationError(f"{name} must be finite; got {val!r}.")
     if min_value is not None:
@@ -94,48 +99,139 @@ def _as_finite_float_array(x: np.ndarray, name: str) -> np.ndarray:
 
 @dataclass(frozen=True)
 class QuantumActivationPlan:
+    """Scalar data reuploading on a configurable qubit register.
+
+    Local X/Y/Z readouts precede nonidentity Pauli correlations, allowing
+    up to the full nonidentity operator basis on an explicit register.
+    The default width keeps each requested readout local. One-qubit plans
+    preserve their gate, parameter and output order.
+    """
+
     depth: int = 3
     num_outputs: int = 3
     max_operations: int | None = None
+    num_qubits: int | None = field(default=None, kw_only=True)
+    entangling_edges: tuple[tuple[int, int], ...] | None = field(default=None, kw_only=True)
+    initial_frequencies: tuple[float, ...] | None = field(default=None, kw_only=True)
+    max_memory_mb: float | None = field(default=None, kw_only=True)
     spec: LayerSpec = field(init=False, repr=False)
 
     def __post_init__(self):
         depth = integer(self.depth, "depth", 1)
         outputs = integer(self.num_outputs, "num_outputs", 1)
+        width = (
+            (outputs + 2) // 3
+            if self.num_qubits is None
+            else integer(self.num_qubits, "num_qubits", 1)
+        )
         limit = resolve_operation_limit(self.max_operations)
-        if outputs > 3 or 3 * depth > limit:
+        budget = resolve_memory_budget_bytes(self.max_memory_mb)
+        if outputs.bit_length() > 2 * width:
             raise ValidationError(
-                "num_outputs must be between 1 and 3, and 3 * depth must not exceed max_operations."
+                "Readout count exceeds the nonidentity Pauli basis of the register."
             )
-        for name, value in (("depth", depth), ("num_outputs", outputs), ("max_operations", limit)):
-            object.__setattr__(self, name, value)
-        builder = CircuitBuilder(1)
-        names = tuple(f"activation_{i}" for i in range(6 * depth))
-        for layer in range(depth):
-            for axis, gate in enumerate(("rx", "ry", "rz")):
-                i = 6 * layer + 2 * axis
-                builder.gate(
-                    gate,
-                    0,
-                    params=(
-                        Parameter(names[i]) * Parameter("activation_input")
-                        + Parameter(names[i + 1]),
-                    ),
+        if 3 * depth * width > limit:
+            raise ValidationError("Activation rotations exceed max_operations.")
+        if 512 * 3 * depth * width + 256 * outputs > budget:
+            raise ResourceError("Activation circuit and readout metadata exceed memory budget.")
+        if self.entangling_edges is None:
+            edges = tuple((i, i + 1) for i in range(width - 1))
+        else:
+            collected, seen = [], set()
+            try:
+                for pair in self.entangling_edges:
+                    a, b = pair
+                    a, b = integer(a, "edge wire", 0), integer(b, "edge wire", 0)
+                    key = tuple(sorted((a, b)))
+                    if a == b or max(a, b) >= width or key in seen:
+                        raise ValidationError("Entangling edges must be distinct valid wire pairs.")
+                    seen.add(key)
+                    collected.append((a, b))
+                    count = depth * (3 * width + len(collected))
+                    if count > limit:
+                        raise ValidationError("Activation circuit exceeds max_operations.")
+                    if 512 * count + 256 * outputs > budget:
+                        raise ResourceError("Activation topology exceeds memory budget.")
+                edges = tuple(collected)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("Entangling edges require pairs of wire indices.") from exc
+        n_ops = depth * (3 * width + len(edges))
+        if n_ops > limit:
+            raise ValidationError("Activation circuit exceeds max_operations.")
+        estimate = 512 * n_ops
+        remaining = outputs
+        for support in range(1, width + 1):
+            count = min(remaining, math.comb(width, support) * 3**support)
+            estimate += count * (256 + 64 * support)
+            if estimate > budget:
+                raise ResourceError("Activation circuit and readout metadata exceed memory budget.")
+            remaining -= count
+            if remaining == 0:
+                break
+        if self.initial_frequencies is None:
+            # Keep the established finite initialization for existing plans;
+            # callers can supply a different frequency for every layer.
+            frequencies = tuple(float(2 ** (i % 8)) for i in range(depth))
+        else:
+            try:
+                frequencies = tuple(
+                    _validate_real_scalar(f, "initial frequency")
+                    for f in _as_tuple(
+                        self.initial_frequencies, "initial frequencies", max_items=depth
+                    )
                 )
+            except TypeError as exc:
+                raise ValidationError("Initial frequencies must be an ordered sequence.") from exc
+            if len(frequencies) != depth:
+                raise ValidationError("Supply one initial frequency per activation layer.")
+        for name, value in (
+            ("depth", depth),
+            ("num_outputs", outputs),
+            ("max_operations", limit),
+            ("num_qubits", width),
+            ("entangling_edges", edges),
+            ("initial_frequencies", frequencies),
+        ):
+            object.__setattr__(self, name, value)
+        builder = CircuitBuilder(width)
+        names = tuple(f"activation_{i}" for i in range(6 * width * depth))
+        input_parameter = Parameter("activation_input")
+        for layer in range(depth):
+            for q in range(width):
+                for axis, gate in enumerate(("rx", "ry", "rz")):
+                    i = 6 * (layer * width + q) + 2 * axis
+                    builder.gate(
+                        gate,
+                        q,
+                        params=(Parameter(names[i]) * input_parameter + Parameter(names[i + 1]),),
+                    )
+            for a, b in edges:
+                builder.cz(a, b)
+        if width == 1:
+            observables = tuple(PauliString(p) for p in "XYZ"[:outputs])
+        else:
+            words = []
+            for support in range(1, width + 1):
+                for sites in combinations(range(width), support):
+                    for axes in product("XYZ", repeat=support):
+                        words.append(SparsePauliString(width, tuple(zip(sites, axes, strict=True))))
+                        if len(words) == outputs:
+                            break
+                    if len(words) == outputs:
+                        break
+                if len(words) == outputs:
+                    break
+            observables = tuple(words)
         object.__setattr__(
-            self,
-            "spec",
-            LayerSpec(
-                builder.build(),
-                ("activation_input",),
-                names,
-                tuple(PauliString(p) for p in "XYZ"[:outputs]),
-            ),
+            self, "spec", LayerSpec(builder.build(), ("activation_input",), names, observables)
         )
 
     @property
     def initialization_values(self):
-        return tuple((i, 2 ** ((i // 6) % 8)) for i in range(0, 6 * self.depth, 2))
+        return tuple(
+            (i, self.initial_frequencies[i // (6 * self.num_qubits)])
+            for i in range(0, 6 * self.num_qubits * self.depth, 2)
+        )
 
     def to_spec(self):
         return self.spec
@@ -144,8 +240,11 @@ class QuantumActivationPlan:
         return {
             "architecture": "quantum_variational_activation",
             "depth": self.depth,
+            "num_qubits": self.num_qubits,
             "readouts": self.num_outputs,
             "parameters": len(self.spec.weight_parameters),
+            "entangling_edges": self.entangling_edges,
+            "initial_frequencies": self.initial_frequencies,
             "frequencies": "trainable",
         }
 

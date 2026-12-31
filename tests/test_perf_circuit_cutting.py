@@ -11,8 +11,8 @@ import pytest
 
 from openqml.errors import ValidationError
 from openqml.interop.circuit_cutting import (
-    CircuitCutter,
     CircuitCutResult,
+    CircuitCutter,
     CutPlan,
     SubcircuitSpec,
     _auto_bisect_qubits_for_gate_cut,
@@ -246,9 +246,7 @@ def test_three_way_cyclic_wire_cut_and_idle_qubits_exact() -> None:
 def test_three_way_gate_cut_exact() -> None:
     """Verify 3-partition gate cutting with einsum tensor contraction."""
     rng = np.random.default_rng(31)
-    ops = [
-        Operation("ry", (q,), params=(float(rng.uniform(0.2, 2.0)),)) for q in range(6)
-    ] + [
+    ops = [Operation("ry", (q,), params=(float(rng.uniform(0.2, 2.0)),)) for q in range(6)] + [
         Operation("cx", (0, 1)),
         Operation("cx", (2, 3)),
         Operation("cx", (4, 5)),
@@ -412,3 +410,55 @@ def test_perf_multi_cut_latency_budget() -> None:
     dt_g4 = time.perf_counter() - t1
     assert dt_g4 < 0.5, f"12q 4-cut gate Hamiltonian took {dt_g4:.3f}s"
     assert abs(res_g4.expectation - float(dense.expectation(circ_g4, ham12))) < 1e-10
+
+
+def test_bridge_mixed_gate_cutting_batches_and_general_schmidt():
+    from openqml.interop.hybrid_bridge import UniversalHybridBridge
+
+    rng = np.random.default_rng(72)
+    raw = rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8))
+    matrix = np.linalg.qr(raw)[0]
+    theta = Parameter("theta")
+    circuit = Circuit(3).h(0).rx(theta, 1).ry(0.3, 2).unitary(matrix, 2, 0, 1).rzz(theta, 0, 1)
+    observables = [
+        PauliString("XYZ"),
+        SparsePauliString(3, ((1, "Z"), (2, "X"))),
+        PauliString("ZYI") + 0.3 * PauliString("IYX"),
+    ]
+    bridge = UniversalHybridBridge(circuit, observables)
+    values = np.array([[0.1], [0.7], [-1.2]])
+    result = bridge.cut_and_evaluate(values, partition_a=(0, 2), max_memory_mb=16)
+    assert result["reconstructed_value"].shape == (3, 3)
+    np.testing.assert_allclose(result["reconstructed_value"], result["exact_value"], atol=3e-12)
+    assert result["num_cuts"] == 2
+    assert result["sampling_overhead_gamma"] == (None, None, None)
+    assert result["num_subcircuit_pairs"] == sum(result["subcircuit_pairs_per_point"])
+    assert result["subcircuit_pairs_per_point"] == (96, 96, 96)
+    from openqml.errors import ResourceError
+
+    with pytest.raises(ResourceError, match="max_subcircuit_pairs"):
+        bridge.cut_and_evaluate(
+            values,
+            partition_a=(0, 2),
+            max_subcircuit_pairs=result["num_subcircuit_pairs"] - 1,
+            verify=False,
+        )
+    scalar = bridge.cut_and_evaluate(values[0], partition_a=(1,), verify=False)
+    assert scalar["exact_value"] is None
+    assert scalar["reconstructed_value"].shape == (3,)
+    np.testing.assert_allclose(scalar["reconstructed_value"], result["exact_value"][0], atol=3e-12)
+
+
+def test_bridge_physical_rzz_qpd_and_reverse_cx_orientation():
+    from openqml.interop.hybrid_bridge import UniversalHybridBridge
+
+    t = Parameter("t")
+    circuit = Circuit(2).h(1).ry(0.42, 0).cx(1, 0).rzz(t, 1, 0).rx(0.71, 0)
+    bridge = UniversalHybridBridge(circuit, PauliString("YX") + 0.7 * PauliString("ZZ"))
+    angles = np.array([[-0.7], [0.0], [0.3]])
+    result = bridge.cut_and_evaluate(angles, partition_a=(0,))
+    np.testing.assert_allclose(result["reconstructed_value"], result["exact_value"], atol=2e-12)
+    np.testing.assert_allclose(
+        result["sampling_overhead_gamma"], 3 * (1 + 2 * abs(np.sin(angles[:, 0])))
+    )
+    assert result["num_subcircuit_pairs"] == 3 * 36

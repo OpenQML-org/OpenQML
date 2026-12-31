@@ -2786,237 +2786,27 @@ class UniversalHybridBridge:
         max_memory_mb: float | None = None,
         verify: bool = True,
     ) -> dict[str, Any]:
-        """Evaluate a unitary circuit through exact local CZ/CX channel expansions.
+        """Stream exact bipartition expansions for parameter batches and Pauli readouts.
 
-        Each cross-partition gate contributes six terms with total absolute
-        coefficient three. Enumeration is streamed. max_subcircuit_pairs is
-        a caller-controlled resource limit, not a limit on cut count.
-        Set verify=False to avoid evaluating the original full state.
+        CX, CZ and RZZ reuse physical quasi-probability terms. Other crossing
+        unitaries use an operator-Schmidt expansion into Hermitian local
+        linear maps, not necessarily executable quantum subcircuits. Those
+        numerical expansions report no physical sampling overhead.
+
+        The enumeration budget covers all parameter points. Set verify=False
+        to avoid full-register verification.
         """
-        from itertools import product as _it_product
+        from ._partition_contraction import cut_and_evaluate
 
-        from ..compute.kernel import check_qubit_memory_budget
-        from ..ir.observables import _pauli_sites, _pauli_terms
-        from ..sim.dense import _numpy_gate_matrix
-        from ..sim.density import _density_pauli_expectation
-
-        if max_subcircuit_pairs is not None:
-            max_subcircuit_pairs = integer(max_subcircuit_pairs, "max_subcircuit_pairs", 1)
-        if not isinstance(verify, bool):
-            raise ValidationError("verify must be a bool.")
-
-        columns, batch_size, is_scalar = self._prepare_batch(param_values)
-        if not is_scalar or batch_size != 1:
-            raise ValidationError("cut_and_evaluate requires a single parameter point.")
-        if self._multi_observable:
-            raise ValidationError("cut_and_evaluate currently requires a single observable.")
-        if self.circuit.has_effects or self.circuit.has_runtime_control:
-            raise ValidationError("cut_and_evaluate requires a pure unitary circuit.")
-
-        n_q = self.circuit.num_qubits
-        part_a = tuple(sorted(integer(q, "partition_a index", 0) for q in partition_a))
-        if len(set(part_a)) != len(part_a):
-            raise ValidationError("partition_a must not contain repeated indices.")
-        if not part_a or len(part_a) >= n_q or any(q < 0 or q >= n_q for q in part_a):
-            raise ValidationError(f"partition_a must be a non-empty proper subset of range({n_q}).")
-        part_a_set = set(part_a)
-        part_b = tuple(q for q in range(n_q) if q not in part_a_set)
-        map_a = {q: i for i, q in enumerate(part_a)}
-        map_b = {q: i for i, q in enumerate(part_b)}
-
-        bind = {name: float(columns[name][0]) for name in self.free_parameters}
-        bound = self.circuit.bind(bind)
-
-        expanded_ops = []
-        num_cuts = 0
-        for op in bound.operations:
-            if op.name == "barrier":
-                continue
-            qs = op.qubits
-            in_a = [q in part_a_set for q in qs]
-            if all(in_a) or not any(in_a):
-                expanded_ops.append(("local", op))
-            else:
-                if len(qs) != 2 or op.name not in ("cz", "cx"):
-                    raise ValidationError(
-                        f"cut_and_evaluate supports cross-partition CZ and CX gates; "
-                        f"got {op.name!r}."
-                    )
-                q0, q1 = qs
-                if op.name == "cx":
-                    expanded_ops.append(("h_single", q1))
-                    num_cuts += 1
-                    expanded_ops.append(("cut_cz", (q0, q1)))
-                    expanded_ops.append(("h_single", q1))
-                else:
-                    num_cuts += 1
-                    expanded_ops.append(("cut_cz", (q0, q1)))
-
-        if max_subcircuit_pairs is not None:
-            pairs = 1
-            for _ in range(num_cuts):
-                if pairs > max_subcircuit_pairs // 6:
-                    raise ResourceError(
-                        "Exact circuit cutting exceeds max_subcircuit_pairs; "
-                        "increase the caller's enumeration budget or reduce the cuts."
-                    )
-                pairs *= 6
-        else:
-            pairs = 6**num_cuts
-        # A partition contraction retains the other partition's density, local
-        # gate matrices and transpose/contraction scratch. Pauli readout below
-        # uses structured words rather than dense observable matrices.
-        budget = check_qubit_memory_budget(
-            max(len(part_a), len(part_b)),
-            exponent_scale=2,
-            itemsize=16,
-            copies=8,
+        return cut_and_evaluate(
+            self,
+            param_values,
+            partition_a=partition_a,
+            max_subcircuit_pairs=max_subcircuit_pairs,
             max_memory_mb=max_memory_mb,
-            label="Circuit cutting workspace",
+            verify=verify,
+            expectation=expectation,
         )
-        matrix_bytes = sum(
-            16 * (1 << (2 * len(op.qubits))) for kind, op in expanded_ops if kind == "local"
-        )
-        density_bytes = 16 * ((1 << (2 * len(part_a))) + (1 << (2 * len(part_b))))
-        if matrix_bytes + 4 * density_bytes > budget:
-            raise ResourceError("Circuit cutting gate and density workspace exceeds memory budget.")
-        # Evaluate each local matrix once, not once per term of the cut expansion.
-        local_matrices = {
-            position: _numpy_gate_matrix(
-                op.name, [float(p.evaluate({})) for p in op.params], op.matrix
-            )
-            for position, (kind, op) in enumerate(expanded_ops)
-            if kind == "local"
-        }
-        if verify:
-            check_qubit_memory_budget(
-                n_q,
-                itemsize=16,
-                copies=4,
-                max_memory_mb=max_memory_mb,
-                label="Circuit cutting verification",
-            )
-        obs = self.observables[0]
-        terms = list(_pauli_terms(obs))
-
-        def _local_pauli_word(n_sub, local_sites):
-            word = ["I"] * n_sub
-            for q, ch in local_sites:
-                word[q] = ch
-            return "".join(word)
-
-        term_ops: list[tuple[float, str, str]] = []
-        for t in terms:
-            coeff = float(np.real(getattr(t, "coefficient", getattr(t, "coeff", 1.0))))
-            sites = _pauli_sites(t)
-            sites_a = [(map_a[q], ch) for q, ch in sites if q in part_a_set]
-            sites_b = [(map_b[q], ch) for q, ch in sites if q not in part_a_set]
-            term_ops.append(
-                (
-                    coeff,
-                    _local_pauli_word(len(part_a), sites_a),
-                    _local_pauli_word(len(part_b), sites_b),
-                )
-            )
-
-        u_i = np.eye(2, dtype=np.complex128)
-        u_z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
-        u_s = np.array([[1.0, 0.0], [0.0, 1j]], dtype=np.complex128)
-        u_sdg = np.array([[1.0, 0.0], [0.0, -1j]], dtype=np.complex128)
-        p0_m = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.complex128)
-        p1_m = np.array([[0.0, 0.0], [0.0, 1.0]], dtype=np.complex128)
-        h_m = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0)
-
-        cz_channels = (
-            (+0.5, ("U", u_s), ("U", u_s)),
-            (+0.5, ("U", u_sdg), ("U", u_sdg)),
-            (+0.5, ("U", u_i), ("MZ", None)),
-            (-0.5, ("U", u_z), ("MZ", None)),
-            (+0.5, ("MZ", None), ("U", u_i)),
-            (-0.5, ("MZ", None), ("U", u_z)),
-        )
-
-        def _apply_1q_dm(rho: np.ndarray, mat: np.ndarray, q: int, n_sub: int) -> np.ndarray:
-            dim_s = 1 << n_sub
-            t = rho.reshape((2,) * n_sub + (2,) * n_sub)
-            t = np.moveaxis(np.tensordot(mat, t, axes=([1], [q])), 0, q)
-            t = np.moveaxis(np.tensordot(mat.conj(), t, axes=([1], [n_sub + q])), 0, n_sub + q)
-            return t.reshape(dim_s, dim_s)
-
-        def _apply_mz_dm(rho: np.ndarray, q: int, n_sub: int) -> np.ndarray:
-            return _apply_1q_dm(rho, p0_m, q, n_sub) - _apply_1q_dm(rho, p1_m, q, n_sub)
-
-        def _apply_gate_dm(
-            rho: np.ndarray, mat: np.ndarray, qs: tuple[int, ...], n_sub: int
-        ) -> np.ndarray:
-            dim_s = 1 << n_sub
-            k_ar = len(qs)
-            u_t = mat.reshape((2,) * k_ar + (2,) * k_ar)
-            t = rho.reshape((2,) * n_sub + (2,) * n_sub)
-            t = np.tensordot(u_t, t, axes=(list(range(k_ar, 2 * k_ar)), list(qs)))
-            t = np.moveaxis(t, list(range(k_ar)), list(qs))
-            bra_axes = [n_sub + q for q in qs]
-            t = np.tensordot(u_t.conj(), t, axes=(list(range(k_ar, 2 * k_ar)), bra_axes))
-            t = np.moveaxis(t, list(range(k_ar)), bra_axes)
-            return t.reshape(dim_s, dim_s)
-
-        def _run_partition(
-            part_map: dict[int, int], n_sub: int, is_a: bool, cut_choices: tuple[int, ...]
-        ) -> np.ndarray:
-            dim_s = 1 << n_sub
-            rho = np.zeros((dim_s, dim_s), dtype=np.complex128)
-            rho[0, 0] = 1.0
-            cut_idx = 0
-            for position, (kind, payload) in enumerate(expanded_ops):
-                if kind == "local":
-                    if payload.qubits[0] in part_map:
-                        mat = local_matrices[position]
-                        local_qs = tuple(part_map[q] for q in payload.qubits)
-                        rho = _apply_gate_dm(rho, mat, local_qs, n_sub)
-                elif kind == "h_single":
-                    if payload in part_map:
-                        rho = _apply_1q_dm(rho, h_m, part_map[payload], n_sub)
-                elif kind == "cut_cz":
-                    q0, q1 = payload
-                    ch_k = cut_choices[cut_idx]
-                    cut_idx += 1
-                    _, op_a_spec, op_b_spec = cz_channels[ch_k]
-                    local_q = part_map[q0] if q0 in part_map else part_map[q1]
-                    spec = op_a_spec if is_a else op_b_spec
-                    if spec[0] == "U":
-                        rho = _apply_1q_dm(rho, spec[1], local_q, n_sub)
-                    else:
-                        rho = _apply_mz_dm(rho, local_q, n_sub)
-            return rho
-
-        def contributions():
-            for combo in _it_product(range(len(cz_channels)), repeat=num_cuts):
-                w_combo = math.prod(cz_channels[ch_k][0] for ch_k in combo)
-                rho_a = _run_partition(map_a, len(part_a), True, combo)
-                rho_b = _run_partition(map_b, len(part_b), False, combo)
-                yield w_combo * math.fsum(
-                    coeff
-                    * float(_density_pauli_expectation(rho_a, oa, len(part_a), _NUMPY_OPS))
-                    * float(_density_pauli_expectation(rho_b, ob, len(part_b), _NUMPY_OPS))
-                    for coeff, oa, ob in term_ops
-                )
-
-        reconstructed = math.fsum(contributions())
-        exact_val = (
-            float(np.real(expectation(bound, obs, {}, max_memory_mb=max_memory_mb)))
-            if verify
-            else None
-        )
-        return {
-            "reconstructed_value": reconstructed,
-            "exact_value": exact_val,
-            "abs_error": None if exact_val is None else float(abs(reconstructed - exact_val)),
-            "num_cuts": num_cuts,
-            "sampling_overhead_gamma": 3**num_cuts,
-            "num_subcircuit_pairs": pairs,
-            "partition_a": part_a,
-            "partition_b": part_b,
-        }
 
     def transpile_for_target(
         self,
