@@ -19,8 +19,12 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.linalg import expm
 
-from ..errors import NumericalError, ValidationError
-from ..sim._mps_trajectory import MPSTrajectory
+from ..errors import NumericalError, ResourceError, ValidationError
+from ..ir.core import integer
+from ..sim._mps import _validate_mps_truncation_params, mps_factorization_device
+from ..sim._mps_readout import read_words
+from ..sim._mps_trajectory import MPSTrajectory, dense_fits
+from ..sim.dense import _FIXED
 from ..sim.tensor_train import TensorTrainState
 from ._state_workspace import budget_bytes, require_bytes, state_bytes
 
@@ -196,11 +200,11 @@ def pauli_operator_complexity(
 
 
 class FeedbackQRCAndTDQELM:
-    """1D Mixed-Field Ising Quantum Reservoir supporting Feedback-QRC & Non-AR TD-QELM.
+    """Mixed-field Ising reservoir with dense or MPS evolution and local readout.
 
-    Operates at the edge-of-chaos regime (J=1.0, hx=1.05, hz=0.5) with zero quantum
-    backpropagation: trains via a single closed-form ridge solve W* = (X^T X + lam I)^{-1} X^T Y
-    and projects an entire sequence window to all target outputs in 1 parallel shot.
+    The MPS representation uses a symmetric product formula for the commuting
+    X/XX and Z groups. Its unitary approximation bound and most recent
+    per-trajectory truncation diagnostic are exposed separately.
     """
 
     def __init__(
@@ -213,36 +217,117 @@ class FeedbackQRCAndTDQELM:
         dt: float,
         a_in: float,
         a_fb: float,
+        backend: str = "auto",
+        max_memory_mb: float | None = None,
+        max_bond_dimension: int | None = None,
+        max_discarded_weight: float | None = 1e-12,
+        factorization_device: str = "cpu",
+        trotter_steps: int | None = None,
+        max_trotter_error: float = 0.02,
     ) -> None:
-        self.num_qubits = int(num_qubits)
-        self.a_in = float(a_in)
-        self.a_fb = float(a_fb)
-        self.u_res = self._build_mfim_unitary(self.num_qubits, j_coupling, hx, hz, dt)
+        self.num_qubits = integer(num_qubits, "num_qubits", 1)
+        self._budget = budget_bytes(max_memory_mb)
+        require_bytes(1024 * self.num_qubits, self._budget, "Reservoir site metadata")
+        self.a_in, self.a_fb = float(a_in), float(a_fb)
+        j, x, z, time = map(float, (j_coupling, hx, hz, dt))
+        if not all(math.isfinite(v) for v in (j, x, z, time, self.a_in, self.a_fb)):
+            raise ValidationError("Reservoir coefficients and evolution time must be finite.")
+        if backend not in ("auto", "dense", "mps"):
+            raise ValidationError("backend must be auto, dense or mps.")
+        self.factorization_device = factorization_device
+        self.max_bond_dimension = (
+            None
+            if max_bond_dimension is None
+            else integer(max_bond_dimension, "max_bond_dimension", 1)
+        )
+        _, self.max_discarded_weight = _validate_mps_truncation_params(1, max_discarded_weight)
+        fits = dense_fits(2 * self.num_qubits, self._budget, copies=16)
+        requires_mps = (
+            trotter_steps is not None
+            or max_bond_dimension is not None
+            or factorization_device != "cpu"
+        )
+        if backend == "dense" and requires_mps:
+            raise ValidationError("Tensor-network controls require an MPS reservoir.")
+        self.backend = (
+            "mps"
+            if backend == "mps" or (backend == "auto" and (requires_mps or not fits))
+            else "dense"
+        )
+        self.last_discarded_weight = 0.0
         self.readout_weight: np.ndarray | None = None
+        self.u_res: np.ndarray | None = None
+        self.trotter_steps = 0
+        self.trotter_error_bound = 0.0
+        if self.backend == "dense":
+            if not fits:
+                raise ResourceError("Dense reservoir unitary exceeds memory; use backend='mps'.")
+            self.u_res = self._build_mfim_unitary(self.num_qubits, j, x, z, time)
+        else:
+            # A=sum(hx X + J XX), B=sum(hz Z); only overlapping terms contribute
+            # to nested commutators. Bound both by repeated ||[P,Q]|| <= 2||P||||Q||.
+            n = self.num_qubits
+            edges = n - 1
+            aj, ax, az = abs(j), abs(x), abs(z)
+            try:
+                aab = (
+                    4
+                    * az
+                    * (
+                        n * ax**2
+                        + 2 * edges * ax * aj
+                        + 2 * aj * (2 * edges * ax + (edges + 2 * max(0, edges - 1)) * aj)
+                    )
+                )
+                bba = 4 * az**2 * (n * ax + 4 * edges * aj)
+                # Conservative Strang bound (larger than the 1/12,1/24 coefficients).
+                bound = abs(time) ** 3 * (aab + bba) / 6
+            except OverflowError as exc:
+                raise ResourceError("Reservoir product-formula error bound overflowed.") from exc
+            target = float(max_trotter_error)
+            if not math.isfinite(target) or not 0 < target <= 2:
+                raise ValidationError("max_trotter_error must be in (0,2].")
+            if not math.isfinite(bound):
+                raise ResourceError("Reservoir product-formula error bound overflowed.")
+            try:
+                steps = (
+                    max(1, math.ceil(math.sqrt(bound) / math.sqrt(target)))
+                    if trotter_steps is None
+                    else integer(trotter_steps, "trotter_steps", 1)
+                )
+                self.trotter_steps = steps
+                self.trotter_error_bound = min(2.0, (bound / steps) / steps)
+                delta = time / steps
+            except OverflowError as exc:
+                raise ResourceError(
+                    "Reservoir step count is not numerically representable."
+                ) from exc
+            self._x_gate = self._rotation(_FIXED["x"], x * delta)
+            self._xx_gate = self._rotation(np.kron(_FIXED["x"], _FIXED["x"]), j * delta)
+            self._z_half = self._rotation(_FIXED["z"], z * delta / 2)
+            self._z_full = self._rotation(_FIXED["z"], z * delta)
+            self._active = (x != 0 and delta != 0, j != 0 and delta != 0, z != 0 and delta != 0)
+
+    @staticmethod
+    def _rotation(pauli, angle):
+        return np.cos(angle) * np.eye(len(pauli), dtype=complex) - 1j * np.sin(angle) * pauli
 
     @staticmethod
     def _build_mfim_unitary(n: int, j_c: float, hx: float, hz: float, dt: float) -> np.ndarray:
-        from ..compute.kernel import check_qubit_memory_budget
-
-        check_qubit_memory_budget(
-            n, exponent_scale=2, itemsize=16, copies=4, label="Magic Reservoir MFIM unitary"
-        )
-        eye = np.eye(2, dtype=np.complex128)
-        sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
-        sz = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
-
-        def kron_op(op_map: dict[int, np.ndarray]) -> np.ndarray:
-            out = op_map.get(0, eye)
-            for q in range(1, n):
-                out = np.kron(out, op_map.get(q, eye))
-            return out
-
-        h_mat = np.zeros((1 << n, 1 << n), dtype=np.complex128)
+        # Only called after dense admission. Fill the Ising matrix by bit
+        # transitions, not by allocating a global Kronecker product per term.
+        dim = 1 << n
+        indices = np.arange(dim, dtype=np.intp)
+        h = np.zeros((dim, dim), dtype=complex)
+        diagonal = np.zeros(dim)
         for q in range(n):
-            h_mat += hx * kron_op({q: sx}) + hz * kron_op({q: sz})
-            if q < n - 1:
-                h_mat += j_c * kron_op({q: sx, q + 1: sx})
-        return expm(-1j * h_mat * dt)
+            mask = 1 << (n - 1 - q)
+            diagonal += hz * (1.0 - 2.0 * ((indices & mask) != 0))
+            h[indices, indices ^ mask] += hx
+            if q + 1 < n:
+                h[indices, indices ^ (mask | (mask >> 1))] += j_c
+        h[indices, indices] += diagonal
+        return expm(-1j * h * dt)
 
     def _encode_ry_product(self, angles: np.ndarray) -> np.ndarray:
         """Prepare batch (B, n) -> (B, 2^n) product states."""
@@ -274,44 +359,161 @@ class FeedbackQRCAndTDQELM:
             feats.append(2.0 * p_same - 1.0)
         return np.stack(feats, axis=-1)
 
-    def extract_parallel_td_qelm(self, windows: np.ndarray) -> np.ndarray:
-        """Non-autoregressive single-pass TD-QELM feature map: (B, n) -> (B, 2n - 1)."""
-        psi = (
-            self._encode_ry_product(self.a_in * np.asarray(windows, dtype=np.float64))
-            @ self.u_res.T
+    def _mps_features(self, angles, budget):
+        n = self.num_qubits
+        initial = TensorTrainState(
+            [
+                np.array([np.cos(angle / 2), np.sin(angle / 2)], dtype=complex).reshape(1, 2, 1)
+                for angle in angles
+            ]
         )
-        return self._measure_z_and_zz(psi)
+        work = MPSTrajectory(
+            n,
+            budget,
+            initial=initial,
+            max_bond_dimension=self.max_bond_dimension,
+            max_discarded_weight=self.max_discarded_weight,
+        )
+        use_x, use_xx, use_z = self._active
+        if use_z:
+            for q in range(n):
+                work.apply((q,), self._z_half)
+        for step in range(self.trotter_steps):
+            if use_x:
+                for q in range(n):
+                    work.apply((q,), self._x_gate)
+            if use_xx:
+                for q in range(n - 1):
+                    work.apply((q, q + 1), self._xx_gate)
+            if use_z:
+                gate = self._z_half if step == self.trotter_steps - 1 else self._z_full
+                for q in range(n):
+                    work.apply((q,), gate)
+        words = [((q, "Z"),) for q in range(n)]
+        words.extend(((q, "Z"), (q + 1, "Z")) for q in range(n - 1))
+        available = budget - state_bytes(work.sites)
+        peak = 256 * max(a.size + a.shape[0] ** 2 + a.shape[-1] ** 2 for a in work.sites)
+        require_bytes(peak + 512 * len(words), available, "Reservoir local Pauli readout")
+        result, _ = read_words(work.sites, range(n), words, available - peak)
+        return np.array([result[word] for word in words]), work.discarded_weight
+
+    def _features(self, angles, budget):
+        batch = len(angles)
+        result = np.empty((batch, 2 * self.num_qubits - 1))
+        budget -= result.nbytes + angles.nbytes
+        if budget <= 0:
+            raise ResourceError("Reservoir input and feature output exceed memory.")
+        if not np.isfinite(angles).all():
+            raise ValidationError("Reservoir encoded angles must be finite.")
+        loss = 0.0
+        if self.backend == "dense":
+            budget -= self.u_res.nbytes
+            if not dense_fits(self.num_qubits, budget, copies=8):
+                raise ResourceError("Dense reservoir trajectory exceeds memory.")
+            chunk = max(1, budget // (128 * (1 << self.num_qubits)))
+            for start in range(0, batch, chunk):
+                stop = min(start + chunk, batch)
+                psi = self._encode_ry_product(angles[start:stop]) @ self.u_res.T
+                result[start:stop] = self._measure_z_and_zz(psi)
+        else:
+            with mps_factorization_device(self.factorization_device):
+                for i, row in enumerate(angles):
+                    result[i], discarded = self._mps_features(row, budget)
+                    loss = max(loss, discarded)
+        return result, loss
+
+    def _readout_budget(self):
+        return self._budget - (0 if self.readout_weight is None else self.readout_weight.nbytes)
+
+    def extract_parallel_td_qelm(self, windows: np.ndarray) -> np.ndarray:
+        """Encode each supplied window and measure local Z and adjacent ZZ."""
+        shape = np.shape(windows)
+        if len(shape) != 2 or shape[1] != self.num_qubits:
+            raise ValidationError("Reservoir windows must have shape (batch,num_qubits).")
+        budget = self._readout_budget()
+        require_bytes(64 * math.prod(shape), budget, "Reservoir windows")
+        result, loss = self._features(self.a_in * np.asarray(windows, dtype=float), budget)
+        self.last_discarded_weight = loss
+        return result
 
     def extract_feedback_qrc(self, seq_batch: np.ndarray) -> np.ndarray:
-        """Measurement-feedback QRC: (B, T, n) -> (B, T, 2n - 1)."""
-        seq = np.asarray(seq_batch, dtype=np.float64)
-        bsz, steps, _ = seq.shape
-        z_prev = np.zeros((bsz, self.num_qubits), dtype=np.float64)
-        outputs: list[np.ndarray] = []
+        """Measurement-feedback QRC: (batch,time,n) -> (batch,time,2n-1)."""
+        shape = np.shape(seq_batch)
+        if len(shape) != 3 or shape[2] != self.num_qubits:
+            raise ValidationError("Reservoir sequence must have shape (batch,time,num_qubits).")
+        budget = self._readout_budget()
+        require_bytes(64 * math.prod(shape), budget, "Reservoir sequence and features")
+        seq = np.asarray(seq_batch, dtype=float)
+        if not np.isfinite(seq).all():
+            raise ValidationError("Reservoir sequence must be finite.")
+        bsz, steps, _ = shape
+        z_prev = np.zeros((bsz, self.num_qubits))
+        output = np.empty((bsz, steps, 2 * self.num_qubits - 1))
+        workspace = budget - seq.nbytes - output.nbytes - z_prev.nbytes
+        total_loss = 0.0
         for t in range(steps):
-            angles = self.a_in * seq[:, t] + self.a_fb * z_prev
-            psi = self._encode_ry_product(angles) @ self.u_res.T
-            feats = self._measure_z_and_zz(psi)
-            z_prev = feats[:, : self.num_qubits]
-            outputs.append(feats)
-        return np.stack(outputs, axis=1)
+            features, loss = self._features(self.a_in * seq[:, t] + self.a_fb * z_prev, workspace)
+            output[:, t] = features
+            z_prev = output[:, t, : self.num_qubits]
+            total_loss = max(total_loss, loss)
+        self.last_discarded_weight = total_loss
+        return output
 
     def fit_ridge(self, features: np.ndarray, targets: np.ndarray, lam: float) -> np.ndarray:
-        """Closed-form ridge readout W* = (X^T X + lam I)^{-1} X^T Y (zero quantum backprop)."""
-        x_raw = np.asarray(features, dtype=np.float64)
-        x = np.concatenate([x_raw, np.ones((x_raw.shape[0], 1), dtype=np.float64)], axis=1)
-        y = np.asarray(targets, dtype=np.float64)
-        if y.ndim == 1:
-            y = y[:, None]
-        d = x.shape[1]
-        reg = lam * np.eye(d)
-        reg[-1, -1] = 1e-9
-        self.readout_weight = np.linalg.solve(x.T @ x + reg, x.T @ y)
+        """Fit an unpenalized intercept with a memory-admitted primal/dual ridge solve."""
+        shape, target_shape = np.shape(features), np.shape(targets)
+        if (
+            len(shape) != 2
+            or not all(shape)
+            or len(target_shape) not in (1, 2)
+            or target_shape[0] != shape[0]
+            or not all(target_shape)
+            or not np.isfinite(lam)
+            or lam < 0
+        ):
+            raise ValidationError(
+                "Ridge requires aligned nonempty matrices and finite nonnegative lam."
+            )
+        bsz, dim = shape
+        outputs = 1 if len(target_shape) == 1 else target_shape[1]
+        resident = 0 if self.u_res is None else self.u_res.nbytes
+        require_bytes(
+            resident + 128 * (bsz * dim + bsz * outputs + dim * outputs + min(bsz, dim) ** 2),
+            self._readout_budget(),
+            "Reservoir ridge workspace",
+        )
+        x = np.asarray(features, dtype=float)
+        y = np.asarray(targets, dtype=float).reshape(bsz, outputs)
+        if not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValidationError("Ridge data must be finite.")
+        x_mean, y_mean = x.mean(axis=0), y.mean(axis=0)
+        xc, yc = x - x_mean, y - y_mean
+        if lam == 0:
+            w = np.linalg.lstsq(xc, yc, rcond=None)[0]
+        elif dim <= bsz:
+            gram = xc.T @ xc
+            gram.flat[:: dim + 1] += lam
+            w = np.linalg.solve(gram, xc.T @ yc)
+        else:
+            gram = xc @ xc.T
+            gram.flat[:: bsz + 1] += lam
+            w = xc.T @ np.linalg.solve(gram, yc)
+        self.readout_weight = np.vstack((w, y_mean - x_mean @ w))
         return self.readout_weight
 
     def predict(self, features: np.ndarray) -> np.ndarray:
         if self.readout_weight is None:
             raise RuntimeError("Call fit_ridge() before predict().")
-        x_raw = np.asarray(features, dtype=np.float64)
-        x = np.concatenate([x_raw, np.ones((x_raw.shape[0], 1), dtype=np.float64)], axis=1)
-        return x @ self.readout_weight
+        shape = np.shape(features)
+        if len(shape) != 2 or shape[1] + 1 != self.readout_weight.shape[0]:
+            raise ValidationError("Prediction features must match the fitted readout.")
+        resident = 0 if self.u_res is None else self.u_res.nbytes
+        require_bytes(
+            resident + 32 * shape[0] * (shape[1] + self.readout_weight.shape[1]),
+            self._readout_budget(),
+            "Reservoir prediction workspace",
+        )
+        x = np.asarray(features, dtype=float)
+        if not np.isfinite(x).all():
+            raise ValidationError("Prediction features must be finite.")
+        return x @ self.readout_weight[:-1] + self.readout_weight[-1]

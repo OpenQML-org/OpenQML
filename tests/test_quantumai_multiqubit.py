@@ -276,3 +276,151 @@ def test_mps_rank_cap_cannot_silently_exceed_requested_error():
     )
     with pytest.raises(ResourceError, match="discarded-weight limit"):
         memory.run_trajectory(seed=7)
+
+
+def test_lpdo_ordered_channel_and_reduction_match_dense():
+    from openqml.quantumai import LPDOState
+    from openqml.sim.tensor_train import tt_from_dense
+
+    rng = np.random.default_rng(71)
+    n = 4
+    psi = rng.normal(size=16) + 1j * rng.normal(size=16)
+    psi /= np.linalg.norm(psi)
+    lpdo = LPDOState.from_mps(tt_from_dense(psi, cutoff=0.0), max_discarded_weight=1e-12)
+    rho = np.outer(psi, psi.conj())
+
+    def full_gate(op, wires):
+        remaining = [q for q in range(n) if q not in wires]
+        perm = (*wires, *remaining)
+        inv = np.argsort(perm)
+        return (
+            np.kron(op, np.eye(1 << len(remaining)))
+            .reshape((2,) * (2 * n))
+            .transpose(*inv, *(n + inv))
+            .reshape(16, 16)
+        )
+
+    cx = _FIXED["cx"]
+    lpdo.apply_unitary((3, 0), cx)
+    u = full_gate(cx, (3, 0))
+    rho = u @ rho @ u.conj().T
+    gamma = 0.2
+    damping = np.array([[[1, 0], [0, np.sqrt(1 - gamma)]], [[0, np.sqrt(gamma)], [0, 0]]])
+    lpdo.apply_kraus((1,), damping)
+    rho = sum((u := full_gate(k, (1,))) @ rho @ u.conj().T for k in damping)
+    # Arbitrary Kraus rank, correlated two-wire local channel, nonadjacent and reversed.
+    ops = np.concatenate(
+        [
+            np.tile(np.eye(4), (9, 1, 1)) * np.sqrt(0.7 / 9),
+            np.tile(np.kron(_FIXED["x"], _FIXED["y"]), (8, 1, 1)) * np.sqrt(0.3 / 8),
+        ]
+    )
+    lpdo.apply_kraus((2, 0), ops)
+    rho = sum((u := full_gate(k, (2, 0))) @ rho @ u.conj().T for k in ops)
+    np.testing.assert_allclose(lpdo.reduced_density_matrix(range(n)), rho, atol=2e-12)
+    np.testing.assert_allclose(
+        lpdo.reduced_density_matrix((3, 1)),
+        np.einsum(
+            "abcd ebfd->ac ef", rho.reshape((2,) * 8).transpose(3, 0, 1, 2, 7, 4, 5, 6)
+        ).reshape(4, 4),
+        atol=2e-12,
+    )
+    assert lpdo.trace() == pytest.approx(1)
+    assert lpdo.born_probability([0, 1, 0, 1]) == pytest.approx(rho[5, 5].real)
+    with pytest.raises(ValidationError, match="trace-preserving"):
+        lpdo.apply_kraus((0,), np.array([np.eye(2) / 2]))
+    np.testing.assert_allclose(lpdo.reduced_density_matrix(range(n)), rho, atol=2e-12)
+
+
+def test_wide_noisy_lpdo_and_transactional_truncation():
+    from openqml.quantumai import LPDOState
+
+    n = 128
+    lpdo = LPDOState(n, chi_max=4, kappa_max=4, max_discarded_weight=1e-12, max_memory_mb=16)
+    gamma = 0.3
+    ops = np.array([[[1, 0], [0, np.sqrt(1 - gamma)]], [[0, np.sqrt(gamma)], [0, 0]]])
+    for q in range(n):
+        lpdo.apply_gate_1q(q, _FIXED["h"])
+    for q in range(0, n, 2):
+        lpdo.apply_gate_2q(q, _FIXED["cz"])
+    for q in range(n):
+        lpdo.apply_kraus_1q(q, ops)
+    assert lpdo.trace() == pytest.approx(1, abs=2e-12)
+    np.testing.assert_allclose(lpdo.local_z_expectations(), gamma, atol=2e-12)
+    reduced = lpdo.reduced_density_matrix((127, 0))
+    assert np.trace(reduced) == pytest.approx(1)
+    assert np.linalg.eigvalsh(reduced).min() >= -2e-12
+    assert lpdo.memory_bytes() < 64 * 1024
+    assert lpdo.max_step_discarded_weight <= 1e-12
+    with pytest.raises(ResourceError, match="reduced density matrix"):
+        lpdo.reduced_density_matrix(range(n))
+    product = LPDOState(2, chi_max=1, max_discarded_weight=1e-12)
+    product.apply_gate_1q(0, _FIXED["h"])
+    before = product.reduced_density_matrix((0, 1))
+    with pytest.raises(ResourceError, match="discarded-weight"):
+        product.apply_gate_2q(0, _FIXED["cx"])
+    np.testing.assert_array_equal(product.reduced_density_matrix((0, 1)), before)
+    assert product.discarded_weight == 0
+
+
+def test_reservoir_product_formula_converges_and_ridge_intercept():
+    from openqml.quantumai import FeedbackQRCAndTDQELM
+
+    kwargs = dict(num_qubits=5, j_coupling=0.5, hx=0.6, hz=0.4, dt=0.7, a_in=0.7, a_fb=0.2)
+    rng = np.random.default_rng(94)
+    windows = rng.normal(size=(3, 5))
+    dense = FeedbackQRCAndTDQELM(**kwargs, backend="dense")
+    reference = dense.extract_parallel_td_qelm(windows)
+    errors = []
+    for steps in (2, 8, 32):
+        mps = FeedbackQRCAndTDQELM(**kwargs, backend="mps", trotter_steps=steps)
+        result = mps.extract_parallel_td_qelm(windows)
+        error = np.max(np.abs(result - reference))
+        errors.append(error)
+        assert error <= 2 * mps.trotter_error_bound + 2e-12
+        assert mps.last_discarded_weight < 1e-9
+    assert errors[2] < errors[1] / 10 < errors[0] / 100
+    assert errors[2] < 1e-4
+    seq = np.stack((windows, -windows), axis=1)
+    np.testing.assert_allclose(
+        mps.extract_feedback_qrc(seq), dense.extract_feedback_qrc(seq), atol=2e-4
+    )
+    y = rng.normal(size=(3, 2)) + 4
+    for lam in (0.0, 0.2):
+        w = mps.fit_ridge(reference, y, lam)
+        x_aug = np.column_stack((reference, np.ones(3)))
+        if lam:
+            regularizer = np.diag([lam] * reference.shape[1] + [0])
+            expected = np.linalg.solve(x_aug.T @ x_aug + regularizer, x_aug.T @ y)
+            np.testing.assert_allclose(w, expected, atol=2e-12)
+        else:
+            np.testing.assert_allclose(mps.predict(reference), y, atol=2e-12)
+        np.testing.assert_allclose(mps.predict(reference).mean(axis=0), y.mean(axis=0), atol=2e-12)
+
+
+def test_wide_reservoir_auto_uses_mps_and_local_readout():
+    from openqml.quantumai import FeedbackQRCAndTDQELM
+
+    n = 129
+    kwargs = dict(num_qubits=n, hx=0.3, hz=0.2, dt=0.05, a_in=0.5, a_fb=0.4, max_memory_mb=16)
+    model = FeedbackQRCAndTDQELM(**kwargs, j_coupling=0.25)
+    windows = np.linspace(-1.0, 1.0, n)[None, :]
+    features = model.extract_parallel_td_qelm(windows)
+    assert model.backend == "mps" and model.u_res is None
+    assert model.trotter_error_bound <= 0.02
+    assert model.last_discarded_weight < 1e-8
+    assert features.shape == (1, 2 * n - 1)
+    assert np.isfinite(features).all() and np.max(np.abs(features)) <= 1 + 1e-12
+    feedback = model.extract_feedback_qrc(np.stack((windows, -windows), axis=1))
+    assert feedback.shape == (1, 2, 2 * n - 1)
+    np.testing.assert_allclose(feedback[:, 0], features, atol=2e-12)
+    independent = FeedbackQRCAndTDQELM(**kwargs, j_coupling=0, trotter_steps=8)
+    local = (
+        FeedbackQRCAndTDQELM(**{**kwargs, "num_qubits": 1}, j_coupling=0, backend="dense")
+        .extract_parallel_td_qelm(windows.reshape(-1, 1))
+        .ravel()
+    )
+    expected = np.concatenate((local, local[:-1] * local[1:]))
+    np.testing.assert_allclose(
+        independent.extract_parallel_td_qelm(windows)[0], expected, atol=2e-7
+    )

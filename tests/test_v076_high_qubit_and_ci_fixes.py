@@ -512,7 +512,15 @@ def test_quantumai_tail_modules_guard_exponential_allocations():
         )
     with pytest.raises(ResourceError):
         FeedbackQRCAndTDQELM(
-            num_qubits=20, j_coupling=1.0, hx=1.05, hz=0.5, dt=0.8, a_in=0.5, a_fb=1.1
+            num_qubits=20,
+            j_coupling=1.0,
+            hx=1.05,
+            hz=0.5,
+            dt=0.8,
+            a_in=0.5,
+            a_fb=1.1,
+            backend="dense",
+            max_memory_mb=64,
         )
     with pytest.raises(ResourceError):
         su2_swap_generator(20, 0, 1)
