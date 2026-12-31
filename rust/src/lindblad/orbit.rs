@@ -126,7 +126,9 @@ impl Orbit {
             .try_reserve(1)
             .map_err(|_| Error::OrbitLimit)?;
         self.offsets.try_reserve(1).map_err(|_| Error::OrbitLimit)?;
-        self.potential.try_reserve(1).map_err(|_| Error::OrbitLimit)?;
+        self.potential
+            .try_reserve(1)
+            .map_err(|_| Error::OrbitLimit)?;
         self.moments.try_reserve(1).map_err(|_| Error::OrbitLimit)?;
         if cumulative.len() >= ALIAS_MIN_DEGREE {
             let first = self.aliases.len();
@@ -165,7 +167,12 @@ struct AliasBuilder {
 }
 
 impl AliasBuilder {
-    fn build(&mut self, cumulative: &[f64], total: f64, aliases: &mut [Alias]) -> Result<(), Error> {
+    fn build(
+        &mut self,
+        cumulative: &[f64],
+        total: f64,
+        aliases: &mut [Alias],
+    ) -> Result<(), Error> {
         self.low.clear();
         self.high.clear();
         self.masses.clear();
@@ -270,7 +277,9 @@ pub(super) fn compile(
 ) -> Result<Orbit, Error> {
     let stride = seed.len();
     let mut arena = WordArena::new(stride, limit.min(16)).ok_or(Error::OrbitLimit)?;
-    arena.push(seed, fingerprint(seed)).ok_or(Error::OrbitLimit)?;
+    arena
+        .push(seed, fingerprint(seed))
+        .ok_or(Error::OrbitLimit)?;
     let mut orbit = Orbit::empty();
     let mut alias_work = AliasBuilder::default();
     let mut partner = filled(stride, 0_u64).ok_or(Error::OrbitLimit)?;
@@ -455,7 +464,9 @@ mod tests {
             };
             weights.len()
         ];
-        assert!(AliasBuilder::default().build(&cumulative, sum, &mut aliases).is_ok());
+        assert!(AliasBuilder::default()
+            .build(&cumulative, sum, &mut aliases)
+            .is_ok());
         let mut recovered = vec![0.0; weights.len()];
         for (slot, entry) in aliases.iter().enumerate() {
             recovered[slot] += entry.probability;

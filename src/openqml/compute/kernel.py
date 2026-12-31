@@ -25,7 +25,7 @@ from weakref import ReferenceType
 import numpy as np
 
 from ..errors import NumericalError, ResourceError, ValidationError
-from ._cache import SingleFlightCache
+from ._cache import SingleFlightCache, _cache_key
 
 _NUMPY_LEGACY_SOLVE = np.__version__.startswith("1.")
 _NDARRAY = np.ndarray
@@ -483,9 +483,9 @@ class _PlanCache(SingleFlightCache):
         )
 
     def get_direct(self, key, build):
-        # These private callers use normalized, immutable shape keys. Keep
-        # their hot lookup out of recursive generic key canonicalization.
-        return self._get(key, (_DIRECT_PLAN_LOOKUP, key), build)
+        # Separate direct plan keys from other cache namespaces while
+        # preserving the types of all immutable shape components.
+        return self._get(key, (_DIRECT_PLAN_LOOKUP, _cache_key(key)), build)
 
 
 class _ByteBudget(NamedTuple):

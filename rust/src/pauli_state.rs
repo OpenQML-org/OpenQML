@@ -141,8 +141,12 @@ impl Support {
     }
 
     fn reserve_coefficient(&mut self) -> Result<(), StateError> {
-        self.values.try_reserve(1).map_err(|_| StateError::Support)?;
-        self.adjoints.try_reserve(1).map_err(|_| StateError::Support)?;
+        self.values
+            .try_reserve(1)
+            .map_err(|_| StateError::Support)?;
+        self.adjoints
+            .try_reserve(1)
+            .map_err(|_| StateError::Support)?;
         Ok(())
     }
 
@@ -217,7 +221,9 @@ impl Support {
                     return Err(StateError::Support);
                 }
                 self.reserve_coefficient()?;
-                self.words.push(&self.partner, hash).ok_or(StateError::Support)?;
+                self.words
+                    .push(&self.partner, hash)
+                    .ok_or(StateError::Support)?;
                 self.values.push(updated);
                 self.adjoints.push(0.0);
             }
@@ -312,8 +318,7 @@ impl Support {
                 continue;
             }
             if value.abs() < tau
-                || (weight != usize::MAX
-                    && weight_exceeds(self.words.word(index), weight))
+                || (weight != usize::MAX && weight_exceeds(self.words.word(index), weight))
             {
                 record(*value);
                 *value = 0.0;
@@ -323,7 +328,9 @@ impl Support {
         }
         if count > cap {
             self.order.clear();
-            self.order.try_reserve(count).map_err(|_| StateError::Support)?;
+            self.order
+                .try_reserve(count)
+                .map_err(|_| StateError::Support)?;
             self.order.extend(
                 self.values
                     .iter()

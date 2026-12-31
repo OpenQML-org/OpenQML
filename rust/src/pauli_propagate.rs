@@ -214,7 +214,11 @@ impl Program<'_> {
         }
         result.terms = scratch.support.values.len();
         result.expectation = if self.overlap {
-            scratch.support.words.ensure_index().ok_or(Error::Capacity)?;
+            scratch
+                .support
+                .words
+                .ensure_index()
+                .ok_or(Error::Capacity)?;
             let seed = self.word(start);
             scratch
                 .support
@@ -380,7 +384,10 @@ fn shaded(
     scratch.load(program, 0..program.coefficients.len(), capacity)?;
     scratch.finite()?;
     scratch.collect_live();
-    let mut discarded = scratch.support.prune(0.0, usize::MAX, program.max_terms)?.l1;
+    let mut discarded = scratch
+        .support
+        .prune(0.0, usize::MAX, program.max_terms)?
+        .l1;
     let mut cursor = channels.len();
     let mut detailed = true;
     for (step, interval) in program.steps.windows(2).enumerate() {
@@ -435,7 +442,10 @@ fn shaded(
                 }
                 scratch.support.forward(gate, sine, cosine, capacity)?;
                 scratch.finite()?;
-                let loss = scratch.support.prune(0.0, usize::MAX, program.max_terms)?.l1;
+                let loss = scratch
+                    .support
+                    .prune(0.0, usize::MAX, program.max_terms)?
+                    .l1;
                 discarded += loss;
                 if loss > 0.0 {
                     discarded *= 1.0 + (size as f64 + 4.0) * f64::EPSILON;
