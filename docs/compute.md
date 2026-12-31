@@ -262,7 +262,7 @@ Native CPU geometry selects dense Gram assembly or matrix-free adjoint products 
 
 ### Batched NumPy expectations
 
-`expectations_batch(circuit, observables, rows, backend="numpy")` prepares one circuit topology across all scalar binding rows. Shared symbolic angles bind once per row with the same constant-folding semantics as `Circuit.bind` and execute in admitted chunks. Fixed gates stay fused across rows while the cache stores symbolic metadata only. External providers and heterogeneous circuit lists retain their standard execution paths.
+`expectations_batch(circuit, observables, rows, backend="numpy")` prepares one circuit topology across all scalar binding rows. Shared symbolic angles bind once per row with the same constant-folding semantics as `Circuit.bind` and execute in admitted chunks. Fixed gates stay fused across rows while the cache stores symbolic metadata only. External providers and heterogeneous circuit lists retain their standard execution paths. Automatic batches consult the same representation planner as scalar expectations. The dense vectorized path is selected only for a statevector plan; stabilizer, Pauli, MPS and tensor-network plans retain their structured execution paths regardless of register width.
 
 ### PyTorch Gaussian attention
 
@@ -502,3 +502,6 @@ slice workers; every assigned slice must fit its local rank's budget.
 Current multi-vendor transports require hardware qualification. Initialization,
 launch, topology consistency, and failure recovery are the caller's or
 cluster scheduler's responsibility.
+
+
+For variational Monte Carlo, the exact RBM workspace is sized from the spin width, hidden-unit count, parameter count and selected SR metric dimension. `QuantumVMCSolver(..., max_memory_mb=...)` can tighten admission for exact evaluation and the dense exact-reference calculation. Metropolis construction no longer enumerates the full spin basis on small registers; call `exact_energy()` or request `exact_reference=True` to opt into exact evaluation. These limits are estimates for the exact workspace, not a process-wide memory guarantee.

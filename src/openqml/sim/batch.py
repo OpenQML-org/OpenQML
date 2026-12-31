@@ -306,7 +306,6 @@ def expectations_batch(
         )
         if is_numpy or (
             is_default_auto
-            and circuits.num_qubits <= 16
             and (options.max_qubits is None or circuits.num_qubits <= options.max_qubits)
         ):
             from ..ir.core import UNITARY_GATES
@@ -319,9 +318,26 @@ def expectations_batch(
                 and device.capabilities.gates == UNITARY_GATES
                 and (is_numpy or all(op.name in UNITARY_GATES for op in circuits.operations))
             ):
-                output = numpy_expectations(circuits, observables, bindings, options, device)
-                if output is not None:
-                    return output
+                # Automatic batching must respect the representation selected
+                # by the same planner as scalar execution. Materialize readouts
+                # once so a generator remains available if the plan is structured.
+                dense_route = is_numpy
+                if not is_numpy:
+                    from .adaptive import plan_execution
+
+                    observables = _observables(observables, (circuits,), allow_sparse=True)
+                    plan = plan_execution(
+                        circuits,
+                        observables,
+                        max_qubits=options.max_qubits,
+                        max_memory_mb=options.max_memory_mb,
+                        max_branches=options.max_branches,
+                    )
+                    dense_route = plan.selected_method == "statevector"
+                if dense_route:
+                    output = numpy_expectations(circuits, observables, bindings, options, device)
+                    if output is not None:
+                        return output
     values = _bound(circuits, bindings)
     sources = (circuits,) if not values and isinstance(circuits, Circuit) else values
     observables = _observables(observables, sources, allow_sparse=True)

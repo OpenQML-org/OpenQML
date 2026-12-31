@@ -684,3 +684,198 @@ def test_wide_lpdo_global_training_resolves_invisible_local_phase():
     assert report.max_trajectory_discarded_weight == 0
     assert trained.evolve(source).hilbert_schmidt_overlap(target) == pytest.approx(1, abs=1e-9)
     assert source.hilbert_schmidt_overlap(target) == pytest.approx(0.5)
+
+
+def test_structured_operator_moments_match_pure_and_noisy_dense():
+    from openqml.quantumai import LPDOState, QuantumMetrologyHeisenbergEngine
+    from openqml.sim.tensor_train import TensorTrainOperator, tt_from_dense
+
+    rng = np.random.default_rng(29)
+    psi = rng.normal(size=16) + 1j * rng.normal(size=16)
+    psi /= np.linalg.norm(psi)
+    state = tt_from_dense(psi)
+    operator = TensorTrainOperator.from_pauli_sum(
+        4, [(0.7, "XIIY"), (-0.3, "IZZI"), (0.4, "IIIY"), (0.1, "IIII")]
+    )
+    h = operator.to_dense()
+    mean = np.vdot(psi, h @ psi)
+    variance = np.linalg.norm(h @ psi - mean * psi) ** 2
+    np.testing.assert_allclose(state.operator_moments(operator), (mean, variance), atol=1e-12)
+    assert QuantumMetrologyHeisenbergEngine.pure_qfi(state, operator) == pytest.approx(4 * variance)
+
+    mixed = LPDOState.from_mps(state)
+    k0 = np.diag([1, np.sqrt(0.6)])
+    k1 = np.array([[0, np.sqrt(0.4)], [0, 0]])
+    mixed.apply_kraus_1q(1, [k0, k1])
+    rho = mixed.reduced_density_matrix(tuple(range(4)))
+    mean = np.trace(rho @ h)
+    centered = h - mean * np.eye(16)
+    variance = np.trace(rho @ centered.conj().T @ centered).real
+    np.testing.assert_allclose(mixed.operator_moments(operator), (mean, variance), atol=1e-12)
+    upper = QuantumMetrologyHeisenbergEngine.mixed_qfi_upper_bound(mixed, operator)
+    assert upper == pytest.approx(4 * variance)
+    assert upper >= QuantumMetrologyHeisenbergEngine.mixed_sld_qfi(rho, h) - 1e-12
+    with pytest.raises(ResourceError):
+        mixed.operator_moments(operator, max_memory_mb=0.001)
+
+
+def test_wide_sparse_mpo_moments_ghz_without_dense_expansion():
+    from openqml.ir.observables import SparsePauliString
+    from openqml.quantumai import LPDOState, QuantumMetrologyHeisenbergEngine
+    from openqml.sim.tensor_train import TensorTrainOperator
+
+    n = 4096
+    mpo = TensorTrainOperator.from_pauli_sum(
+        n, (SparsePauliString(n, ((q, "Z"),), 0.5) for q in range(n)), max_memory_mb=16
+    )
+    assert mpo.max_bond_dim == 2
+    a = np.zeros((1, 2, 2))
+    a[0, 0, 0] = a[0, 1, 1] = 1 / np.sqrt(2)
+    b = np.zeros((2, 2, 2))
+    b[0, 0, 0] = b[1, 1, 1] = 1
+    c = np.zeros((2, 2, 1))
+    c[0, 0, 0] = c[1, 1, 0] = 1
+    state = TensorTrainState([a, *([b] * (n - 2)), c])
+    assert QuantumMetrologyHeisenbergEngine.pure_qfi(state, mpo, max_memory_mb=16) == pytest.approx(
+        n**2, rel=1e-12
+    )
+    lpdo = LPDOState.from_mps(state, max_memory_mb=16)
+    assert QuantumMetrologyHeisenbergEngine.mixed_qfi_upper_bound(lpdo, mpo) == pytest.approx(
+        n**2, rel=1e-12
+    )
+
+
+def test_matrix_free_dicke_metrology_matches_explicit_and_scales():
+    from openqml.quantumai import QuantumMetrologyHeisenbergEngine
+
+    for n in (1, 6, 9):
+        engine = QuantumMetrologyHeisenbergEngine(n)
+        psi = engine._css()
+        np.testing.assert_allclose(engine.Jx @ psi, engine.J * psi, atol=1e-12)
+        np.testing.assert_allclose(engine._spin_action(psi, "y"), engine.Jy @ psi, atol=1e-12)
+        np.testing.assert_allclose(engine._spin_action(psi, "z"), engine.Jz @ psi, atol=1e-12)
+        phase = -0.17
+        result = engine.run_heisenberg_sensing(phase, 0.3, twist_angles=[0, 0.15, 0.3])
+        assert result.ghz_dephased_sld_qfi == pytest.approx(0.7**2 * n**2)
+        assert result.born_parity_probs[0] == pytest.approx((1 + np.cos(n * phase)) / 2)
+    wide = QuantumMetrologyHeisenbergEngine(20_000, max_memory_mb=16)
+    report = wide.run_heisenberg_sensing(0.07, 0.2)
+    assert report.css_qfi == pytest.approx(20_000)
+    assert report.ghz_qfi == pytest.approx(400_000_000)
+    assert report.oat_wineland_xi_r2 < 0.01
+    assert not any(key in wide.__dict__ for key in ("Jx", "Jy", "Jz"))
+    with pytest.raises(ResourceError, match="Dicke spin matrix"):
+        _ = wide.Jx
+
+
+@pytest.mark.parametrize("wires", [(3, 0, 2), (4, 0, 2, 1)])
+def test_lpdo_arbitrary_local_arity_retains_correlations(wires):
+    from openqml import QuantumChannelProgram, QuantumChannelStep
+    from openqml.quantumai import LPDOState
+    from openqml.sim.tensor_train import tt_from_dense
+
+    rng = np.random.default_rng(917)
+    n = 5
+    state = rng.normal(size=2**n) + 1j * rng.normal(size=2**n)
+    state /= np.linalg.norm(state)
+    source = LPDOState.from_mps(tt_from_dense(state), max_memory_mb=64, max_discarded_weight=1e-12)
+    # The input is mixed before the multiwire operation.
+    source.apply_kraus((1,), [np.eye(2) * np.sqrt(0.8), _FIXED["x"] * np.sqrt(0.2)])
+    rho = source.reduced_density_matrix(range(n))
+    d = 1 << len(wires)
+    unitary, _ = np.linalg.qr(rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d)))
+    other, _ = np.linalg.qr(rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d)))
+    ops = np.stack([unitary * np.sqrt(0.7), other * np.sqrt(0.3)])
+    names = tuple(f"q{i}" for i in range(n))
+    selected = tuple(names[i] for i in wires)
+    process = QuantumChannelProgram(
+        dict.fromkeys(names, 2),
+        [
+            QuantumChannelStep(selected, dict.fromkeys(selected, 2), [unitary]),
+            QuantumChannelStep(selected, dict.fromkeys(selected, 2), ops),
+        ],
+        output_order=names,
+        max_memory_mb=64,
+    )
+    # Explicit full-system operator construction independently checks axis order.
+    remaining = tuple(q for q in range(n) if q not in wires)
+    inverse = np.argsort((*wires, *remaining))
+
+    def full(matrix):
+        return (
+            np.kron(matrix, np.eye(1 << len(remaining)))
+            .reshape((2,) * (2 * n))
+            .transpose(*inverse, *(n + inverse))
+            .reshape(2**n, 2**n)
+        )
+
+    u = full(unitary)
+    expected = u @ rho @ u.conj().T
+    expected = sum((k := full(op)) @ expected @ k.conj().T for op in ops)
+    result = process.evolve(source)
+    np.testing.assert_allclose(result.reduced_density_matrix(range(n)), expected, atol=5e-12)
+    np.testing.assert_allclose(process.evolve(rho), expected, atol=5e-12)
+    np.testing.assert_array_equal(source.reduced_density_matrix(range(n)), rho)
+    assert result.trace() == pytest.approx(1)
+
+
+def test_multiwire_lpdo_high_width_and_transactional_budget():
+    from openqml import QuantumChannelProgram, QuantumChannelStep
+    from openqml.quantumai import LPDOState
+
+    width = 73
+    names = tuple(f"q{i}" for i in range(width))
+    selected = (names[-1], names[0], names[36])
+    x_last = np.kron(np.eye(4), _FIXED["x"])
+    # A correlated noise mixture on a noncontiguous ordered triple.
+    ops = np.stack([np.eye(8) * np.sqrt(0.75), x_last * np.sqrt(0.25)])
+    program = QuantumChannelProgram(
+        dict.fromkeys(names, 2),
+        [QuantumChannelStep(selected, dict.fromkeys(selected, 2), ops)],
+        output_order=names,
+        max_memory_mb=4,
+    )
+    source = LPDOState(width, max_memory_mb=4, max_discarded_weight=1e-12)
+    state = program.evolve(source)
+    np.testing.assert_allclose(
+        state.reduced_density_matrix((36,)), np.diag([0.75, 0.25]), atol=1e-12
+    )
+    assert state.num_qubits == width and state.trace() == pytest.approx(1)
+    assert source.born_probability([0] * width) == pytest.approx(1)
+    small = LPDOState(5, chi_max=1, max_discarded_weight=1e-12, max_memory_mb=4)
+    # A 3-wire unitary generating a GHZ-like state cannot fit bond rank one.
+    u = np.eye(8, dtype=complex)
+    u[:, 0] = u[:, 7] = 0
+    u[0, 0] = u[7, 0] = u[0, 7] = 1 / np.sqrt(2)
+    u[7, 7] = -1 / np.sqrt(2)
+    before = small.reduced_density_matrix(range(5))
+    with pytest.raises(ResourceError, match="discarded-weight"):
+        small.apply_unitary((4, 1, 0), u)
+    np.testing.assert_array_equal(small.reduced_density_matrix(range(5)), before)
+    assert small.discarded_weight == 0
+
+
+def test_multiwire_channel_weight_training_preserves_trace_and_learns():
+    from openqml import QuantumChannelProgram, QuantumChannelStep
+    from openqml.quantumai import LPDOState
+
+    source = LPDOState(3, max_memory_mb=8, max_discarded_weight=1e-12)
+    names = ("left", "memory", "answer")
+    program = QuantumChannelProgram(
+        dict.fromkeys(names, 2),
+        [QuantumChannelStep(names, dict.fromkeys(names, 2), [np.eye(8)])],
+        output_order=names,
+        max_memory_mb=8,
+    )
+    target = np.full((2, 2), 0.5, dtype=complex)
+    trained, report = program.fit_local_records(
+        lambda: iter(((source, target),)),
+        readout_registers=("answer",),
+        learning_rate=0.5,
+        iterations=3,
+    )
+    assert report.backend == "lpdo" and report.loss_history[-1] < report.loss_history[0]
+    result = trained.evolve(source)
+    assert result.trace() == pytest.approx(1)
+    actual = result.reduced_density_matrix((2,))
+    assert np.linalg.norm(actual - target) < np.linalg.norm(np.diag([1, 0]) - target)

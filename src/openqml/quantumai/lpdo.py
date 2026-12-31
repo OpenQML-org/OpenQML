@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from ..compute.kernel import get_compute_kernel
 from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import integer
 from ..sim._mps import (
@@ -19,7 +20,7 @@ from ..sim._mps import (
 )
 from ..sim._mps_trajectory import MPSTrajectory, dense_fits
 from ..sim.dense import _FIXED
-from ..sim.tensor_train import TensorTrainState
+from ..sim.tensor_train import TensorTrainOperator, TensorTrainState, _operator_moments
 from ._state_workspace import budget_bytes, require_bytes, state_bytes
 
 
@@ -65,19 +66,19 @@ class LPDOState:
         obj = cls(state.n_sites, **options)
         with mps_factorization_device(obj.factorization_device):
             pure = MPSTrajectory(
-                state.n_sites, obj._budget, initial=state, max_bond_dimension=obj.chi_max
+                state.n_sites,
+                obj._budget,
+                initial=state,
+                max_bond_dimension=obj.chi_max,
+                max_discarded_weight=obj.max_discarded_weight,
             )
         obj.tensors = [a[:, :, None, :] for a in pure.sites]
         return obj
 
     def _wires(self, wires: Sequence[int]) -> tuple[int, ...]:
         values = tuple(integer(q, "wire", 0) for q in wires)
-        if (
-            not 1 <= len(values) <= 2
-            or len(set(values)) != len(values)
-            or max(values) >= self.num_qubits
-        ):
-            raise ValidationError("Supply one or two distinct wires within the LPDO register.")
+        if not values or len(set(values)) != len(values) or max(values) >= self.num_qubits:
+            raise ValidationError("Supply distinct wires within the LPDO register.")
         return values
 
     def _admit(self, sites, workspace: int) -> None:
@@ -197,6 +198,60 @@ class LPDOState:
             center, loss2 = self._compress_site(sites, center, q + 1)
         return center, [loss1, loss2]
 
+    def _block(self, sites, center, first, width, operators, taper_p=0.0):
+        """Contract only the selected consecutive block and split its purification."""
+        center = self._move(sites, center, first)
+        kernel = get_compute_kernel()
+        block = sites[first]
+        env_dims = [block.shape[2]]
+        for site in sites[first + 1 : first + width]:
+            left, physical, env, _ = block.shape
+            _, d, k, right = site.shape
+            self._admit(
+                sites, 128 * (block.size + site.size + left * physical * d * env * k * right)
+            )
+            # Keep physical and purification indices in separate packed axes.
+            block = kernel.tensordot(block, site, axes=1).transpose(0, 1, 3, 2, 4, 5)
+            block = np.ascontiguousarray(block).reshape(left, physical * d, env * k, right)
+            env_dims.append(k)
+
+        left, dim, env, right = block.shape
+        nk = len(operators)
+        self._admit(sites, 512 * block.size * nk + 128 * operators.size)
+        physical = np.ascontiguousarray(block.transpose(1, 0, 2, 3)).reshape(dim, -1)
+        evolved = kernel.matmul(operators, physical).reshape(
+            (nk,) + (2,) * width + (left,) + tuple(env_dims) + (right,)
+        )
+        # Attach the new Kraus environment to the last site. This retains all
+        # correlations, including those with untouched sites and earlier noise.
+        axes = [width + 1]
+        for i in range(width):
+            axes.extend((i + 1, width + 2 + i))
+        axes.extend((0, 2 * width + 2))
+        residual = np.ascontiguousarray(evolved.transpose(axes))
+        env_dims[-1] *= nk
+        del evolved, physical, block
+
+        losses = []
+        rank = left
+        for i, k in enumerate(env_dims[:-1]):
+            rows = rank * 2 * k
+            mat = residual.reshape(rows, -1)
+            self._admit(sites, 512 * mat.size)
+            u, singular, vh = _svd_gesdd(mat)
+            keep, new_rank, loss = self._singular_values(singular, self.chi_max, taper_p)
+            sites[first + i] = np.ascontiguousarray(u[:, :new_rank]).reshape(rank, 2, k, new_rank)
+            residual = np.ascontiguousarray(keep[:, None] * vh[:new_rank])
+            rank = new_rank
+            losses.append(loss)
+            del mat, u, singular, vh, keep
+        center = first + width - 1
+        sites[center] = residual.reshape(rank, 2, env_dims[-1], right)
+        if nk > 1:
+            center, loss = self._compress_site(sites, center, center)
+            losses.append(loss)
+        return center, losses
+
     def _local_channel(self, sites, center, q, operators):
         center = self._move(sites, center, q)
         a = sites[q]
@@ -227,7 +282,7 @@ class LPDOState:
                     sites[q] = _apply_1q_site(
                         a.reshape(left_dim, d, k * r), operators[0], in_place=False
                     ).reshape(a.shape)
-            else:
+            elif len(wires) == 2:
                 a, b = sorted(wires)
                 if wires[0] != a:
                     operators = (
@@ -242,17 +297,39 @@ class LPDOState:
                 for q in range(a + 1, b):
                     center, loss = self._pair(sites, center, q, swap)
                     losses.extend(loss)
+            else:
+                # Gather sites into the caller's basis order by physical SWAPs.
+                # Restore the original positions after the local block update.
+                first = min(wires)
+                positions = list(range(self.num_qubits))
+                inverse = positions.copy()
+                swaps = []
+                swap = _FIXED["swap"][None, :, :]
+                for target, wire in enumerate(wires, start=first):
+                    for q in range(inverse[wire] - 1, target - 1, -1):
+                        center, loss = self._pair(sites, center, q, swap)
+                        losses.extend(loss)
+                        a, b = positions[q], positions[q + 1]
+                        positions[q], positions[q + 1] = b, a
+                        inverse[a], inverse[b] = q + 1, q
+                        swaps.append(q)
+                center, loss = self._block(sites, center, first, len(wires), operators, taper_p)
+                losses.extend(loss)
+                for q in reversed(swaps):
+                    center, loss = self._pair(sites, center, q, swap)
+                    losses.extend(loss)
         # All updates are functional. A failed admission leaves the state untouched.
         self.tensors, self._center = sites, center
         self.discarded_weight += sum(losses)
         self.max_step_discarded_weight = max(self.max_step_discarded_weight, *losses, 0.0)
 
     def apply_unitary(self, wires: Sequence[int], matrix: np.ndarray, *, taper_p=0.0) -> None:
-        """Apply a one- or two-qubit unitary on ordered, possibly nonadjacent wires."""
+        """Apply a local unitary on ordered, possibly nonadjacent wires."""
         wires = self._wires(wires)
         dim = 1 << len(wires)
         if np.shape(matrix) != (dim, dim):
             raise ValidationError("LPDO gate must match the wire dimension.")
+        self._admit(self.tensors, 128 * dim * dim)
         u = np.asarray(matrix, dtype=complex)
         taper = float(taper_p)
         if not np.isfinite(u).all() or not np.allclose(
@@ -260,11 +337,13 @@ class LPDOState:
         ):
             raise ValidationError("LPDO gate must be a finite unitary of the wire dimension.")
         if not math.isfinite(taper) or taper < 0 or (len(wires) == 1 and taper != 0):
-            raise ValidationError("Taper must be finite, nonnegative, and used on a two-wire gate.")
+            raise ValidationError(
+                "Taper must be finite, nonnegative, and used on a multiwire gate."
+            )
         self._apply(wires, u[None, :, :], channel=False, taper_p=taper)
 
     def apply_kraus(self, wires: Sequence[int], kraus_ops) -> None:
-        """Apply an arbitrary-rank trace-preserving one- or two-qubit Kraus channel."""
+        """Apply an arbitrary-rank trace-preserving Kraus channel on ordered wires."""
         wires = self._wires(wires)
         dim = 1 << len(wires)
         shape = np.shape(kraus_ops)
@@ -378,6 +457,20 @@ class LPDOState:
                 .reshape(dim, dim)
             )
         return rho
+
+    def operator_moments(
+        self, operator: TensorTrainOperator, *, max_memory_mb: float | None = None
+    ) -> tuple[complex, float]:
+        """Normalized physical MPO mean and variance, without a dense mixed state."""
+        budget = (
+            self._budget
+            if max_memory_mb is None
+            else min(self._budget, budget_bytes(max_memory_mb))
+        )
+        if self.factorization_device == "cpu":
+            return _operator_moments(self.tensors, operator, budget)
+        with mps_factorization_device(self.factorization_device):
+            return _operator_moments(self.tensors, operator, budget, qr=_mps_qr)
 
     def hilbert_schmidt_overlap(self, other: LPDOState) -> float:
         """Compute Tr(rho sigma) by contracting local purification double layers.

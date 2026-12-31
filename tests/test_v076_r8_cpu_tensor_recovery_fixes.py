@@ -378,3 +378,41 @@ def test_hpc_batch_and_multi_node_reject_numpy_complex_scalars():
         sim.evolve_trotter_distributed(
             [(np.complex128(1.0 + 2.0j), "ZZ")], time=0.5, steps=1, initial_circuit=Circuit(2).h(0)
         )
+
+
+def test_interval_pauli_mpo_exact_nonadjacent_terms_and_memory_admission():
+    from openqml.errors import ResourceError
+    from openqml.ir.observables import SparsePauliString
+
+    n = 8
+    terms = [(0.25, {})] + [(0.75, {q: "X"}) for q in range(n)]
+    terms += [(-0.5, {q: "Y", q + 2: "Z"}) for q in range(n - 2)]
+    mpo = TensorTrainOperator.from_pauli_sum(n, terms, max_memory_mb=1)
+    assert mpo.max_bond_dim <= 4
+    mat = np.zeros((1 << n, 1 << n), dtype=complex)
+    for coeff, supports in terms:
+        term = np.ones((1, 1))
+        paulis = {
+            "I": np.eye(2),
+            "X": np.array([[0, 1], [1, 0]]),
+            "Y": np.array([[0, -1j], [1j, 0]]),
+            "Z": np.diag([1, -1]),
+        }
+        for q in range(n):
+            term = np.kron(term, paulis[supports.get(q, "I")])
+        mat += coeff * term
+    np.testing.assert_allclose(mpo.to_dense(), mat, atol=1e-13)
+    with pytest.raises(ResourceError):
+        TensorTrainOperator.from_pauli_sum(
+            100_000, [SparsePauliString(100_000, ((0, "Z"),))], max_memory_mb=1
+        )
+
+
+def test_centered_mpo_moment_is_stable_with_large_identity_offset():
+    # The state is nearly an eigenstate of an operator with a large
+    # invariant shift. Subtraction of the raw second moments loses it.
+    state = tt_from_dense(np.array([1, 1, 0, 0]) / np.sqrt(2))
+    op = TensorTrainOperator.from_pauli_sum(2, [(1e8, "II"), (1, "IZ")])
+    mean, variance = state.operator_moments(op)
+    assert mean == pytest.approx(1e8)
+    assert variance == pytest.approx(1, rel=1e-7)

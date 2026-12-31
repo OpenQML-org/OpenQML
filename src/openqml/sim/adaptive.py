@@ -1485,7 +1485,6 @@ class AdaptiveBackend:
 
         budget_mb = memory_budget(options.max_memory_mb)
         options = replace(options, max_memory_mb=budget_mb)
-        budget_bytes = int(budget_mb * (2**20))
         obs_tuple = tuple(observables)
         n_obs = len(obs_tuple)
         output = np.empty((len(circuits), n_obs))
@@ -1524,18 +1523,17 @@ class AdaptiveBackend:
 
             if (
                 can_dense_fast
-                and sel in {"statevector", "mps"}
+                and sel == "statevector"
                 and not profile.has_effects
-                and profile.num_qubits <= 22
                 and (options.max_qubits is None or profile.num_qubits <= options.max_qubits)
                 and profile.all_unitary_gates
             ):
                 row_bytes = 64 * (1 << profile.num_qubits) + 8 * len(bindings) + 64 * n_obs
-                if row_bytes <= budget_bytes:
+                if row_bytes <= effective_bytes:
                     from .dense import _expectations_from_state, statevector
 
                     ops = _get_numpy_tensor_ops()
-                    chunk = max(1, min(128, budget_bytes // (2 * row_bytes)))
+                    chunk = max(1, min(n_rows, effective_bytes // (2 * row_bytes)))
                     if chunk >= n_rows:
                         states = statevector(
                             prototype,
@@ -1543,7 +1541,7 @@ class AdaptiveBackend:
                             backend="numpy",
                             batch_shape=(n_rows,),
                             max_qubits=options.max_qubits,
-                            max_memory_mb=budget_mb,
+                            max_memory_mb=effective_budget,
                         )
                         res = _expectations_from_state(states, observables, profile.num_qubits, ops)
                         if is_contiguous:
@@ -1560,7 +1558,7 @@ class AdaptiveBackend:
                                 backend="numpy",
                                 batch_shape=(end - start,),
                                 max_qubits=options.max_qubits,
-                                max_memory_mb=budget_mb,
+                                max_memory_mb=effective_budget,
                             )
                             res = _expectations_from_state(
                                 states, observables, profile.num_qubits, ops

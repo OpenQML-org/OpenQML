@@ -582,8 +582,7 @@ class ComplexRBMWavefunction:
         check_qubit_memory_budget(
             self.num_qubits,
             exponent_scale=1,
-            itemsize=16,
-            copies=4,
+            itemsize=128 + 32 * self.num_qubits + 128 * self.num_hidden,
             max_memory_mb=max_memory_mb,
             max_qubits=max_q,
             label="NQS dense statevector",
@@ -848,6 +847,7 @@ class QuantumVMCSolver:
         max_step_norm: float | None = 1.0,
         seed: int | None = None,
         sr_solver: str = "auto",
+        max_memory_mb: float | None = None,
     ) -> None:
         if not isinstance(wavefunction, ComplexRBMWavefunction):
             raise ValidationError(
@@ -868,17 +868,6 @@ class QuantumVMCSolver:
             raise ValidationError(
                 f"sr_solver must be 'auto', 'minsr', or 'primal'; got {sr_solver!r}."
             )
-        if sampler == "exact":
-            from ..compute.kernel import check_qubit_memory_budget
-
-            check_qubit_memory_budget(
-                n_ham,
-                exponent_scale=1,
-                itemsize=16,
-                copies=4,
-                label="NQS exact sampler",
-            )
-
         self.hamiltonian = hamiltonian
         self.wavefunction = wavefunction
         self.num_qubits = n_ham
@@ -887,6 +876,9 @@ class QuantumVMCSolver:
         self.optimizer = optimizer
         self.sampler = sampler
         self.sr_solver = sr_solver
+        from ..compute.kernel import memory_budget
+
+        self.max_memory_mb = memory_budget(max_memory_mb) if max_memory_mb is not None else None
         self.learning_rate = _require_float(learning_rate, "learning_rate", strictly_positive=True)
         self.diag_shift = _require_float(diag_shift, "diag_shift", minimum=0.0)
         self.num_samples = _require_int(num_samples, "num_samples", minimum=1)
@@ -906,11 +898,10 @@ class QuantumVMCSolver:
         if seed is not None:
             seed = _require_int(seed, "seed", minimum=0)
         self._rng = np.random.default_rng(seed)
-        self._all_spins: np.ndarray | None = (
-            _all_spin_configurations(self.num_qubits)
-            if (self.sampler == "exact" or self.num_qubits <= 14)
-            else None
-        )
+        self._all_spins: np.ndarray | None = None
+        if self.sampler == "exact":
+            self._admit_exact()
+            self._all_spins = _all_spin_configurations(self.num_qubits)
         # Prepack compiled Pauli terms into flat CSR buffers for optional native C99 kernel
         self._csr_coeffs = np.array([complex(t.coeff) for t in compiled_terms], dtype=np.complex128)
         z_off, z_idx = [0], []
@@ -1187,17 +1178,32 @@ class QuantumVMCSolver:
         e_loc = self._local_energy_unchecked(s_c)
         return np.complex128(e_loc[0]) if is_single else e_loc
 
-    def _exact_statevector(self) -> np.ndarray:
-        if self._all_spins is None:
-            from ..compute.kernel import check_qubit_memory_budget
+    def _admit_exact(self, *, derivatives=False, full_metric=False):
+        from ..compute.kernel import check_qubit_memory_budget
 
-            check_qubit_memory_budget(
-                self.num_qubits,
-                exponent_scale=1,
-                itemsize=16,
-                copies=4,
-                label="NQS exact energy evaluation",
-            )
+        n = self.num_qubits
+        p = self.wavefunction.num_parameters
+        row_bytes = 128 + 32 * n + 128 * self.wavefunction.num_hidden
+        if derivatives:
+            row_bytes += 96 * p
+        budget = check_qubit_memory_budget(
+            n, itemsize=row_bytes, max_memory_mb=self.max_memory_mb, label="NQS exact workspace"
+        )
+        rows = 1 << n
+        if full_metric or (derivatives and self.optimizer == "sr"):
+            if full_metric or self.sr_solver == "primal":
+                metric_dim = p
+            elif self.sr_solver == "minsr":
+                metric_dim = rows
+            else:
+                metric_dim = min(p, rows)
+            if rows * row_bytes + 96 * metric_dim**2 > budget:
+                raise ResourceError("NQS exact quantum geometric tensor exceeds the memory budget.")
+        return budget
+
+    def _exact_statevector(self) -> np.ndarray:
+        self._admit_exact()
+        if self._all_spins is None:
             self._all_spins = _all_spin_configurations(self.num_qubits)
         lp = self.wavefunction._log_psi_unchecked(self._all_spins)
         max_re = float(np.max(lp.real))
@@ -1243,7 +1249,7 @@ class QuantumVMCSolver:
         return h_psi
 
     def _exact_qgt_and_force(self) -> tuple[np.ndarray, np.ndarray, float, float]:
-        assert self._all_spins is not None
+        self._admit_exact(derivatives=True, full_metric=True)
         psi = self._exact_statevector()
         h_psi = self._apply_hamiltonian_to_state(psi)
         e_mean_complex = np.vdot(psi, h_psi)
@@ -1627,7 +1633,7 @@ class QuantumVMCSolver:
         )
 
         if self.sampler == "exact":
-            assert self._all_spins is not None
+            self._admit_exact(derivatives=True)
             psi = self._exact_statevector()
             h_psi = self._apply_hamiltonian_to_state(psi)
             e_mean_complex = np.vdot(psi, h_psi)
@@ -1705,8 +1711,9 @@ class QuantumVMCSolver:
         min_diag_shift:
             Lower bound on decayed ``diag_shift``.
         exact_reference:
-            If True and ``num_qubits <= 12``, also computes exact diagonalization ground
-            energy ``E_0``, relative error, and ground-state fidelity ``|<psi_0|psi_RBM>|^2``.
+            If True and the dense workspace fits the memory budget, also computes exact
+            ground energy, relative error and ground-state fidelity.
+            Metropolis sampling does not enumerate the Hilbert space by default.
         """
         n_steps = _require_int(num_steps, "num_steps", minimum=1)
         tol_val = _require_float(tol, "tol", minimum=0.0)
@@ -1759,7 +1766,12 @@ class QuantumVMCSolver:
                 final_var = float(np.finfo(np.float64).max)
             final_var = max(0.0, final_var)
             final_err = float(np.sqrt(final_var / samples.shape[0]))
-            exact_e = self.exact_energy()[0] if self._all_spins is not None else None
+            exact_e = None
+            if exact_reference or self._all_spins is not None:
+                try:
+                    exact_e = self.exact_energy()[0]
+                except ResourceError:
+                    pass
 
         mean_acc = float(np.mean(acc_rates)) if acc_rates else None
 
@@ -1768,7 +1780,24 @@ class QuantumVMCSolver:
         fidelity: float | None = None
         if exact_reference:
             try:
-                h_mat = hamiltonian_to_matrix(self.hamiltonian)
+                from ..compute.kernel import check_qubit_memory_budget
+
+                # Account for dense eigensolver buffers in addition to the matrix.
+                budget = check_qubit_memory_budget(
+                    self.num_qubits,
+                    exponent_scale=2,
+                    itemsize=128,
+                    max_memory_mb=self.max_memory_mb,
+                    label="NQS exact ground state",
+                )
+                dim = 1 << self.num_qubits
+                if 128 * dim**2 + 16 * dim * (self.num_qubits + 2) > budget:
+                    raise ResourceError(
+                        "NQS exact ground-state workspace exceeds the memory budget."
+                    )
+                # Compute amplitudes before the dense eigensolver workspace is live.
+                psi_rbm = self._exact_statevector()
+                h_mat = hamiltonian_to_matrix(self.hamiltonian, max_memory_mb=budget / 2**20)
             except ResourceError:
                 h_mat = None
         else:
@@ -1779,7 +1808,6 @@ class QuantumVMCSolver:
             ref_e = exact_e if exact_e is not None else final_energy
             denom = max(abs(exact_e0), 1e-12)
             rel_err = float(abs(ref_e - exact_e0) / denom)
-            psi_rbm = self.wavefunction.statevector()
             gs_mask = (evals - evals[0]) <= 1e-10
             overlaps = evecs[:, gs_mask].conj().T @ psi_rbm
             fidelity = float(np.clip(np.sum(np.abs(overlaps) ** 2), 0.0, 1.0))

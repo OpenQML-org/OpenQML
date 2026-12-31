@@ -30,7 +30,7 @@ Research engines can share OpenQML's tensor-network and native Pauli kernels rat
 | `QuantumEquilibriumPropTrainer` | Bond-three Hamiltonian MPO and two-site DMRG at zero temperature; exact dense Gibbs solver at positive temperature | Equilibrium gradient, solver name, preparation count and variational residual |
 | `audit_quantum_magic` | Exact four-replica local tensor contraction for pure MPS | Stabilizer Rényi entropy without a global Pauli table |
 | `CTQWMultiHopReasoner` | CSR Laplacian and Chebyshev recurrence for sparse adjacency input | Evolved amplitudes and Born scores |
-| `LPDOState` | Canonical locally purified tensor network, with one- and two-wire arbitrary-rank CPTP channels | Trace, local Z moments, full-register Born probabilities or selected subsystem density matrices |
+| `LPDOState` | Canonical locally purified tensor network, with arbitrary local arity and Kraus rank CPTP channels | Trace, local Z moments, full-register Born probabilities or selected subsystem density matrices |
 | `FeedbackQRCAndTDQELM` | Local Ising product-formula evolution on MPS or exact dense unitary | Local Z and adjacent ZZ features, measured feedback and ridge readout |
 
 `MonitoredMIPTMemory` and `MIPTCriticalCognitionEngine` accept `backend="auto"`, `"dense"` or `"mps"`. Auto uses the memory-admitted dense path for small registers; specifying an MPS input or MPS controls selects the tensor-network path. `MonitoredMIPTMemory.run_trajectory(output="mps")` returns a tensor train that can be supplied as the next trajectory's initial state or passed directly to `bipartite_von_neumann_entropy` and `audit_quantum_magic`. Use `adaptation_weights` with shape `(depth, n)` for diagonal feedback or `(depth, n, n)` for fully connected feedback. Forgetting a measurement suppresses its classical record; the simulated pure trajectory still collapses to the sampled outcome.
@@ -41,13 +41,44 @@ MPS gates use the common C99 contraction and QR/SVD path. `factorization_device=
 
 The four-replica magic contraction rescales its transfer environment to preserve long-register moments. Its memory still grows as the eighth power of the largest MPS bond, so states with high entanglement may exceed the budget. Arbitrary graph-state preparation and monitored evolution also depend on actual bond ranks and topology. No fixed maximum number of qubits is imposed by these MPS interfaces.
 
-LPDO states can be initialized directly from a pure `TensorTrainState` with `LPDOState.from_mps`. Local physical and purification ranks are independent: `chi_max` and `kappa_max` are optional caps, with memory admission and `max_discarded_weight` governing compression. Gates and channels use the same ordered wire convention, including nonadjacent pairs; channels must satisfy the trace-preserving condition. The LPDO is normalized after compression, and its cumulative and maximum per-split discarded weights are reported separately. These are purification diagnostics, not global mixed-state error certificates. Failed updates leave the previous state intact. Only the requested subsystem is expanded by `reduced_density_matrix`.
+LPDO states can be initialized directly from a pure `TensorTrainState` with `LPDOState.from_mps`. Local physical and purification ranks are independent: `chi_max` and `kappa_max` are optional caps, with memory admission and `max_discarded_weight` governing compression. Gates and channels use the same ordered wire convention, including nonadjacent ordered wire sets; channels must satisfy the trace-preserving condition. The LPDO is normalized after compression, and its cumulative and maximum per-split discarded weights are reported separately. These are purification diagnostics, not global mixed-state error certificates. Failed updates leave the previous state intact. Only the requested subsystem is expanded by `reduced_density_matrix`.
 
 The reservoir accepts `backend="auto"`, `"dense"` or `"mps"`. Its MPS evolution groups commuting local Ising terms and applies a symmetric product formula without constructing the full Hamiltonian or unitary. `max_trotter_error` determines the step count from a conservative operator error bound; an explicit `trotter_steps` overrides that selection. `trotter_error_bound` describes the unitary product-formula error separately from `last_discarded_weight` for MPS splits. The readout uses memory-admitted primal or dual ridge regression with an unpenalized intercept. Explicit dense execution is still available when its matrices fit.
 
 ## Mixed-state geometry
 
 `compute_sld_qfim_and_uhlmann` retains positive eigenvalues by default and reports the local SLD quantum Fisher matrix and Bures metric (one quarter of the QFIM). A caller may explicitly truncate small eigenvalue sums using `eig_tol`; a nonzero tangent in a truly null spectral block has no finite SLD metric. `bures_metric_norm` uses the same convention. The trace-normalized `bures_wasserstein_geodesic` uses aligned purification factors, including rank-deficient endpoints, and reports both local speed and endpoint Bures chord distance together with the path length (Bures angle). Local metric information alone does not determine the separation of endpoints along an arbitrary noisy trajectory.
+
+
+For a physical operator expressed as a tensor-train MPO, both
+`TensorTrainState.operator_moments` and `LPDOState.operator_moments` return
+the normalized expectation and the squared norm of the centered operator.
+The contraction streams local physical cores and reduced QR factors, with
+no globally applied MPO or squared operator retained. For Hermitian
+generators, `QuantumMetrologyHeisenbergEngine.pure_qfi` computes four times
+the variance on an MPS; `mixed_qfi_upper_bound` returns the corresponding
+upper bound on mixed-state SLD QFI, not the exact SLD metric. These methods
+describe the represented state, including any preceding truncation.
+MPS QR can use the configured CUDA or XPU factorization path, while the
+contraction remains host-resident. The LPDO path inherits its state's
+factorization device.
+
+`TensorTrainOperator.from_pauli_sum` retains sparse term supports and
+constructs a finite-state MPO when its active spans require less storage
+than the direct sum. A sum of single-site terms has bond dimension at
+most two. Longer-range terms increase the active span count; overlapping
+terms can still require large bonds. Separate coefficient-scale buckets
+are retained, and both the construction and combined MPO are admitted
+against the memory budget.
+
+The Dicke-space metrology engine uses diagonal and ladder-vector actions
+for the collective spin operators, binomial amplitude recurrence for the
+coherent spin state, and a two-dimensional GHZ dephasing/parity calculation.
+It requires linear rather than quadratic storage in the number of spins.
+The default twisting grid follows the decreasing OAT scale as the spin
+count grows; supply `twist_angles` to select a specific grid. The explicit
+matrix properties `Jx`, `Jy`, and `Jz` remain available on demand when
+their allocation fits the budget.
 
 ## Train on your own data
 
@@ -153,11 +184,16 @@ limit. Optimization is local, and sharing numerical isometry parameters does
 not imply the ability to reuse an unknown physical quantum state without
 disturbance.
 
-For width-preserving one- and two-qubit stages, pass a qubit `TensorTrainState`
+For width-preserving local qubit stages, pass a qubit `TensorTrainState`
 or `LPDOState` to `evolve` (or use `evolve_lpdo` to specify memory, rank,
 truncation and factorization-device options). Named register changes are mapped
-to sites; the returned LPDO follows the declared output order. Dimension-changing
-or higher-arity stages still use the dense process interface.
+to sites; the returned LPDO follows the declared output order. Multiwire
+stages contract only the affected block, route nonadjacent wires through
+SWAPs, and split the block back into canonical purification tensors.
+Memory and optional rank limits determine the admissible local arity; a
+dense local Kraus operator still has exponential storage in its own arity.
+Dimension-changing stages and non-qubit registers still use the dense
+process interface.
 
 `fit_local_records` accepts structured input states and normalized targets on
 a named output subsystem. It contracts only that reduced density matrix and
@@ -172,14 +208,16 @@ with the forward evaluation count. The local objective does not constrain
 unmeasured global correlations.
 
 ```python
-trained, report = program.fit_local_records(
-    pairs,
-    readout_registers=output_names,
-    trainable_steps=trainable,
-    iterations=iterations,
-    max_memory_mb=memory_mb,
-)
-state = trained.evolve_lpdo(input_state, max_memory_mb=memory_mb)
+def fit_local_channel(program, pairs, output_names, trainable, iterations, memory_mb, input_state):
+    trained, report = program.fit_local_records(
+        pairs,
+        readout_registers=output_names,
+        trainable_steps=trainable,
+        iterations=iterations,
+        max_memory_mb=memory_mb,
+    )
+    state = trained.evolve_lpdo(input_state, max_memory_mb=memory_mb)
+    return trained, report, state
 ```
 
 For full-register supervision, use `fit_state_records` or

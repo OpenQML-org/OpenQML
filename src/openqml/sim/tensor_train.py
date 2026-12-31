@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.parameters import real
 
@@ -425,6 +425,24 @@ class TensorTrainState:
             truncation_error=self.truncation_error,
         )
 
+    def operator_moments(
+        self,
+        operator: TensorTrainOperator,
+        *,
+        max_memory_mb: float | None = None,
+        factorization_device: str = "cpu",
+    ) -> tuple[complex, float]:
+        """Normalized mean and centered squared norm for a general MPO."""
+        from ..compute.kernel import resolve_memory_budget_bytes
+
+        budget = resolve_memory_budget_bytes(max_memory_mb)
+        if factorization_device == "cpu":
+            return _operator_moments(self.cores, operator, budget)
+        from ._mps import _mps_qr, mps_factorization_device
+
+        with mps_factorization_device(factorization_device):
+            return _operator_moments(self.cores, operator, budget, qr=_mps_qr)
+
     def canonicalize(self, center: int = 0) -> TensorTrainState:
         """Return a mixed-canonical MPS with orthogonality center at `center`."""
         return tt_canonicalize(self, center=center)
@@ -499,81 +517,111 @@ def _compress_mpo_cores(cores: list[np.ndarray], *, rel_cutoff: float = 1e-14) -
     return work
 
 
-def _parse_pauli_terms(
-    n_qubits: int,
-    terms: Any,
-) -> list[tuple[complex, str]]:
-    """Normalize Pauli sum inputs into [(coeff, pauli_str), ...]."""
+def _parse_pauli_terms(n_qubits: int, terms: Any, budget: int):
+    """Normalize terms into sparse supports; retain no width-sized padding."""
     if hasattr(terms, "terms"):
         raw_terms = terms.terms
     elif isinstance(terms, Mapping):
-        raw_terms = list(terms.items())
+        raw_terms = terms.items()
     else:
-        raw_terms = list(terms)
-
-    if not raw_terms:
-        raise ValidationError("from_pauli_sum requires at least one Pauli term.")
-
-    parsed: list[tuple[complex, str]] = []
+        raw_terms = terms
+    merged = {}
+    resident = 0
     for item in raw_terms:
         if hasattr(item, "paulis") and hasattr(item, "coefficient"):
-            p_str = str(item.paulis)
-            coeff = complex(item.coefficient)
+            label, coeff = item.paulis, complex(item.coefficient)
         elif (
-            hasattr(item, "sites") and hasattr(item, "coefficient") and hasattr(item, "num_qubits")
+            hasattr(item, "sites") and hasattr(item, "num_qubits") and hasattr(item, "coefficient")
         ):
-            if int(item.num_qubits) != n_qubits:
-                raise ValidationError(
-                    f"SparsePauliString width {item.num_qubits} does not match n_qubits={n_qubits}."
-                )
-            chars = ["I"] * n_qubits
-            for wire, p in item.sites:
-                chars[int(wire)] = str(p)
-            p_str = "".join(chars)
-            coeff = complex(item.coefficient)
+            if item.num_qubits != n_qubits:
+                raise ValidationError("Sparse Pauli term width does not match the register.")
+            label, coeff = dict(item.sites), complex(item.coefficient)
         elif isinstance(item, (tuple, list)) and len(item) == 2:
             a, b = item
             if isinstance(a, str) and not isinstance(b, str):
-                p_str, coeff = a, complex(b)
-            elif isinstance(b, str) and not isinstance(a, str):
-                coeff, p_str = complex(a), b
-            elif isinstance(b, Mapping):
-                chars = ["I"] * n_qubits
-                for wire, p in b.items():
-                    w = int(wire)
-                    if w < 0 or w >= n_qubits:
-                        raise ValidationError(f"Qubit index {w} out of range [0, {n_qubits - 1}].")
-                    chars[w] = str(p)
-                p_str = "".join(chars)
-                coeff = complex(a)
+                label, coeff = a, complex(b)
+            elif isinstance(b, (str, Mapping)):
+                label, coeff = b, complex(a)
             else:
                 raise ValidationError(f"Unsupported Pauli term format: {item!r}.")
         else:
             raise ValidationError(f"Unsupported Pauli term format: {item!r}.")
+        if isinstance(label, str):
+            if len(label) != n_qubits or set(label) - _PAULI_MATS.keys():
+                raise ValidationError("Pauli word must match the register and use I/X/Y/Z.")
+            sites = tuple((q, ch) for q, ch in enumerate(label) if ch != "I")
+        else:
+            sites = []
+            for q, ch in label.items():
+                q = integer(q, "Pauli wire", 0)
+                if q >= n_qubits or ch not in _PAULI_MATS:
+                    raise ValidationError("Invalid Pauli site or label.")
+                if ch != "I":
+                    sites.append((q, ch))
+            sites = tuple(sorted(sites))
+        if not np.isfinite(coeff):
+            raise ValidationError("Pauli term coefficient must be finite.")
+        if sites not in merged:
+            resident += 256 + 96 * len(sites)
+            if resident > budget:
+                raise ResourceError("Pauli sum metadata exceeds the memory budget.")
+        total = merged.get(sites, 0j) + coeff
+        if not np.isfinite(total):
+            raise ValidationError("Merged Pauli term coefficient must be finite.")
+        merged[sites] = total
+    if not merged:
+        raise ValidationError("from_pauli_sum requires at least one Pauli term.")
+    return [(c, sites) for sites, c in merged.items() if c] or [(0j, ())], resident
 
-        if len(p_str) != n_qubits:
-            raise ValidationError(
-                f"Pauli string {p_str!r} length {len(p_str)} does not match n_qubits={n_qubits}."
-            )
-        if set(p_str) - {"I", "X", "Y", "Z"}:
-            raise ValidationError(f"Invalid Pauli characters in {p_str!r}; expected I/X/Y/Z.")
-        if not (math.isfinite(coeff.real) and math.isfinite(coeff.imag)):
-            raise ValidationError(f"Pauli term coefficient must be finite, got {coeff!r}.")
-        parsed.append((coeff, p_str))
 
-    merged: dict[str, complex] = {}
-    for coeff, p_str in parsed:
-        total = merged.get(p_str, 0.0 + 0.0j) + coeff
-        if not (math.isfinite(total.real) and math.isfinite(total.imag)):
-            raise ValidationError(
-                f"Merged Pauli term coefficient for {p_str!r} must be finite, got {total!r}."
-            )
-        merged[p_str] = total
-
-    deduped = [(coeff, p_str) for p_str, coeff in merged.items() if coeff != 0.0]
-    if not deduped:
-        return [(0.0 + 0.0j, "I" * n_qubits)]
-    return deduped
+def _interval_mpo(n, terms, budget, metadata):
+    """Exact finite-state MPO with one live channel per intersected term span."""
+    starts, ends = {}, {}
+    for t, (coeff, sites) in enumerate(terms):
+        # A constant is an on-site identity term at site zero.
+        support = sites or ((0, "I"),)
+        starts.setdefault(support[0][0], []).append((t, coeff, dict(support)))
+        ends.setdefault(support[-1][0], []).append(t)
+    active, left, elements = 0, 1, 0
+    for q in range(n):
+        active += len(starts.get(q, ())) - len(ends.get(q, ()))
+        right = 1 if q == n - 1 else active + 2
+        elements += 4 * left * right
+        left = right
+    raw_elements = 4 * (2 * len(terms) + max(0, n - 2) * len(terms) ** 2)
+    # Prefer the span construction only when it avoids the larger direct
+    # sum; otherwise retain the compact scale-bucket QR/SVD route.
+    if elements >= raw_elements:
+        return None
+    if metadata + 512 * n + 32 * elements > budget:
+        return None
+    running = {}
+    left_keys = (-1,)  # pending branch; -2 is the completed branch
+    cores = []
+    for q in range(n):
+        new = starts.get(q, ())
+        ending = set(ends.get(q, ()))
+        for t, coeff, support in new:
+            running[t] = (coeff, support)
+        right_keys = (-2,) if q == n - 1 else (-2, -1, *(t for t in running if t not in ending))
+        ri = {t: i for i, t in enumerate(right_keys)}
+        li = {t: i for i, t in enumerate(left_keys)}
+        core = np.zeros((len(li), 2, 2, len(ri)), dtype=np.complex128)
+        for branch in (-2, -1):
+            if branch in li and branch in ri:
+                core[li[branch], :, :, ri[branch]] = _PAULI_MATS["I"]
+        for t, (coeff, support) in running.items():
+            first = t not in li
+            src = -1 if first else t
+            dst = -2 if t in ending else t
+            core[li[src], :, :, ri[dst]] += (coeff if first else 1) * _PAULI_MATS[
+                support.get(q, "I")
+            ]
+        cores.append(core)
+        for t in ending:
+            del running[t]
+        left_keys = right_keys
+    return cores
 
 
 class TensorTrainOperator:
@@ -681,37 +729,49 @@ class TensorTrainOperator:
         cls,
         n_qubits: int,
         terms: Any,
+        *,
+        max_memory_mb: float | None = None,
     ) -> TensorTrainOperator:
-        """Construct an exact MPO representation of a sum of Pauli strings."""
-        n = integer(n_qubits, "n_qubits", 1)
+        """Construct an MPO from Pauli terms with memory-aware span routing.
 
-        parsed = _parse_pauli_terms(n, terms)
+        Sparse local interactions keep a small finite-state bond; dense
+        overlaps fall back to the scale-separated numerical compression.
+        """
+        from ..compute.kernel import resolve_memory_budget_bytes
+
+        n = integer(n_qubits, "n_qubits", 1)
+        budget = resolve_memory_budget_bytes(max_memory_mb)
+        if 512 * n > budget:
+            raise ResourceError("MPO register storage exceeds the memory budget.")
+        parsed, metadata = _parse_pauli_terms(n, terms, budget - 512 * n)
 
         if n == 1:
             core = np.zeros((1, 2, 2, 1), dtype=np.complex128)
-            for coeff, p_str in parsed:
-                core[0, :, :, 0] += coeff * _PAULI_MATS[p_str[0]]
+            for coeff, sites in parsed:
+                core[0, :, :, 0] += coeff * _PAULI_MATS[sites[0][1] if sites else "I"]
             return cls([core])
 
-        def _build_bucket_cores(bucket: list[tuple[complex, str]]) -> list[np.ndarray]:
+        def _build_bucket_cores(bucket) -> list[np.ndarray]:
             m = len(bucket)
             scale = max((abs(c) for c, _ in bucket), default=0.0)
-            inv_scale = 1.0 / scale if scale > 0.0 else 1.0
+            words = [(coeff, dict(sites)) for coeff, sites in bucket]
             b_cores: list[np.ndarray] = []
             c0 = np.zeros((1, 2, 2, m), dtype=np.complex128)
-            for k, (coeff, p_str) in enumerate(bucket):
-                c0[0, :, :, k] = (coeff * inv_scale) * _PAULI_MATS[p_str[0]]
+            for k, (coeff, sites) in enumerate(words):
+                c0[0, :, :, k] = (coeff / scale if scale > 0 else coeff) * _PAULI_MATS[
+                    sites.get(0, "I")
+                ]
             b_cores.append(c0)
 
             for site in range(1, n - 1):
                 ci = np.zeros((m, 2, 2, m), dtype=np.complex128)
-                for k, (_, p_str) in enumerate(bucket):
-                    ci[k, :, :, k] = _PAULI_MATS[p_str[site]]
+                for k, (_, sites) in enumerate(words):
+                    ci[k, :, :, k] = _PAULI_MATS[sites.get(site, "I")]
                 b_cores.append(ci)
 
             cl = np.zeros((m, 2, 2, 1), dtype=np.complex128)
-            for k, (_, p_str) in enumerate(bucket):
-                cl[k, :, :, 0] = _PAULI_MATS[p_str[-1]]
+            for k, (_, sites) in enumerate(words):
+                cl[k, :, :, 0] = _PAULI_MATS[sites.get(n - 1, "I")]
             b_cores.append(cl)
 
             if m > 1:
@@ -723,7 +783,7 @@ class TensorTrainOperator:
         # Partition terms into narrow dynamic-range scale buckets (ratio <= 1e3)
         # so relative SVD compression within each bucket never annihilates smaller-scale terms.
         ordered = sorted(parsed, key=lambda item: abs(item[0]), reverse=True)
-        buckets: list[list[tuple[complex, str]]] = []
+        buckets = []
         bucket_max = 0.0
         for item in ordered:
             mag = abs(item[0])
@@ -733,11 +793,32 @@ class TensorTrainOperator:
             else:
                 buckets[-1].append(item)
 
-        bucket_mpos = [_build_bucket_cores(b) for b in buckets]
+        # Preserve scale separation while admitting each bucket against the
+        # actual persistent cores and current construction workspace.
+        bucket_mpos = []
+        resident = metadata
+        for bucket in buckets:
+            cores = _interval_mpo(n, bucket, budget, resident)
+            if cores is None:
+                m = len(bucket)
+                raw = 64 * (2 * m + max(0, n - 2) * m * m)
+                if resident + 512 * n + 5 * raw > budget:
+                    raise ResourceError("Pauli MPO construction and compression exceed memory.")
+                cores = _build_bucket_cores(bucket)
+            resident += sum(c.nbytes + 256 for c in cores)
+            bucket_mpos.append(cores)
         if len(bucket_mpos) == 1:
             return cls(bucket_mpos[0])
 
-        # Exact block-diagonal direct sum of compressed scale-bucket MPOs.
+        # Size the exact block-diagonal direct sum from actual compressed
+        # ranks, not the number of input terms.
+        combined = 0
+        for q in range(n):
+            left = 1 if q == 0 else sum(bm[q].shape[0] for bm in bucket_mpos)
+            right = 1 if q == n - 1 else sum(bm[q].shape[-1] for bm in bucket_mpos)
+            combined += 64 * left * right + 256
+        if resident + 2 * combined > budget:
+            raise ResourceError("Combined scale-bucket MPO exceeds memory.")
         cores: list[np.ndarray] = []
         cores.append(np.concatenate([bm[0] for bm in bucket_mpos], axis=3))
         for site in range(1, n - 1):
@@ -1344,6 +1425,69 @@ def tt_expectation(
         ac_mat = ac.reshape(chi_l * d, chi_r)
         env = ((ac_mat.conj().T if is_complex else ac_mat.T) @ t2_mat).reshape(chi_r, mpo_r, chi_r)
     return complex(env[0, 0, 0])
+
+
+def _operator_moments(sites, operator, budget, *, qr=_fast_qr):
+    """Stream <A> and ||(A-<A>) psi||² for an MPS or a local purification.
+
+    The MPO acts on the physical leg only. Carry a reduced QR of the centered
+    state instead of subtracting two potentially almost equal large moments.
+    No full applied MPO, squared MPO, or statevector is retained.
+    """
+    if not isinstance(operator, TensorTrainOperator) or len(sites) != operator.n_sites:
+        raise ValidationError("Provide an MPO on the same register as the state.")
+    resident = sum(a.nbytes + 256 for a in sites) + sum(w.nbytes + 256 for w in operator.cores)
+    for a, w in zip(sites, operator.cores, strict=True):
+        if a.shape[1] != w.shape[1]:
+            raise ValidationError("State and MPO physical dimensions must agree.")
+        al, ar = a.shape[0], a.shape[-1]
+        d = math.prod(a.shape[1:-1])
+        bl, br = al * w.shape[0], ar * w.shape[-1]
+        left, right = al + bl, ar + br
+        # Include applied local core, both residual blocks, environment
+        # products, and the LAPACK QR factorization workspace.
+        peak = 128 * (left * d * right + left**2 + right**2 + a.size + w.size)
+        if resident + peak > budget:
+            raise ResourceError("MPO moments exceed the state and contraction memory budget.")
+
+    def local(a, w):
+        a = np.asarray(a, dtype=np.complex128).reshape(a.shape[0], a.shape[1], -1, a.shape[-1])
+        w = np.asarray(w, dtype=np.complex128)
+        b = np.einsum("uoir,aikb->uaokrb", w, a, optimize=True)
+        return a.reshape(a.shape[0], -1, a.shape[-1]), b.reshape(
+            w.shape[0] * a.shape[0], w.shape[1] * a.shape[2], w.shape[-1] * a.shape[-1]
+        )
+
+    def transfer(env, bra, ket):
+        tmp = (env @ ket.reshape(ket.shape[0], -1)).reshape(-1, ket.shape[-1])
+        return bra.reshape(-1, bra.shape[-1]).conj().T @ tmp
+
+    norm_env = cross_env = np.ones((1, 1), dtype=np.complex128)
+    for a, w in zip(sites, operator.cores, strict=True):
+        x, y = local(a, w)
+        norm_env = transfer(norm_env, x, x)
+        cross_env = transfer(cross_env, x, y)
+    norm = float(norm_env[0, 0].real)
+    if not math.isfinite(norm) or norm <= 0:
+        raise ValidationError("MPO moments require a finite nonzero state.")
+    mean = complex(cross_env[0, 0] / norm)
+    if not np.isfinite(mean):
+        raise NumericalError("Non-finite MPO expectation.")
+
+    # QR of a direct sum of A|psi> and -mean|psi>, with only one site's
+    # blocks materialized. At the final boundary the branches interfere.
+    carry = np.array([[-mean, 1]], dtype=np.complex128)
+    for q, (a, w) in enumerate(zip(sites, operator.cores, strict=True)):
+        x, y = local(a, w)
+        u = (carry[:, : x.shape[0]] @ x.reshape(x.shape[0], -1)).reshape(-1, x.shape[-1])
+        v = (carry[:, x.shape[0] :] @ y.reshape(y.shape[0], -1)).reshape(-1, y.shape[-1])
+        if q == len(sites) - 1:
+            variance = float(np.linalg.norm(u + v) ** 2 / norm)
+            if not math.isfinite(variance):
+                raise NumericalError("Non-finite centered MPO moment.")
+            return mean, variance
+        _, carry = qr(np.concatenate((u, v), axis=1))
+    raise ValidationError("MPO moments require a nonempty register.")
 
 
 @dataclass(frozen=True)

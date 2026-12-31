@@ -475,3 +475,22 @@ def test_multiphase_continual_schedule_and_runner():
     res = eng.run_multiphase_continual_experiment(phases, sched, lie_decay=0.01)
     if len(res["final_qewc_accuracies"]) != 3 or len(res["final_naive_accuracies"]) != 3:
         pytest.fail(f"Expected 3-phase continual results, got {res}")
+
+
+def test_auto_parameter_batch_honors_structured_plan(monkeypatch):
+    from openqml.sim import _parameter_batch, adaptive
+    from openqml.sim.batch import expectations_batch
+
+    theta = Parameter("theta_batch")
+    circuit = Circuit(20).ry(theta, 0)
+    observable = PauliString("Z" + "I" * 19)
+    planned = adaptive.plan_execution(circuit, [observable], max_memory_mb=4)
+    assert planned.selected_method != "statevector"
+    monkeypatch.setattr(
+        _parameter_batch,
+        "numpy_expectations",
+        lambda *a, **kw: pytest.fail("Structured plan bypassed by a dense fast path"),
+    )
+    values = ({"theta_batch": x} for x in (0.1, 0.7, 1.3))
+    out = expectations_batch(circuit, iter((observable,)), values, max_memory_mb=4)
+    np.testing.assert_allclose(out[:, 0], np.cos([0.1, 0.7, 1.3]), atol=1e-12)

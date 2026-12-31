@@ -52,12 +52,12 @@ class _LPDOProgram:
         stages = []
         for node in program._nodes:
             if (
-                not 1 <= len(node.selected) <= 2
+                not node.selected
                 or len(node.selected) != len(node.produced)
                 or any(dim != 2 for _, dim in node.produced)
             ):
                 raise ValidationError(
-                    "LPDO execution supports width-preserving one- and two-qubit channel steps."
+                    "LPDO execution requires nonempty width-preserving qubit channel steps."
                 )
             wires = tuple(positions.pop(name) for name, _ in node.selected)
             positions.update((name, q) for (name, _), q in zip(node.produced, wires, strict=True))

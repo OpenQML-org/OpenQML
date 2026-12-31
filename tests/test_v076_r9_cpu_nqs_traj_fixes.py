@@ -400,3 +400,38 @@ def test_trajectory_kraus_stack_is_validated_and_owned():
         ChannelSpec(ChannelKind.CUSTOM_KRAUS, kraus_ops=(np.eye(2).astype(str),))
     with pytest.raises(ValidationError, match="boolean"):
         ChannelSpec(ChannelKind.PHASE_DAMPING, p=0.2, use_unitary_dephasing="false")
+
+
+def test_nqs_exact_workspace_depends_on_hidden_and_derivative_dimensions(monkeypatch):
+    from openqml.errors import ResourceError
+    from openqml.sim import nqs_vmc
+
+    n = 8
+    wf = ComplexRBMWavefunction(n, num_hidden=8, seed=3)
+    ham = PauliString("Z" + "I" * (n - 1))
+    solver = QuantumVMCSolver(ham, wf, max_memory_mb=1)
+    assert np.isfinite(solver.exact_energy()).all()
+    # The exact states fit; the log-derivative matrix and SR workspace do not.
+    with pytest.raises(ResourceError, match="NQS exact"):
+        solver.step()
+    high_hidden = ComplexRBMWavefunction(n, num_hidden=200, seed=3)
+    with pytest.raises(ResourceError, match="NQS dense statevector"):
+        high_hidden.statevector(max_memory_mb=1)
+    monkeypatch.setattr(
+        nqs_vmc, "_all_spin_configurations", lambda *_: pytest.fail("eager enumeration")
+    )
+    sampled = QuantumVMCSolver(
+        ham,
+        wf,
+        sampler="metropolis",
+        optimizer="sgd",
+        num_samples=8,
+        num_chains=2,
+        burn_in=0,
+        max_memory_mb=1,
+        seed=3,
+    )
+    assert sampled._all_spins is None
+    report = sampled.solve(num_steps=1)
+    assert report.exact_energy is None
+    assert np.isfinite(report.energy)
