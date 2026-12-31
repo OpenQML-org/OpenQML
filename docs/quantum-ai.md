@@ -17,6 +17,28 @@ We pioneered a research and development approach to native quantum AI in which t
 | `QuantumChannelProgram` | Trainable local CPTP network over named, variable-dimension registers | Learning and composing custom quantum processes |
 | `QuantumChannelReadout` | Pulled-back POVM through noise and Petz recovery | Calibrated joint measurement under channel noise |
 
+## Multiqubit execution
+
+Research engines can share OpenQML's tensor-network and native Pauli kernels rather than forming a full-system dense matrix. The representation and numerical guarantees depend on the operation:
+
+| Operation | Execution path | Result |
+| --- | --- | --- |
+| `MBQCClusterCognitionEngine.build_graph_state` | Local MPS gates with swap routing for arbitrary graph edges | Dense vector when admitted, or `TensorTrainState` |
+| `MBQCClusterCognitionEngine.run_1d_gflow_teleportation` | Exact contraction of the four Pauli frames, with native sparse graph stabilizer verification | Born probabilities for the corrected logical output; all branch histories counted without enumerating them |
+| `MonitoredMIPTMemory` | Canonical MPS gates, local Born collapse and Schmidt entropy | State and measurement records; cumulative per-split discarded weight |
+| `MIPTCriticalCognitionEngine` | Streamed MPS trajectories, including odd system widths, with an entangled reference qubit | Entropy and feedback statistics |
+| `QuantumEquilibriumPropTrainer` | Bond-three Hamiltonian MPO and two-site DMRG at zero temperature; exact dense Gibbs solver at positive temperature | Equilibrium gradient, solver name, preparation count and variational residual |
+| `audit_quantum_magic` | Exact four-replica local tensor contraction for pure MPS | Stabilizer Rényi entropy without a global Pauli table |
+| `CTQWMultiHopReasoner` | CSR Laplacian and Chebyshev recurrence for sparse adjacency input | Evolved amplitudes and Born scores |
+
+`MonitoredMIPTMemory` and `MIPTCriticalCognitionEngine` accept `backend="auto"`, `"dense"` or `"mps"`. Auto uses the memory-admitted dense path for small registers; specifying an MPS input or MPS controls selects the tensor-network path. `MonitoredMIPTMemory.run_trajectory(output="mps")` returns a tensor train that can be supplied as the next trajectory's initial state or passed directly to `bipartite_von_neumann_entropy` and `audit_quantum_magic`. Use `adaptation_weights` with shape `(depth, n)` for diagonal feedback or `(depth, n, n)` for fully connected feedback. Forgetting a measurement suppresses its classical record; the simulated pure trajectory still collapses to the sampled outcome.
+
+MPS gates use the common C99 contraction and QR/SVD path. `factorization_device="cuda"` or an indexed CUDA device can offload local factorizations; XPU is optional. The tensors remain host resident. `max_memory_mb` limits workspace, `max_bond_dimension` limits virtual rank, and `max_discarded_weight` controls each split. A rank cap that cannot meet the requested per-split tolerance raises a resource error. The sum of discarded weights is a trajectory diagnostic, not a certified global fidelity bound. Streamed and dense batches need not consume random numbers in the same order.
+
+`QuantumEquilibriumPropTrainer.build_mpo` exposes the local Hamiltonian without dense expansion. Its zero-temperature MPS route is variational: `dmrg_sweeps`, `dmrg_tolerance`, `dmrg_cutoff` and `max_bond_dimension` control the solve. The result exposes the maximum residual norm across its equilibrium preparations; `max_equilibrium_residual` can reject inadmissible solutions. A small residual indicates an approximate eigenstate, not proof of a global ground state, and finite-difference gradients remain sensitive to the nudge strength. Symmetric QEP counts three preparations (free, positive and negative nudge); nonsymmetric QEP reuses the free preparation and counts two. An exact positive-temperature Gibbs state is never silently replaced by a zero-temperature MPS.
+
+The four-replica magic contraction rescales its transfer environment to preserve long-register moments. Its memory still grows as the eighth power of the largest MPS bond, so states with high entanglement may exceed the budget. Arbitrary graph-state preparation and monitored evolution also depend on actual bond ranks and topology. No fixed maximum number of qubits is imposed by these MPS interfaces.
+
 ## Mixed-state geometry
 
 `compute_sld_qfim_and_uhlmann` retains positive eigenvalues by default and reports the local SLD quantum Fisher matrix and Bures metric (one quarter of the QFIM). A caller may explicitly truncate small eigenvalue sums using `eig_tol`; a nonzero tangent in a truly null spectral block has no finite SLD metric. `bures_metric_norm` uses the same convention. The trace-normalized `bures_wasserstein_geodesic` uses aligned purification factors, including rank-deficient endpoints, and reports both local speed and endpoint Bures chord distance together with the path length (Bures angle). Local metric information alone does not determine the separation of endpoints along an arbitrary noisy trajectory.

@@ -551,7 +551,7 @@ def test_quantum_equilibrium_propagation_matches_exact_fd():
         x = np.array([0.65])
         y_tgt = np.array([0.25, -0.35])
         res = trainer.qep_gradient(x, y_tgt, beta=1e-5, symmetric=True)
-        assert res.num_equilibrium_preps == 2
+        assert res.num_equilibrium_preps == 3
 
         # Exact finite-difference reference
         eps = 1e-6

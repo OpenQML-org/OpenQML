@@ -15,7 +15,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from scipy import sparse
 from scipy.special import jv
+
+from ..errors import ValidationError
+from ..ir.core import integer
+from ._state_workspace import budget_bytes, require_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,28 +54,81 @@ class CTQWMultiHopReasoner:
 
     def __init__(
         self,
-        adjacency: np.ndarray,
+        adjacency,
         chebyshev_order: int,
         phase_clip: float,
+        *,
+        max_memory_mb: float | None = None,
     ) -> None:
-        adj = np.asarray(adjacency, dtype=np.float64)
-        if adj.ndim != 2 or adj.shape[0] != adj.shape[1]:
-            raise ValueError("adjacency must be a square (N, N) matrix.")
-        adj = 0.5 * (adj + adj.T)
-        self.num_nodes = adj.shape[0]
-        self.chebyshev_order = int(chebyshev_order)
+        self._budget = budget_bytes(max_memory_mb)
+        self.chebyshev_order = integer(chebyshev_order, "chebyshev_order", 0)
         self.phase_clip = float(phase_clip)
-
-        deg = np.sum(adj, axis=1)
-        inv_sqrt_deg = np.where(deg > 1e-12, 1.0 / np.sqrt(np.maximum(deg, 1e-12)), 0.0)
-        norm_adj = (inv_sqrt_deg[:, None] * adj) * inv_sqrt_deg[None, :]
-        # L_sym = I - D^{-1/2} A D^{-1/2} has spectrum in [0, 2]; L_tilde = L_sym - I in [-1, 1]
-        self.l_sym = np.eye(self.num_nodes) - norm_adj
-        self.l_tilde = -norm_adj
+        if not np.isfinite(self.phase_clip) or self.phase_clip <= 0:
+            raise ValidationError("phase_clip must be finite and positive.")
+        shape = np.shape(adjacency)
+        if len(shape) != 2 or shape[0] != shape[1] or shape[0] == 0:
+            raise ValidationError("adjacency must be a nonempty square matrix.")
+        self.num_nodes = shape[0]
+        if sparse.issparse(adjacency):
+            # CSR Chebyshev recurrence is O(K * nnz * d); no dense identity or
+            # graph Laplacian is allocated. Account for symmetrization buffers.
+            require_bytes(
+                96 * adjacency.nnz + 128 * self.num_nodes,
+                self._budget,
+                "Sparse quantum walk graph",
+            )
+            if np.issubdtype(adjacency.dtype, np.complexfloating):
+                raise ValidationError("Adjacency weights must be real.")
+            adj = sparse.csr_matrix(adjacency, dtype=np.float64)
+            if not np.isfinite(adj.data).all():
+                raise ValidationError("Adjacency weights must be finite.")
+            adj = (adj + adj.T) * 0.5
+            if np.any(adj.data < 0):
+                raise ValidationError("Quantum walk requires nonnegative symmetric weights.")
+            deg = np.asarray(adj.sum(axis=1)).ravel()
+            if not np.isfinite(deg).all():
+                raise ValidationError("Graph degree overflowed.")
+            scale = np.zeros_like(deg)
+            np.divide(1.0, np.sqrt(deg), out=scale, where=deg > 0)
+            norm_adj = adj.multiply(scale[:, None]).multiply(scale[None, :]).tocsr()
+            self.l_tilde = -norm_adj
+            self.l_sym = sparse.eye(self.num_nodes, format="csr") + self.l_tilde
+            self._resident = sum(
+                a.data.nbytes + a.indices.nbytes + a.indptr.nbytes
+                for a in (self.l_tilde, self.l_sym)
+            )
+        else:
+            require_bytes(64 * self.num_nodes**2, self._budget, "Dense quantum walk graph")
+            if np.iscomplexobj(adjacency):
+                raise ValidationError("Adjacency weights must be real.")
+            adj = np.asarray(adjacency, dtype=np.float64)
+            if not np.isfinite(adj).all():
+                raise ValidationError("Adjacency weights must be finite.")
+            adj = 0.5 * (adj + adj.T)
+            if np.any(adj < 0):
+                raise ValidationError("Quantum walk requires nonnegative symmetric weights.")
+            deg = adj.sum(axis=1)
+            if not np.isfinite(deg).all():
+                raise ValidationError("Graph degree overflowed.")
+            scale = np.zeros_like(deg)
+            np.divide(1.0, np.sqrt(deg), out=scale, where=deg > 0)
+            self.l_tilde = -(scale[:, None] * adj) * scale[None, :]
+            self.l_sym = np.eye(self.num_nodes) + self.l_tilde
+            self._resident = self.l_tilde.nbytes + self.l_sym.nbytes
 
     def propagate_chebyshev(self, psi: np.ndarray, tau: float) -> np.ndarray:
-        """Compute exp(-i * tau * L_sym) @ psi in O(K * N^2) via Chebyshev-Bessel expansion."""
+        """Apply a Chebyshev-Bessel expansion using dense or CSR matvecs."""
+        shape = np.shape(psi)
+        if len(shape) not in (1, 2) or shape[0] != self.num_nodes or not all(shape):
+            raise ValidationError("Quantum-walk amplitudes must have shape (N,) or (N,d).")
+        require_bytes(
+            self._resident + 128 * int(np.prod(shape, dtype=object)),
+            self._budget,
+            "Quantum walk recurrence",
+        )
         x = np.asarray(psi, dtype=np.complex128)
+        if not np.isfinite(x).all() or not np.isfinite(tau):
+            raise ValidationError("Quantum-walk amplitudes and time must be finite.")
         tau_eff = self.phase_clip * np.tanh(float(tau) / self.phase_clip)
         # exp(-i * tau * L_sym) = exp(-i * tau) * exp(-i * tau * L_tilde)
         t_prev = x
@@ -91,15 +149,27 @@ class CTQWMultiHopReasoner:
         relation_phases: list[np.ndarray] | None = None,
     ) -> CTQWReasoningResult:
         """Run L alternating CTQW + diagonal phase-oracle layers and collapse scores directly."""
+        shape = np.shape(query_amplitudes)
+        if len(shape) not in (1, 2) or shape[0] != self.num_nodes or not all(shape):
+            raise ValidationError("Query amplitudes must have shape (N,) or (N,d).")
+        require_bytes(
+            self._resident + 160 * int(np.prod(shape, dtype=object)),
+            self._budget,
+            "Quantum walk inference",
+        )
         psi = np.asarray(query_amplitudes, dtype=np.complex128)
+        if not np.isfinite(psi).all() or np.linalg.norm(psi) == 0:
+            raise ValidationError("Query amplitudes must be finite and nonzero.")
         if psi.ndim == 1:
             psi = psi[:, None]
         init_norm = float(np.linalg.norm(psi))
 
         for idx, tau in enumerate(walk_times):
             if relation_phases is not None and idx < len(relation_phases):
-                oracle = np.exp(1j * np.asarray(relation_phases[idx], dtype=np.float64))[:, None]
-                psi = oracle * psi
+                phases = np.asarray(relation_phases[idx], dtype=np.float64)
+                if phases.shape != (self.num_nodes,) or not np.isfinite(phases).all():
+                    raise ValidationError("Relation phases must be a finite vector of length N.")
+                psi = np.exp(1j * phases)[:, None] * psi
             psi = self.propagate_chebyshev(psi, tau)
 
         final_norm = float(np.linalg.norm(psi))

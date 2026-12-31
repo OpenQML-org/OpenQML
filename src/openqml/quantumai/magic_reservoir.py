@@ -13,10 +13,16 @@ Implements:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.linalg import expm
+
+from ..errors import NumericalError, ValidationError
+from ..sim._mps_trajectory import MPSTrajectory
+from ..sim.tensor_train import TensorTrainState
+from ._state_workspace import budget_bytes, require_bytes, state_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,16 +108,70 @@ def exact_m2_mixed_fwht(rho: np.ndarray) -> float:
     return float(max(0.0, -np.log2(max(sum_p4 / max(dim * purity, 1e-15), 1e-15))))
 
 
-def audit_quantum_magic(state_or_rho: np.ndarray) -> MagicAuditResult:
-    """Audit whether a state breaks Clifford (M_2 > 0) and product-magic (0.585*n) bounds."""
-    arr = np.asarray(state_or_rho, dtype=np.complex128)
-    if arr.ndim == 1:
-        dim = arr.size
-        m2 = exact_m2_pure_fwht(arr)
+def _exact_m2_mps(state: TensorTrainState, budget: int) -> float:
+    """Contract the normalized four-replica Pauli moment in virtual-bond space.
+
+    On each site (I^4 + X^4 + Y^4 + Z^4)/2 is the sum of four projectors
+    onto unnormalized even-parity complementary bit-pair vectors. Contracting
+    these physical legs leaves only the four-copy virtual bonds. Rescaling
+    the environment at each site avoids underflow on wide magic states.
+    """
+    if any(d != 2 for d in state.phys_dims):
+        raise ValidationError("Stabilizer Rényi entropy requires qubit MPS cores.")
+    # Reject large replica environments before any four-copy allocation.
+    input_bytes = state_bytes(state.cores)
+    for a in state.cores:
+        left, right = a.shape[0] ** 4, a.shape[2] ** 4
+        require_bytes(
+            3 * input_bytes + 128 * (left**2 + left * right + right**2),
+            budget,
+            "Four-replica magic contraction",
+        )
+    normalized = MPSTrajectory(state.n_sites, budget, initial=state).sites
+    env = np.ones((1, 1), dtype=complex)
+    log_scale = 0.0
+    for a in normalized:
+        right = a.shape[2] ** 4
+        out = np.zeros((right, right), dtype=complex)
+        # Select the four complementary pairs with first bit zero and even parity.
+        for bits in ((0, 0, 0, 0), (0, 0, 1, 1), (0, 1, 0, 1), (0, 1, 1, 0)):
+            block = np.ones((1, 1), dtype=complex)
+            inverse = block.copy()
+            for bit in bits:
+                block = np.kron(block, a[:, bit, :])
+                inverse = np.kron(inverse, a[:, 1 - bit, :])
+            block += inverse
+            out += block.conj().T @ (env @ block)
+        scale = float(np.max(np.abs(out)))
+        if not np.isfinite(scale) or scale <= 0:
+            raise NumericalError("Four-replica Pauli moment is zero or nonfinite.")
+        env = out / scale
+        log_scale += math.log(scale)
+    value = float(env[0, 0].real)
+    if value <= 0 or not np.isfinite(value):
+        raise NumericalError("Invalid normalized Pauli moment.")
+    return max(0.0, -(log_scale + math.log(value)) / math.log(2))
+
+
+def audit_quantum_magic(
+    state_or_rho: np.ndarray | TensorTrainState,
+    *,
+    max_memory_mb: float | None = None,
+) -> MagicAuditResult:
+    """Audit magic directly on a qubit MPS or an explicit dense quantum state."""
+    budget = budget_bytes(max_memory_mb)
+    if isinstance(state_or_rho, TensorTrainState):
+        n_qubits = state_or_rho.n_sites
+        m2 = _exact_m2_mps(state_or_rho, budget)
     else:
+        shape = np.shape(state_or_rho)
+        if len(shape) not in (1, 2) or not all(shape):
+            raise ValidationError("Magic audit requires a statevector or density matrix.")
+        require_bytes(128 * int(np.prod(shape, dtype=object)), budget, "Dense magic audit")
+        arr = np.asarray(state_or_rho, dtype=np.complex128)
         dim = arr.shape[0]
-        m2 = exact_m2_mixed_fwht(arr)
-    n_qubits = int(round(np.log2(dim)))
+        m2 = exact_m2_pure_fwht(arr) if arr.ndim == 1 else exact_m2_mixed_fwht(arr)
+        n_qubits = dim.bit_length() - 1
     ceiling = float(n_qubits * np.log2(1.5))
     return MagicAuditResult(
         num_qubits=n_qubits,

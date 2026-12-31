@@ -55,6 +55,7 @@ jobs:
           copyfile(native, target / native.name)
           PYCODE
           python -m pytest -q tests/test_perf_qldpc.py tests/test_perf_pauli_prop.py -k 'native_relay or lsd or wide_native'
+          python -m pytest -q tests/test_quantumai_multiqubit.py -k wide_native_pauli
           python -m pytest -q tests/test_bounded_pauli_training_and_mitigation.py -k 'rust_rewind or batched_native_rewind or rust_shaded'
           python -m pytest -q tests/test_sparse_dynamics_and_structured_trotter.py -k 'bitstring_solver or rust_lindblad or native_orbit'
           python -m pytest -q tests/test_symmetry_mps_and_sparse_lindblad_jvp.py -k 'sparse_lindblad_jvp or lindblad_support_is_independent'

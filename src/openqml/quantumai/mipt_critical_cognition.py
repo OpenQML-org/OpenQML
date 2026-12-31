@@ -7,6 +7,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from .._random import resolve_seed
+from ..errors import ResourceError, ValidationError
+from ..ir.core import integer
+from ..sim._mps import _validate_mps_truncation_params, mps_factorization_device
+from ..sim._mps_trajectory import MPSTrajectory, dense_fits
+from ..sim.dense import _FIXED
+from ._state_workspace import budget_bytes, require_bytes
 
 
 @dataclass(frozen=True)
@@ -39,7 +45,7 @@ def _check_run(depth, batch):
 
 @dataclass(frozen=True)
 class MIPTCriticalResult:
-    """Exact verification metrics for MIPT volume/area phases & SOC horizon control."""
+    """Monitored-circuit trajectory statistics and feedback controller metrics."""
 
     n_system_qubits: int
     depth: int
@@ -57,13 +63,91 @@ class MIPTCriticalResult:
 class MIPTCriticalCognitionEngine:
     """Monitored Haar-random circuit MIPT dynamical QEC & SOC memory-horizon engine."""
 
-    def __init__(self, n_system_qubits: int) -> None:
-        if n_system_qubits < 4 or (n_system_qubits % 2) != 0:
-            raise ValueError("n_system_qubits must be an even integer >= 4.")
-        self.L: int = int(n_system_qubits)
-        self.n_qubits: int = self.L + 1
+    def __init__(
+        self,
+        n_system_qubits: int,
+        *,
+        backend: str = "auto",
+        max_memory_mb: float | None = None,
+        max_bond_dimension: int | None = None,
+        max_discarded_weight: float | None = None,
+        factorization_device: str = "cpu",
+    ) -> None:
+        self.L = integer(n_system_qubits, "n_system_qubits", 2)
+        self.n_qubits = self.L + 1
+        self._budget = budget_bytes(max_memory_mb)
+        require_bytes(1024 * self.n_qubits, self._budget, "Monitored Haar circuit metadata")
+        if backend not in ("auto", "dense", "mps"):
+            raise ValidationError("backend must be auto, dense or mps.")
+        self.backend = backend
+        self.max_bond_dimension = (
+            None
+            if max_bond_dimension is None
+            else integer(max_bond_dimension, "max_bond_dimension", 1)
+        )
+        _, self.max_discarded_weight = _validate_mps_truncation_params(1, max_discarded_weight)
+        self.factorization_device = factorization_device
+        if backend == "dense" and (
+            self.max_bond_dimension is not None
+            or max_discarded_weight is not None
+            or factorization_device != "cpu"
+        ):
+            raise ValidationError("MPS controls require backend='auto' or 'mps'.")
         self.even_bonds = list(range(0, self.L - 1, 2))
         self.odd_bonds = list(range(1, self.L - 1, 2))
+
+    def _dense_admitted(self, batch):
+        # Keep room for the gate batch, collapse copies and entropy SVD.
+        workspace = self._budget - 2048 * self.n_qubits * batch
+        return dense_fits(self.n_qubits, workspace, copies=8 * batch)
+
+    def _use_mps(self, batch):
+        fits = self._dense_admitted(batch)
+        if self.backend == "dense" and not fits:
+            raise ResourceError("Dense monitored Haar circuit exceeds memory; use backend='mps'.")
+        return self.backend == "mps" or (
+            self.backend == "auto"
+            and (
+                not fits
+                or self.max_bond_dimension is not None
+                or self.max_discarded_weight is not None
+                or self.factorization_device != "cpu"
+            )
+        )
+
+    def _simulate_mps(self, depth, batch, seed, p_initial, target=None, kp=0.0):
+        """Stream independent realizations through the shared local MPS engine."""
+        rng = np.random.default_rng(seed)
+        sum_half = sum_reference = sum_p = 0.0
+        workspace = self._budget - 2048 * self.n_qubits
+        with mps_factorization_device(self.factorization_device):
+            for _ in range(batch):
+                trajectory = MPSTrajectory(
+                    self.n_qubits,
+                    workspace,
+                    max_bond_dimension=self.max_bond_dimension,
+                    max_discarded_weight=self.max_discarded_weight,
+                )
+                q0 = self.L // 2 - 1
+                trajectory.apply((q0,), _FIXED["h"])
+                trajectory.apply((q0, self.L), _FIXED["cx"])
+                p = p_initial
+                for t in range(depth):
+                    bonds = self.even_bonds if t % 2 == 0 else self.odd_bonds
+                    gates = self.haar_u4_batch(rng, (1, len(bonds)))[0]
+                    for q, gate in zip(bonds, gates, strict=True):
+                        trajectory.apply((q, q + 1), gate)
+                    flags = rng.random(self.L) < p
+                    for q in np.flatnonzero(flags):
+                        trajectory.measure_z(int(q), rng.random())
+                    if target is not None:
+                        half = trajectory.entropy(self.L // 2)
+                        p = float(np.clip(p + kp * (half - target) / (self.L // 2), 0, 1))
+                sum_half += trajectory.entropy(self.L // 2)
+                sum_reference += trajectory.entropy(self.L)
+                sum_p += p
+                del trajectory
+        return sum_p / batch, sum_half / batch, sum_reference / batch
 
     @staticmethod
     def haar_u4_batch(rng: np.random.Generator, shape: tuple[int, ...]) -> np.ndarray:
@@ -77,6 +161,9 @@ class MIPTCriticalCognitionEngine:
 
     def init_bell_ancilla_batch(self, batch: int) -> np.ndarray:
         """Prepare |0>^{otimes L} with central qubit q0 maximally entangled with ancilla R."""
+        batch = integer(batch, "batch", 1)
+        if not self._dense_admitted(batch):
+            raise ResourceError("Dense Bell-state batch exceeds memory.")
         psi = np.zeros((batch, 1 << self.n_qubits), dtype=np.complex128)
         q0 = self.L // 2 - 1
         psi[:, 0] = 1.0 / np.sqrt(2.0)
@@ -145,6 +232,9 @@ class MIPTCriticalCognitionEngine:
         _check_run(depth, batch)
         if not 0 <= p_meas <= 1:
             raise ValueError("p_meas must be a probability.")
+        if self._use_mps(batch):
+            _, half, reference = self._simulate_mps(depth, batch, seed, p_meas)
+            return half, reference
         rng = np.random.default_rng(seed)
         psi = self.init_bell_ancilla_batch(batch)
         for t in range(depth):
@@ -170,11 +260,13 @@ class MIPTCriticalCognitionEngine:
         _check_run(depth, batch)
         if (
             not 0 <= p_init <= 1
-            or not 0 <= s_half_target <= self.L / 2
+            or not 0 <= s_half_target <= self.L // 2
             or not np.isfinite(kp)
             or kp < 0
         ):
             raise ValueError("Invalid controller probability, entropy target or gain.")
+        if self._use_mps(batch):
+            return self._simulate_mps(depth, batch, seed, p_init, s_half_target, kp)
         rng = np.random.default_rng(seed)
         psi = self.init_bell_ancilla_batch(batch)
         p_t = np.full(batch, p_init, dtype=np.float64)
@@ -188,7 +280,7 @@ class MIPTCriticalCognitionEngine:
             for q in range(self.L):
                 psi = self.apply_projective_z_batch(psi, q, meas_flags[:, q], rng)
             s_half, s_r = self.entropies_batch(psi)
-            err = (s_half - s_half_target) / (self.L / 2.0)
+            err = (s_half - s_half_target) / (self.L // 2)
             p_t = np.clip(p_t + kp * err, 0.0, 1.0)
         return float(np.mean(p_t)), float(np.mean(s_half)), float(np.mean(s_r))
 
