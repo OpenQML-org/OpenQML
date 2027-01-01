@@ -106,32 +106,94 @@ class NativeSafetyTests(unittest.TestCase):
             from openqml.sim import _cpu_kernels
         except ImportError:
             self.skipTest("C99 extension unavailable")
-        if not hasattr(_cpu_kernels, "pauli_prop_run_mw"):
-            self.skipTest("Native multiword kernel unavailable")
-        for width in (63, 64, 65, 129, 257):
-            circuit = Circuit(width).cx(0, width - 1).rx(0.31, width - 1)
-            observable = SparsePauliString(width, tuple((i, "Z") for i in range(width)))
-            c99 = PauliPropagationPlan(circuit, observable, backend="c99")
-            python = PauliPropagationPlan(circuit, observable, backend="python")
-            self.assertEqual(c99._active_width, width)
-            self.assertAlmostEqual(c99.run().expectation, python.run().expectation)
-            self.assertAlmostEqual(c99.run().expectation, math.cos(0.31))
+        self.assertTrue(hasattr(_cpu_kernels, "pauli_prop_run"))
+        for width in (1, 63, 64, 65, 127, 128, 129, 257, 1024, 4097):
+            with self.subTest(width=width):
+                circuit = Circuit(width).rx(0.21, width - 1)
+                if width > 1:
+                    circuit = circuit.cx(0, width - 1).rxx(0.37, 0, width - 1)
+                observable = SparsePauliString(width, tuple((i, "Z") for i in range(width)))
+                c99 = PauliPropagationPlan(circuit, observable, backend="c99")
+                python = PauliPropagationPlan(circuit, observable, backend="python")
+                self.assertEqual(c99._active_width, width)
+                self.assertIs(c99._c99_run, _cpu_kernels.pauli_prop_run)
+                self.assertEqual(c99._init_x_words.shape, (1, (width + 63) // 64))
+                self.assertEqual(c99._c99_q0s.dtype, np.dtype(np.intp))
+                self.assertAlmostEqual(c99.run().expectation, python.run().expectation)
+                self.assertAlmostEqual(c99.generator_overlap()[0], python.generator_overlap()[0])
+
+    def test_native_aliases_dispatch_by_mask_words(self):
+        try:
+            from openqml.sim import _cpu_kernels as ck
+        except ImportError:
+            self.skipTest("C99 extension unavailable")
+        self.assertTrue(hasattr(ck, "pauli_prop_run"))
+
+        for width in (1, 64, 65, 129, 4097):
+            with self.subTest(width=width):
+                words = (width + 63) // 64
+                x = np.zeros((1, words), dtype=np.uint64)
+                z = x.copy()
+                z[0, -1] = np.uint64(1) << np.uint64((width - 1) % 64)
+                coefficients = np.ones(1, dtype=np.float64)
+                gates = np.array([0], dtype=np.int32)
+                q0 = np.array([width - 1], dtype=np.intp)
+                q1 = np.array([-1], dtype=np.intp)
+                angles = np.zeros((1, 3), dtype=np.float64)
+                args = (x, z, coefficients, gates, q0, q1, angles, width, 0.0, -1, 10, 0.0)
+                for entry in (ck.pauli_prop_run, ck.pauli_prop_run_u64, ck.pauli_prop_run_mw):
+                    self.assertEqual(entry(*args)[0], -1.0)
+                if words == 1:
+                    self.assertEqual(ck.pauli_prop_run(x.ravel(), z.ravel(), *args[2:])[0], -1.0)
+
+    def test_unified_native_handles_scalar_and_empty_inputs(self):
+        try:
+            from openqml.sim import _cpu_kernels as ck
+        except ImportError:
+            self.skipTest("C99 extension unavailable")
+        self.assertTrue(hasattr(ck, "pauli_prop_run"))
+        gates = np.empty(0, dtype=np.int32)
+        indices = np.empty(0, dtype=np.intp)
+        angles = np.empty((0, 3), dtype=np.float64)
+        for width in (0, 65, 1024):
+            words = max(1, (width + 63) // 64)
+            for terms in (0, 1):
+                with self.subTest(width=width, terms=terms):
+                    masks = np.zeros((terms, words), dtype=np.uint64)
+                    coefficients = np.full(terms, 2.5, dtype=np.float64)
+                    result = ck.pauli_prop_run(
+                        masks,
+                        masks,
+                        coefficients,
+                        gates,
+                        indices,
+                        indices,
+                        angles,
+                        width,
+                        0.0,
+                        np.iinfo(np.intp).max,
+                        10,
+                        0.0,
+                    )
+                    self.assertEqual(result[0], 2.5 * terms)
+                    self.assertEqual(result[5], terms)
 
     def test_multiword_rejects_unused_tail_and_nonfinite_inputs(self):
         try:
             from openqml.sim import _cpu_kernels as ck
         except ImportError:
             self.skipTest("C99 extension unavailable")
+        self.assertTrue(hasattr(ck, "pauli_prop_run"))
         x = np.zeros((1, 2), dtype=np.uint64)
         z = x.copy()
         coefficients = np.ones(1, dtype=np.float64)
         gates = np.zeros(1, dtype=np.int32)
-        q0 = np.zeros(1, dtype=np.int32)
-        q1 = np.full(1, -1, dtype=np.int32)
+        q0 = np.zeros(1, dtype=np.int64)
+        q1 = np.full(1, -1, dtype=np.int64)
         angles = np.zeros((1, 3), dtype=np.float64)
 
         def run():
-            return ck.pauli_prop_run_mw(
+            return ck.pauli_prop_run(
                 x, z, coefficients, gates, q0, q1, angles, 65, 0.0, -1, 10, 0.0
             )
 
@@ -144,6 +206,21 @@ class NativeSafetyTests(unittest.TestCase):
             run()
         coefficients[0] = 1.0
         angles[0, 1] = np.nan
+        with self.assertRaises(ValueError):
+            run()
+        angles[0, 1] = 0.0
+        q0[0] = 1 << 32  # Reject before a native index could narrow to zero.
+        with self.assertRaises(ValueError):
+            run()
+        q0[0] = 0
+        x = np.zeros((1, 1), dtype=np.uint64)  # A wide register needs two complete words.
+        with self.assertRaises(ValueError):
+            run()
+        x = np.zeros((1, 2), dtype=np.uint64).astype(np.dtype(np.uint64).newbyteorder("S"))
+        with self.assertRaises(ValueError):
+            run()
+        raw = np.zeros(17, dtype=np.uint8)
+        x = raw[1:].view(np.uint64).reshape(1, 2)
         with self.assertRaises(ValueError):
             run()
 
