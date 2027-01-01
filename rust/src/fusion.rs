@@ -194,17 +194,19 @@ pub unsafe extern "C" fn openqml_fuse_pauli(
     merge: Option<Merge>,
     stats: *mut Stats,
 ) -> i32 {
-    if stats.is_null() || !stats.is_aligned() {
-        return 1;
-    }
-    let Some(merge) = merge else {
-        return 1;
-    };
-    match unsafe { run(gates, count, wires, max_work, keep, merge) } {
-        Ok(result) => {
-            unsafe { stats.write(result) };
-            0
+    crate::ffi::catch_panic(i32::MIN, || {
+        if stats.is_null() || !stats.is_aligned() {
+            return 1;
         }
-        Err(status) => status,
-    }
+        let Some(merge) = merge else {
+            return 1;
+        };
+        match unsafe { run(gates, count, wires, max_work, keep, merge) } {
+            Ok(result) => {
+                unsafe { stats.write(result) };
+                0
+            }
+            Err(status) => status,
+        }
+    })
 }

@@ -413,11 +413,13 @@ unsafe fn run(input: &Input, output: *mut f64) -> Result<(), Error> {
 /// The output array must be exclusively owned for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn openqml_pauli_rewind(input: *const Input, output: *mut f64) -> i32 {
-    if input.is_null() || !input.is_aligned() {
-        return Error::Input as i32;
-    }
-    match unsafe { run(&*input, output) } {
-        Ok(()) => 0,
-        Err(error) => error as i32,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null() || !input.is_aligned() {
+            return Error::Input as i32;
+        }
+        match unsafe { run(&*input, output) } {
+            Ok(()) => 0,
+            Err(error) => error as i32,
+        }
+    })
 }

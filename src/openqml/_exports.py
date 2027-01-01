@@ -291,6 +291,8 @@ EXPORTS = {
     "DerandomizedShadowEstimate": (".sim.shadow_plan", "DerandomizedShadowEstimate"),
     "ShadowEstimatorPlan": (".sim.shadow_plan", "ShadowEstimatorPlan"),
     "PauliPropagationPlan": (".sim.pauli_prop", "PauliPropagationPlan"),
+    "ThermalPartitionEstimate": (".sim.thermal", "ThermalPartitionEstimate"),
+    "estimate_thermal_partition": (".sim.thermal", "estimate_thermal_partition"),
     "PauliPropagationResult": (".sim.pauli_prop", "PauliPropagationResult"),
     "FusedGateBlock": (".sim._fusion", "FusedGateBlock"),
     "fuse_circuit_gates": (".sim._fusion", "fuse_circuit_gates"),
@@ -753,6 +755,8 @@ PUBLIC = [
     "tt_dmrg_ground_state",
     "MultiNodeStateSimulator",
     "PauliPropagationPlan",
+    "ThermalPartitionEstimate",
+    "estimate_thermal_partition",
     # Native Autodiff & Full-Graph Hybrid Integration (PyTorch / JAX / Flax)
     "CrossFrameworkQNode",
     "adjoint_vjp",

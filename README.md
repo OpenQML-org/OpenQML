@@ -142,6 +142,7 @@ def train_channel(inputs, targets, query, *, bond_dim, iterations, seed=None):
 - **MPS retrieval**: `FullQuantumAI` (imported from `openqml.quantumai`) supports document and vector retrieval directly over MPS encodings.
 - **Classification and noisy readout**: `QuantumStateClassifier` classifies statevectors or density matrices directly, while `QuantumChannelReadout` compiles a learned joint POVM through a noisy quantum channel.
 - **Open-system dynamics**: Built-in CPTP Kraus channels, continuous-time Lindblad rollouts, non-unitary LCHS evolution, and Petz transpose recovery maps (`petz_recovery_map`).
+- **SLD information geometry**: `compute_sld_qfim_and_uhlmann` returns the Fisher metric and mean Uhlmann curvature. Its `compatibility_costs` method separates probe, statistical and measurement incompatibility; the last is a trace-norm upper-bound contribution, not an attained measurement cost. Singular Fisher matrices do not yield finite joint estimation costs. See [arXiv:2612.46821](https://arxiv.org/abs/2612.46821).
 - **Geometry and research engines**: Bures-Wasserstein barycenters and geodesics, entropic quantum optimal transport, GQSP operator synthesis, median-of-means classical shadows, barren-plateau diagnostics, and research engines such as `QuantumOmegaClosedLoop` for continual learning and associative memory.
 
 See [docs/quantum-ai.md](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md).
@@ -238,8 +239,11 @@ See [docs/interoperability.md](https://github.com/OpenQML-org/OpenQML/blob/main/
 | Dense density matrix (`DensityMatrixBackend`) | Exact noisy mixed states and Kraus channels (`O(4^n)`) |
 | Tensor networks & MPS (`TensorNetworkSimulator`) | Low-to-moderate entanglement, with size determined by bond structure and memory |
 | Clifford & stabilizer (`StimBackend`) | Clifford and QEC workloads |
-| Sparse Pauli propagation (`PauliPropagationPlan`) | Sparse observables and controlled Pauli support growth |
+| Sparse Pauli propagation (`PauliPropagationPlan`) | Sparse observables and controlled Pauli support growth, with single-word and multiword CPU kernels |
+| Matrix-free thermal traces (`estimate_thermal_partition`) | Sparse Pauli Hamiltonians, including noncommuting and higher-order terms; stochastic partition and free-energy estimates |
 | Symmetry subspace & VMC (`QuantumVMCSolver`) | Conserved-sector and neural-state variational problems |
+
+The thermal estimator uses independent paired randomized exponential features ([arXiv:2612.17359](https://arxiv.org/abs/2612.17359)). It avoids dense Hilbert-space matrices and Trotter discretization, returns a normalized trace estimate and standard error, and removes identity energy and inactive wires analytically. The Rust implementation shares the multiword arena and uses independent worker streams. Low temperatures can lead to high variance; the logarithm of the sample mean is not an unbiased estimate. `QuantumBoltzmannMachine.estimate_partition_function` applies the same estimator to model couplings, including higher-order Pauli terms. This does not replace quantum Gibbs-state preparation or sampling.
 
 ### Error Handling
 

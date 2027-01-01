@@ -49,6 +49,7 @@ from .bures_qfim_eftqc import EarlyFTQCProfile as EarlyFTQCProfile
 from .bures_qfim_eftqc import EFTQCResourceEstimate as EFTQCResourceEstimate
 from .bures_qfim_eftqc import LieAlgebraicUnitaryFlow as LieAlgebraicUnitaryFlow
 from .bures_qfim_eftqc import PauliFrameTracker as PauliFrameTracker
+from .bures_qfim_eftqc import SLDCompatibilityCosts as SLDCompatibilityCosts
 from .bures_qfim_eftqc import SLDGeometryResult as SLDGeometryResult
 from .bures_qfim_eftqc import bures_natural_gradient_step as bures_natural_gradient_step
 from .bures_qfim_eftqc import compute_sld_qfim_and_uhlmann as compute_sld_qfim_and_uhlmann

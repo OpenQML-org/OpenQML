@@ -67,20 +67,22 @@ pub unsafe extern "C" fn openqml_group_measurements(
     assignment: *mut usize,
     bases: *mut u8,
 ) -> usize {
-    let Some(bytes) = count.checked_mul(width) else {
-        return 0;
-    };
-    if width == 0 || count == 0 {
-        return 0;
-    }
-    let (Some(words), Some(assignment), Some(bases)) = (unsafe {
-        (
-            buffer(words, bytes),
-            buffer_mut(assignment, count),
-            buffer_mut(bases, bytes),
-        )
-    }) else {
-        return 0;
-    };
-    group(words, width, assignment, bases).unwrap_or(0)
+    crate::ffi::catch_panic(usize::MAX - 1, || {
+        let Some(bytes) = count.checked_mul(width) else {
+            return 0;
+        };
+        if width == 0 || count == 0 {
+            return 0;
+        }
+        let (Some(words), Some(assignment), Some(bases)) = (unsafe {
+            (
+                buffer(words, bytes),
+                buffer_mut(assignment, count),
+                buffer_mut(bases, bytes),
+            )
+        }) else {
+            return 0;
+        };
+        group(words, width, assignment, bases).unwrap_or(0)
+    })
 }

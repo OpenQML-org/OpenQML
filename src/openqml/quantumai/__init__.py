@@ -423,6 +423,7 @@ _EXPORTS: dict[str, str] = {
     "SingularityAblationRow": "unified_singularity",
     "skew_hermitian_unitary": "mera_pt_symmetry",
     "SLDGeometryResult": "bures_qfim_eftqc",
+    "SLDCompatibilityCosts": "bures_qfim_eftqc",
     "small_angle_init": "barren_plateau",
     "SovereignContinuumReport": "quantum_continuum_fusion",
     "SovereignIntelligenceReport": "quantum_sovereign_intelligence",

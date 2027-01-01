@@ -218,22 +218,26 @@ pub unsafe extern "C" fn openqml_lindblad_jvp_compile(
     input: *const Input,
     output: *mut Output,
 ) -> i32 {
-    if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
-        return 1;
-    }
-    match unsafe { compile(&*input) } {
-        Ok(info) => {
-            unsafe { output.write(info) };
-            0
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
+            return 1;
         }
-        Err(status) => status,
-    }
+        match unsafe { compile(&*input) } {
+            Ok(info) => {
+                unsafe { output.write(info) };
+                0
+            }
+            Err(status) => status,
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_lindblad_jvp_drop(handle: *mut std::ffi::c_void) {
-    let object: *mut Graph = handle.cast();
-    if !object.is_null() && object.is_aligned() {
-        drop(unsafe { Box::from_raw(object) });
-    }
+    crate::ffi::catch_panic((), || {
+        let object: *mut Graph = handle.cast();
+        if !object.is_null() && object.is_aligned() {
+            drop(unsafe { Box::from_raw(object) });
+        }
+    })
 }

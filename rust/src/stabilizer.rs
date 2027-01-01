@@ -98,10 +98,12 @@ unsafe fn run_reduction(input: &Reduction) -> Option<usize> {
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_stabilizer_affine(input: *const Reduction) -> usize {
-    if input.is_null() || !input.is_aligned() {
-        return usize::MAX;
-    }
-    unsafe { run_reduction(&*input) }.unwrap_or(usize::MAX)
+    crate::ffi::catch_panic(usize::MAX - 1, || {
+        if input.is_null() || !input.is_aligned() {
+            return usize::MAX;
+        }
+        unsafe { run_reduction(&*input) }.unwrap_or(usize::MAX)
+    })
 }
 
 #[repr(C)]
@@ -211,11 +213,13 @@ unsafe fn run_sampling(input: &Sampling, output: *mut u8) -> Result<(), i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_stabilizer_draw(input: *const Sampling, output: *mut u8) -> i32 {
-    if input.is_null() || !input.is_aligned() {
-        return 1;
-    }
-    match unsafe { run_sampling(&*input, output) } {
-        Ok(()) => 0,
-        Err(status) => status,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null() || !input.is_aligned() {
+            return 1;
+        }
+        match unsafe { run_sampling(&*input, output) } {
+            Ok(()) => 0,
+            Err(status) => status,
+        }
+    })
 }

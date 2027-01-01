@@ -15,6 +15,7 @@ mod qldpc;
 mod random;
 mod rewind;
 mod stabilizer;
+mod thermal;
 
 #[no_mangle]
 pub extern "C" fn openqml_rust_abi_version() -> u32 {
