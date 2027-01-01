@@ -867,19 +867,18 @@ class PauliPropagationPlan:
         self._require_exact = (
             self.tau == 0.0 and self.w_max is None and (requested is None or requested > available)
         )
-        self._c99_u64_ready = (
-            backend in ("auto", "c99")
-            and _CK is not None
-            and hasattr(_CK, "pauli_prop_run_u64")
-            and 1 <= self._active_width <= 64
-        )
-        self._c99_mw_ready = (
-            backend in ("auto", "c99")
-            and _CK is not None
-            and hasattr(_CK, "pauli_prop_run_mw")
-            and self._active_width > 64
-        )
-        self._c99_ready = self._c99_u64_ready or self._c99_mw_ready
+        self._c99_run = None
+        self._c99_legacy = False
+        n_words = max(1, (self._active_width + 63) // 64)
+        if backend in ("auto", "c99") and _CK is not None:
+            self._c99_run = getattr(_CK, "pauli_prop_run", None)
+            # Wheels built before the unified entry used a one-dimensional
+            # mask for a single word and int32 gate indices.
+            if self._c99_run is None and 0 < self._active_width <= np.iinfo(np.int32).max:
+                legacy_entry = "pauli_prop_run_u64" if n_words == 1 else "pauli_prop_run_mw"
+                self._c99_run = getattr(_CK, legacy_entry, None)
+                self._c99_legacy = self._c99_run is not None
+        self._c99_ready = self._c99_run is not None
         self._rust_program = None
         if backend == "rust" or (backend == "auto" and not self._c99_ready):
             if _rust.propagation_kernel() is not None:
@@ -911,28 +910,24 @@ class PauliPropagationPlan:
                         self._c99_ready = False
             elif backend == "rust":
                 raise BackendError("The Rust Pauli propagation kernel is unavailable.")
-        self._compiled_ops = (
-            self._compile_ops(circuit.operations) if self._rust_program is None else ()
-        )
         if self._c99_ready:
             n_init = len(self._init_map)
-            if self._c99_u64_ready:
-                self._init_x_u64 = np.fromiter(
+            if n_words == 1:
+                x_words = np.fromiter(
                     (k[0] for k in self._init_map), dtype=np.uint64, count=n_init
-                )
-                self._init_z_u64 = np.fromiter(
+                ).reshape(n_init, n_words)
+                z_words = np.fromiter(
                     (k[1] for k in self._init_map), dtype=np.uint64, count=n_init
-                )
+                ).reshape(n_init, n_words)
             else:
-                n_words = (self._active_width + 63) // 64
                 n_bytes = n_words * 8
-                ix_arr = np.empty((n_init, n_words), dtype=np.uint64)
-                iz_arr = np.empty((n_init, n_words), dtype=np.uint64)
+                x_words = np.empty((n_init, n_words), dtype=np.uint64)
+                z_words = np.empty((n_init, n_words), dtype=np.uint64)
                 for row_i, (xm, zm) in enumerate(self._init_map):
-                    ix_arr[row_i] = np.frombuffer(xm.to_bytes(n_bytes, "little"), dtype="<u8")
-                    iz_arr[row_i] = np.frombuffer(zm.to_bytes(n_bytes, "little"), dtype="<u8")
-                self._init_x_u64 = np.ascontiguousarray(ix_arr)
-                self._init_z_u64 = np.ascontiguousarray(iz_arr)
+                    x_words[row_i] = np.frombuffer(xm.to_bytes(n_bytes, "little"), dtype="<u8")
+                    z_words[row_i] = np.frombuffer(zm.to_bytes(n_bytes, "little"), dtype="<u8")
+            self._init_x_words = x_words.ravel() if self._c99_legacy and n_words == 1 else x_words
+            self._init_z_words = z_words.ravel() if self._c99_legacy and n_words == 1 else z_words
             self._init_c_f64 = np.fromiter(self._init_map.values(), dtype=np.float64, count=n_init)
             op_codes: list[int] = []
             q0s: list[int] = []
@@ -952,11 +947,19 @@ class PauliPropagationPlan:
                 param_specs.append((name, op.params))
             if self._c99_ready:
                 self._c99_op_codes = np.asarray(op_codes, dtype=np.int32)
-                self._c99_q0s = np.asarray(q0s, dtype=np.int32)
-                self._c99_q1s = np.asarray(q1s, dtype=np.int32)
+                index_dtype = np.int32 if self._c99_legacy else np.intp
+                self._c99_q0s = np.asarray(q0s, dtype=index_dtype)
+                self._c99_q1s = np.asarray(q1s, dtype=index_dtype)
                 self._c99_param_specs = tuple(param_specs)
         if backend == "c99" and not self._c99_ready:
             raise BackendError("The C99 Pauli propagation kernel cannot run this circuit.")
+        # Native plans do not need an additional arbitrary-precision Python
+        # gate tape, particularly for very wide masks.
+        self._compiled_ops = (
+            self._compile_ops(circuit.operations)
+            if self._rust_program is None and not self._c99_ready
+            else ()
+        )
 
     @property
     def backend(self) -> str:
@@ -1279,11 +1282,9 @@ class PauliPropagationPlan:
                     angles[idx, 2] = _eval_angle(op_params[2], bind)
                 elif op_params:
                     angles[idx, 0] = _eval_angle(op_params[0], bind)
-            exp_val, eps_hs, eps_op, hs_def, peak, final_terms, total_dropped = (
-                _CK.pauli_prop_run_u64 if self._c99_u64_ready else _CK.pauli_prop_run_mw
-            )(
-                self._init_x_u64,
-                self._init_z_u64,
+            exp_val, eps_hs, eps_op, hs_def, peak, final_terms, total_dropped = self._c99_run(
+                self._init_x_words,
+                self._init_z_words,
                 self._init_c_f64,
                 self._c99_op_codes,
                 self._c99_q0s,

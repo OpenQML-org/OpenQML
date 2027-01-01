@@ -13776,119 +13776,43 @@ static void pp_truncate_inplace(
     *nd_out = nd;
 }
 
-static int is_uint64(const Py_buffer *buf)
+/* Parse and validate a single word-packed interface, then select the native
+ * specialization. Gate indices use the platform range; legacy int32 tapes
+ * remain accepted. */
+typedef struct {
+    const uint64_t *ix, *iz;
+    const double *ic, *angles;
+    const int32_t *op;
+    const void *q0, *q1;
+    size_t q0_size, q1_size;
+    size_t n_words, n_init, n_ops, max_terms;
+    Py_ssize_t w_max;
+    double tau, depol;
+    int read_coefficient;
+} pp_run_input_t;
+
+static inline int64_t pp_index_at(const void *values, size_t itemsize, size_t i)
 {
-    if (!buf->format || buf->itemsize != 8) {
-        return 0;
-    }
-    const char *fmt = buf->format;
-    if (*fmt == '@' || *fmt == '=' || *fmt == '<' || *fmt == '>' || *fmt == '!') {
-        fmt++;
-    }
-    return (fmt[0] == 'Q' || fmt[0] == 'L') && fmt[1] == '\0';
+    return itemsize == sizeof(int32_t)
+        ? (int64_t)((const int32_t *)values)[i]
+        : ((const int64_t *)values)[i];
 }
 
-static PyObject *pauli_prop_run_u64(PyObject *self, PyObject *args)
+static PyObject *pp_run_single_word(const pp_run_input_t *input)
 {
-    (void)self;
-    PyObject *ix_obj, *iz_obj, *ic_obj;
-    PyObject *op_obj, *q0_obj, *q1_obj, *ang_obj;
-    int n_qubits = 0;
-    double tau = 0.0;
-    int w_max = -1;
-    Py_ssize_t max_terms_ss = 0;
-    double depol = 0.0;
-    int read_coefficient = 0;
-
-    if (!PyArg_ParseTuple(
-            args, "OOOOOOOidind|p",
-            &ix_obj, &iz_obj, &ic_obj,
-            &op_obj, &q0_obj, &q1_obj, &ang_obj,
-            &n_qubits, &tau, &w_max, &max_terms_ss, &depol, &read_coefficient)) {
-        return NULL;
-    }
-    if (n_qubits < 1 || n_qubits > 64 || max_terms_ss < 1 ||
-        !isfinite(tau) || !isfinite(depol) || tau < 0.0 || depol < 0.0 || depol > 1.0) {
-        PyErr_SetString(PyExc_ValueError, "Invalid scalar parameters for pauli_prop_run_u64.");
-        return NULL;
-    }
-
-    Py_buffer ix = {0}, iz = {0}, ic = {0};
-    Py_buffer op = {0}, q0 = {0}, q1 = {0}, ang = {0};
-    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
     PyObject *result = NULL;
     pp_term_t *terms = NULL;
     size_t cap = 0;
     pp_table_t tab = {0};
-
-    if (PyObject_GetBuffer(ix_obj, &ix, flags) ||
-        PyObject_GetBuffer(iz_obj, &iz, flags) ||
-        PyObject_GetBuffer(ic_obj, &ic, flags) ||
-        PyObject_GetBuffer(op_obj, &op, flags) ||
-        PyObject_GetBuffer(q0_obj, &q0, flags) ||
-        PyObject_GetBuffer(q1_obj, &q1, flags) ||
-        PyObject_GetBuffer(ang_obj, &ang, flags)) {
-        goto cleanup;
-    }
-
-    if (ix.ndim != 1 || iz.ndim != 1 || ic.ndim != 1 ||
-        op.ndim != 1 || q0.ndim != 1 || q1.ndim != 1 || ang.ndim != 2 ||
-        !is_uint64(&ix) || !is_uint64(&iz) || !is_float64(&ic) ||
-        !is_int32(&op) || !is_int32(&q0) || !is_int32(&q1) || !is_float64(&ang) ||
-        ix.shape[0] != iz.shape[0] || ix.shape[0] != ic.shape[0] ||
-        op.shape[0] != q0.shape[0] || op.shape[0] != q1.shape[0] ||
-        ang.shape[0] != op.shape[0] || ang.shape[1] != 3) {
-        PyErr_SetString(PyExc_ValueError, "Invalid buffer shapes or dtypes for pauli_prop_run_u64.");
-        goto cleanup;
-    }
-
-    size_t n_init = (size_t)ix.shape[0];
-    size_t n_ops = (size_t)op.shape[0];
-    size_t max_terms = (size_t)max_terms_ss;
-
-    const uint64_t *ix_ptr = (const uint64_t *)ix.buf;
-    const uint64_t *iz_ptr = (const uint64_t *)iz.buf;
-    const double *ic_ptr = (const double *)ic.buf;
-    const int32_t *op_ptr = (const int32_t *)op.buf;
-    const int32_t *q0_ptr = (const int32_t *)q0.buf;
-    const int32_t *q1_ptr = (const int32_t *)q1.buf;
-    const double *ang_ptr = (const double *)ang.buf;
-
-    const uint64_t valid_mask = (n_qubits == 64) ? ~0ULL : (((uint64_t)1ULL << (unsigned)n_qubits) - 1ULL);
-    for (size_t i = 0; i < n_init; i++) {
-        if (!isfinite(ic_ptr[i])) {
-            PyErr_SetString(PyExc_ValueError, "Non-finite coefficient in pauli_prop_run_u64.");
-            goto cleanup;
-        }
-        if ((ix_ptr[i] & ~valid_mask) != 0ULL || (iz_ptr[i] & ~valid_mask) != 0ULL) {
-            PyErr_SetString(PyExc_ValueError,
-                            "Initial Pauli bitmask has bits set outside n_qubits in pauli_prop_run_u64.");
-            goto cleanup;
-        }
-    }
-    for (size_t k = 0; k < n_ops; k++) {
-        int32_t code_k = op_ptr[k];
-        if (code_k < 0 || code_k > 19) {
-            PyErr_SetString(PyExc_ValueError, "Invalid op_code in pauli_prop_run_u64 (expected 0..19).");
-            goto cleanup;
-        }
-        if (q0_ptr[k] < 0 || q0_ptr[k] >= n_qubits) {
-            PyErr_SetString(PyExc_ValueError, "q0 out of range in pauli_prop_run_u64.");
-            goto cleanup;
-        }
-        if (q1_ptr[k] >= n_qubits || q1_ptr[k] < -1) {
-            PyErr_SetString(PyExc_ValueError, "q1 out of range in pauli_prop_run_u64.");
-            goto cleanup;
-        }
-        if (code_k >= 11 && code_k <= 18 && (q1_ptr[k] < 0 || q1_ptr[k] == q0_ptr[k])) {
-            PyErr_SetString(PyExc_ValueError, "2-qubit gate requires distinct valid q0 and q1 in pauli_prop_run_u64.");
-            goto cleanup;
-        }
-        if (!isfinite(ang_ptr[3 * k]) || !isfinite(ang_ptr[3 * k + 1]) || !isfinite(ang_ptr[3 * k + 2])) {
-            PyErr_SetString(PyExc_ValueError, "Non-finite gate angle in pauli_prop_run_u64.");
-            goto cleanup;
-        }
-    }
+    const size_t n_init = input->n_init, n_ops = input->n_ops, max_terms = input->max_terms;
+    /* The dispatcher has already normalized the weight bound against the
+     * register width; the single-word specialization cannot overflow int. */
+    const int w_max = (int)input->w_max;
+    const double tau = input->tau, depol = input->depol;
+    const int read_coefficient = input->read_coefficient;
+    const uint64_t *ix_ptr = input->ix, *iz_ptr = input->iz;
+    const double *ic_ptr = input->ic, *ang_ptr = input->angles;
+    const int32_t *op_ptr = input->op;
 
     if (pp_ensure_terms(&terms, &cap, n_init > 0 ? n_init : 16) != 0) {
         PyErr_NoMemory();
@@ -13930,8 +13854,9 @@ static PyObject *pauli_prop_run_u64(PyObject *self, PyObject *args)
     for (size_t k = 0; k < n_ops; k++) {
         if (n_terms == 0) break;
         int32_t code = op_ptr[k];
-        int32_t qa = q0_ptr[k];
-        int32_t qb = (code >= 11 && code <= 18) ? q1_ptr[k] : -1;
+        int32_t qa = (int32_t)pp_index_at(input->q0, input->q0_size, k);
+        int32_t qb = (code >= 11 && code <= 18)
+            ? (int32_t)pp_index_at(input->q1, input->q1_size, k) : -1;
         uint64_t ba = (uint64_t)1ULL << qa;
         uint64_t bb = (qb >= 0) ? ((uint64_t)1ULL << qb) : 0ULL;
         uint64_t qmask = ba | bb;
@@ -14168,13 +14093,6 @@ static PyObject *pauli_prop_run_u64(PyObject *self, PyObject *args)
 cleanup:
     pp_table_free(&tab);
     free(terms);
-    if (ang.obj) PyBuffer_Release(&ang);
-    if (q1.obj) PyBuffer_Release(&q1);
-    if (q0.obj) PyBuffer_Release(&q0);
-    if (op.obj) PyBuffer_Release(&op);
-    if (ic.obj) PyBuffer_Release(&ic);
-    if (iz.obj) PyBuffer_Release(&iz);
-    if (ix.obj) PyBuffer_Release(&ix);
     return result;
 }
 
@@ -14245,15 +14163,15 @@ static inline int pp_weight_exceeds_mw(
     const uint64_t *x,
     const uint64_t *z,
     size_t n_words,
-    int w_max
+    Py_ssize_t w_max
 )
 {
-    int wt = 0;
+    size_t wt = 0;
     for (size_t w = 0; w < n_words; ++w) {
         uint64_t u = x[w] | z[w];
         if (u) {
             wt += pp_popcount64(u);
-            if (wt > w_max) {
+            if (wt > (size_t)w_max) {
                 return 1;
             }
         }
@@ -14288,7 +14206,7 @@ static int pp_terms_mw_ensure(pp_terms_mw_t *p, size_t need)
     if (need <= p->cap) {
         return 1;
     }
-    size_t ncap = p->cap ? p->cap : 64;
+    size_t ncap = p->cap ? p->cap : 1;
     while (ncap < need) {
         if (ncap > (SIZE_MAX >> 1)) {
             return 0;
@@ -14333,6 +14251,7 @@ static void pp_table_mw_reset(pp_table_mw_t *t)
 
 static int pp_table_mw_grow(pp_table_mw_t *t, size_t min_cap)
 {
+    if (t->cap > (SIZE_MAX >> 1)) return 0;
     size_t ncap = t->cap ? (t->cap << 1) : 64;
     while (ncap < min_cap) {
         if (ncap > (SIZE_MAX >> 1)) {
@@ -14429,7 +14348,7 @@ static int pp_truncate_inplace_mw(
     pp_terms_mw_t *pool,
     size_t *n_io,
     double tau,
-    int w_max,
+    Py_ssize_t w_max,
     size_t max_terms,
     double *l2_out,
     double *l1_out,
@@ -14738,96 +14657,27 @@ static int pp_apply_rot2q_mw(
     return pp_append_table_mw(pool, n_io, tab);
 }
 
-static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
+static PyObject *pp_run_multiword(const pp_run_input_t *input)
 {
-    PyObject *ix_obj, *iz_obj, *ic_obj, *op_obj, *q0_obj, *q1_obj, *ang_obj;
-    int n_qubits = 0, w_max = -1;
-    Py_ssize_t max_terms_ss = 0;
-    double tau = 0.0, depol = 0.0;
-    int read_coefficient = 0;
-    (void)self;
-    if (!PyArg_ParseTuple(
-            args, "OOOOOOOidind|p",
-            &ix_obj, &iz_obj, &ic_obj, &op_obj, &q0_obj, &q1_obj, &ang_obj,
-            &n_qubits, &tau, &w_max, &max_terms_ss, &depol, &read_coefficient)) {
-        return NULL;
-    }
-    if (n_qubits < 1 || max_terms_ss < 1 || tau < 0.0 || !isfinite(tau)
-        || depol < 0.0 || depol > 1.0 || !isfinite(depol) || w_max < -1) {
-        PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid configuration parameters.");
-        return NULL;
-    }
-    size_t n_words = ((size_t)n_qubits + 63U) >> 6;
-    Py_buffer ix = {0}, iz = {0}, ic = {0}, op = {0}, q0 = {0}, q1 = {0}, ang = {0};
+    const size_t n_words = input->n_words;
+    const size_t n_init = input->n_init, n_ops = input->n_ops, max_terms = input->max_terms;
+    const Py_ssize_t w_max = input->w_max;
+    const double tau = input->tau, depol = input->depol;
+    const int read_coefficient = input->read_coefficient;
+    const uint64_t *ix_p = input->ix, *iz_p = input->iz;
+    const double *ic_p = input->ic, *ang_p = input->angles;
+    const int32_t *op_p = input->op;
+
     PyObject *result = NULL;
     pp_terms_mw_t pool = {0};
     pp_table_mw_t tab = {0};
     uint64_t *scratch_x = NULL;
     uint64_t *scratch_z = NULL;
 
-    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
-    if (PyObject_GetBuffer(ix_obj, &ix, flags) < 0) goto cleanup;
-    if (PyObject_GetBuffer(iz_obj, &iz, flags) < 0) goto cleanup;
-    if (PyObject_GetBuffer(ic_obj, &ic, flags) < 0) goto cleanup;
-    if (PyObject_GetBuffer(op_obj, &op, flags) < 0) goto cleanup;
-    if (PyObject_GetBuffer(q0_obj, &q0, flags) < 0) goto cleanup;
-    if (PyObject_GetBuffer(q1_obj, &q1, flags) < 0) goto cleanup;
-    if (PyObject_GetBuffer(ang_obj, &ang, flags) < 0) goto cleanup;
-
-    if (ix.ndim != 2 || iz.ndim != 2 || ic.ndim != 1 ||
-        op.ndim != 1 || q0.ndim != 1 || q1.ndim != 1 || ang.ndim != 2 ||
-        !is_uint64(&ix) || !is_uint64(&iz) || !is_float64(&ic) ||
-        !is_int32(&op) || !is_int32(&q0) || !is_int32(&q1) || !is_float64(&ang) ||
-        ix.shape[0] != ic.shape[0] || iz.shape[0] != ic.shape[0] ||
-        ix.shape[1] != (Py_ssize_t)n_words || iz.shape[1] != (Py_ssize_t)n_words ||
-        op.shape[0] != q0.shape[0] || op.shape[0] != q1.shape[0] ||
-        ang.shape[0] != op.shape[0] || ang.shape[1] != 3) {
-        PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid buffer shapes or dtypes.");
-        goto cleanup;
-    }
-    size_t n_init = (size_t)ic.shape[0];
-    size_t n_ops = (size_t)op.shape[0];
-
-    const uint64_t *ix_p = (const uint64_t *)ix.buf;
-    const uint64_t *iz_p = (const uint64_t *)iz.buf;
-    const double *ic_p = (const double *)ic.buf;
-    const int32_t *op_p = (const int32_t *)op.buf;
-    const int32_t *q0_p = (const int32_t *)q0.buf;
-    const int32_t *q1_p = (const int32_t *)q1.buf;
-    const double *ang_p = (const double *)ang.buf;
-
-    unsigned tail = (unsigned)n_qubits & 63U;
-    uint64_t valid_tail = tail ? (((uint64_t)1 << tail) - 1) : UINT64_MAX;
-    for (size_t i = 0; i < n_init; ++i) {
-        const size_t last = i * n_words + n_words - 1;
-        if (!isfinite(ic_p[i]) || ((ix_p[last] | iz_p[last]) & ~valid_tail)) {
-            PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid initial Pauli term.");
-            goto cleanup;
-        }
-    }
-    for (size_t k = 0; k < n_ops; ++k) {
-        int code = op_p[k];
-        int qa = q0_p[k], qb = q1_p[k];
-        if (code < 0 || code > 19 || qa < 0 || qa >= n_qubits ||
-            qb < -1 || qb >= n_qubits) {
-            PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid opcode or qubit index.");
-            goto cleanup;
-        }
-        if (code >= 11 && code <= 18 && (qb < 0 || qb >= n_qubits || qb == qa)) {
-            PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid 2Q qubit indices.");
-            goto cleanup;
-        }
-        if (!isfinite(ang_p[3 * k]) || !isfinite(ang_p[3 * k + 1]) ||
-            !isfinite(ang_p[3 * k + 2])) {
-            PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: non-finite gate angle.");
-            goto cleanup;
-        }
-    }
-
     pool.n_words = n_words;
     tab.n_words = n_words;
     size_t n_terms = n_init;
-    if (!pp_terms_mw_ensure(&pool, n_init > 64 ? n_init : 64)) {
+    if (!pp_terms_mw_ensure(&pool, n_init)) {
         PyErr_NoMemory();
         goto cleanup;
     }
@@ -14843,7 +14693,6 @@ static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
         memcpy(pool.c, ic_p, n_init * sizeof(double));
     }
 
-    size_t max_terms = (size_t)max_terms_ss;
     double eps_hs = 0.0, eps_op = 0.0, hs_def = 0.0, exp_val = 0.0;
     uint64_t total_dropped = 0, peak = (uint64_t)n_init;
     int oom = 0;
@@ -14862,11 +14711,11 @@ static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
         double damp = 1.0 - depol;
         for (size_t k = 0; k < n_ops && n_terms > 0; ++k) {
             int code = op_p[k];
-            size_t qa = (size_t)q0_p[k];
+            size_t qa = (size_t)pp_index_at(input->q0, input->q0_size, k);
             size_t wa = qa >> 6;
             uint64_t ba = UINT64_C(1) << (qa & 63U);
             int is_2q = (code >= 11 && code <= 18);
-            size_t qb = is_2q ? (size_t)q1_p[k] : 0;
+            size_t qb = is_2q ? (size_t)pp_index_at(input->q1, input->q1_size, k) : 0;
             size_t wb = qb >> 6;
             uint64_t bb = is_2q ? (UINT64_C(1) << (qb & 63U)) : 0ULL;
 
@@ -15103,6 +14952,111 @@ cleanup:
     free(scratch_x);
     pp_table_mw_free(&tab);
     pp_terms_mw_free(&pool);
+    return result;
+}
+
+/* The native ABI accepts the same packed shape for any number of words.
+ * One-dimensional masks are retained only as the historical one-word layout. */
+static int pp_mask_shape(const Py_buffer *view, Py_ssize_t rows, size_t words)
+{
+    return is_u64(view) && view->shape
+        && ((view->ndim == 1 && words == 1)
+            || (view->ndim == 2 && view->shape[1] == (Py_ssize_t)words))
+        && view->shape[0] == rows;
+}
+
+static int pp_buffer_aligned(const Py_buffer *view)
+{
+    return view->len == 0 || (view->buf && view->itemsize > 0
+        && (uintptr_t)view->buf % (size_t)view->itemsize == 0);
+}
+
+static PyObject *pauli_prop_run(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *ix_obj, *iz_obj, *ic_obj, *op_obj, *q0_obj, *q1_obj, *ang_obj;
+    Py_ssize_t n_qubits = 0, w_max = -1, max_terms = 0;
+    double tau = 0.0, depol = 0.0;
+    int read_coefficient = 0;
+    if (!PyArg_ParseTuple(args, "OOOOOOOndnnd|p",
+            &ix_obj, &iz_obj, &ic_obj, &op_obj, &q0_obj, &q1_obj, &ang_obj,
+            &n_qubits, &tau, &w_max, &max_terms, &depol, &read_coefficient)) {
+        return NULL;
+    }
+    if (n_qubits < 0 || max_terms < 1 || w_max < -1 || tau < 0.0
+        || !isfinite(tau) || depol < 0.0 || depol > 1.0 || !isfinite(depol)) {
+        PyErr_SetString(PyExc_ValueError, "pauli_prop_run: invalid configuration parameters.");
+        return NULL;
+    }
+    const size_t n_words = n_qubits ? 1 + ((size_t)n_qubits - 1) / 64 : 1;
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    Py_buffer ix = {0}, iz = {0}, ic = {0}, op = {0}, q0 = {0}, q1 = {0}, ang = {0};
+    PyObject *result = NULL;
+    if (PyObject_GetBuffer(ix_obj, &ix, flags)
+        || PyObject_GetBuffer(iz_obj, &iz, flags)
+        || PyObject_GetBuffer(ic_obj, &ic, flags)
+        || PyObject_GetBuffer(op_obj, &op, flags)
+        || PyObject_GetBuffer(q0_obj, &q0, flags)
+        || PyObject_GetBuffer(q1_obj, &q1, flags)
+        || PyObject_GetBuffer(ang_obj, &ang, flags)) {
+        goto cleanup;
+    }
+    if (ic.ndim != 1 || op.ndim != 1 || q0.ndim != 1 || q1.ndim != 1 || ang.ndim != 2
+        || !is_float64(&ic) || !is_int32(&op) || !is_float64(&ang)
+        || !(is_int32(&q0) || is_int64(&q0)) || !(is_int32(&q1) || is_int64(&q1))
+        || !pp_mask_shape(&ix, ic.shape[0], n_words)
+        || !pp_mask_shape(&iz, ic.shape[0], n_words)
+        || op.shape[0] != q0.shape[0] || op.shape[0] != q1.shape[0]
+        || ang.shape[0] != op.shape[0] || ang.shape[1] != 3
+        || !pp_buffer_aligned(&ix) || !pp_buffer_aligned(&iz) || !pp_buffer_aligned(&ic)
+        || !pp_buffer_aligned(&op) || !pp_buffer_aligned(&q0) || !pp_buffer_aligned(&q1)
+        || !pp_buffer_aligned(&ang)) {
+        PyErr_SetString(PyExc_ValueError, "pauli_prop_run: invalid buffer shapes, dtypes or alignment.");
+        goto cleanup;
+    }
+
+    pp_run_input_t input = {
+        .ix = (const uint64_t *)ix.buf, .iz = (const uint64_t *)iz.buf,
+        .ic = (const double *)ic.buf, .angles = (const double *)ang.buf,
+        .op = (const int32_t *)op.buf, .q0 = q0.buf, .q1 = q1.buf,
+        .q0_size = (size_t)q0.itemsize, .q1_size = (size_t)q1.itemsize,
+        .n_words = n_words, .n_init = (size_t)ic.shape[0], .n_ops = (size_t)op.shape[0],
+        .max_terms = (size_t)max_terms, .w_max = w_max >= n_qubits ? -1 : w_max,
+        .tau = tau, .depol = depol, .read_coefficient = read_coefficient,
+    };
+    const unsigned tail = (unsigned)((size_t)n_qubits % 64);
+    const uint64_t valid_tail = !n_qubits ? 0
+        : tail ? ((UINT64_C(1) << tail) - 1) : UINT64_MAX;
+    for (size_t i = 0; i < input.n_init; ++i) {
+        const size_t last = i * n_words + n_words - 1;
+        if (!isfinite(input.ic[i]) || ((input.ix[last] | input.iz[last]) & ~valid_tail)) {
+            PyErr_SetString(PyExc_ValueError, "pauli_prop_run: invalid initial Pauli term.");
+            goto cleanup;
+        }
+    }
+    for (size_t k = 0; k < input.n_ops; ++k) {
+        const int32_t code = input.op[k];
+        const int64_t qa = pp_index_at(input.q0, input.q0_size, k);
+        const int64_t qb = pp_index_at(input.q1, input.q1_size, k);
+        if (code < 0 || code > 19 || qa < 0 || qa >= n_qubits || qb < -1 || qb >= n_qubits
+            || (code >= 11 && code <= 18 && (qb < 0 || qb == qa))) {
+            PyErr_SetString(PyExc_ValueError, "pauli_prop_run: invalid opcode or qubit index.");
+            goto cleanup;
+        }
+        if (!isfinite(input.angles[3 * k]) || !isfinite(input.angles[3 * k + 1])
+            || !isfinite(input.angles[3 * k + 2])) {
+            PyErr_SetString(PyExc_ValueError, "pauli_prop_run: non-finite gate angle.");
+            goto cleanup;
+        }
+    }
+    if (input.n_init == 0) {
+        result = Py_BuildValue("(ddddKKK)", 0.0, 0.0, 0.0, 0.0,
+            0ULL, 0ULL, 0ULL);
+    } else {
+        result = n_words == 1 ? pp_run_single_word(&input) : pp_run_multiword(&input);
+    }
+
+cleanup:
     if (ang.obj) PyBuffer_Release(&ang);
     if (q1.obj) PyBuffer_Release(&q1);
     if (q0.obj) PyBuffer_Release(&q0);
@@ -15904,10 +15858,12 @@ static PyMethodDef methods[] = {
      "Single-call C99 exact MPS-MPS inner product <phi|psi> across arbitrary qubit counts."},
     {"execute_density_tape", execute_density_tape, METH_VARARGS,
      "Execute fused 1Q superoperator + 2Q unitary/CX/CZ/SWAP density-matrix tape in-place in GIL-free OpenMP/SIMD C99."},
-    {"pauli_prop_run_u64", pauli_prop_run_u64, METH_VARARGS,
-     "GIL-free 64-bit bitpacked C99 Heisenberg Pauli-propagation engine with fused weight/tau truncation."},
-    {"pauli_prop_run_mw", pauli_prop_run_mw, METH_VARARGS,
-     "GIL-free multi-word bitpacked C99 Heisenberg Pauli-propagation engine for arbitrary qubit counts."},
+    {"pauli_prop_run", pauli_prop_run, METH_VARARGS,
+     "GIL-free bitpacked C99 Heisenberg Pauli propagation with automatic word-count specialization."},
+    {"pauli_prop_run_u64", pauli_prop_run, METH_VARARGS,
+     "Compatibility alias for the width-independent Pauli propagation entry."},
+    {"pauli_prop_run_mw", pauli_prop_run, METH_VARARGS,
+     "Compatibility alias for the width-independent Pauli propagation entry."},
     {"diagonal_exp_mw", diagonal_exp_mw, METH_VARARGS,
      "GIL-free OpenMP C99 multi-word popcount diagonal Pauli-Z expectation evaluator for arbitrary qubits."},
     {"pauli_comm_qwc_mw", pauli_comm_qwc_mw, METH_VARARGS,
