@@ -37,8 +37,8 @@ def test_deep_shared_expression_dag_avoids_exponential_repr() -> None:
 
 @pytest.mark.parametrize("n_qubits", [65, 128, 256, 1024])
 def test_pauli_prop_c99_mw_matches_python_fallback(n_qubits: int) -> None:
-    """Multi-word C99 pauli_prop_run_mw must match Python fallback within 1e-12."""
-    assert hasattr(_cpu_kernels, "pauli_prop_run_mw")
+    """Wide unified C99 propagation must match the Python reference within 1e-12."""
+    assert hasattr(_cpu_kernels, "pauli_prop_run")
     c = oq.Circuit(n_qubits)
     # Retain 65 active coordinates after compaction, then straddle the word boundary.
     for q in range(65):
@@ -55,7 +55,9 @@ def test_pauli_prop_c99_mw_matches_python_fallback(n_qubits: int) -> None:
         )
     )
     plan_c99 = PauliPropagationPlan(c, obs, tau=1e-5, w_max=6, max_terms=10_000, backend="c99")
-    assert plan_c99._c99_mw_ready is True
+    assert plan_c99._c99_ready is True
+    assert plan_c99._c99_run is _cpu_kernels.pauli_prop_run
+    assert plan_c99._init_x_words.shape[1] > 1
     res_c99 = plan_c99.run()
 
     plan_py = PauliPropagationPlan(c, obs, tau=1e-5, w_max=6, max_terms=10_000, backend="python")
@@ -107,7 +109,9 @@ def test_pauli_prop_and_router_10000_qubits_sparse_observable() -> None:
     obs = SparsePauliString(n, ((9999, "Z"),))
     plan = PauliPropagationPlan(c, obs)
     assert plan.active_wires == (0, 9999)
-    assert plan._c99_u64_ready is True
+    assert plan._c99_ready is True
+    assert plan._c99_run is _cpu_kernels.pauli_prop_run
+    assert plan._init_x_words.shape[1] == 1
     res = plan.run()
     expected = math.cos(0.6)
     assert math.isclose(res.expectation, expected, abs_tol=1e-12)

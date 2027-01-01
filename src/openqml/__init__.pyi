@@ -715,6 +715,8 @@ from .quantumai import NativeQuantumPrediction as NativeQuantumPrediction
 from .quantumai import NativeQuantumStateAI as NativeQuantumStateAI
 from .quantumai import NativeQuantumTrainReport as NativeQuantumTrainReport
 from .quantumai import QuantumChannelLearner as QuantumChannelLearner
+from .quantumai import QuantumJumpLearner as QuantumJumpLearner
+from .quantumai import QuantumJumpReport as QuantumJumpReport
 from .quantumai import QuantumSequenceConfig as QuantumSequenceConfig
 from .quantumai import QuantumSequenceOutput as QuantumSequenceOutput
 from .quantumai import QuantumSequenceTrainReport as QuantumSequenceTrainReport

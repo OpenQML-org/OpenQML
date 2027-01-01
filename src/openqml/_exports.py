@@ -14,6 +14,8 @@ EXPORTS = {
     "NativeQuantumTrainReport": (".quantumai", "NativeQuantumTrainReport"),
     "QuantumWeightState": (".quantumai", "QuantumWeightState"),
     "QuantumChannelLearner": (".quantumai", "QuantumChannelLearner"),
+    "QuantumJumpLearner": (".quantumai", "QuantumJumpLearner"),
+    "QuantumJumpReport": (".quantumai", "QuantumJumpReport"),
     "ChannelFitReport": (".quantumai", "ChannelFitReport"),
     "QuantumChannelReadout": (".quantumai", "QuantumChannelReadout"),
     "QuantumChannelProgram": (".quantumai", "QuantumChannelProgram"),
@@ -723,6 +725,8 @@ MODULES = {
 
 PUBLIC = [
     "QuantumChannelLearner",
+    "QuantumJumpLearner",
+    "QuantumJumpReport",
     "ChannelFitReport",
     "QuantumChannelReadout",
     "QuantumChannelProgram",

@@ -63,6 +63,25 @@ def train_channel(path, inputs, target, query, weights, *, task, dim, iterations
 
 Pass your field names and a CSV, JSONL, NDJSON or NPZ file. For arrays already in memory, call `model.fit(inputs, targets, iterations=iterations)`. Pass `batch_size` to process a large CSV or JSONL file in groups of rows. Run `python -m openqml quantumai train --help` for the command line. The [training guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md#train-on-your-own-data) covers input formats, continuing from saved weights and hardware selection.
 
+#### Dissipative quantum-state learning
+
+`QuantumJumpLearner` updates a mixed-state weight through an input-conditioned unitary, local label damping and the inverse encoder. The update requires neither a sampled measurement outcome nor a gradient. It accepts an iterable of user-provided (input, basis-label) records and a fixed unitary encoding circuit or callable encoder. The weight stays in a locally purified tensor network (LPDO); a previously learned LPDO can be supplied as the initial state.
+
+```python
+from openqml import NativeQuantumAIConfig, NativeQuantumStateAI, QuantumJumpLearner
+
+def train_dissipative(records, query, *, qubits, label_wires, encoding_layers, jump_probability):
+    encoder = NativeQuantumStateAI(NativeQuantumAIConfig(qubits, 1, encoding_layers))
+    model = QuantumJumpLearner(
+        qubits, label_wires, encoder=encoder.to_circuit,
+        jump_probability=jump_probability,
+    )
+    report = model.fit(records)
+    return model, report, model.sample(query)
+```
+
+`probability` evaluates one label without allocating a full output distribution. `sample` draws a joint Born outcome without enumerating the label space; `predict_proba` returns the full distribution when its storage fits the memory budget. `update_circuit` exports a unitary encoding and local dissipative dilation with one reusable resettable environment wire. The approach follows the circuit construction of [Quantum Machine Learning through Quantum Jumps](https://arxiv.org/abs/2612.50858). The rank-one averaged-channel convergence result does not extend automatically to arbitrary encoders, multiclass bitwise updates or truncated LPDO simulations.
+
 #### State-weight prototype learning
 
 `NativeQuantumStateAI` encodes text or numeric vectors into normalized `n`-qubit Matrix Product States (MPS) and stores all trainable weights directly as normalized MPS quantum states. Inference runs in a single interference pass with Born-rule readout, and training updates states on the MPS / Fubini-Study manifold with no hard qubit cap.

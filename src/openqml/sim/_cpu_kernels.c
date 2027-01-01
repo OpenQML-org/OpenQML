@@ -14170,7 +14170,7 @@ static inline int pp_weight_exceeds_mw(
     for (size_t w = 0; w < n_words; ++w) {
         uint64_t u = x[w] | z[w];
         if (u) {
-            wt += pp_popcount64(u);
+            wt += (size_t)pp_popcount64(u);
             if (wt > (size_t)w_max) {
                 return 1;
             }

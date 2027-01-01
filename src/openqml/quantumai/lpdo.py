@@ -59,6 +59,16 @@ class LPDOState:
         self.max_step_discarded_weight = 0.0
 
     @classmethod
+    def maximally_mixed(cls, num_qubits: int, **options) -> LPDOState:
+        """Prepare I / 2**n with a product purification and no global matrix."""
+        obj = cls(num_qubits, **options)
+        if obj.kappa_max is not None and obj.kappa_max < 2:
+            raise ValidationError("A maximally mixed site needs purification rank two.")
+        core = (np.eye(2, dtype=complex) / math.sqrt(2)).reshape(1, 2, 2, 1)
+        obj.tensors = [core.copy() for _ in range(obj.num_qubits)]
+        return obj
+
+    @classmethod
     def from_mps(cls, state: TensorTrainState, **options) -> LPDOState:
         """Lift a pure tensor train to a density operator without expanding its amplitudes."""
         if not isinstance(state, TensorTrainState):
@@ -404,6 +414,89 @@ class LPDOState:
                 raise ValidationError("Measurement outcomes must be binary.")
             env = self._transfer(env, a[:, bit, :, :])
         return max(0.0, float(env[0, 0].real))
+
+    def marginal_probability(self, wires: Sequence[int], bits: Sequence[int]) -> float:
+        """Contract one computational-basis outcome without a reduced density matrix."""
+        values = self._wires(wires)
+        outcome = tuple(integer(bit, "measurement bit", 0) for bit in bits)
+        if len(outcome) != len(values) or any(bit > 1 for bit in outcome):
+            raise ValidationError("Supply one binary outcome per selected wire.")
+        selected = dict(zip(values, outcome, strict=True))
+        self._readout_workspace()
+        env = np.ones((1, 1), dtype=complex)
+        for q, a in enumerate(self.tensors):
+            core = (
+                a[:, selected[q], :, :]
+                if q in selected
+                else a.reshape(a.shape[0], -1, a.shape[-1])
+            )
+            env = self._transfer(env, core)
+        return max(0.0, float(env[0, 0].real))
+
+    def marginal_probabilities(self, wires: Sequence[int]) -> np.ndarray:
+        """Return joint Born probabilities in the given wire order.
+
+        Only the diagonal marginal is contracted, with storage proportional
+        to the number of requested outcomes rather than its square.
+        """
+        values = self._wires(wires)
+        ordered = sorted(values)
+        selected = set(ordered)
+        dim = 1
+        resident = state_bytes(self.tensors)
+        env = np.ones((1, 1, 1), dtype=complex)
+        for q, a in enumerate(self.tensors):
+            next_dim = 2 * dim if q in selected else dim
+            require_bytes(
+                resident + 256 * next_dim * (a.size + a.shape[0] ** 2 + a.shape[-1] ** 2),
+                self._budget,
+                "LPDO diagonal marginal",
+            )
+            if q in selected:
+                env = np.einsum("xab,apkr,bpks->xprs", env, a, a.conj(), optimize=True)
+                env = env.reshape(next_dim, a.shape[-1], a.shape[-1])
+            else:
+                env = np.einsum("xab,apkr,bpks->xrs", env, a, a.conj(), optimize=True)
+            dim = next_dim
+        probabilities = env[:, 0, 0].real.copy()
+        if list(values) != ordered:
+            perm = [ordered.index(q) for q in values]
+            probabilities = probabilities.reshape((2,) * len(values)).transpose(perm).reshape(dim)
+        return np.maximum(probabilities, 0.0)
+
+    def sample_marginal(
+        self, wires: Sequence[int], *, rng: np.random.Generator
+    ) -> tuple[int, ...]:
+        """Draw a single joint computational-basis sample without enumerating outcomes.
+
+        Contract the right environments once and condition the left environment
+        on the sampled bits. This samples the joint Born distribution and
+        does not alter the represented density operator.
+        """
+        values = self._wires(wires)
+        selected = set(values)
+        self._readout_workspace(environments=True)
+        right = [None] * self.num_qubits + [np.ones((1, 1), dtype=complex)]
+        for q in range(self.num_qubits - 1, -1, -1):
+            a = self.tensors[q].reshape(self.tensors[q].shape[0], -1, self.tensors[q].shape[-1])
+            right[q] = np.einsum("apr,bps,rs->ab", a, a.conj(), right[q + 1], optimize=True)
+        env = np.ones((1, 1), dtype=complex)
+        outcome = {}
+        for q, a in enumerate(self.tensors):
+            if q not in selected:
+                env = self._transfer(env, a.reshape(a.shape[0], -1, a.shape[-1]))
+                continue
+            z0 = self._transfer(env, a[:, 0, :, :])
+            z1 = self._transfer(env, a[:, 1, :, :])
+            p0 = max(0.0, float(np.sum(z0 * right[q + 1]).real))
+            p1 = max(0.0, float(np.sum(z1 * right[q + 1]).real))
+            total = p0 + p1
+            if not math.isfinite(total) or total <= 0:
+                raise NumericalError("Invalid conditional Born probabilities.")
+            bit = int(rng.random() >= p0 / total)
+            env = z1 / p1 if bit else z0 / p0
+            outcome[q] = bit
+        return tuple(outcome[q] for q in values)
 
     def local_z_expectations(self) -> np.ndarray:
         """Evaluate all single-site Z moments with shared environments."""

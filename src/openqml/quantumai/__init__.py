@@ -7,6 +7,8 @@ from typing import Any
 
 _EXPORTS: dict[str, str] = {
     "QuantumChannelLearner": "channel_learner",
+    "QuantumJumpLearner": "jump_learning",
+    "QuantumJumpReport": "jump_learning",
     "ChannelFitReport": "channel_learner",
     "QuantumChannelReadout": "channel_readout",
     "QuantumChannelProgram": "channel_program",
