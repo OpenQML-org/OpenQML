@@ -70,10 +70,13 @@ Pass your field names and a CSV, JSONL, NDJSON or NPZ file. For arrays already i
 ```python
 from openqml import NativeQuantumAIConfig, NativeQuantumStateAI, QuantumJumpLearner
 
+
 def train_dissipative(records, query, *, qubits, label_wires, encoding_layers, jump_probability):
     encoder = NativeQuantumStateAI(NativeQuantumAIConfig(qubits, 1, encoding_layers))
     model = QuantumJumpLearner(
-        qubits, label_wires, encoder=encoder.to_circuit,
+        qubits,
+        label_wires,
+        encoder=encoder.to_circuit,
         jump_probability=jump_probability,
     )
     report = model.fit(records)

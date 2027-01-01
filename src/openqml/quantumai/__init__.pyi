@@ -236,6 +236,8 @@ from .indefinite_causal_gravity import (
     IndefiniteCausalGravityEngine as IndefiniteCausalGravityEngine,
 )
 from .indefinite_causal_gravity import IndefiniteCausalReport as IndefiniteCausalReport
+from .jump_learning import QuantumJumpLearner as QuantumJumpLearner
+from .jump_learning import QuantumJumpReport as QuantumJumpReport
 from .knowledge_sheaf_rag import InterferenceRetrievalResult as InterferenceRetrievalResult
 from .knowledge_sheaf_rag import MultiHopKGResult as MultiHopKGResult
 from .knowledge_sheaf_rag import apply_cptp_channel as apply_cptp_channel
@@ -246,8 +248,6 @@ from .knowledge_sheaf_rag import cayley_kraus_channel as cayley_kraus_channel
 from .knowledge_sheaf_rag import kg_multihop_infer as kg_multihop_infer
 from .knowledge_sheaf_rag import quantum_interference_retrieve as quantum_interference_retrieve
 from .knowledge_sheaf_rag import sheaf_coboundary_energy as sheaf_coboundary_energy
-from .jump_learning import QuantumJumpLearner as QuantumJumpLearner
-from .jump_learning import QuantumJumpReport as QuantumJumpReport
 from .lpdo import LPDOState as LPDOState
 from .magic_reservoir import FeedbackQRCAndTDQELM as FeedbackQRCAndTDQELM
 from .magic_reservoir import MagicAuditResult as MagicAuditResult

@@ -426,9 +426,7 @@ class LPDOState:
         env = np.ones((1, 1), dtype=complex)
         for q, a in enumerate(self.tensors):
             core = (
-                a[:, selected[q], :, :]
-                if q in selected
-                else a.reshape(a.shape[0], -1, a.shape[-1])
+                a[:, selected[q], :, :] if q in selected else a.reshape(a.shape[0], -1, a.shape[-1])
             )
             env = self._transfer(env, core)
         return max(0.0, float(env[0, 0].real))
@@ -464,9 +462,7 @@ class LPDOState:
             probabilities = probabilities.reshape((2,) * len(values)).transpose(perm).reshape(dim)
         return np.maximum(probabilities, 0.0)
 
-    def sample_marginal(
-        self, wires: Sequence[int], *, rng: np.random.Generator
-    ) -> tuple[int, ...]:
+    def sample_marginal(self, wires: Sequence[int], *, rng: np.random.Generator) -> tuple[int, ...]:
         """Draw a single joint computational-basis sample without enumerating outcomes.
 
         Contract the right environments once and condition the left environment
