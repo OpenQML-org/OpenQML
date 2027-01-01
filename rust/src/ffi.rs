@@ -35,3 +35,28 @@ pub(crate) fn filled<T: Clone>(length: usize, value: T) -> Option<Vec<T>> {
     values.resize(length, value);
     Some(values)
 }
+
+/// Each C-ABI entry catches unwind panics before they cross the FFI boundary.
+/// Use an out-of-band return value; callers must discard all partially written
+/// output. This cannot recover from invalid foreign pointers or allocator aborts.
+pub(crate) fn catch_panic<T>(fallback: T, run: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(value) => value,
+        Err(payload) => {
+            // A user-supplied panic payload may itself panic during Drop.
+            std::mem::forget(payload);
+            fallback
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwind_stops_at_native_boundary() {
+        assert_eq!(catch_panic(i32::MIN, || panic!("kernel panic")), i32::MIN);
+        assert_eq!(catch_panic(i32::MIN, || 7), 7);
+    }
+}

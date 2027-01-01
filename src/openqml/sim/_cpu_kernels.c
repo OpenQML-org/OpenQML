@@ -14765,26 +14765,28 @@ static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
     uint64_t *scratch_x = NULL;
     uint64_t *scratch_z = NULL;
 
-    if (PyObject_GetBuffer(ix_obj, &ix, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
-    if (PyObject_GetBuffer(iz_obj, &iz, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
-    if (PyObject_GetBuffer(ic_obj, &ic, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
-    if (PyObject_GetBuffer(op_obj, &op, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
-    if (PyObject_GetBuffer(q0_obj, &q0, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
-    if (PyObject_GetBuffer(q1_obj, &q1, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
-    if (PyObject_GetBuffer(ang_obj, &ang, PyBUF_C_CONTIGUOUS) < 0) goto cleanup;
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (PyObject_GetBuffer(ix_obj, &ix, flags) < 0) goto cleanup;
+    if (PyObject_GetBuffer(iz_obj, &iz, flags) < 0) goto cleanup;
+    if (PyObject_GetBuffer(ic_obj, &ic, flags) < 0) goto cleanup;
+    if (PyObject_GetBuffer(op_obj, &op, flags) < 0) goto cleanup;
+    if (PyObject_GetBuffer(q0_obj, &q0, flags) < 0) goto cleanup;
+    if (PyObject_GetBuffer(q1_obj, &q1, flags) < 0) goto cleanup;
+    if (PyObject_GetBuffer(ang_obj, &ang, flags) < 0) goto cleanup;
 
-    size_t n_init = (size_t)ic.len / sizeof(double);
-    size_t n_ops = (size_t)op.len / sizeof(int32_t);
-    if ((size_t)ix.len != n_init * n_words * sizeof(uint64_t)
-        || (size_t)iz.len != n_init * n_words * sizeof(uint64_t)
-        || (size_t)ic.len != n_init * sizeof(double)
-        || (size_t)op.len != n_ops * sizeof(int32_t)
-        || (size_t)q0.len != n_ops * sizeof(int32_t)
-        || (size_t)q1.len != n_ops * sizeof(int32_t)
-        || (size_t)ang.len != n_ops * 3 * sizeof(double)) {
-        PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: buffer length mismatch.");
+    if (ix.ndim != 2 || iz.ndim != 2 || ic.ndim != 1 ||
+        op.ndim != 1 || q0.ndim != 1 || q1.ndim != 1 || ang.ndim != 2 ||
+        !is_uint64(&ix) || !is_uint64(&iz) || !is_float64(&ic) ||
+        !is_int32(&op) || !is_int32(&q0) || !is_int32(&q1) || !is_float64(&ang) ||
+        ix.shape[0] != ic.shape[0] || iz.shape[0] != ic.shape[0] ||
+        ix.shape[1] != (Py_ssize_t)n_words || iz.shape[1] != (Py_ssize_t)n_words ||
+        op.shape[0] != q0.shape[0] || op.shape[0] != q1.shape[0] ||
+        ang.shape[0] != op.shape[0] || ang.shape[1] != 3) {
+        PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid buffer shapes or dtypes.");
         goto cleanup;
     }
+    size_t n_init = (size_t)ic.shape[0];
+    size_t n_ops = (size_t)op.shape[0];
 
     const uint64_t *ix_p = (const uint64_t *)ix.buf;
     const uint64_t *iz_p = (const uint64_t *)iz.buf;
@@ -14794,15 +14796,30 @@ static PyObject *pauli_prop_run_mw(PyObject *self, PyObject *args)
     const int32_t *q1_p = (const int32_t *)q1.buf;
     const double *ang_p = (const double *)ang.buf;
 
+    unsigned tail = (unsigned)n_qubits & 63U;
+    uint64_t valid_tail = tail ? (((uint64_t)1 << tail) - 1) : UINT64_MAX;
+    for (size_t i = 0; i < n_init; ++i) {
+        const size_t last = i * n_words + n_words - 1;
+        if (!isfinite(ic_p[i]) || ((ix_p[last] | iz_p[last]) & ~valid_tail)) {
+            PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid initial Pauli term.");
+            goto cleanup;
+        }
+    }
     for (size_t k = 0; k < n_ops; ++k) {
         int code = op_p[k];
         int qa = q0_p[k], qb = q1_p[k];
-        if (code < 0 || code > 19 || qa < 0 || qa >= n_qubits) {
+        if (code < 0 || code > 19 || qa < 0 || qa >= n_qubits ||
+            qb < -1 || qb >= n_qubits) {
             PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid opcode or qubit index.");
             goto cleanup;
         }
         if (code >= 11 && code <= 18 && (qb < 0 || qb >= n_qubits || qb == qa)) {
             PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: invalid 2Q qubit indices.");
+            goto cleanup;
+        }
+        if (!isfinite(ang_p[3 * k]) || !isfinite(ang_p[3 * k + 1]) ||
+            !isfinite(ang_p[3 * k + 2])) {
+            PyErr_SetString(PyExc_ValueError, "pauli_prop_run_mw: non-finite gate angle.");
             goto cleanup;
         }
     }

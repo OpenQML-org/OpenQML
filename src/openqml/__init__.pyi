@@ -661,6 +661,8 @@ from .sim.tensor_train import tt_expectation as tt_expectation
 from .sim.tensor_train import tt_from_dense as tt_from_dense
 from .sim.tensor_train import tt_inner as tt_inner
 from .sim.tensor_train import tt_to_dense as tt_to_dense
+from .sim.thermal import ThermalPartitionEstimate as ThermalPartitionEstimate
+from .sim.thermal import estimate_thermal_partition as estimate_thermal_partition
 from .sim.trajectories import ChannelKind as ChannelKind
 from .sim.trajectories import ChannelSpec as ChannelSpec
 from .sim.trajectories import NoiseModel as NoiseModel

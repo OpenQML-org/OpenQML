@@ -24,7 +24,30 @@ from weakref import finalize
 
 import numpy as np
 
-from ..errors import NumericalError, ResourceError, ValidationError
+from ..errors import BackendError, NumericalError, ResourceError, ValidationError
+
+
+class _ThermalInput(Structure):
+    _fields_ = [
+        ("words", c_void_p),
+        ("cdf", c_void_p),
+        ("factors", c_void_p),
+        ("terms", c_size_t),
+        ("width", c_size_t),
+        ("entries", c_size_t),
+        ("samples", c_uint64),
+        ("seed", c_uint64),
+        ("workers", c_size_t),
+        ("stop", c_double),
+    ]
+
+
+class _ThermalOutput(Structure):
+    _fields_ = [
+        ("mean", c_double),
+        ("standard_error", c_double),
+        ("workers", c_size_t),
+    ]
 
 
 class _LindbladModel(Structure):
@@ -292,12 +315,64 @@ def _library():
     return None
 
 
+def _check_native_panic(result, function, _arguments):
+    if (function.restype is c_int32 and result == -(1 << 31)) or (
+        function.restype is c_size_t and result == np.iinfo(np.uintp).max - 1
+    ):
+        raise BackendError("Rust kernel panicked; native output was discarded.")
+    return result
+
+
 def _entrypoint(name, argtypes, restype=c_int32):
     function = getattr(_library(), name, None)
     if function is not None:
         function.argtypes = argtypes
         function.restype = restype
+        if restype in (c_int32, c_size_t):
+            function.errcheck = _check_native_panic
     return function
+
+
+@lru_cache(maxsize=1)
+def thermal_partition_kernel():
+    return _entrypoint(
+        "openqml_thermal_partition", [POINTER(_ThermalInput), POINTER(_ThermalOutput)]
+    )
+
+
+def thermal_partition(words, cdf, factors, width, entries, samples, seed, workers, stop):
+    kernel = thermal_partition_kernel()
+    if kernel is None:
+        raise BackendError("Rust thermal partition estimator is unavailable.")
+    words = _native_array(words, np.uint64)
+    cdf = _native_array(cdf, np.float64)
+    factors = _native_array(factors, np.float64)
+    blocks = (width + 63) // 64
+    if cdf.ndim != 1 or factors.shape != cdf.shape or words.shape != (cdf.size, 2 * blocks):
+        raise ValidationError("Invalid packed thermal Pauli Hamiltonian.")
+    request = _ThermalInput(
+        words.ctypes.data,
+        cdf.ctypes.data,
+        factors.ctypes.data,
+        cdf.size,
+        width,
+        entries,
+        samples,
+        seed,
+        workers,
+        stop,
+    )
+    result = _ThermalOutput()
+    status = kernel(byref(request), byref(result))
+    if status == 1:
+        raise ValidationError("Rust received an invalid thermal Hamiltonian.")
+    if status == 2:
+        raise ResourceError("Rust thermal walk workspace exceeds available memory.")
+    if status == 3:
+        raise NumericalError("Rust thermal walk statistics exceed finite precision.")
+    if status:
+        raise BackendError("Rust thermal walk workers could not complete.")
+    return result.mean, result.standard_error, result.workers
 
 
 @lru_cache(maxsize=1)

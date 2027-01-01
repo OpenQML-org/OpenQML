@@ -384,11 +384,13 @@ unsafe fn project(input: &Input, output: &mut Output) -> Result<(), i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_bitstring_krylov(input: *const Input, output: *mut Output) -> i32 {
-    if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
-        return 1;
-    }
-    match unsafe { project(&*input, &mut *output) } {
-        Ok(()) => 0,
-        Err(status) => status,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
+            return 1;
+        }
+        match unsafe { project(&*input, &mut *output) } {
+            Ok(()) => 0,
+            Err(status) => status,
+        }
+    })
 }

@@ -158,11 +158,13 @@ unsafe fn sample(input: &Input, output: *mut u8) -> Result<usize, i32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_sample_mps(input: *const Input, output: *mut u8) -> i32 {
-    if input.is_null() || !input.is_aligned() {
-        return -1;
-    }
-    match unsafe { sample(&*input, output) } {
-        Ok(workers) => i32::try_from(workers).unwrap_or(i32::MAX),
-        Err(status) => -status,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null() || !input.is_aligned() {
+            return -1;
+        }
+        match unsafe { sample(&*input, output) } {
+            Ok(workers) => i32::try_from(workers).unwrap_or(i32::MAX),
+            Err(status) => -status,
+        }
+    })
 }

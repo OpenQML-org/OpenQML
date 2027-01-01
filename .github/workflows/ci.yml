@@ -44,7 +44,7 @@ jobs:
           from openqml.sim import _rust
           for name in ("tanner_kernel", "tanner_relay_kernel", "tanner_lsd_kernel",
                        "propagation_kernel", "rewind_kernel", "shaded_kernel",
-                       "krylov_kernel", "lindblad_kernel"):
+                       "krylov_kernel", "lindblad_kernel", "thermal_partition_kernel"):
               if getattr(_rust, name)() is None:
                   raise SystemExit(f"Missing native entry point: {name}")
           if not all(_rust._orbit_api()) or not all(_rust.lindblad_jvp_api()):
@@ -54,6 +54,7 @@ jobs:
           target.mkdir()
           copyfile(native, target / native.name)
           PYCODE
+          python -m pytest -q tests/test_thermal_compatibility_and_native_safety.py
           python -m pytest -q tests/test_perf_qldpc.py tests/test_perf_pauli_prop.py -k 'native_relay or lsd or wide_native'
           python -m pytest -q tests/test_quantumai_multiqubit.py -k 'wide_native_pauli or wide_noisy_lpdo or wide_reservoir or wide_lpdo'
           python -m pytest -q tests/test_bounded_pauli_training_and_mitigation.py -k 'rust_rewind or batched_native_rewind or rust_shaded'

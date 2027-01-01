@@ -333,6 +333,50 @@ class QuantumBoltzmannMachine:
             return H.astype(np.complex128)
         return H
 
+    def estimate_partition_function(
+        self,
+        *,
+        samples: int,
+        stop_probability: float = 0.5,
+        seed: int | None = None,
+        max_memory_mb: float | None = None,
+        backend: str = "auto",
+        workers: int | None = None,
+    ):
+        """Matrix-free partition estimate for all model couplings, including higher-order Pauli ties.
+
+        This does not replace Gibbs-state sampling or its training gradients.
+        """
+        from ..ir.observables import SparseHamiltonian, SparsePauliString
+        from ..sim.thermal import estimate_thermal_partition
+
+        width = self.n_qubits
+        terms = []
+        for i in range(width):
+            if self.b[i]:
+                terms.append(SparsePauliString(width, ((i, "Z"),), -self.b[i]))
+            if self.gamma[i]:
+                terms.append(SparsePauliString(width, ((i, "X"),), -self.gamma[i]))
+        for i, row in enumerate(self.J):
+            for j in np.flatnonzero(row[i + 1 :]) + i + 1:
+                terms.append(SparsePauliString(width, ((i, "Z"), (int(j), "Z")), -row[j]))
+        for obs, coefficient in zip(self.observables, self.w, strict=True):
+            if coefficient:
+                sites = tuple((i, axis) for i, axis in enumerate(obs.pauli) if axis != "I")
+                terms.append(SparsePauliString(width, sites, coefficient))
+        if not terms:
+            terms.append(SparsePauliString(width, (), 0.0))
+        return estimate_thermal_partition(
+            SparseHamiltonian(tuple(terms)),
+            self.beta,
+            samples=samples,
+            stop_probability=stop_probability,
+            seed=seed,
+            max_memory_mb=max_memory_mb,
+            backend=backend,
+            workers=workers,
+        )
+
     def exact_gibbs_state(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Log-sum-exp stabilized eigendecomposition returning (eigvals, eigvecs,
         boltzmann_weights, log_Z).
@@ -449,6 +493,15 @@ class QuantumBoltzmannMachine:
         spins are held fixed and only hidden spins ``n_visible..n_qubits-1`` are
         sampled conditioned on the clamped visible configuration.
         """
+        if any(
+            coefficient != 0.0 and any(axis in "XY" for axis in obs.pauli)
+            for obs, coefficient in zip(self.observables, self.w, strict=True)
+        ):
+            raise ValidationError(
+                "The spin Gibbs approximation cannot sample non-diagonal custom Pauli terms. "
+                "Use the exact Gibbs path for admitted models or estimate_partition_function "
+                "for a matrix-free partition estimate."
+            )
         sweeps = max(10, self.qite_steps) if n_sweeps is None else max(1, int(n_sweeps))
         if clamped_vis_spins is not None:
             n_batch = int(clamped_vis_spins.shape[0])

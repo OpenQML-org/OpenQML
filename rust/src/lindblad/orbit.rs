@@ -347,66 +347,70 @@ pub unsafe extern "C" fn openqml_lindblad_compile(
     model: *const Model,
     output: *mut BuiltOrbit,
 ) -> i32 {
-    if model.is_null() || !model.is_aligned() || output.is_null() || !output.is_aligned() {
-        return Error::BadInput as i32;
-    }
-    let model = unsafe { &*model };
-    let result = (|| {
-        let blocks = model.wires.div_ceil(64);
-        if model.wires == 0 || model.row_limit == 0 {
-            return Err(Error::BadInput);
+    crate::ffi::catch_panic(i32::MIN, || {
+        if model.is_null() || !model.is_aligned() || output.is_null() || !output.is_aligned() {
+            return Error::BadInput as i32;
         }
-        let stride = blocks.checked_mul(2).ok_or(Error::BadInput)?;
-        let words = stride
-            .checked_mul(model.term_count)
-            .ok_or(Error::BadInput)?;
-        let local = model.wires.checked_mul(4).ok_or(Error::BadInput)?;
-        let (terms, coefficients, decay, seed) = unsafe {
-            (
-                buffer(model.terms, words).ok_or(Error::BadInput)?,
-                buffer(model.coefficients, model.term_count).ok_or(Error::BadInput)?,
-                buffer(model.decay, local).ok_or(Error::BadInput)?,
-                buffer(model.initial, stride).ok_or(Error::BadInput)?,
-            )
-        };
-        if coefficients.iter().any(|&c| !c.is_finite() || c == 0.0)
-            || decay.iter().any(|&d| !d.is_finite() || d < 0.0)
-        {
-            return Err(Error::BadInput);
-        }
-        let tail = model.wires % 64;
-        if tail != 0 {
-            let mask = !((1_u64 << tail) - 1);
-            if terms
-                .chunks_exact(stride)
-                .chain(std::iter::once(seed))
-                .any(|word| (word[stride - 1] | word[stride - 2]) & mask != 0)
+        let model = unsafe { &*model };
+        let result = (|| {
+            let blocks = model.wires.div_ceil(64);
+            if model.wires == 0 || model.row_limit == 0 {
+                return Err(Error::BadInput);
+            }
+            let stride = blocks.checked_mul(2).ok_or(Error::BadInput)?;
+            let words = stride
+                .checked_mul(model.term_count)
+                .ok_or(Error::BadInput)?;
+            let local = model.wires.checked_mul(4).ok_or(Error::BadInput)?;
+            let (terms, coefficients, decay, seed) = unsafe {
+                (
+                    buffer(model.terms, words).ok_or(Error::BadInput)?,
+                    buffer(model.coefficients, model.term_count).ok_or(Error::BadInput)?,
+                    buffer(model.decay, local).ok_or(Error::BadInput)?,
+                    buffer(model.initial, stride).ok_or(Error::BadInput)?,
+                )
+            };
+            if coefficients.iter().any(|&c| !c.is_finite() || c == 0.0)
+                || decay.iter().any(|&d| !d.is_finite() || d < 0.0)
             {
                 return Err(Error::BadInput);
             }
+            let tail = model.wires % 64;
+            if tail != 0 {
+                let mask = !((1_u64 << tail) - 1);
+                if terms
+                    .chunks_exact(stride)
+                    .chain(std::iter::once(seed))
+                    .any(|word| (word[stride - 1] | word[stride - 2]) & mask != 0)
+                {
+                    return Err(Error::BadInput);
+                }
+            }
+            compile(terms, coefficients, decay, seed, model.row_limit)
+        })();
+        match result {
+            Ok(orbit) => {
+                let info = BuiltOrbit {
+                    rows: orbit.rows(),
+                    growth: orbit.growth,
+                    orbit: Box::into_raw(Box::new(orbit)),
+                };
+                unsafe { output.write(info) };
+                0
+            }
+            Err(error) => error as i32,
         }
-        compile(terms, coefficients, decay, seed, model.row_limit)
-    })();
-    match result {
-        Ok(orbit) => {
-            let info = BuiltOrbit {
-                rows: orbit.rows(),
-                growth: orbit.growth,
-                orbit: Box::into_raw(Box::new(orbit)),
-            };
-            unsafe { output.write(info) };
-            0
-        }
-        Err(error) => error as i32,
-    }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_lindblad_orbit_words(orbit: *const Orbit) -> *const u64 {
-    if orbit.is_null() || !orbit.is_aligned() {
-        return std::ptr::null();
-    }
-    unsafe { &*orbit }.words.as_ptr()
+    crate::ffi::catch_panic(std::ptr::null(), || {
+        if orbit.is_null() || !orbit.is_aligned() {
+            return std::ptr::null();
+        }
+        unsafe { &*orbit }.words.as_ptr()
+    })
 }
 
 /// Borrow immutable CSR buffers for the lifetime of the native orbit.
@@ -415,29 +419,33 @@ pub unsafe extern "C" fn openqml_lindblad_orbit_csr(
     orbit: *const Orbit,
     output: *mut OrbitCsr,
 ) -> i32 {
-    if orbit.is_null() || !orbit.is_aligned() || output.is_null() || !output.is_aligned() {
-        return Error::BadInput as i32;
-    }
-    let orbit = unsafe { &*orbit };
-    unsafe {
-        output.write(OrbitCsr {
-            offsets: orbit.offsets.as_ptr(),
-            targets: orbit.targets.as_ptr(),
-            signs: orbit.signs.as_ptr(),
-            cumulative: orbit.cumulative.as_ptr(),
-            potential: orbit.potential.as_ptr(),
-            moments: orbit.moments.as_ptr(),
-            edges: orbit.targets.len(),
-        });
-    }
-    0
+    crate::ffi::catch_panic(i32::MIN, || {
+        if orbit.is_null() || !orbit.is_aligned() || output.is_null() || !output.is_aligned() {
+            return Error::BadInput as i32;
+        }
+        let orbit = unsafe { &*orbit };
+        unsafe {
+            output.write(OrbitCsr {
+                offsets: orbit.offsets.as_ptr(),
+                targets: orbit.targets.as_ptr(),
+                signs: orbit.signs.as_ptr(),
+                cumulative: orbit.cumulative.as_ptr(),
+                potential: orbit.potential.as_ptr(),
+                moments: orbit.moments.as_ptr(),
+                edges: orbit.targets.len(),
+            });
+        }
+        0
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_lindblad_orbit_drop(orbit: *mut Orbit) {
-    if !orbit.is_null() && orbit.is_aligned() {
-        drop(unsafe { Box::from_raw(orbit) });
-    }
+    crate::ffi::catch_panic((), || {
+        if !orbit.is_null() && orbit.is_aligned() {
+            drop(unsafe { Box::from_raw(orbit) });
+        }
+    })
 }
 
 #[cfg(test)]

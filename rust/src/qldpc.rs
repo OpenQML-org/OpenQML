@@ -1,11 +1,12 @@
 //! Shared CSR Tanner graph with independent, bounded message sweeps per syndrome.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Reverse,
+    collections::BinaryHeap,
     thread,
 };
 
-use crate::ffi::{buffer, buffer_mut};
+use crate::ffi::{buffer, buffer_mut, reserved};
 
 const MESSAGE_CAP: f64 = 50.0;
 const TANH_CAP: f64 = 18.0;
@@ -444,13 +445,15 @@ unsafe fn decode(input: &Input, output: &Output, relay: Option<&RelayInput>) -> 
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_qldpc_bp(input: *const Input, output: *const Output) -> i32 {
-    if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
-        return 1;
-    }
-    match unsafe { decode(&*input, &*output, None) } {
-        Ok(()) => 0,
-        Err(status) => status,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
+            return 1;
+        }
+        match unsafe { decode(&*input, &*output, None) } {
+            Ok(()) => 0,
+            Err(status) => status,
+        }
+    })
 }
 
 #[no_mangle]
@@ -459,49 +462,74 @@ pub unsafe extern "C" fn openqml_qldpc_relay(
     output: *const Output,
     relay: *const RelayInput,
 ) -> i32 {
-    if input.is_null()
-        || !input.is_aligned()
-        || output.is_null()
-        || !output.is_aligned()
-        || relay.is_null()
-        || !relay.is_aligned()
-    {
-        return 1;
-    }
-    match unsafe { decode(&*input, &*output, Some(&*relay)) } {
-        Ok(()) => 0,
-        Err(status) => status,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null()
+            || !input.is_aligned()
+            || output.is_null()
+            || !output.is_aligned()
+            || relay.is_null()
+            || !relay.is_aligned()
+        {
+            return 1;
+        }
+        match unsafe { decode(&*input, &*output, Some(&*relay)) } {
+            Ok(()) => 0,
+            Err(status) => status,
+        }
+    })
 }
 
 // Serial order-zero localized statistics decoding. Each cluster owns a
 // disjoint set of detector rows; its local column-echelon basis carries a
 // witness in fault coordinates, without materializing a dense augmented matrix.
-type Indices = BTreeSet<usize>;
-type Basis = BTreeMap<usize, (Indices, Indices)>;
+type Indices = Vec<usize>;
+type BasisEntry = (Indices, Indices);
 
 #[derive(Default)]
 struct LsdCluster {
     checks: Indices,
     residual: Indices,
-    frontier: BTreeSet<(usize, usize)>,
-    basis: Basis,
+    frontier: BinaryHeap<Reverse<(usize, usize)>>,
 }
 
-fn xor_sets(a: &Indices, b: &Indices) -> Indices {
-    a.symmetric_difference(b).copied().collect()
+// Columns and witnesses are sorted unique index vectors. Symmetric difference
+// is a streaming merge, avoiding node allocations and pointer chasing.
+fn xor_sets(a: &[usize], b: &[usize]) -> Result<Indices, i32> {
+    let mut out = reserved(a.len().saturating_add(b.len())).ok_or(2)?;
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    Ok(out)
 }
 
 impl LsdCluster {
-    fn solve(&self) -> Option<Indices> {
+    fn solve(&self, basis: &[Option<BasisEntry>]) -> Result<Option<Indices>, i32> {
         let mut residual = self.residual.clone();
         let mut faults = Indices::new();
         while let Some(&pivot) = residual.last() {
-            let (column, witness) = self.basis.get(&pivot)?;
-            residual = xor_sets(&residual, column);
-            faults = xor_sets(&faults, witness);
+            let Some((column, witness)) = &basis[pivot] else {
+                return Ok(None);
+            };
+            residual = xor_sets(&residual, column)?;
+            faults = xor_sets(&faults, witness)?;
         }
-        Some(faults)
+        Ok(Some(faults))
     }
 }
 
@@ -551,6 +579,9 @@ fn lsd_zero(
         }
     }
     let mut clusters: Vec<Option<LsdCluster>> = (0..m).map(|_| None).collect();
+    // Every pivot row is owned by exactly one cluster. A shared, direct
+    // row-indexed basis remains valid when disjoint clusters are merged.
+    let mut basis: Vec<Option<BasisEntry>> = (0..m).map(|_| None).collect();
     let mut owner = vec![missing; m];
     let mut selected = vec![false; n];
     for row in 0..m {
@@ -559,12 +590,12 @@ fn lsd_zero(
         }
         owner[row] = row;
         let mut cluster = LsdCluster::default();
-        cluster.checks.insert(row);
-        cluster.residual.insert(row);
+        cluster.checks.push(row);
+        cluster.residual.push(row);
         cluster.frontier.extend(
             variables[offsets[row]..offsets[row + 1]]
                 .iter()
-                .map(|&f| (rank[f], f)),
+                .map(|&f| Reverse((rank[f], f))),
         );
         clusters[row] = Some(cluster);
     }
@@ -573,15 +604,15 @@ fn lsd_zero(
         let Some(mut cluster) = clusters[root].take() else {
             continue;
         };
-        while cluster.solve().is_none() {
-            let Some((_, fault)) = cluster.frontier.pop_first() else {
+        while cluster.solve(&basis)?.is_none() {
+            let Some(Reverse((_, fault))) = cluster.frontier.pop() else {
                 break;
             };
             if selected[fault] {
                 continue;
             }
             selected[fault] = true;
-            let mut column: Indices = by_fault[fault].iter().copied().collect();
+            let mut column = by_fault[fault].clone();
             for &row in &by_fault[fault] {
                 let other = owner[row];
                 if other == root {
@@ -589,12 +620,12 @@ fn lsd_zero(
                 }
                 if other == missing {
                     owner[row] = root;
-                    cluster.checks.insert(row);
+                    cluster.checks.push(row);
                     cluster.frontier.extend(
                         variables[offsets[row]..offsets[row + 1]]
                             .iter()
                             .filter(|&&f| !selected[f])
-                            .map(|&f| (rank[f], f)),
+                            .map(|&f| Reverse((rank[f], f))),
                     );
                 } else {
                     let Some(mut merged) = clusters[other].take() else {
@@ -604,24 +635,23 @@ fn lsd_zero(
                         owner[r] = root;
                     }
                     cluster.checks.append(&mut merged.checks);
-                    cluster.residual.append(&mut merged.residual);
-                    cluster.basis.append(&mut merged.basis);
+                    cluster.residual = xor_sets(&cluster.residual, &merged.residual)?;
                     cluster.frontier.append(&mut merged.frontier);
                 }
             }
-            let mut witness = Indices::from([fault]);
+            let mut witness = vec![fault];
             while let Some(&pivot) = column.last() {
-                if let Some((existing, combination)) = cluster.basis.get(&pivot) {
-                    column = xor_sets(&column, existing);
-                    witness = xor_sets(&witness, combination);
+                if let Some((existing, combination)) = &basis[pivot] {
+                    column = xor_sets(&column, existing)?;
+                    witness = xor_sets(&witness, combination)?;
                 } else {
                     fill = fill
-                        .saturating_add(column.len())
-                        .saturating_add(witness.len());
+                        .saturating_add(column.capacity())
+                        .saturating_add(witness.capacity());
                     if base.saturating_add(fill.saturating_mul(256)) > budget {
                         return Err(2);
                     }
-                    cluster.basis.insert(pivot, (column, witness));
+                    basis[pivot] = Some((column, witness));
                     break;
                 }
             }
@@ -630,7 +660,7 @@ fn lsd_zero(
     }
     correction.fill(0);
     for cluster in clusters.iter().flatten() {
-        if let Some(solution) = cluster.solve() {
+        if let Some(solution) = cluster.solve(&basis)? {
             for fault in solution {
                 correction[fault] = 1;
             }
@@ -653,38 +683,40 @@ pub struct LsdInput {
 
 #[no_mangle]
 pub unsafe extern "C" fn openqml_qldpc_lsd(input: *const LsdInput, correction: *mut u8) -> i32 {
-    let Some(input) = (unsafe { buffer(input, 1) }).and_then(|a| a.first()) else {
-        return 1;
-    };
-    let Some(n_offsets) = input.checks.checked_add(1) else {
-        return 1;
-    };
-    let Some(offsets) = (unsafe { buffer(input.offsets, n_offsets) }) else {
-        return 1;
-    };
-    let Some(variables) = (unsafe { buffer(input.variables, input.edges) }) else {
-        return 1;
-    };
-    let Some(residual) = (unsafe { buffer(input.residual, input.checks) }) else {
-        return 1;
-    };
-    let Some(order) = (unsafe { buffer(input.order, input.bits) }) else {
-        return 1;
-    };
-    let Some(correction) = (unsafe { buffer_mut(correction, input.bits) }) else {
-        return 1;
-    };
-    match lsd_zero(
-        offsets,
-        variables,
-        residual,
-        order,
-        input.budget,
-        correction,
-    ) {
-        Ok(()) => 0,
-        Err(status) => status,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        let Some(input) = (unsafe { buffer(input, 1) }).and_then(|a| a.first()) else {
+            return 1;
+        };
+        let Some(n_offsets) = input.checks.checked_add(1) else {
+            return 1;
+        };
+        let Some(offsets) = (unsafe { buffer(input.offsets, n_offsets) }) else {
+            return 1;
+        };
+        let Some(variables) = (unsafe { buffer(input.variables, input.edges) }) else {
+            return 1;
+        };
+        let Some(residual) = (unsafe { buffer(input.residual, input.checks) }) else {
+            return 1;
+        };
+        let Some(order) = (unsafe { buffer(input.order, input.bits) }) else {
+            return 1;
+        };
+        let Some(correction) = (unsafe { buffer_mut(correction, input.bits) }) else {
+            return 1;
+        };
+        match lsd_zero(
+            offsets,
+            variables,
+            residual,
+            order,
+            input.budget,
+            correction,
+        ) {
+            Ok(()) => 0,
+            Err(status) => status,
+        }
+    })
 }
 
 #[cfg(test)]

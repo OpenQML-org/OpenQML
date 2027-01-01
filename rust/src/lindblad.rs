@@ -251,38 +251,40 @@ pub unsafe extern "C" fn openqml_lindblad_estimate(
     input: *const Input,
     output: *mut Estimate,
 ) -> i32 {
-    if orbit.is_null()
-        || !orbit.is_aligned()
-        || input.is_null()
-        || !input.is_aligned()
-        || output.is_null()
-        || !output.is_aligned()
-    {
-        return Error::BadInput as i32;
-    }
-    let (orbit, input) = unsafe { (&*orbit, &*input) };
-    let moments = if input.moment_count == 0 {
-        &orbit.moments
-    } else if input.moment_count == orbit.rows() {
-        let Some(moments) = (unsafe { buffer(input.moments, input.moment_count) }) else {
+    crate::ffi::catch_panic(i32::MIN, || {
+        if orbit.is_null()
+            || !orbit.is_aligned()
+            || input.is_null()
+            || !input.is_aligned()
+            || output.is_null()
+            || !output.is_aligned()
+        {
+            return Error::BadInput as i32;
+        }
+        let (orbit, input) = unsafe { (&*orbit, &*input) };
+        let moments = if input.moment_count == 0 {
+            &orbit.moments
+        } else if input.moment_count == orbit.rows() {
+            let Some(moments) = (unsafe { buffer(input.moments, input.moment_count) }) else {
+                return Error::BadInput as i32;
+            };
+            if moments.iter().any(|x| !x.is_finite() || x.abs() > 1.0) {
+                return Error::BadInput as i32;
+            }
+            moments
+        } else {
             return Error::BadInput as i32;
         };
-        if moments.iter().any(|x| !x.is_finite() || x.abs() > 1.0) {
-            return Error::BadInput as i32;
-        }
-        moments
-    } else {
-        return Error::BadInput as i32;
-    };
-    match orbit.run(input, moments) {
-        Ok(estimate) => {
-            unsafe {
-                output.write(estimate);
+        match orbit.run(input, moments) {
+            Ok(estimate) => {
+                unsafe {
+                    output.write(estimate);
+                }
+                0
             }
-            0
+            Err(error) => error as i32,
         }
-        Err(error) => error as i32,
-    }
+    })
 }
 
 #[cfg(test)]

@@ -362,13 +362,15 @@ pub unsafe extern "C" fn openqml_propagate_pauli(
     input: *const Input,
     outputs: *mut Estimate,
 ) -> i32 {
-    if input.is_null() || !input.is_aligned() {
-        return Error::Input as i32;
-    }
-    match unsafe { run(&*input, outputs) } {
-        Ok(()) => 0,
-        Err(error) => error as i32,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null() || !input.is_aligned() {
+            return Error::Input as i32;
+        }
+        match unsafe { run(&*input, outputs) } {
+            Ok(()) => 0,
+            Err(error) => error as i32,
+        }
+    })
 }
 
 fn shaded(
@@ -503,23 +505,25 @@ pub unsafe extern "C" fn openqml_shaded_lightcone(
     observable_bound: f64,
     bounds: *mut f64,
 ) -> i32 {
-    if input.is_null() || !input.is_aligned() {
-        return Error::Input as i32;
-    }
-    match unsafe {
-        run_shaded(
-            &*input,
-            channels,
-            masks,
-            count,
-            work,
-            observable_bound,
-            bounds,
-        )
-    } {
-        Ok(()) => 0,
-        Err(error) => error as i32,
-    }
+    crate::ffi::catch_panic(i32::MIN, || {
+        if input.is_null() || !input.is_aligned() {
+            return Error::Input as i32;
+        }
+        match unsafe {
+            run_shaded(
+                &*input,
+                channels,
+                masks,
+                count,
+                work,
+                observable_bound,
+                bounds,
+            )
+        } {
+            Ok(()) => 0,
+            Err(error) => error as i32,
+        }
+    })
 }
 
 #[cfg(test)]

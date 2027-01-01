@@ -79,7 +79,9 @@ _RESET_KRAUS_MATRICES = (((1, 0), (0, 0)), ((0, 1), (0, 0)))
 _CONTROL_SKIP = frozenset(("id", "barrier"))
 _CONTROL_BRANCH = frozenset(("if_else", "while_loop"))
 
-_JSON_MAX_BYTES = 2_000_000
+# Preserve legacy JSON fingerprints for small circuits. Larger circuits use
+# the structural digest below, independent of their serialized JSON size.
+_JSON_FAST_PATH_BYTES = 2_000_000
 _ZERO_PHASE = Expression()
 
 
@@ -308,7 +310,7 @@ def _expression_digest(root, memo):
     return memo[root_id]
 
 
-def _fast_json_bytes(circuit, maximum=_JSON_MAX_BYTES):
+def _fast_json_bytes(circuit, maximum=_JSON_FAST_PATH_BYTES):
     """Build exact UTF-8 JSON bytes matching bounded_circuit_json(..., indent=None), or None."""
     # Every serialized operation requires at least 120 bytes; reject oversized flat circuits in
     # O(1).
@@ -531,7 +533,7 @@ def _fast_json_bytes(circuit, maximum=_JSON_MAX_BYTES):
 
 def _fingerprint(circuit):
     sha256 = hashlib.sha256
-    raw = _fast_json_bytes(circuit, _JSON_MAX_BYTES)
+    raw = _fast_json_bytes(circuit, _JSON_FAST_PATH_BYTES)
     if raw is not None:
         return sha256(raw).hexdigest()
     memo, expressions, pending = {}, {}, [(circuit, False)]

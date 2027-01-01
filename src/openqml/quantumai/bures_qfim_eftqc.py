@@ -22,12 +22,115 @@ from ._density_metrics import _sld_components
 
 
 @dataclass(frozen=True, slots=True)
+class SLDCompatibilityCosts:
+    """Equal-weight local estimation costs, in the supplied parameter coordinates.
+
+    The measurement term is a trace-norm upper-bound gap, not the attained
+    Holevo cost. A deficient QFIM cannot identify every parameter.
+    """
+
+    rank: int
+    parameter_count: int
+    independent_bound: float
+    joint_sld_bound: float
+    statistical_penalty: float | None
+    measurement_upper_penalty: float | None
+    fundamental_bound: float | None
+    probe_penalty: float | None
+
+    @property
+    def joint_upper_bound(self) -> float:
+        if self.measurement_upper_penalty is None:
+            return float("inf")
+        return self.joint_sld_bound + self.measurement_upper_penalty
+
+
+@dataclass(frozen=True, slots=True)
 class SLDGeometryResult:
     """Mixed-state quantum geometric tensor decomposition."""
 
     qfim: np.ndarray  # (m, m) real symmetric SLD-QFIM = 4 * Bures-Helstrom metric
     uhlmann_curvature: np.ndarray  # (m, m) real antisymmetric mean Uhlmann curvature
     bures_metric: np.ndarray  # (m, m) = 0.25 * qfim
+
+    def compatibility_costs(
+        self, *, spectral_gaps=None, rtol: float | None = None
+    ) -> SLDCompatibilityCosts:
+        """Separate probe, statistical and measurement incompatibility.
+
+        For a unitary pure-probe model the optional generator spectral gaps
+        specify the independent single-parameter fundamental bound. Statistical
+        and measurement diagnostics also apply to mixed-state SLD geometry.
+        See arXiv:2612.46821. No pseudoinverse is used as a finite joint bound
+        for an unidentifiable model. Costs depend on parameter units.
+        """
+        f = np.asarray(self.qfim, dtype=np.float64)
+        u = np.asarray(self.uhlmann_curvature, dtype=np.float64)
+        if (
+            f.ndim != 2
+            or f.shape[0] != f.shape[1]
+            or u.shape != f.shape
+            or not np.all(np.isfinite(f))
+            or not np.all(np.isfinite(u))
+        ):
+            raise ValueError("QFIM and curvature must be finite square matrices of equal size.")
+        m = f.shape[0]
+        tol = np.finfo(np.float64).eps * max(1, m) if rtol is None else float(rtol)
+        if not np.isfinite(tol) or not 0 <= tol < 1:
+            raise ValueError("rtol must be finite and in [0, 1).")
+        scale = float(np.max(np.abs(f), initial=0.0))
+        if not np.allclose(f, f.T, rtol=tol, atol=tol * scale):
+            raise ValueError("QFIM must be symmetric.")
+        if not np.allclose(u, -u.T, rtol=tol, atol=tol * scale):
+            raise ValueError("Uhlmann curvature must be antisymmetric.")
+        norm_f = (0.5 * f + 0.5 * f.T) / (scale or 1.0)
+        vals, vectors = np.linalg.eigh(norm_f)
+        largest = float(np.max(vals, initial=0.0))
+        threshold = tol * largest
+        if np.any(vals < -threshold):
+            raise ValueError("QFIM must be positive semidefinite.")
+        rank = int(np.count_nonzero(vals > threshold))
+        diagonal = np.diag(f)
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            independent = (
+                float(np.sum(1.0 / diagonal)) if np.all(diagonal > 0) else float("inf")
+            )
+            fundamental = probe = None
+            if spectral_gaps is not None:
+                gaps = np.asarray(spectral_gaps, dtype=np.float64)
+                if gaps.shape != (m,) or not np.all(np.isfinite(gaps) & (gaps > 0)):
+                    raise ValueError(
+                        "Provide one finite positive generator spectral gap per parameter."
+                    )
+                if np.any(np.sqrt(np.maximum(diagonal, 0.0)) / gaps > 1.0 + tol):
+                    raise ValueError("QFIM diagonal exceeds the supplied generator spectral gaps.")
+                inverse_gaps = 1.0 / gaps
+                fundamental = float(inverse_gaps @ inverse_gaps)
+                if np.isfinite(independent) and np.isfinite(fundamental):
+                    probe = max(0.0, independent - fundamental)
+                elif np.isfinite(fundamental):
+                    probe = float("inf")
+            if rank != m:
+                statistical = float("inf") if np.isfinite(independent) else None
+                return SLDCompatibilityCosts(
+                    rank, m, independent, float("inf"), statistical, None, fundamental, probe
+                )
+            if m == 0:
+                return SLDCompatibilityCosts(0, 0, 0.0, 0.0, 0.0, 0.0, fundamental, probe)
+            inv_vals = (1.0 / vals) / scale
+            joint = float(np.sum(inv_vals))
+            if not np.isfinite(joint):
+                raise ValueError("Joint SLD bound exceeds representable precision.")
+            statistical = max(0.0, joint - independent)
+            # Transform into the eigenbasis before applying inverse factors.
+            weighted = vectors.T @ (0.5 * u - 0.5 * u.T) @ vectors
+            weighted = (inv_vals[:, None] * weighted) * inv_vals[None, :]
+        if not np.all(np.isfinite(weighted)):
+            raise ValueError("Measurement incompatibility exceeds representable precision.")
+        measurement = float(np.sum(np.linalg.svd(weighted, compute_uv=False)))
+        return SLDCompatibilityCosts(
+            rank, m, independent, joint, statistical, measurement, fundamental, probe
+        )
 
 
 @dataclass(frozen=True, slots=True)

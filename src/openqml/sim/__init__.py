@@ -9,6 +9,8 @@ if TYPE_CHECKING:
     from ._mps import MPSReadout as MPSReadout
 
 _EXPORTS = {
+    "ThermalPartitionEstimate": (".thermal", "ThermalPartitionEstimate"),
+    "estimate_thermal_partition": (".thermal", "estimate_thermal_partition"),
     "PauliZSamplingPlan": (".pauli_sampling", "PauliZSamplingPlan"),
     "PauliLindbladEstimate": (".pauli_lindblad", "PauliLindbladEstimate"),
     "PauliLindbladSensitivity": (".pauli_lindblad", "PauliLindbladSensitivity"),
