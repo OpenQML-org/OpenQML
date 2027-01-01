@@ -215,11 +215,7 @@ unsafe fn estimate(input: &Input) -> Result<Output, i32> {
         return Err(1);
     }
     let tail = input.width % 64;
-    let tail_mask = if tail == 0 {
-        u64::MAX
-    } else {
-        (1 << tail) - 1
-    };
+    let tail_mask = if tail == 0 { u64::MAX } else { (1 << tail) - 1 };
     if words
         .chunks_exact(2 * blocks)
         .any(|w| (w[2 * blocks - 2] | w[2 * blocks - 1]) & !tail_mask != 0)
@@ -280,7 +276,10 @@ unsafe fn estimate(input: &Input) -> Result<Output, i32> {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn openqml_thermal_partition(input: *const Input, output: *mut Output) -> i32 {
+pub unsafe extern "C" fn openqml_thermal_partition(
+    input: *const Input,
+    output: *mut Output,
+) -> i32 {
     crate::ffi::catch_panic(i32::MIN, || {
         if input.is_null() || !input.is_aligned() || output.is_null() || !output.is_aligned() {
             return 1;

@@ -92,9 +92,7 @@ class SLDGeometryResult:
         rank = int(np.count_nonzero(vals > threshold))
         diagonal = np.diag(f)
         with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-            independent = (
-                float(np.sum(1.0 / diagonal)) if np.all(diagonal > 0) else float("inf")
-            )
+            independent = float(np.sum(1.0 / diagonal)) if np.all(diagonal > 0) else float("inf")
             fundamental = probe = None
             if spectral_gaps is not None:
                 gaps = np.asarray(spectral_gaps, dtype=np.float64)

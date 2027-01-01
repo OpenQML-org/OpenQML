@@ -1,10 +1,6 @@
 //! Shared CSR Tanner graph with independent, bounded message sweeps per syndrome.
 
-use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
-    thread,
-};
+use std::{cmp::Reverse, collections::BinaryHeap, thread};
 
 use crate::ffi::{buffer, buffer_mut, reserved};
 

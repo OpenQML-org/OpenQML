@@ -45,9 +45,7 @@ class ThermalPartitionEstimate:
         if self.mean <= 0:
             return None
         return (
-            self.num_qubits * math.log(2.0)
-            - self.beta * self.identity_energy
-            + math.log(self.mean)
+            self.num_qubits * math.log(2.0) - self.beta * self.identity_energy + math.log(self.mean)
         )
 
     @property
@@ -218,9 +216,7 @@ def estimate_thermal_partition(
         left = feature(start, entries - 1)
         right = feature(start, entries - len(left))
         try:
-            value = math.fsum(
-                (v.conjugate() * right.get(key, 0j)).real for key, v in left.items()
-            )
+            value = math.fsum((v.conjugate() * right.get(key, 0j)).real for key, v in left.items())
         except (OverflowError, ValueError) as exc:
             raise NumericalError("Thermal feature overlap exceeds finite precision.") from exc
         delta = value - mean

@@ -58,9 +58,7 @@ class ThermalTests(unittest.TestCase):
         self.assertLess(abs(result.mean - math.cosh(0.2)), 7 * result.standard_error)
 
     def test_identity_and_zero_temperature_parameter(self):
-        result = estimate_thermal_partition(
-            SparsePauliString(10000, (), -2.0), 0.7, samples=1
-        )
+        result = estimate_thermal_partition(SparsePauliString(10000, (), -2.0), 0.7, samples=1)
         self.assertEqual(result.mean, 1)
         self.assertEqual(result.standard_error, 0)
         self.assertAlmostEqual(result.log_partition, 10000 * math.log(2) + 1.4)

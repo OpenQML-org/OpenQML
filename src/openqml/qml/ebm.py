@@ -343,7 +343,7 @@ class QuantumBoltzmannMachine:
         backend: str = "auto",
         workers: int | None = None,
     ):
-        """Matrix-free partition estimate for all model couplings, including higher-order Pauli ties.
+        """Matrix-free partition estimate for all couplings, including higher-order Pauli terms.
 
         This does not replace Gibbs-state sampling or its training gradients.
         """
