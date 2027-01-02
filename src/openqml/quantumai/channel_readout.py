@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import numpy as np
 
 from ..errors import NumericalError, ValidationError
+from ..ir.core import integer
+from ..sim.peps import PEPSBPEnvironment, PEPSState
 from ._channel_validation import _check_identity, _density, _operators
 from ._classifier import QuantumStateClassifier
 from ._native_dense import adjoint, hermitian
@@ -146,13 +149,36 @@ class QuantumChannelReadout:
         values = np.maximum(values, 0)
         return values / values.sum()
 
-    def measure(self, output: QuantumSequenceOutput, *, wires: Sequence[int]) -> np.ndarray:
-        """Measure ordered output sites together without enumerating complete sequences."""
-        if not isinstance(output, QuantumSequenceOutput):
-            raise ValidationError("Provide the conditional output of a sequence model.")
-        if self._dim & (self._dim - 1) or len(wires) != self._dim.bit_length() - 1:
-            raise ValidationError("Selected wires must match the measurement dimension.")
+    def measure(
+        self,
+        output: QuantumSequenceOutput | PEPSState | PEPSBPEnvironment,
+        *,
+        wires: Sequence[int],
+    ) -> np.ndarray:
+        """Measure ordered output sites of a sequence or graph state.
+
+        A physical PEPS supplies an exact reduced density. A BP environment
+        supplies its approximate local reduction (exact on tree regions).
+        Only the measured subsystem must fit the learned POVM dimension.
+        """
+        wires = tuple(integer(w, "wire") for w in wires)
+        if isinstance(output, QuantumSequenceOutput):
+            if self._dim & (self._dim - 1) or len(wires) != self._dim.bit_length() - 1:
+                raise ValidationError("Selected wires must match the measurement dimension.")
+        elif isinstance(output, (PEPSState, PEPSBPEnvironment)):
+            dims = output.phys_dims
+            if (
+                not wires
+                or len(set(wires)) != len(wires)
+                or any(w >= len(dims) for w in wires)
+                or math.prod(dims[w] for w in wires) != self._dim
+            ):
+                raise ValidationError("Selected PEPS sites must match the measurement dimension.")
+            if isinstance(output, PEPSBPEnvironment) and not output.converged:
+                raise NumericalError("Use a converged BP environment for a learned measurement.")
+        else:
+            raise ValidationError("Provide a sequence output, PEPS state or BP environment.")
         remaining = self._budget - self._workspace
         require_bytes(16 * self._dim**2, remaining, "Measurement density")
         rho = output.reduced_density(wires, max_memory_mb=remaining / (1 << 20))
-        return self._born(rho)
+        return self._born(_density(rho, self._dim))

@@ -608,6 +608,7 @@ from .sim.pauli import PauliPlan as PauliPlan
 from .sim.pauli_prop import PauliPropagationPlan as PauliPropagationPlan
 from .sim.pauli_prop import PauliPropagationResult as PauliPropagationResult
 from .sim.pauli_transfer import PauliTransferPlan as PauliTransferPlan
+from .sim.peps import PEPSBPEnvironment as PEPSBPEnvironment
 from .sim.peps import PEPSState as PEPSState
 from .sim.planning import DensityPlan as DensityPlan
 from .sim.planning import plan_density as plan_density

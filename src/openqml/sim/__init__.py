@@ -85,6 +85,7 @@ _EXPORTS = {
     "TensorNetworkReport": (".tensor_net", "TensorNetworkReport"),
     "TensorNetworkSimulator": (".tensor_net", "TensorNetworkSimulator"),
     "PEPSState": (".peps", "PEPSState"),
+    "PEPSBPEnvironment": (".peps", "PEPSBPEnvironment"),
     "DistributedStateConfig": (".distributed_state", "DistributedStateConfig"),
     "DistributedSimReport": (".distributed_state", "DistributedSimReport"),
     "DistributedStateSimulator": (".distributed_state", "DistributedStateSimulator"),

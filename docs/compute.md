@@ -163,9 +163,40 @@ contract the graph through the tensor-network path optimizer and memory
 slicing. Exact contraction remains potentially exponential on loopy,
 high-entanglement graphs. An optional bond cap truncates each local SVD;
 the reported discarded squared singular norm is gauge-dependent, not a
-global fidelity bound. This implementation uses host tensors, not a
-belief-propagation environment or a GPU-resident PEPS engine. Decompose
-gates of arity greater than two before circuit evolution.
+global fidelity bound. Decompose gates of arity greater than two before
+circuit evolution. The graph state currently stores host tensors.
+
+### Belief-propagation environments
+
+`state.belief_propagation(tolerance=1e-10, max_iterations=200, damping=0.1)`
+builds reusable trace-normalized double-layer cavity messages on directed
+virtual bonds. The message update applies incoming matrices to one
+local tensor at a time; it never constructs the full double-layer
+site tensor. Message storage is proportional to the sum of squared bond
+dimensions. Each update uses the local core and matrix workspaces.
+
+```python
+environment = state.belief_propagation()
+local_rho = environment.reduced_density([0, 3])
+local_energy = environment.expectation("ZIIZII")
+exact_rho = state.reduced_density([0, 3])
+```
+
+The default region includes connecting paths between requested sites.
+Pass `region=` with a larger set of sites to contract those internal bonds
+exactly instead of closing them with cavity messages. Connected tree
+regions are exact up to the convergence tolerance and numerical roundoff;
+loop environments are approximate and the undamped message residual is
+not a bound on observable error. A nonconverged environment raises an
+error by default; inspection is possible with `require_convergence=False`.
+Rebuild the environment after changing the PEPS. Both message and
+readout allocations are subject to memory admission. This is a CPU
+implementation, not a GPU-resident PEPS engine.
+
+The learned `QuantumChannelReadout.measure` accepts either the exact
+PEPS state or its converged BP environment and the ordered measured
+sites. Only those local dimensions must match the compiled POVM; the
+total graph width is independent of that dimension.
 
 ## CPU statevector kernels and compilation
 
@@ -515,9 +546,15 @@ Slices are evaluated with rank-local tensors and combined with one
 readout reduction across the mesh axes. For replicated training inputs and
 identical losses, each rank receives the full first-order gradient: output
 cotangents are not summed twice, and input gradients are reduced once across
-slice workers. Higher-order derivatives and nonreplicated losses are not
-supported by the distributed path. Use a separate data-parallel group for
-data-parallel training.
+slice workers. Slice mode also supports second derivatives, including
+Hessians and Hessian-vector products: the two adjoint collective
+operations are themselves differentiable. The identical replicated loss
+and derivative seeds must be used on every participating rank, including
+ranks with no contraction tasks. Non-reentrant checkpointing preserves the
+same contract. DTensor mode remains first-order because its placement
+transitions do not preserve a higher-order graph. Nonreplicated losses
+are not supported. Use a separate data-parallel group for data-parallel
+training.
 
 The distributed contraction engine and statevector simulator share device
 binding to the process group's registered real transports. DeviceMesh

@@ -109,7 +109,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install . pytest
-      - run: python -m pytest -q tests/test_contraction_compiler.py tests/test_distributed_compute.py
+      - run: python -m pytest -q tests/test_contraction_compiler.py tests/test_distributed_compute.py tests/test_peps_bp.py tests/test_distributed_slice_hessian.py
       - name: Check rank-local state exchange and admission
         run: >-
           python -m pytest -q tests/test_perf_multi_node.py tests/test_v076_r4_cpu_tn_fixes.py

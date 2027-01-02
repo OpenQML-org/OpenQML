@@ -64,8 +64,8 @@ def _get_first_order_guard():
         def backward(ctx, gradient):
             if torch.is_grad_enabled():
                 raise ValidationError(
-                    "Distributed contractions support first-order gradients; "
-                    "use local TensorNetworkPlan for higher derivatives."
+                    "DTensor mode supports first-order gradients; "
+                    "select slice distribution for Hessian-vector products."
                 )
             return gradient
 
@@ -525,18 +525,26 @@ def _slice_collectives():
                     continue
                 if gradient is None:
                     gradient = torch.zeros_like(value)
-                result.append(_sum(gradient, ctx.groups))
+                # The adjoint of broadcasting a replicated input is a
+                # reduction. Keep that reduction in the differentiation
+                # graph when constructing a Hessian.
+                result.append(ReplicatedOutput.apply(gradient, ctx.groups))
             return (None, *result)
 
     class ReplicatedOutput(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value, groups):
+            ctx.groups = groups
             return _sum(value, groups)
 
         @staticmethod
         def backward(ctx, gradient):
             # The output loss is replicated; summing its cotangent here would
             # multiply every input gradient by the number of participating ranks.
+            # Its differentiable transpose is the replicated-input primitive:
+            # a second backward sums the local cotangent contributions.
+            if torch.is_grad_enabled() and gradient.requires_grad:
+                gradient = ReplicatedInputs.apply(ctx.groups, gradient)[0]
             return gradient, None
 
     return ReplicatedInputs, ReplicatedOutput
@@ -737,6 +745,7 @@ class DistributedTensorPlan:
             "slices_per_rank": self.slices_per_rank,
             "overlap_communication": self.overlap_communication,
             "overlap_scope": "inference_only" if self.overlap_communication else None,
+            "higher_order_autograd": self.strategy == "slices",
             "estimated_work_by_rank": self._slice_work if self.strategy == "slices" else None,
             "working_bytes_per_rank": self.working_bytes_per_rank,
             "estimated_communication_bytes": self.estimated_communication_bytes,
@@ -834,10 +843,12 @@ class DistributedTensorPlan:
     def evaluate(self, bindings=None, *, mesh, like, batch_shape=None, return_report=False):
         """Collective call with identical inputs and loss on every tensor rank.
 
-        Replicated parameters receive the full first-order derivative once.
-        Higher-order distributed derivatives are rejected explicitly; use the
-        local TensorNetworkPlan for Hessians. Use a separate
-        data-parallel process group for DDP; do not average these tensor ranks.
+        Replicated parameters receive the full derivative once. Slice
+        distribution supports differentiating its pullbacks (including
+        Hessian-vector products) for identical losses and derivative seeds
+        on all ranks. Tensor-mode DTensor transitions remain first-order.
+        Use a separate data-parallel process group for DDP; do not average
+        these tensor ranks.
         Supply the same initialized mesh on all participating ranks. Input
         validation is collective. All ranks must also participate in
         backward/checkpoint recomputation.
@@ -953,7 +964,8 @@ class DistributedTensorPlan:
         # pullbacks, but rewrapping local matrix layouts does not preserve a
         # correct higher-order placement graph. Fail instead of returning a
         # plausible, incorrectly scaled Hessian.
-        result = _get_first_order_guard().apply(result)
+        if self.strategy == "tensor":
+            result = _get_first_order_guard().apply(result)
         if not return_report:
             return result
         if callable(synchronize):

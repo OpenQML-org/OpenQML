@@ -1,8 +1,9 @@
-"""Graph PEPS state evolution and budgeted exact tensor-network contractions."""
+"""Graph PEPS state evolution, exact contractions and local BP environments."""
 
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Mapping, Sequence
 
 import numpy as np
@@ -11,6 +12,7 @@ from ..compute.kernel import resolve_memory_budget_bytes
 from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 from ..ir.observables import _dense_word, _pauli_terms
+from ..ir.parameters import real
 from .dense import _gate_matrix, _TensorOps
 from .distributed_state import _require_unitary_circuit
 from .subspace_sim import _normalize_scalar_bindings
@@ -46,8 +48,8 @@ class PEPSState:
     a tree, or disconnected components. Gates update local tensors and
     may introduce new edges. Exact readout contracts the graph using the
     existing path optimizer and memory slicing. Loopy-graph contractions
-    can remain exponentially expensive; this is not a BP environment
-    approximation or a claim of efficient simulation of arbitrary states.
+    can remain exponentially expensive. For a local approximation on
+    loopy graphs, build a separate reusable belief-propagation environment.
     """
 
     def __init__(
@@ -232,13 +234,17 @@ class PEPSState:
     def _bond_labels(self, site, layer):
         return tuple((layer, min(site, j), max(site, j)) for j in self._neighbors[site])
 
-    def _contract(self, tensors, labels, *, output=()):
+    def _contract(self, tensors, labels, *, output=(), reserved_bytes=0, max_memory_bytes=None):
         sizes = {}
         for a, edges in zip(tensors, labels, strict=True):
             for label, size in zip(edges, a.shape, strict=True):
                 if sizes.setdefault(label, size) != size:
                     raise ValidationError("Inconsistent PEPS contraction index dimension.")
-        budget = self._budget - self._resident
+        budget = (
+            min(self._budget, self._budget if max_memory_bytes is None else max_memory_bytes)
+            - self._resident
+            - reserved_bytes
+        )
         _need(sum(a.nbytes for a in tensors) + 512 * len(tensors), budget, "PEPS contraction")
         value, _ = self._optimizer.contract(
             tensors, labels, sizes, output_edges=output, max_memory_bytes=budget
@@ -261,11 +267,13 @@ class PEPSState:
             )
         )
 
-    def _moment(self, operators):
+    def _parse_operators(self, operators, *, reserved_bytes=0, budget=None):
         if not isinstance(operators, Mapping):
             raise ValidationError("Provide a mapping from site indices to local operators.")
         parsed = {}
         local_storage = 0
+        if budget is None:
+            budget = self._budget
         for site, raw in operators.items():
             q = integer(site, "operator site")
             if q >= self.n_sites:
@@ -273,12 +281,18 @@ class PEPSState:
             d = self.phys_dims[q]
             local_storage += 16 * d * d
             _need(
-                self._resident + local_storage + 16 * d * d, self._budget, "PEPS readout operator"
+                self._resident + reserved_bytes + local_storage + 16 * d * d,
+                budget,
+                "PEPS readout operator",
             )
             a = np.asarray(raw, dtype=np.complex128)
             if a.shape != (d, d) or not np.isfinite(a).all():
                 raise ValidationError("PEPS readout operators must be finite local matrices.")
             parsed[q] = a
+        return parsed
+
+    def _moment(self, operators):
+        parsed = self._parse_operators(operators)
         _need(
             3 * self._resident + sum(a.nbytes for a in parsed.values()),
             self._budget,
@@ -321,4 +335,314 @@ class PEPSState:
                 raise ValidationError("Observable width does not match the PEPS register.")
             local = {i: _PAULI_MATRICES[p] for i, p in enumerate(word) if p != "I"}
             value += float(term.coefficient) * self._moment(local).real / norm
+        return value
+
+    def reduced_density(self, sites, *, max_memory_mb=None):
+        """Exact normalized reduced density in caller-specified site order."""
+        sites = _validate_sites(self, sites)
+        if not sites:
+            raise ValidationError("PEPS reduced density needs at least one site.")
+        budget = _readout_budget(self._budget, max_memory_mb)
+        dim = math.prod(self.cores[i].shape[0] for i in sites)
+        raw = _cluster_contract(self, tuple(range(self.n_sites)), {}, sites, {}, budget, 0)
+        return _normalized_density(raw, dim)
+
+    def belief_propagation(
+        self,
+        *,
+        tolerance=1e-10,
+        max_iterations=100,
+        damping=0.0,
+        max_memory_mb=None,
+        require_convergence=True,
+    ):
+        """Build reusable double-layer messages for local contractions.
+
+        The converged environment is exact for connected regions in a
+        tree and approximate for loopy boundaries. The residual measures
+        message convergence, not the error of a physical observable.
+        """
+        return PEPSBPEnvironment(
+            self,
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+            damping=damping,
+            max_memory_mb=max_memory_mb,
+            require_convergence=require_convergence,
+        )
+
+
+def _readout_budget(budget, max_memory_mb):
+    return (
+        budget if max_memory_mb is None else min(budget, resolve_memory_budget_bytes(max_memory_mb))
+    )
+
+
+def _validate_sites(state, sites):
+    sites = tuple(integer(i, "site") for i in sites)
+    if len(set(sites)) != len(sites) or any(i >= state.n_sites for i in sites):
+        raise ValidationError("PEPS region must contain distinct valid sites.")
+    return sites
+
+
+def _normalized_density(raw, dim):
+    rho = raw.reshape(dim, dim)
+    rho = (rho + rho.conj().T) * 0.5
+    trace = float(np.trace(rho).real)
+    if trace <= 0 or not math.isfinite(trace):
+        raise NumericalError("PEPS cluster has zero or nonfinite norm.")
+    return rho / trace
+
+
+def _scaled_core(core):
+    scale = float(np.max(np.abs(core)))
+    if not math.isfinite(scale) or scale <= 0:
+        raise NumericalError("BP requires nonzero finite PEPS cores.")
+    return core / scale
+
+
+def _bp_message(ket, bra, links, target, messages, source):
+    # Apply incoming Gram matrices to the ket's virtual axes one at a
+    # time. This avoids constructing the full double-layer site tensor.
+    value = ket
+    for axis, neighbor in enumerate(links, 1):
+        if neighbor != target and ket.shape[axis] > 1:
+            incoming = messages[neighbor, source]
+            value = np.moveaxis(np.tensordot(incoming.T, value, axes=(1, axis)), 0, axis)
+    axis = links.index(target) + 1
+    dim = ket.shape[axis]
+    left = np.moveaxis(value, axis, 0).reshape(dim, -1)
+    right = np.moveaxis(bra, axis, 0).reshape(dim, -1)
+    gram = left @ right.T
+    gram = (gram + gram.conj().T) * 0.5
+    trace = float(np.trace(gram).real)
+    if trace <= 0 or not math.isfinite(trace) or not np.isfinite(gram).all():
+        raise NumericalError("BP cavity message has zero or nonfinite norm.")
+    return gram / trace
+
+
+def _cluster_contract(state, region, operators, retained, messages, budget, reserved_bytes):
+    active, keep = set(region), set(retained)
+    # Boundary messages coexist with the local ket/bra arrays and
+    # contraction workspace. Each readout gets its own admission.
+    physical = math.prod(state.cores[i].shape[0] for i in retained)
+    local_size = sum(state.cores[i].size for i in region)
+    operator_bytes = sum(a.nbytes for a in operators.values())
+    _need(
+        state._resident
+        + reserved_bytes
+        + 64 * local_size
+        + 64 * physical * physical
+        + 2 * operator_bytes
+        + 1024 * len(region),
+        budget,
+        "PEPS region workspace",
+    )
+    tensors, labels = [], []
+    for i in region:
+        p = ("physical", i)
+        q = ("bra-physical", i) if i in keep or i in operators else p
+        ket = _scaled_core(state.cores[i])
+        ket_labels = state._bond_labels(i, "ket")
+        bra_labels = state._bond_labels(i, "bra")
+        tensors.extend((ket, ket.conj()))
+        labels.extend(((p, *ket_labels), (q, *bra_labels)))
+        if i in operators:
+            tensors.append(operators[i])
+            labels.append((q, p))
+        for j, a, b in zip(state._neighbors[i], ket_labels, bra_labels, strict=True):
+            if j not in active:
+                tensors.append(messages[j, i])
+                labels.append((a, b))
+    output = tuple(("physical", i) for i in retained) + tuple(("bra-physical", i) for i in retained)
+    return state._contract(
+        tensors,
+        labels,
+        output=output,
+        reserved_bytes=reserved_bytes,
+        max_memory_bytes=budget,
+    )
+
+
+class PEPSBPEnvironment:
+    """Trace-normalized PSD cavity messages on directed virtual bonds.
+
+    Messages approximate the environment outside a queried cluster.
+    Internal cluster bonds are contracted exactly. Build a new
+    environment after updating the state (including in-place core edits).
+    On loopy graphs a small residual does not certify physical accuracy.
+    """
+
+    def __init__(
+        self,
+        state: PEPSState,
+        *,
+        tolerance=1e-10,
+        max_iterations=100,
+        damping=0.0,
+        max_memory_mb=None,
+        require_convergence=True,
+    ):
+        if not isinstance(state, PEPSState):
+            raise ValidationError("BP requires a PEPSState.")
+        tolerance = real(tolerance)
+        damping = real(damping)
+        max_iterations = integer(max_iterations, "max_iterations", 1)
+        if tolerance <= 0 or not 0 <= damping < 1:
+            raise ValidationError("BP requires positive tolerance and damping in [0, 1).")
+        if type(require_convergence) is not bool:
+            raise ValidationError("require_convergence must be a boolean.")
+        self._state = state
+        self._budget = (
+            state._budget
+            if max_memory_mb is None
+            else min(state._budget, resolve_memory_budget_bytes(max_memory_mb))
+        )
+
+        def directed_edges():
+            for i, links in enumerate(state._neighbors):
+                for axis, j in enumerate(links, 1):
+                    yield (i, j), state.cores[i].shape[axis]
+
+        # Reserve both synchronous sweeps plus a single-site contraction
+        # workspace, including noncontiguous reshape and matrix buffers.
+        self._resident = sum(512 + 16 * d * d for _, d in directed_edges())
+        peak = 192 * max(a.size for a in state.cores) + 128 * max(
+            (d * d for _, d in directed_edges()), default=1
+        )
+        _need(state._resident + 2 * self._resident + peak, self._budget, "PEPS BP workspace")
+        if any(not np.any(core) for core in state.cores):
+            raise NumericalError("BP requires nonzero finite PEPS cores.")
+        messages = {edge: np.eye(d, dtype=np.complex128) / d for edge, d in directed_edges()}
+        self.iterations = 0
+        self.max_residual = 0.0
+        self.converged = not messages
+        if messages:
+            for iteration in range(1, max_iterations + 1):
+                updated = {}
+                residual = 0.0
+                for i, links in enumerate(state._neighbors):
+                    if not links:
+                        continue
+                    ket = _scaled_core(state.cores[i])
+                    bra = ket.conj()
+                    for j in links:
+                        old = messages[i, j]
+                        new = _bp_message(ket, bra, links, j, messages, i)
+                        # Use the undamped fixed-point defect: strong damping
+                        # must not be mistaken for convergence.
+                        residual = max(residual, float(np.linalg.norm(new - old)))
+                        updated[i, j] = (1 - damping) * new + damping * old if damping else new
+                messages = updated
+                self.iterations = iteration
+                self.max_residual = residual
+                if residual <= tolerance:
+                    self.converged = True
+                    break
+        if require_convergence and not self.converged:
+            raise NumericalError(
+                f"PEPS BP did not converge in {self.iterations} iterations "
+                f"(message residual {self.max_residual:.6g})."
+            )
+        self._messages = messages
+
+    @property
+    def phys_dims(self):
+        return self._state.phys_dims
+
+    def _sites(self, sites):
+        return _validate_sites(self._state, sites)
+
+    def _region(self, sites, region):
+        if region is not None:
+            region = self._sites(region)
+            if not set(sites).issubset(region):
+                raise ValidationError("BP region must include every requested site.")
+            return tuple(sorted(region))
+        # Join sites in each connected component by graph paths. A pair on
+        # a tree must retain its connecting path to recover correlations.
+        remaining = set(sites)
+        out = set()
+        neighbors = self._state._neighbors
+        while remaining:
+            root = min(remaining)
+            remaining.remove(root)
+            out.add(root)
+            if not remaining:
+                break
+            parent = {root: None}
+            queue = deque([root])
+            reached = []
+            while queue and remaining:
+                i = queue.popleft()
+                for j in neighbors[i]:
+                    if j in parent:
+                        continue
+                    parent[j] = i
+                    queue.append(j)
+                    if j in remaining:
+                        remaining.remove(j)
+                        reached.append(j)
+            for j in reached:
+                while j not in out:
+                    out.add(j)
+                    j = parent[j]
+        return tuple(sorted(out))
+
+    def _contract_region(self, region, operators, retained=(), *, budget=None):
+        return _cluster_contract(
+            self._state,
+            region,
+            operators,
+            retained,
+            self._messages,
+            self._budget if budget is None else budget,
+            self._resident,
+        )
+
+    def reduced_density(self, sites, *, region=None, max_memory_mb=None):
+        """Normalized reduced density in requested site order.
+
+        The optional region allows a larger exactly contracted cluster.
+        Outside that region the cached BP messages close virtual bonds.
+        By default connecting paths are retained for multi-site queries.
+        """
+        sites = self._sites(sites)
+        if not sites:
+            raise ValidationError("BP reduced density needs at least one site.")
+        region = self._region(sites, region)
+        dim = math.prod(self._state.cores[i].shape[0] for i in sites)
+        raw = self._contract_region(
+            region, {}, retained=sites, budget=_readout_budget(self._budget, max_memory_mb)
+        )
+        return _normalized_density(raw, dim)
+
+    def expectation_product(self, operators, *, region=None):
+        """Normalized local product expectation without forming a dense RDM."""
+        parsed = self._state._parse_operators(
+            operators, reserved_bytes=self._resident, budget=self._budget
+        )
+        if not parsed:
+            return 1.0 + 0.0j
+        region = self._region(tuple(parsed), region)
+        norm = float(self._contract_region(region, {}).real)
+        if norm <= 0 or not math.isfinite(norm):
+            raise NumericalError("BP cluster has zero or nonfinite norm.")
+        return complex(self._contract_region(region, parsed)) / norm
+
+    def expectation(self, observable):
+        """Evaluate Pauli terms against their individual BP environments."""
+        from ..ir.observables import PauliString
+
+        if isinstance(observable, str):
+            observable = PauliString(observable)
+        if any(d != 2 for d in self._state.phys_dims):
+            raise ValidationError("Pauli readout requires qubit PEPS sites.")
+        value = 0.0
+        for term in _pauli_terms(observable):
+            word = _dense_word(term)
+            if len(word) != self._state.n_sites:
+                raise ValidationError("Observable width does not match the PEPS register.")
+            local = {i: _PAULI_MATRICES[p] for i, p in enumerate(word) if p != "I"}
+            value += float(term.coefficient) * self.expectation_product(local).real
         return value

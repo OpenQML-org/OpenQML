@@ -636,3 +636,22 @@ The collective-spin metrology engine admits any positive spin count
 subject to memory, including odd counts. Optional `twist_angles` specify
 the pulse sequence; the parity Fisher information is evaluated at the
 deterministic-outcome boundary by continuity.
+
+### Graph-state Born readout
+
+A fitted `QuantumStateClassifier` can compile its measurement through a
+`QuantumChannelReadout` as before. In addition to sequence outputs, the
+measurement accepts a `PEPSState` or its converged `PEPSBPEnvironment`:
+
+```python
+environment = graph_state.belief_propagation()
+probabilities = readout.measure(environment, wires=[0, 3])
+```
+
+The selected sites must have a combined Hilbert-space dimension matching
+the learned POVM. Their reduced density is computed from the graph
+without constructing a full statevector or global density matrix.
+The exact graph state is also accepted when the full contraction fits the
+budget. On a loopy graph the BP-based probabilities approximate those of
+the original state; convergence of local messages is not a global
+accuracy certificate.

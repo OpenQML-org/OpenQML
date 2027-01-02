@@ -214,8 +214,29 @@ def _worker(rank, directory, size, cuda):
                 ):
                     pytest.fail("Numerical results differ.")
         fresh = plan.evaluate(bindings, mesh=mesh, like=like)
-        with pytest.raises(q.ValidationError, match="first-order"):
-            torch.autograd.grad(fresh.sum(), tuple(bindings.values()), create_graph=True)
+        if plan.strategy == "tensor":
+            with pytest.raises(q.ValidationError, match="first-order"):
+                torch.autograd.grad(fresh.sum(), tuple(bindings.values()), create_graph=True)
+        else:
+            actual_first = torch.autograd.grad(
+                fresh.sum(), tuple(bindings.values()), create_graph=True
+            )
+            fresh_reference = TensorNetworkPlan(c, obs).evaluate(
+                bindings, backend="torch", like=like
+            )
+            ref_first = torch.autograd.grad(
+                fresh_reference.sum(), tuple(bindings.values()), create_graph=True
+            )
+            # Differentiate a shared direction rather than summing independent
+            # replicated losses across the mesh.
+            actual_second = torch.autograd.grad(
+                sum(x.sum() for x in actual_first), tuple(bindings.values())
+            )
+            ref_second = torch.autograd.grad(
+                sum(x.sum() for x in ref_first), tuple(bindings.values())
+            )
+            for actual_value, ref_value in zip(actual_second, ref_second, strict=True):
+                torch.testing.assert_close(actual_value, ref_value, atol=3e-10, rtol=3e-10)
         if report["execution_kind"] != ("cuda_nccl" if cuda else "cpu_correctness_only"):
             pytest.fail("Unexpected result.")
         if cuda:
