@@ -1,7 +1,9 @@
 """Native, completely positive splitting and matrix-free solvers for Lindblad dynamics."""
 
 import math
+from copy import copy
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import NamedTuple
 
 import numpy as np
@@ -13,7 +15,7 @@ from ..compute.kernel import (
     get_compute_kernel,
     memory_budget,
 )
-from ..errors import ResourceError, ValidationError
+from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.observables import PauliString, z_observables
 from ..ir.parameters import _checked, real
@@ -30,6 +32,33 @@ class LindbladResult(NamedTuple):
 class LindbladUncertainty(NamedTuple):
     state_error_bound: object
     observable_error_bounds: object
+
+
+class LindbladReadoutExtrapolation(NamedTuple):
+    outputs: object
+    finest_outputs: object
+    error_bound: object
+    substeps: tuple[int, ...]
+    weights: tuple[float, ...]
+    amplification: float
+
+
+def _step_weights(counts, order):
+    # Evaluate the Lagrange basis at zero in x = 1/count**order.
+    # Form the rational products before converting to float, avoiding
+    # an ill-conditioned Vandermonde solve and cancellation in x_i-x_j.
+    scales = tuple(n**order for n in counts)
+    try:
+        weights = tuple(
+            float(math.prod(Fraction(scale, scale - other) for other in scales if other != scale))
+            for scale in scales
+        )
+        amplification = math.fsum(abs(weight) for weight in weights)
+    except (OverflowError, ValueError) as exc:
+        raise NumericalError("Lindblad extrapolation weights exceed finite precision.") from exc
+    if not math.isfinite(amplification) or abs(math.fsum(weights) - 1) > 1e-9:
+        raise NumericalError("Lindblad extrapolation weights are numerically ill-conditioned.")
+    return weights, amplification
 
 
 def _words(values, width):
@@ -1149,6 +1178,122 @@ class LindbladPlan:
             outputs = ops.xp.stack(tuple(outputs), dim=-2)
         rho = ops.check(rho, ops.xp.isfinite(rho), "Lindblad state exceeds finite precision.")
         return LindbladResult(outputs, rho, error)
+
+    @staticmethod
+    def extrapolation_weights(substeps, *, order=2):
+        """Weights for fixed-time readouts at distinct positive step counts.
+
+        order=2 is appropriate for symmetric splitting; use order=1 for
+        collision models with errors analytic in the step size. The
+        coefficient L1 norm is a worst-case amplification diagnostic,
+        not a bound on interpolation bias.
+        """
+        counts = tuple(integer(n, "substeps", 1) for n in substeps)
+        if len(counts) < 2 or len(set(counts)) != len(counts):
+            raise ValidationError("Extrapolation requires distinct positive substep counts.")
+        order = integer(order, "extrapolation order", 1)
+        # Charge the quadratic coefficient work/storage against the
+        # shared admission policy before constructing rational products.
+        scale_bytes = max(n.bit_length() for n in counts) * order // 8 + 1
+        get_compute_kernel().admit(len(counts) ** 2, itemsize=max(16, 4 * scale_bytes))
+        return _step_weights(counts, order)
+
+    @compute_operation
+    def extrapolate_readout(
+        self,
+        coefficients,
+        rates,
+        durations=1,
+        *,
+        substeps,
+        state=None,
+        backend="numpy",
+        mask=None,
+        checkpoint=True,
+        max_amplification=None,
+    ) -> LindbladReadoutExtrapolation:
+        """Extrapolate symmetric CPTP splitting readouts to zero step size.
+
+        Every component evolves the same input over the same intervals.
+        Only observable outputs are linearly combined; negative weights
+        do not define a CPTP map or a physical density operator.
+        error_bound is a conservative per-observable splitting bound
+        from the constituent evolutions, excluding floating roundoff.
+        """
+        counts = tuple(integer(n, "substeps", 1) for n in substeps)
+        if len(counts) < 2 or len(set(counts)) != len(counts):
+            raise ValidationError("Extrapolation requires distinct positive substep counts.")
+        if max_amplification is not None:
+            max_amplification = real(max_amplification)
+            if max_amplification < 1:
+                raise ValidationError("max_amplification must be at least one.")
+        ops = _TensorOps(backend, self._like(backend, coefficients, rates, durations, state))
+        h, r, t = (self._real(v, ops) for v in (coefficients, rates, durations))
+        if h.ndim < 2 or h.shape[-2] < 1 or r.ndim < 2:
+            raise ValidationError("Lindblad controls require matching time and generator axes.")
+        count = h.shape[-2]
+        active = self._mask(mask, ops)
+        self._validate_time_axis(t, count, "Durations")
+        self._validate_time_axis(active, count, "Time mask")
+        if state is not None and _array_backend(state) not in {"numpy", ops.backend}:
+            raise ValidationError("Lindblad initial state must use one native framework.")
+        native_state = None if state is None else ops.array(state)
+        prefix = ops.broadcast_shape(
+            h.shape[:-2],
+            r.shape[:-2],
+            t.shape[:-1] if t.ndim else (),
+            getattr(native_state, "shape", ())[:-2],
+            active.shape[:-1],
+        )
+        batch = math.prod(prefix)
+        finest_steps = max(counts)
+        # A shallow frozen-plan copy shares every compiled Pauli/observable
+        # table. Admit total forward work before executing any constituent.
+        profile_plan = copy(self)
+        object.__setattr__(profile_plan, "substeps", sum(counts))
+        profile = profile_plan.resource_profile(count, batch_size=batch)
+        if profile["arithmetic_work_estimate"] + len(counts) ** 2 > self.max_work:
+            raise ResourceError("Lindblad extrapolation exceeds max_work.")
+        extra = 16 * (6 * batch * count * len(self.observables) + 4 * batch + len(counts) ** 2)
+        get_compute_kernel().admit(
+            profile["primal_workspace_bytes"] + extra, self.max_memory_mb, itemsize=1
+        )
+        if self._commuting:
+            weights = tuple(float(n == finest_steps) for n in counts)
+            amplification = 1.0
+        else:
+            weights, amplification = _step_weights(counts, 2)
+        if max_amplification is not None and amplification > max_amplification:
+            raise ResourceError("Lindblad extrapolation exceeds max_amplification.")
+
+        outputs = weighted_bound = finest = finest_bound = None
+        for n, weight in zip(counts, weights, strict=True):
+            if weight == 0:
+                continue
+            plan = copy(self)
+            object.__setattr__(plan, "substeps", n)
+            result = plan.evolve(
+                h,
+                r,
+                t,
+                state=native_state,
+                backend=backend,
+                mask=active,
+                checkpoint=checkpoint,
+            )
+            term = weight * result.outputs
+            bound = abs(weight) * result.error_bound
+            outputs = term if outputs is None else outputs + term
+            weighted_bound = bound if weighted_bound is None else weighted_bound + bound
+            if n == finest_steps:
+                finest, finest_bound = result.outputs, result.error_bound
+            del result
+        norm = ops.array([abs(float(obs.coefficient)) for obs in self.observables], real_value=True)
+        error = ops.xp.minimum(
+            weighted_bound[..., None, None] * norm,
+            ops.xp.abs(outputs - finest) + finest_bound[..., None, None] * norm,
+        )
+        return LindbladReadoutExtrapolation(outputs, finest, error, counts, weights, amplification)
 
     def _liouvillian_action_fast(self, rho, h, r, *, hermitian=True):
         dim = 1 << self.num_qubits

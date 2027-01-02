@@ -1736,6 +1736,55 @@ class BPOSDDecoder:
         correction = baseline ^ flips
         return correction, bool(np.array_equal(self._syndrome_fast(correction), syndrome))
 
+    def _batch_lsd_corrections(self, syndromes, prior, posts, active, failed):
+        """Yield row-indexed native corrections with bounded temporary arrays."""
+        if (
+            self.backend != "rust"
+            or self._osd_method not in {"lsd_0", "lsd_cs"}
+            or failed.size < 2
+            or _rust.tanner_lsd_batch_kernel() is None
+        ):
+            return
+        baseline = (prior < 0).astype(np.uint8)
+        baseline_syndrome = self._syndrome_fast(baseline)
+        refine_order = min(self._osd_order, self._n) if self._osd_method == "lsd_cs" else 0
+        costs = np.abs(prior) if refine_order else None
+        budget = min(resolve_memory_budget_bytes(), np.iinfo(np.uintp).max)
+        base = 512 * (self._m + self._n + 1) + 128 * self._edge_vars.size
+        # Reserve indexed syndrome rows, shifted posterior, sort indices,
+        # sorting scratch and results. The shared graph is admitted natively.
+        row_bytes = 4 * self._m + 48 * self._n + 256
+        rows = (budget - base) // (2 * row_bytes)
+        if rows < 2:
+            return
+        for start in range(0, failed.size, rows):
+            indices = failed[start : start + rows]
+            residuals = syndromes[active[indices]] ^ baseline_syndrome
+            orders = np.argsort(
+                np.where(baseline, -posts[indices], posts[indices]), axis=1, kind="stable"
+            )
+            try:
+                flips = _rust.tanner_lsd_batch(
+                    self._check_ptr,
+                    self._edge_vars,
+                    residuals,
+                    orders,
+                    budget - indices.size * row_bytes + indices.size * self._n,
+                    workers=self._workers,
+                    costs=costs,
+                    refine_order=refine_order,
+                    max_trials=self._lsd_max_trials,
+                )
+            except ResourceError as exc:
+                if "workspace" not in str(exc):
+                    raise
+                # A single very wide cluster may need the full memory
+                # budget. Let the original serial-native path handle it.
+                continue
+            flips ^= baseline
+            for idx, correction in zip(indices, flips, strict=True):
+                yield int(idx), correction
+
     def _postprocess(self, syndrome, prior, posterior):
         if self._osd_method in {"lsd_0", "lsd_cs"}:
             return self._run_lsd(syndrome, prior, posterior)
@@ -1936,6 +1985,11 @@ class BPOSDDecoder:
                 syn_batch[active_indices], prior_llr
             )
             bp_weights = bp_corrs.sum(axis=1)
+            batch_lsd = dict(
+                self._batch_lsd_corrections(
+                    syn_batch, prior_llr, bp_posts, active_indices, np.flatnonzero(~bp_convs)
+                )
+            )
             effective_order = self._osd_order if self._osd_method in {"osd_cs", "lsd_cs"} else 0
             for local_i, global_i in enumerate(active_indices.tolist()):
                 if bp_convs[local_i]:
@@ -1952,7 +2006,15 @@ class BPOSDDecoder:
                     )
                 else:
                     post = bp_posts[local_i]
-                    osd_corr, satisfied = self._postprocess(syn_batch[global_i], prior_llr, post)
+                    if local_i in batch_lsd:
+                        osd_corr = batch_lsd.pop(local_i)
+                        satisfied = bool(
+                            np.array_equal(self._syndrome_fast(osd_corr), syn_batch[global_i])
+                        )
+                    else:
+                        osd_corr, satisfied = self._postprocess(
+                            syn_batch[global_i], prior_llr, post
+                        )
                     results[global_i] = BPOSDResult(
                         correction=osd_corr,
                         converged_bp=False,

@@ -6,6 +6,7 @@ _EXPORTS = {
     "ClassDecision": ("._decision", "ClassDecision"),
     "LindbladPlan": (".lindblad", "LindbladPlan"),
     "LindbladResult": (".lindblad", "LindbladResult"),
+    "LindbladReadoutExtrapolation": (".lindblad", "LindbladReadoutExtrapolation"),
     "LindbladUncertainty": (".lindblad", "LindbladUncertainty"),
     "Model": (".models", "Model"),
     "register_model_task": ("._model_tasks", "register_model_task"),

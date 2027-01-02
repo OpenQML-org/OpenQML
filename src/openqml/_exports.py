@@ -34,6 +34,7 @@ EXPORTS = {
     "tt_dmrg_ground_state": ("openqml.sim.tensor_train", "tt_dmrg_ground_state"),
     "LindbladPlan": (".qml.lindblad", "LindbladPlan"),
     "LindbladResult": (".qml.lindblad", "LindbladResult"),
+    "LindbladReadoutExtrapolation": (".qml.lindblad", "LindbladReadoutExtrapolation"),
     "LindbladUncertainty": (".qml.lindblad", "LindbladUncertainty"),
     "QuantumFisherPlan": (".autodiff.fisher", "QuantumFisherPlan"),
     "quantum_fisher": (".autodiff.fisher", "quantum_fisher"),

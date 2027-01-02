@@ -441,6 +441,7 @@ from .qml.kernels import qkta_loss as qkta_loss
 from .qml.layers import LayerCheckpoint as LayerCheckpoint
 from .qml.layers import LayerSpec as LayerSpec
 from .qml.lindblad import LindbladPlan as LindbladPlan
+from .qml.lindblad import LindbladReadoutExtrapolation as LindbladReadoutExtrapolation
 from .qml.lindblad import LindbladResult as LindbladResult
 from .qml.lindblad import LindbladUncertainty as LindbladUncertainty
 from .qml.measurement import QuantumPOVMPlan as QuantumPOVMPlan

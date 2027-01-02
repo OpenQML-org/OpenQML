@@ -821,13 +821,27 @@ class PEPSBPEnvironment:
     def _sites(self, sites):
         return _validate_sites(self._state, sites)
 
-    def _region(self, sites, region):
+    def _region(self, sites, region, region_radius=0):
+        radius = integer(region_radius, "region_radius")
+
+        def expand(seed):
+            # Include successive graph shells without materializing a
+            # global metric or assuming the graph is rectangular.
+            out = set(seed)
+            front = out.copy()
+            for _ in range(radius):
+                front = {j for i in front for j in self._state._neighbors[i]} - out
+                if not front:
+                    break
+                out.update(front)
+            return tuple(sorted(out))
+
         if region is not None:
             region = self._sites(region)
             if not set(sites).issubset(region):
                 raise ValidationError("BP region must include every requested site.")
             if not self._loop_core:
-                return tuple(sorted(region))
+                return expand(region)
             sites = region
         if self._loop_core:
             # Include the entire cyclic 2-core in each touched component.
@@ -869,7 +883,7 @@ class PEPSBPEnvironment:
                 while j not in out:
                     out.add(j)
                     j = parent[j]
-        return tuple(sorted(out))
+        return expand(out)
 
     def _contract_region(self, region, operators, retained=(), *, budget=None):
         return _cluster_contract(
@@ -882,19 +896,23 @@ class PEPSBPEnvironment:
             self._resident,
         )
 
-    def reduced_density(self, sites, *, region=None, max_memory_mb=None, return_tensor=False):
+    def reduced_density(
+        self, sites, *, region=None, region_radius=0, max_memory_mb=None, return_tensor=False
+    ):
         """Normalized reduced density in requested site order.
 
         The optional region allows a larger exactly contracted cluster.
         Outside that region the cached BP messages close virtual bonds.
         By default connecting paths are retained for multi-site queries.
         With loop-core correction, the relevant cyclic core is included
-        automatically. return_tensor=True keeps results on the device.
+        automatically. region_radius expands the queried cluster by graph
+        shells before contraction. It is not an error certificate.
+        return_tensor=True keeps results on the device.
         """
         sites = self._sites(sites)
         if not sites:
             raise ValidationError("BP reduced density needs at least one site.")
-        region = self._region(sites, region)
+        region = self._region(sites, region, region_radius)
         dim = math.prod(self._state.cores[i].shape[0] for i in sites)
         raw = self._contract_region(
             region, {}, retained=sites, budget=_readout_budget(self._budget, max_memory_mb)
@@ -902,23 +920,25 @@ class PEPSBPEnvironment:
         rho = _normalized_density(raw, dim, self._state._arrays)
         return rho if return_tensor else self._state._arrays.host(rho)
 
-    def expectation_product(self, operators, *, region=None):
+    def expectation_product(self, operators, *, region=None, region_radius=0):
         """Normalized local product expectation without forming a dense RDM."""
         parsed = self._state._parse_operators(
             operators, reserved_bytes=self._resident, budget=self._budget
         )
+        integer(region_radius, "region_radius")
         if not parsed:
             return 1.0 + 0.0j
-        region = self._region(tuple(parsed), region)
+        region = self._region(tuple(parsed), region, region_radius)
         norm = float(self._contract_region(region, {}).real)
         if norm <= 0 or not math.isfinite(norm):
             raise NumericalError("BP cluster has zero or nonfinite norm.")
         return complex(self._contract_region(region, parsed)) / norm
 
-    def expectation(self, observable):
+    def expectation(self, observable, *, region_radius=0):
         """Evaluate Pauli terms against their individual BP environments."""
         from ..ir.observables import PauliString
 
+        integer(region_radius, "region_radius")
         if isinstance(observable, str):
             observable = PauliString(observable)
         if any(d != 2 for d in self._state.phys_dims):
@@ -929,5 +949,8 @@ class PEPSBPEnvironment:
             if len(word) != self._state.n_sites:
                 raise ValidationError("Observable width does not match the PEPS register.")
             local = {i: _PAULI_MATRICES[p] for i, p in enumerate(word) if p != "I"}
-            value += float(term.coefficient) * self.expectation_product(local).real
+            value += (
+                float(term.coefficient)
+                * self.expectation_product(local, region_radius=region_radius).real
+            )
         return value

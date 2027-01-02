@@ -184,6 +184,10 @@ site tensor. Message storage is proportional to the sum of squared bond
 dimensions. Each update uses the local core and matrix workspaces.
 
 ```python
+from openqml import Circuit, PEPSState
+
+state = PEPSState.rectangular(2, 3, [1, 0], max_memory_mb=64)
+state = state.evolve(Circuit(6).h(0).cx(0, 3))
 environment = state.belief_propagation()
 local_rho = environment.reduced_density([0, 3])
 local_energy = environment.expectation("ZIIZII")
@@ -211,7 +215,15 @@ readout is exact up to numerical roundoff, without waiting for loopy
 BP convergence. This is not a boundary-MPS or CTMRG approximation:
 on a dense 2D lattice the cyclic core can encompass nearly the entire
 graph, and exact readout may exceed the memory/work capacity.
-The default loopy BP approximation remains available.
+The default loopy BP approximation remains available. For large graphs
+with local correlations, `environment.reduced_density(sites, region_radius=2)`
+and `environment.expectation(observable, region_radius=2)` expand the
+exactly contracted region by two graph shells before applying the cached
+boundary messages. Increasing the radius often reduces boundary bias,
+but neither successive differences nor BP residuals certify convergence
+for arbitrary PEPS. The theoretical conditions for cluster corrections
+are studied in [Midha et al.](https://arxiv.org/abs/2604.03228).
+This graph-shell contraction is not the linked-cluster series itself.
 
 The learned `QuantumChannelReadout.measure` accepts either the exact
 PEPS state or its converged BP environment and the ordered measured
@@ -626,4 +638,48 @@ trial limit and the shared memory budget raise a resource error if
 exhausted, rather than silently approximating the requested order.
 The Rust C-ABI implements the same local search; automatic mode uses
 the Python reference if a compatible native symbol is unavailable.
-The refinement within one syndrome is serial.
+Native batch decoding builds the transposed Tanner adjacency once per
+batch and processes independent failed BP syndromes on scoped Rust
+workers, including higher-order refinement. The `workers` option limits
+concurrency; the decoder automatically reduces parallelism if any
+syndrome needs more of the shared memory budget. Older native builds
+retain the serial native entry point. Per-syndrome refinement itself
+remains serial, and its trial limit is unchanged.
+The localized decoder is based on the reliability-guided local
+elimination approach in [Hillmann et al., Nature Communications 16, 8214 (2025)](https://doi.org/10.1038/s41467-025-63214-7).
+Recent work on independent stochastic decoding attempts
+([Cai et al.](https://arxiv.org/abs/2612.06457)) motivates parallel
+scheduling; OpenQML's batch kernel remains deterministic LSD, not the
+stochastic decoder described in that paper.
+
+
+## Lindblad finite-step readout extrapolation
+
+`LindbladPlan.extrapolate_readout` evaluates the same piecewise-constant
+CPTP evolution at distinct symmetric-splitting substep counts, and
+combines only the observable readouts using Lagrange weights at zero
+squared step size. It shares the original plan's compiled Pauli tables,
+checks the combined forward work and workspace, and reports the
+coefficient amplification and conservative splitting-error bounds.
+
+```python
+import numpy as np
+from openqml import LindbladPlan
+
+plan = LindbladPlan(1, hamiltonians=("X",), damping_qubits=(0,), observables=("Z",))
+report = plan.extrapolate_readout(
+    np.array([[0.73]]), np.array([[0.4]]), 2.0, substeps=(2, 4, 8)
+)
+estimate = report.outputs
+```
+
+The method is motivated by finite-step interpolation for open-system
+simulation ([Garg et al., December 2026](https://arxiv.org/abs/2612.47783)).
+It uses OpenQML's symmetric CPTP splitting rather than the paper's
+ancilla collision circuits. For finite-step collision-circuit readouts,
+`LindbladPlan.extrapolation_weights(step_counts, order=1)` returns the
+corresponding coefficients and their L1 amplification. The extrapolated
+linear combination need not be a physical state or a bounded
+expectation. The reported bound does not assume cancellation of
+higher-order errors, and the optional `max_amplification` admits a
+caller-specified stability limit.

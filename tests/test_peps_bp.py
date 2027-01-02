@@ -235,3 +235,17 @@ def test_torch_contraction_uses_same_sliced_plan(device):
     )
     assert actual.device.type == device and report.sliced_indices
     np.testing.assert_allclose(actual.cpu().numpy(), expected, atol=2e-12)
+
+
+def test_local_cluster_graph_shells_recover_ring_observable():
+    state = random_state([(0, 1), (1, 2), (2, 3), (0, 3)], (2,) * 4, seed=9)
+    env = state.belief_propagation(damping=0.2, max_iterations=300)
+    reference = state.reduced_density([0])
+    np.testing.assert_allclose(env.reduced_density([0], region_radius=2), reference, atol=2e-12)
+    np.testing.assert_allclose(
+        env.expectation("ZIII", region_radius=2), state.expectation("ZIII"), atol=2e-12
+    )
+    assert set(env._region((0,), None, 1)) == {0, 1, 3}
+    assert np.linalg.norm(env.reduced_density([0], region_radius=0) - reference) > 1e-6
+    with pytest.raises(ValidationError):
+        env.reduced_density([0], region_radius=-1)

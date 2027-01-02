@@ -2,7 +2,7 @@
 
 use std::{cmp::Reverse, collections::BinaryHeap, thread};
 
-use crate::ffi::{buffer, buffer_mut, reserved};
+use crate::ffi::{buffer, buffer_mut, filled, reserved};
 
 const MESSAGE_CAP: f64 = 50.0;
 const TANH_CAP: f64 = 18.0;
@@ -655,6 +655,45 @@ fn lsd_zero(
     )
 }
 
+fn lsd_base(checks: usize, bits: usize, edges: usize) -> usize {
+    checks
+        .saturating_add(bits)
+        .saturating_add(1)
+        .saturating_mul(512)
+        .saturating_add(edges.saturating_mul(128))
+}
+
+fn lsd_columns(
+    offsets: &[usize],
+    variables: &[usize],
+    checks: usize,
+    bits: usize,
+    budget: usize,
+) -> Result<Vec<Indices>, i32> {
+    if offsets.len() != checks.saturating_add(1)
+        || offsets.first() != Some(&0)
+        || offsets.last() != Some(&variables.len())
+        || offsets.windows(2).any(|p| p[0] > p[1])
+        || variables.iter().any(|&v| v >= bits)
+    {
+        return Err(1);
+    }
+    if lsd_base(checks, bits, variables.len()) > budget {
+        return Err(2);
+    }
+    let mut by_fault = filled(bits, Indices::new()).ok_or(2)?;
+    for row in 0..checks {
+        for &f in &variables[offsets[row]..offsets[row + 1]] {
+            if by_fault[f].last() == Some(&row) {
+                return Err(1);
+            }
+            by_fault[f].try_reserve(1).map_err(|_| 2)?;
+            by_fault[f].push(row);
+        }
+    }
+    Ok(by_fault)
+}
+
 fn lsd_decode(
     offsets: &[usize],
     variables: &[usize],
@@ -662,17 +701,26 @@ fn lsd_decode(
     order: &[usize],
     budget: usize,
     correction: &mut [u8],
+    refinement: Option<LsdRefinement<'_>>,
+) -> Result<(), i32> {
+    let by_fault = lsd_columns(offsets, variables, residual.len(), order.len(), budget)?;
+    lsd_decode_shared(
+        offsets, variables, &by_fault, residual, order, budget, correction, refinement,
+    )
+}
+
+fn lsd_decode_shared(
+    offsets: &[usize],
+    variables: &[usize],
+    by_fault: &[Indices],
+    residual: &[u8],
+    order: &[usize],
+    budget: usize,
+    correction: &mut [u8],
     mut refinement: Option<LsdRefinement<'_>>,
 ) -> Result<(), i32> {
     let (m, n) = (residual.len(), order.len());
-    if offsets.len() != m.saturating_add(1)
-        || correction.len() != n
-        || offsets.first() != Some(&0)
-        || offsets.last() != Some(&variables.len())
-        || offsets.windows(2).any(|p| p[0] > p[1])
-        || variables.iter().any(|&v| v >= n)
-        || residual.iter().any(|&s| s > 1)
-    {
+    if correction.len() != n || residual.iter().any(|&s| s > 1) {
         return Err(1);
     }
     if let Some(refine) = &refinement {
@@ -683,44 +731,38 @@ fn lsd_decode(
             return Err(1);
         }
     }
-    let base = m
-        .saturating_add(n)
-        .saturating_add(1)
-        .saturating_mul(512)
-        .saturating_add(variables.len().saturating_mul(128));
+    let base = lsd_base(m, n, variables.len());
     if base > budget {
         return Err(2);
     }
     let missing = usize::MAX;
-    let mut rank = vec![missing; n];
+    let mut rank = filled(n, missing).ok_or(2)?;
     for (r, &f) in order.iter().enumerate() {
         if f >= n || rank[f] != missing {
             return Err(1);
         }
         rank[f] = r;
     }
-    let mut by_fault = vec![Vec::new(); n];
-    for row in 0..m {
-        let faults = &variables[offsets[row]..offsets[row + 1]];
-        for &f in faults {
-            if by_fault[f].last() == Some(&row) {
-                return Err(1);
-            }
-            by_fault[f].push(row);
-        }
-    }
-    let mut clusters: Vec<Option<LsdCluster>> = (0..m).map(|_| None).collect();
+    let mut clusters: Vec<Option<LsdCluster>> = reserved(m).ok_or(2)?;
+    clusters.resize_with(m, || None);
     // Every pivot row is owned by exactly one cluster. A shared, direct
     // row-indexed basis remains valid when disjoint clusters are merged.
-    let mut basis: Vec<Option<BasisEntry>> = (0..m).map(|_| None).collect();
-    let mut owner = vec![missing; m];
-    let mut selected = vec![false; n];
+    let mut basis: Vec<Option<BasisEntry>> = reserved(m).ok_or(2)?;
+    basis.resize_with(m, || None);
+    let mut owner = filled(m, missing).ok_or(2)?;
+    let mut selected = filled(n, false).ok_or(2)?;
     for row in 0..m {
         if residual[row] == 0 {
             continue;
         }
         owner[row] = row;
         let mut cluster = LsdCluster::default();
+        cluster.checks.try_reserve(1).map_err(|_| 2)?;
+        cluster.residual.try_reserve(1).map_err(|_| 2)?;
+        cluster
+            .frontier
+            .try_reserve(offsets[row + 1] - offsets[row])
+            .map_err(|_| 2)?;
         cluster.checks.push(row);
         cluster.residual.push(row);
         cluster.frontier.extend(
@@ -743,7 +785,7 @@ fn lsd_decode(
                 continue;
             }
             selected[fault] = true;
-            let mut column = by_fault[fault].clone();
+            let mut column = copy_indices(&by_fault[fault])?;
             for &row in &by_fault[fault] {
                 let other = owner[row];
                 if other == root {
@@ -751,6 +793,11 @@ fn lsd_decode(
                 }
                 if other == missing {
                     owner[row] = root;
+                    cluster.checks.try_reserve(1).map_err(|_| 2)?;
+                    cluster
+                        .frontier
+                        .try_reserve(offsets[row + 1] - offsets[row])
+                        .map_err(|_| 2)?;
                     cluster.checks.push(row);
                     cluster.frontier.extend(
                         variables[offsets[row]..offsets[row + 1]]
@@ -765,12 +812,20 @@ fn lsd_decode(
                     for &r in &merged.checks {
                         owner[r] = root;
                     }
+                    cluster
+                        .checks
+                        .try_reserve(merged.checks.len())
+                        .map_err(|_| 2)?;
+                    cluster
+                        .frontier
+                        .try_reserve(merged.frontier.len())
+                        .map_err(|_| 2)?;
                     cluster.checks.append(&mut merged.checks);
                     cluster.residual = xor_sets(&cluster.residual, &merged.residual)?;
                     cluster.frontier.append(&mut merged.frontier);
                 }
             }
-            let mut witness = vec![fault];
+            let mut witness = copy_indices(&[fault])?;
             while let Some(&pivot) = column.last() {
                 if let Some((existing, combination)) = &basis[pivot] {
                     column = xor_sets(&column, existing)?;
@@ -794,7 +849,7 @@ fn lsd_decode(
         offsets,
         variables,
         rank: &rank,
-        by_fault: &by_fault,
+        by_fault,
     };
     for (root, cluster) in clusters.iter().enumerate() {
         let Some(cluster) = cluster else {
@@ -912,6 +967,163 @@ pub unsafe extern "C" fn openqml_qldpc_lsd_refine(
 ) -> i32 {
     crate::ffi::catch_panic(i32::MIN, || unsafe {
         lsd_entry(input, correction, Some((costs, order, max_trials)))
+    })
+}
+
+#[repr(C)]
+pub struct LsdBatchInput {
+    offsets: *const usize,
+    variables: *const usize,
+    residuals: *const u8,
+    orders: *const usize,
+    costs: *const f64,
+    checks: usize,
+    edges: usize,
+    bits: usize,
+    shots: usize,
+    budget: usize,
+    workers: usize,
+    refine_order: usize,
+    max_trials: usize,
+}
+
+struct LsdBatchGraph<'a> {
+    offsets: &'a [usize],
+    variables: &'a [usize],
+    by_fault: &'a [Indices],
+    costs: Option<&'a [f64]>,
+    order: usize,
+    trials: Option<usize>,
+    checks: usize,
+    bits: usize,
+}
+
+impl LsdBatchGraph<'_> {
+    fn run(
+        &self,
+        residuals: &[u8],
+        orders: &[usize],
+        correction: &mut [u8],
+        budget: usize,
+    ) -> Result<(), i32> {
+        for ((residual, order), out) in residuals
+            .chunks_exact(self.checks)
+            .zip(orders.chunks_exact(self.bits))
+            .zip(correction.chunks_exact_mut(self.bits))
+        {
+            // Trial limits apply independently to each syndrome, not each
+            // thread or cluster. Correlated faults within a shot are unchanged.
+            let refinement = self.costs.map(|costs| LsdRefinement {
+                costs,
+                order: self.order,
+                trials: self.trials,
+            });
+            lsd_decode_shared(
+                self.offsets,
+                self.variables,
+                self.by_fault,
+                residual,
+                order,
+                budget,
+                out,
+                refinement,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn lsd_batch_entry(input: *const LsdBatchInput, correction: *mut u8) -> Result<(), i32> {
+    let input = unsafe { buffer(input, 1) }
+        .and_then(|a| a.first())
+        .ok_or(1)?;
+    if input.checks == 0 || input.bits == 0 || input.shots == 0 {
+        return Err(1);
+    }
+    let size = input.shots.checked_mul(input.bits).ok_or(1)?;
+    let (offsets, variables, residuals, orders, correction) = unsafe {
+        (
+            buffer(input.offsets, input.checks.checked_add(1).ok_or(1)?).ok_or(1)?,
+            buffer(input.variables, input.edges).ok_or(1)?,
+            buffer(input.residuals, input.shots.checked_mul(input.checks).ok_or(1)?).ok_or(1)?,
+            buffer(input.orders, size).ok_or(1)?,
+            buffer_mut(correction, size).ok_or(1)?,
+        )
+    };
+    let costs = if input.refine_order == 0 {
+        None
+    } else {
+        Some(unsafe { buffer(input.costs, input.bits) }.ok_or(1)?)
+    };
+    let by_fault = lsd_columns(offsets, variables, input.checks, input.bits, input.budget)?;
+    let graph = LsdBatchGraph {
+        offsets,
+        variables,
+        by_fault: &by_fault,
+        costs,
+        order: input.refine_order,
+        trials: (input.max_trials != 0).then_some(input.max_trials),
+        checks: input.checks,
+        bits: input.bits,
+    };
+    let base = lsd_base(input.checks, input.bits, input.edges);
+    let available = thread::available_parallelism().map_or(1, usize::from);
+    let requested = if input.workers == 0 {
+        let min_rows = 4096_usize.div_ceil(input.edges.max(input.bits)).max(1);
+        available.min(input.shots.div_ceil(min_rows))
+    } else {
+        input.workers.min(available)
+    };
+    let mut workers = requested.min(input.shots).min(input.budget / base);
+    // Conservative independent workspace budgets. If a difficult syndrome
+    // exceeds its share, retry with lower concurrency rather than rejecting a
+    // batch that fits serial execution. All partially written rows are rerun.
+    while workers > 1 {
+        let chunk = input.shots.div_ceil(workers);
+        let per_worker = input.budget / workers;
+        let result = thread::scope(|scope| {
+            let mut handles = reserved(workers).ok_or(2)?;
+            for ((residual, order), out) in residuals
+                .chunks(chunk * input.checks)
+                .zip(orders.chunks(chunk * input.bits))
+                .zip(correction.chunks_mut(chunk * input.bits))
+            {
+                let graph = &graph;
+                handles.push(
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || graph.run(residual, order, out, per_worker))
+                        .map_err(|_| 2)?,
+                );
+            }
+            let mut status = Ok(());
+            for handle in handles {
+                if let Err(code) = handle.join().map_err(|_| i32::MIN)? {
+                    if status.is_ok() || code != 2 {
+                        status = Err(code);
+                    }
+                }
+            }
+            status
+        });
+        match result {
+            Ok(()) => return Ok(()),
+            Err(2) => workers /= 2,
+            Err(code) => return Err(code),
+        }
+    }
+    graph.run(residuals, orders, correction, input.budget)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openqml_qldpc_lsd_batch(
+    input: *const LsdBatchInput,
+    correction: *mut u8,
+) -> i32 {
+    crate::ffi::catch_panic(i32::MIN, || {
+        match unsafe { lsd_batch_entry(input, correction) } {
+            Ok(()) => 0,
+            Err(status) => status,
+        }
     })
 }
 

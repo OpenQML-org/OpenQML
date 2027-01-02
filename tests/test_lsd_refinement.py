@@ -142,3 +142,53 @@ def test_refinement_argument_validation():
     if _rust.tanner_lsd_refine_kernel() is None and _rust.tanner_kernel() is not None:
         with pytest.raises(BackendError, match="Rust LSD"):
             BPOSDDecoder(H, backend="rust", osd_method="lsd_cs", osd_order=2)
+
+
+def test_native_batch_reuses_graph_and_preserves_per_row_order():
+    if _rust.tanner_lsd_batch_kernel() is None:
+        if os.environ.get("OPENQML_REQUIRE_RUST") == "1":
+            pytest.fail("Fresh Rust batch LSD symbol is required.")
+        pytest.skip("Fresh Rust batch LSD symbol unavailable.")
+    rng = np.random.default_rng(112)
+    offsets, variables = csr(H)
+    errors = rng.integers(0, 2, (17, H.shape[1]), dtype=np.uint8)
+    residuals = errors @ H.T % 2
+    orders = np.stack([rng.permutation(H.shape[1]) for _ in errors])
+    for k in (0, 1, 2):
+        expected = np.stack(
+            [
+                refine(H, syndrome, order, COSTS, k, backend="rust")
+                for syndrome, order in zip(residuals, orders, strict=True)
+            ]
+        )
+        for workers in (1, 2, 4):
+            actual = _rust.tanner_lsd_batch(
+                offsets,
+                variables,
+                residuals,
+                orders,
+                10**7,
+                workers=workers,
+                costs=COSTS,
+                refine_order=k,
+            )
+            np.testing.assert_array_equal(actual, expected)
+            np.testing.assert_array_equal(actual @ H.T % 2, residuals)
+    invalid = orders.copy()
+    invalid[3, 0] = invalid[3, 1]
+    with pytest.raises(ValidationError):
+        _rust.tanner_lsd_batch(offsets, variables, residuals, invalid, 10**7, workers=4)
+    with pytest.raises(ResourceError, match="workspace"):
+        _rust.tanner_lsd_batch(offsets, variables, residuals, orders, 10, workers=4)
+    with pytest.raises(ResourceError, match="trial budget"):
+        _rust.tanner_lsd_batch(
+            offsets,
+            variables,
+            np.tile(SYNDROME, (4, 1)),
+            np.tile(ORDER, (4, 1)),
+            10**7,
+            workers=4,
+            costs=COSTS,
+            refine_order=2,
+            max_trials=1,
+        )

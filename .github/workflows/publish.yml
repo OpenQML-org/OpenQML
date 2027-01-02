@@ -34,10 +34,11 @@ jobs:
         run: |
           python - <<'PYCODE'
           from openqml.sim import _rust
-          for name in ("tanner_kernel", "tanner_relay_kernel", "tanner_lsd_kernel", "propagation_kernel"):
+          for name in ("tanner_kernel", "tanner_relay_kernel", "tanner_lsd_kernel", "tanner_lsd_refine_kernel", "tanner_lsd_batch_kernel", "propagation_kernel"):
               if getattr(_rust, name)() is None:
                   raise SystemExit(f"Missing native entry point: {name}")
           PYCODE
+          OPENQML_REQUIRE_RUST=1 python -m pytest -q tests/test_lsd_refinement.py
           python -m pytest -q tests/test_perf_qldpc.py tests/test_perf_pauli_prop.py -k 'native_relay or lsd or wide_native'
       - run: python -m pytest -q
       - run: ruff check .
@@ -114,7 +115,7 @@ jobs:
         gradient = rewind.vjp({'a': .3}, [1.0]);
         angles = np.linspace(-.7, .9, 64);
         batch_grad = rewind.vjp_batch({'a': angles}, np.ones((64, 1)));
-        valid = (all(getattr(_rust, name)() is not None for name in ('tanner_kernel', 'tanner_relay_kernel', 'tanner_lsd_kernel', 'propagation_kernel'))
+        valid = (all(getattr(_rust, name)() is not None for name in ('tanner_kernel', 'tanner_relay_kernel', 'tanner_lsd_kernel', 'tanner_lsd_refine_kernel', 'tanner_lsd_batch_kernel', 'propagation_kernel'))
         and np.isclose(loss, 0) and all(callable(f) for f in (_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _cpu_kernels.state_transfer_loss, _cpu_kernels.born_readout))
         and np.allclose(oq.statevector(circuit, backend='numpy')[[0, 513]], 2 ** -.5)
         and np.isclose(mps_inner_product(sites, sites), 1) and path.backend == 'rust'

@@ -256,6 +256,24 @@ class _TannerLsdInput(Structure):
     ]
 
 
+class _TannerLsdBatchInput(Structure):
+    _fields_ = [
+        (name, c_void_p) for name in ("offsets", "variables", "residuals", "orders", "costs")
+    ] + [
+        (name, c_size_t)
+        for name in (
+            "checks",
+            "edges",
+            "bits",
+            "shots",
+            "budget",
+            "workers",
+            "refine_order",
+            "max_trials",
+        )
+    ]
+
+
 class _TannerOutput(Structure):
     _fields_ = [(field, c_void_p) for field in ("hard", "posterior", "iterations", "converged")]
 
@@ -468,6 +486,81 @@ def tanner_lsd(
         raise ValidationError("Invalid packed Tanner graph or reliability order for LSD.")
     if status:
         raise ResourceError("Rust LSD workspace exceeds available memory.")
+    return correction
+
+
+@lru_cache(maxsize=1)
+def tanner_lsd_batch_kernel():
+    return _entrypoint("openqml_qldpc_lsd_batch", [POINTER(_TannerLsdBatchInput), c_void_p])
+
+
+def tanner_lsd_batch(
+    offsets,
+    variables,
+    residuals,
+    orders,
+    budget,
+    *,
+    workers=0,
+    costs=None,
+    refine_order=0,
+    max_trials=None,
+):
+    kernel = tanner_lsd_batch_kernel()
+    if kernel is None:
+        raise BackendError("Rust batch LSD is unavailable.")
+    offsets = _native_array(offsets, np.intp)
+    variables = _native_array(variables, np.intp)
+    residuals = _native_array(residuals, np.uint8)
+    orders = _native_array(orders, np.intp)
+    if (
+        residuals.ndim != 2
+        or orders.ndim != 2
+        or variables.ndim != 1
+        or offsets.shape != (residuals.shape[1] + 1,)
+        or residuals.shape[0] != orders.shape[0]
+        or not residuals.shape[1]
+        or not orders.shape[1]
+    ):
+        raise ValidationError("Invalid packed batch Tanner graph dimensions for LSD.")
+    shots, bits = orders.shape
+    for value in (budget, workers, refine_order, 0 if max_trials is None else max_trials):
+        if not isinstance(value, (int, np.integer)) or value < 0 or value > np.iinfo(np.uintp).max:
+            raise ValidationError("Invalid batch LSD resource or order parameter.")
+    if refine_order:
+        costs = _native_array(costs, np.float64)
+        if costs.shape != (bits,):
+            raise ValidationError("Invalid batch LSD refinement cost dimensions.")
+    else:
+        costs = None
+    if shots == 0:
+        return np.empty((0, bits), dtype=np.uint8)
+    base = 512 * (residuals.shape[1] + bits + 1) + 128 * variables.size
+    if base + shots * bits > budget:
+        raise ResourceError("Rust batch LSD workspace exceeds available memory.")
+    correction = np.zeros((shots, bits), dtype=np.uint8)
+    data = _TannerLsdBatchInput(
+        offsets.ctypes.data,
+        variables.ctypes.data,
+        residuals.ctypes.data,
+        orders.ctypes.data,
+        None if costs is None else costs.ctypes.data,
+        residuals.shape[1],
+        variables.size,
+        bits,
+        shots,
+        budget - correction.nbytes,
+        workers,
+        min(refine_order, bits),
+        0 if max_trials is None else max_trials,
+    )
+    status = kernel(byref(data), correction.ctypes.data)
+    if status == 1:
+        raise ValidationError("Invalid packed batch Tanner graph or reliability order for LSD.")
+    if status == 3:
+        raise ResourceError("Rust LSD refinement trial budget exhausted.")
+    if status:
+        raise ResourceError("Rust batch LSD workspace exceeds available memory.")
     return correction
 
 

@@ -644,6 +644,15 @@ A fitted `QuantumStateClassifier` can compile its measurement through a
 measurement accepts a `PEPSState` or its converged `PEPSBPEnvironment`:
 
 ```python
+import numpy as np
+from openqml import Circuit, PEPSState
+from openqml.quantumai import QuantumChannelReadout, QuantumStateClassifier
+
+graph_state = PEPSState.rectangular(2, 2, [1, 0]).evolve(Circuit(4).h(0).cx(0, 3))
+bell = np.array([1, 0, 0, 1]) / np.sqrt(2)
+other = np.array([1, 0, 0, -1]) / np.sqrt(2)
+classifier = QuantumStateClassifier(backend="numpy").fit(np.stack((bell, other)), [0, 1])
+readout = QuantumChannelReadout(classifier, unitaries=[np.eye(4)], kraus=[np.eye(4)])
 environment = graph_state.belief_propagation()
 probabilities = readout.measure(environment, wires=[0, 3])
 ```
