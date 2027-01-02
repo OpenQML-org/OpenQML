@@ -558,9 +558,8 @@ impl LsdRefinement<'_> {
         });
         let mut candidates = reserved(incident).ok_or(2)?;
         for &row in &cluster.checks {
-            candidates.extend_from_slice(
-                &graph.variables[graph.offsets[row]..graph.offsets[row + 1]],
-            );
+            candidates
+                .extend_from_slice(&graph.variables[graph.offsets[row]..graph.offsets[row + 1]]);
         }
         candidates.sort_unstable();
         candidates.dedup();
@@ -652,13 +651,7 @@ fn lsd_zero(
     correction: &mut [u8],
 ) -> Result<(), i32> {
     lsd_decode(
-        offsets,
-        variables,
-        residual,
-        order,
-        budget,
-        correction,
-        None,
+        offsets, variables, residual, order, budget, correction, None,
     )
 }
 
