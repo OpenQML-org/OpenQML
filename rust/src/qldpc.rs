@@ -529,6 +529,120 @@ impl LsdCluster {
     }
 }
 
+fn copy_indices(indices: &[usize]) -> Result<Indices, i32> {
+    let mut out = reserved(indices.len()).ok_or(2)?;
+    out.extend_from_slice(indices);
+    Ok(out)
+}
+
+struct LsdRefinement<'a> {
+    costs: &'a [f64],
+    order: usize,
+    // None is unrestricted; Some(0) means exhausted.
+    trials: Option<usize>,
+}
+
+impl LsdRefinement<'_> {
+    fn refine(
+        &mut self,
+        cluster: &LsdCluster,
+        solution: Indices,
+        basis: &[Option<BasisEntry>],
+        graph: &LsdGraph<'_>,
+        owner: &[usize],
+        root: usize,
+        budget: usize,
+    ) -> Result<Indices, i32> {
+        let incident = cluster.checks.iter().fold(0usize, |count, &row| {
+            count.saturating_add(graph.offsets[row + 1] - graph.offsets[row])
+        });
+        let mut candidates = reserved(incident).ok_or(2)?;
+        for &row in &cluster.checks {
+            candidates.extend_from_slice(
+                &graph.variables[graph.offsets[row]..graph.offsets[row + 1]],
+            );
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates.sort_unstable_by_key(|&f| graph.rank[f]);
+
+        let mut nulls = Vec::<Indices>::new();
+        let mut retained = 0usize;
+        for &fault in &candidates {
+            if graph.by_fault[fault].iter().any(|&row| owner[row] != root) {
+                continue;
+            }
+            let mut column = copy_indices(&graph.by_fault[fault])?;
+            let mut witness = copy_indices(&[fault])?;
+            while let Some(&pivot) = column.last() {
+                let Some((existing, combination)) = &basis[pivot] else {
+                    break;
+                };
+                column = xor_sets(&column, existing)?;
+                witness = xor_sets(&witness, combination)?;
+            }
+            if column.is_empty() && !witness.is_empty() {
+                retained = retained
+                    .saturating_add(witness.capacity())
+                    .saturating_add(1);
+                if retained
+                    .saturating_add(candidates.len().saturating_mul(6))
+                    .saturating_mul(256)
+                    > budget
+                {
+                    return Err(2);
+                }
+                nulls.try_reserve(1).map_err(|_| 2)?;
+                nulls.push(witness);
+            }
+        }
+
+        let costs = self.costs;
+        let cost = |faults: &[usize]| faults.iter().map(|&f| costs[f]).sum::<f64>();
+        let mut best = copy_indices(&solution)?;
+        let mut best_cost = cost(&best);
+        // Lexicographic combination iteration uses O(order) stack-free
+        // storage. Every candidate is relative to the order-zero solution.
+        let n = nulls.len();
+        for k in 1..=self.order.min(n) {
+            let mut indices = reserved(k).ok_or(2)?;
+            indices.extend(0..k);
+            loop {
+                if let Some(remaining) = &mut self.trials {
+                    if *remaining == 0 {
+                        return Err(3);
+                    }
+                    *remaining -= 1;
+                }
+                let mut candidate = copy_indices(&solution)?;
+                for &i in &indices {
+                    candidate = xor_sets(&candidate, &nulls[i])?;
+                }
+                let candidate_cost = cost(&candidate);
+                if candidate_cost < best_cost {
+                    best = candidate;
+                    best_cost = candidate_cost;
+                }
+                let Some(pos) = (0..k).rev().find(|&i| indices[i] < n - k + i) else {
+                    break;
+                };
+                indices[pos] += 1;
+                for i in pos + 1..k {
+                    indices[i] = indices[i - 1] + 1;
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+struct LsdGraph<'a> {
+    offsets: &'a [usize],
+    variables: &'a [usize],
+    rank: &'a [usize],
+    by_fault: &'a [Indices],
+}
+
 fn lsd_zero(
     offsets: &[usize],
     variables: &[usize],
@@ -536,6 +650,26 @@ fn lsd_zero(
     order: &[usize],
     budget: usize,
     correction: &mut [u8],
+) -> Result<(), i32> {
+    lsd_decode(
+        offsets,
+        variables,
+        residual,
+        order,
+        budget,
+        correction,
+        None,
+    )
+}
+
+fn lsd_decode(
+    offsets: &[usize],
+    variables: &[usize],
+    residual: &[u8],
+    order: &[usize],
+    budget: usize,
+    correction: &mut [u8],
+    mut refinement: Option<LsdRefinement<'_>>,
 ) -> Result<(), i32> {
     let (m, n) = (residual.len(), order.len());
     if offsets.len() != m.saturating_add(1)
@@ -547,6 +681,14 @@ fn lsd_zero(
         || residual.iter().any(|&s| s > 1)
     {
         return Err(1);
+    }
+    if let Some(refine) = &refinement {
+        if refine.costs.len() != n
+            || refine.costs.iter().any(|&c| !c.is_finite() || c < 0.0)
+            || !refine.costs.iter().sum::<f64>().is_finite()
+        {
+            return Err(1);
+        }
     }
     let base = m
         .saturating_add(n)
@@ -655,8 +797,30 @@ fn lsd_zero(
         clusters[root] = Some(cluster);
     }
     correction.fill(0);
-    for cluster in clusters.iter().flatten() {
-        if let Some(solution) = cluster.solve(&basis)? {
+    let graph = LsdGraph {
+        offsets,
+        variables,
+        rank: &rank,
+        by_fault: &by_fault,
+    };
+    for (root, cluster) in clusters.iter().enumerate() {
+        let Some(cluster) = cluster else {
+            continue;
+        };
+        if let Some(mut solution) = cluster.solve(&basis)? {
+            if let Some(refine) = &mut refinement {
+                if refine.order > 0 {
+                    solution = refine.refine(
+                        cluster,
+                        solution,
+                        &basis,
+                        &graph,
+                        &owner,
+                        root,
+                        budget.saturating_sub(base.saturating_add(fill.saturating_mul(256))),
+                    )?;
+                }
+            }
             for fault in solution {
                 correction[fault] = 1;
             }
@@ -677,41 +841,84 @@ pub struct LsdInput {
     budget: usize,
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn openqml_qldpc_lsd(input: *const LsdInput, correction: *mut u8) -> i32 {
-    crate::ffi::catch_panic(i32::MIN, || {
-        let Some(input) = (unsafe { buffer(input, 1) }).and_then(|a| a.first()) else {
+unsafe fn lsd_entry(
+    input: *const LsdInput,
+    correction: *mut u8,
+    refine: Option<(*const f64, usize, usize)>,
+) -> i32 {
+    let Some(input) = (unsafe { buffer(input, 1) }).and_then(|a| a.first()) else {
+        return 1;
+    };
+    let Some(n_offsets) = input.checks.checked_add(1) else {
+        return 1;
+    };
+    let Some(offsets) = (unsafe { buffer(input.offsets, n_offsets) }) else {
+        return 1;
+    };
+    let Some(variables) = (unsafe { buffer(input.variables, input.edges) }) else {
+        return 1;
+    };
+    let Some(residual) = (unsafe { buffer(input.residual, input.checks) }) else {
+        return 1;
+    };
+    let Some(order) = (unsafe { buffer(input.order, input.bits) }) else {
+        return 1;
+    };
+    let Some(correction) = (unsafe { buffer_mut(correction, input.bits) }) else {
+        return 1;
+    };
+    let result = if let Some((costs, order_limit, max_trials)) = refine {
+        let Some(costs) = (unsafe { buffer(costs, input.bits) }) else {
             return 1;
         };
-        let Some(n_offsets) = input.checks.checked_add(1) else {
-            return 1;
-        };
-        let Some(offsets) = (unsafe { buffer(input.offsets, n_offsets) }) else {
-            return 1;
-        };
-        let Some(variables) = (unsafe { buffer(input.variables, input.edges) }) else {
-            return 1;
-        };
-        let Some(residual) = (unsafe { buffer(input.residual, input.checks) }) else {
-            return 1;
-        };
-        let Some(order) = (unsafe { buffer(input.order, input.bits) }) else {
-            return 1;
-        };
-        let Some(correction) = (unsafe { buffer_mut(correction, input.bits) }) else {
-            return 1;
-        };
-        match lsd_zero(
+        lsd_decode(
             offsets,
             variables,
             residual,
             order,
             input.budget,
             correction,
-        ) {
-            Ok(()) => 0,
-            Err(status) => status,
-        }
+            Some(LsdRefinement {
+                costs,
+                order: order_limit,
+                trials: if max_trials == 0 {
+                    None
+                } else {
+                    Some(max_trials)
+                },
+            }),
+        )
+    } else {
+        lsd_zero(
+            offsets,
+            variables,
+            residual,
+            order,
+            input.budget,
+            correction,
+        )
+    };
+    match result {
+        Ok(()) => 0,
+        Err(status) => status,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openqml_qldpc_lsd(input: *const LsdInput, correction: *mut u8) -> i32 {
+    crate::ffi::catch_panic(i32::MIN, || unsafe { lsd_entry(input, correction, None) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openqml_qldpc_lsd_refine(
+    input: *const LsdInput,
+    costs: *const f64,
+    order: usize,
+    max_trials: usize,
+    correction: *mut u8,
+) -> i32 {
+    crate::ffi::catch_panic(i32::MIN, || unsafe {
+        lsd_entry(input, correction, Some((costs, order, max_trials)))
     })
 }
 
@@ -738,6 +945,60 @@ mod tests {
         assert_eq!(
             lsd_zero(&offsets, &variables, &[1, 1, 1, 0], &order, 1, &mut out),
             Err(2)
+        );
+    }
+
+    #[test]
+    fn localized_null_space_search_reduces_channel_cost() {
+        let offsets = [0, 6, 9, 12, 17];
+        let variables = [0, 1, 2, 4, 5, 6, 1, 3, 6, 1, 3, 4, 0, 2, 3, 4, 6];
+        let residual = [1, 0, 1, 0];
+        let order = [5, 1, 3, 6, 4, 0, 2];
+        let costs = [15.0, 10.0, 2.0, 18.0, 9.0, 6.0, 19.0];
+        let mut out = [0; 7];
+        for (k, expected) in [37.0, 31.0, 17.0].into_iter().enumerate() {
+            lsd_decode(
+                &offsets,
+                &variables,
+                &residual,
+                &order,
+                1_000_000,
+                &mut out,
+                Some(LsdRefinement {
+                    costs: &costs,
+                    order: k,
+                    trials: None,
+                }),
+            )
+            .unwrap();
+            let cost = out
+                .iter()
+                .zip(costs)
+                .map(|(&bit, cost)| f64::from(bit) * cost)
+                .sum::<f64>();
+            assert_eq!(cost, expected);
+            for (row, pair) in offsets.windows(2).enumerate() {
+                let syndrome = variables[pair[0]..pair[1]]
+                    .iter()
+                    .fold(0, |value, &fault| value ^ out[fault]);
+                assert_eq!(syndrome, residual[row]);
+            }
+        }
+        assert_eq!(
+            lsd_decode(
+                &offsets,
+                &variables,
+                &residual,
+                &order,
+                1_000_000,
+                &mut out,
+                Some(LsdRefinement {
+                    costs: &costs,
+                    order: 2,
+                    trials: Some(1),
+                }),
+            ),
+            Err(3)
         );
     }
 

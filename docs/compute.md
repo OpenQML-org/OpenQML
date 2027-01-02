@@ -537,3 +537,36 @@ cluster scheduler's responsibility.
 
 
 For variational Monte Carlo, the exact RBM workspace is sized from the spin width, hidden-unit count, parameter count and selected SR metric dimension. `QuantumVMCSolver(..., max_memory_mb=...)` can tighten admission for exact evaluation and the dense exact-reference calculation. Metropolis construction no longer enumerates the full spin basis on small registers; call `exact_energy()` or request `exact_reference=True` to opt into exact evaluation. These limits are estimates for the exact workspace, not a process-wide memory guarantee.
+
+## Localized qLDPC decoding
+
+BPOSDDecoder supports localized GF(2) cluster growth with
+`osd_method="lsd_0"` and order-controlled refinement with
+`osd_method="lsd_cs"`:
+
+```python
+from openqml.interop.qldpc import BPOSDDecoder
+
+decoder = BPOSDDecoder(
+    [[1, 0, 1], [0, 1, 1], [1, 1, 0]],
+    osd_method="lsd_cs",
+    osd_order=2,
+    lsd_max_trials=10000,
+)
+result = decoder.decode([1, 1, 0])
+```
+
+After belief propagation fails, localized elimination solves disjoint
+check clusters. Refinement reduces dependent incident columns against
+each solved cluster's sparse GF(2) basis to construct null-space
+generators, then checks combinations of up to the requested order.
+Every candidate preserves the syndrome; the independent channel cost
+cannot increase relative to the order-zero correction. Columns that
+would expand or link solved clusters are excluded. The search therefore
+does not certify a global maximum-likelihood solution. Higher orders
+can require combinatorially many trials; the optional per-syndrome
+trial limit and the shared memory budget raise a resource error if
+exhausted, rather than silently approximating the requested order.
+The Rust C-ABI implements the same local search; automatic mode uses
+the Python reference if a compatible native symbol is unavailable.
+The refinement within one syndrome is serial.

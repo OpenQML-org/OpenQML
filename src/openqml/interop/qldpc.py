@@ -14,6 +14,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
+from itertools import combinations
 
 import numpy as np
 
@@ -919,8 +920,49 @@ class _LsdCluster:
         return faults
 
 
-def _lsd_zero(offsets, variables, residual, order, budget):
-    """Serial localized GF(2) column growth over disjoint check clusters."""
+def _lsd_refine_cluster(cluster, solution, by_fault, by_check, rank, costs, order, budget, trials):
+    # A dependent column plus its echelon witnesses is a null vector.
+    # Do not add columns that touch checks outside this solved cluster.
+    candidates = {f for row in cluster.checks for f in by_check[row]}
+    nulls = []
+    retained = 0
+    for fault in sorted(candidates, key=rank.__getitem__):
+        column = set(by_fault[fault])
+        if not column.issubset(cluster.checks):
+            continue
+        witness = {fault}
+        while column:
+            pair = cluster.basis.get(max(column))
+            if pair is None:
+                break
+            column ^= pair[0]
+            witness ^= pair[1]
+        if not column and witness:
+            retained += len(witness) + 1
+            if 256 * (retained + 6 * len(candidates)) > budget:
+                raise ResourceError("LSD null-space workspace exceeds available memory.")
+            nulls.append(witness)
+    best = solution
+    best_cost = sum(float(costs[f]) for f in sorted(solution))
+    for k in range(1, min(order, len(nulls)) + 1):
+        for indices in combinations(range(len(nulls)), k):
+            if trials[0] is not None:
+                if trials[0] == 0:
+                    raise ResourceError("LSD refinement trial budget exhausted.")
+                trials[0] -= 1
+            candidate = solution.copy()
+            for i in indices:
+                candidate ^= nulls[i]
+            cost = sum(float(costs[f]) for f in sorted(candidate))
+            if cost < best_cost:
+                best, best_cost = candidate, cost
+    return best
+
+
+def _lsd_zero(
+    offsets, variables, residual, order, budget, *, costs=None, refine_order=0, max_trials=None
+):
+    """Localized column growth followed optionally by a cluster-local null-space search."""
     m, n = residual.size, order.size
     # Frontier entries, ownership, sparse adjacency, and cluster metadata.
     base = 512 * (m + n + 1) + 128 * variables.size
@@ -988,9 +1030,24 @@ def _lsd_zero(offsets, variables, residual, order, budget):
                 column ^= pair[0]
                 witness ^= pair[1]
     correction = np.zeros(n, dtype=np.uint8)
+    trials = [max_trials]
     for cluster in clusters.values():
         solution = cluster.solve()
         if solution is not None:
+            if refine_order:
+                # The base budget already covers Tanner adjacency and transient
+                # vectors. Charge retained null witnesses separately.
+                solution = _lsd_refine_cluster(
+                    cluster,
+                    solution,
+                    by_fault,
+                    by_check,
+                    rank,
+                    costs,
+                    refine_order,
+                    budget - base - 256 * fill,
+                    trials,
+                )
             correction[list(solution)] = 1
     return correction
 
@@ -1102,8 +1159,12 @@ class BPOSDDecoder:
     legs are sought before selecting the lowest original channel cost.
     OSD remains the default fallback if no leg finds a valid correction.
     Set osd_method="lsd_0" for serial reliability-ordered localized GF(2)
-    cluster growth instead of a global dense elimination. This is order zero,
-    not a minimum-weight or higher-order LSD search.
+    cluster growth instead of a global dense elimination. Set
+    osd_method="lsd_cs" to enumerate combinations of up to osd_order local
+    null-space generators in each solved cluster, minimizing independent
+    channel cost without changing the syndrome. This is not a global
+    maximum-likelihood decoder. lsd_max_trials optionally bounds the total
+    combinations per syndrome; exceeding it raises ResourceError.
     """
 
     def __init__(
@@ -1116,6 +1177,7 @@ class BPOSDDecoder:
         ms_scaling_factor: float = 0.625,
         error_rate: float = 0.01,
         osd_method: str = "osd_cs",
+        lsd_max_trials: int | None = None,
         backend: str = "auto",
         workers: int | None = None,
         logical_observables: Sequence[Sequence[int]] | np.ndarray | None = None,
@@ -1139,14 +1201,31 @@ class BPOSDDecoder:
             raise ValidationError(
                 f"bp_method must be 'min_sum' or 'sum_product'; got {bp_method!r}."
             )
-        if not isinstance(osd_method, str) or osd_method not in {"osd_0", "osd_cs", "lsd_0"}:
+        if not isinstance(osd_method, str) or osd_method not in {
+            "osd_0",
+            "osd_cs",
+            "lsd_0",
+            "lsd_cs",
+        }:
             raise ValidationError(
-                f"osd_method must be 'osd_0', 'osd_cs' or 'lsd_0'; got {osd_method!r}."
+                f"osd_method must be 'osd_0', 'osd_cs', 'lsd_0' or 'lsd_cs'; got {osd_method!r}."
             )
         if osd_method == "lsd_0" and osd_order_i:
             raise ValidationError("lsd_0 requires osd_order=0.")
-        if osd_method == "lsd_0" and backend == "rust" and _rust.tanner_lsd_kernel() is None:
-            raise BackendError("The requested Rust LSD decoder is unavailable.")
+        if lsd_max_trials is not None:
+            lsd_max_trials = _validate_positive_int(lsd_max_trials, "lsd_max_trials")
+            if osd_method != "lsd_cs":
+                raise ValidationError("lsd_max_trials requires osd_method='lsd_cs'.")
+            if lsd_max_trials > np.iinfo(np.uintp).max:
+                raise ValidationError("lsd_max_trials must fit a platform integer.")
+        if backend == "rust" and osd_method in {"lsd_0", "lsd_cs"}:
+            lsd_kernel = (
+                _rust.tanner_lsd_refine_kernel
+                if osd_method == "lsd_cs" and osd_order_i
+                else _rust.tanner_lsd_kernel
+            )
+            if lsd_kernel() is None:
+                raise BackendError("The requested Rust LSD decoder is unavailable.")
         if isinstance(ms_scaling_factor, bool) or not isinstance(
             ms_scaling_factor, (int, float, np.integer, np.floating)
         ):
@@ -1172,6 +1251,7 @@ class BPOSDDecoder:
         self._ms_scaling_factor: float = ms_scale
         self._error_rate: float = err_p
         self._osd_method: str = osd_method
+        self._lsd_max_trials = lsd_max_trials
         self._backend = backend
         self._workers = thread_limit
         self._relay_memory = None
@@ -1270,6 +1350,7 @@ class BPOSDDecoder:
                     ms_scaling_factor=ms_scale,
                     error_rate=err_p,
                     osd_method=osd_method,
+                    lsd_max_trials=lsd_max_trials,
                     backend=backend,
                     workers=workers,
                     relay_memory=(
@@ -1623,20 +1704,40 @@ class BPOSDDecoder:
         residual = syndrome ^ self._syndrome_fast(baseline)
         order = np.argsort(np.where(baseline, -posterior_llr, posterior_llr), kind="stable")
         budget = resolve_memory_budget_bytes()
-        kernel = _rust.tanner_lsd_kernel() if self.backend == "rust" else None
+        refine_order = min(self._osd_order, self._n) if self._osd_method == "lsd_cs" else 0
+        costs = np.abs(prior_llr) if refine_order else None
+        get_kernel = _rust.tanner_lsd_refine_kernel if refine_order else _rust.tanner_lsd_kernel
+        kernel = get_kernel() if self.backend == "rust" else None
         if kernel is not None:
             flips = _rust.tanner_lsd(
-                kernel, self._check_ptr, self._edge_vars, residual, order, budget
+                kernel,
+                self._check_ptr,
+                self._edge_vars,
+                residual,
+                order,
+                budget,
+                costs=costs,
+                refine_order=refine_order,
+                max_trials=self._lsd_max_trials,
             )
         elif self._backend == "rust":
             raise BackendError("The requested Rust LSD decoder is unavailable.")
         else:
-            flips = _lsd_zero(self._check_ptr, self._edge_vars, residual, order, budget)
+            flips = _lsd_zero(
+                self._check_ptr,
+                self._edge_vars,
+                residual,
+                order,
+                budget,
+                costs=costs,
+                refine_order=refine_order,
+                max_trials=self._lsd_max_trials,
+            )
         correction = baseline ^ flips
         return correction, bool(np.array_equal(self._syndrome_fast(correction), syndrome))
 
     def _postprocess(self, syndrome, prior, posterior):
-        if self._osd_method == "lsd_0":
+        if self._osd_method in {"lsd_0", "lsd_cs"}:
             return self._run_lsd(syndrome, prior, posterior)
         return self._run_osd(syndrome, prior, posterior)
 
@@ -1772,12 +1873,12 @@ class BPOSDDecoder:
             )
 
         osd_corr, satisfied = self._postprocess(syn, prior_llr, posterior)
-        effective_order = self._osd_order if self._osd_method == "osd_cs" else 0
+        effective_order = self._osd_order if self._osd_method in {"osd_cs", "lsd_cs"} else 0
         return BPOSDResult(
             correction=osd_corr,
             converged_bp=False,
-            used_osd=self._osd_method != "lsd_0",
-            used_lsd=self._osd_method == "lsd_0",
+            used_osd=self._osd_method in {"osd_0", "osd_cs"},
+            used_lsd=self._osd_method in {"lsd_0", "lsd_cs"},
             syndrome_satisfied=satisfied,
             iterations=iters,
             osd_order=effective_order,
@@ -1835,7 +1936,7 @@ class BPOSDDecoder:
                 syn_batch[active_indices], prior_llr
             )
             bp_weights = bp_corrs.sum(axis=1)
-            effective_order = self._osd_order if self._osd_method == "osd_cs" else 0
+            effective_order = self._osd_order if self._osd_method in {"osd_cs", "lsd_cs"} else 0
             for local_i, global_i in enumerate(active_indices.tolist()):
                 if bp_convs[local_i]:
                     corr = bp_corrs[local_i]
@@ -1855,8 +1956,8 @@ class BPOSDDecoder:
                     results[global_i] = BPOSDResult(
                         correction=osd_corr,
                         converged_bp=False,
-                        used_osd=self._osd_method != "lsd_0",
-                        used_lsd=self._osd_method == "lsd_0",
+                        used_osd=self._osd_method in {"osd_0", "osd_cs"},
+                        used_lsd=self._osd_method in {"lsd_0", "lsd_cs"},
                         syndrome_satisfied=satisfied,
                         iterations=int(bp_iters[local_i]),
                         osd_order=effective_order,

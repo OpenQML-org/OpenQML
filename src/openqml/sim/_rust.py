@@ -410,11 +410,34 @@ def tanner_lsd_kernel():
     return _entrypoint("openqml_qldpc_lsd", [POINTER(_TannerLsdInput), c_void_p])
 
 
-def tanner_lsd(kernel, offsets, variables, residual, order, budget):
+@lru_cache(maxsize=1)
+def tanner_lsd_refine_kernel():
+    return _entrypoint(
+        "openqml_qldpc_lsd_refine",
+        [POINTER(_TannerLsdInput), c_void_p, c_size_t, c_size_t, c_void_p],
+    )
+
+
+def tanner_lsd(
+    kernel,
+    offsets,
+    variables,
+    residual,
+    order,
+    budget,
+    *,
+    costs=None,
+    refine_order=0,
+    max_trials=None,
+):
     offsets = _native_array(offsets, np.intp)
     variables = _native_array(variables, np.intp)
     residual = _native_array(residual, np.uint8)
     order = _native_array(order, np.intp)
+    if offsets.shape != (residual.size + 1,) or any(
+        a.ndim != 1 for a in (residual, order, variables)
+    ):
+        raise ValidationError("Invalid packed Tanner graph dimensions for LSD.")
     correction = np.zeros(order.size, dtype=np.uint8)
     data = _TannerLsdInput(
         offsets.ctypes.data,
@@ -426,7 +449,21 @@ def tanner_lsd(kernel, offsets, variables, residual, order, budget):
         order.size,
         min(budget, np.iinfo(np.uintp).max),
     )
-    status = kernel(byref(data), correction.ctypes.data)
+    if refine_order:
+        costs = _native_array(costs, np.float64)
+        if costs.shape != order.shape:
+            raise ValidationError("Invalid LSD refinement cost dimensions.")
+        status = kernel(
+            byref(data),
+            costs.ctypes.data,
+            refine_order,
+            0 if max_trials is None else max_trials,
+            correction.ctypes.data,
+        )
+    else:
+        status = kernel(byref(data), correction.ctypes.data)
+    if status == 3:
+        raise ResourceError("Rust LSD refinement trial budget exhausted.")
     if status == 1:
         raise ValidationError("Invalid packed Tanner graph or reliability order for LSD.")
     if status:
