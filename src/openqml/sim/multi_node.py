@@ -9,6 +9,7 @@ from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
+from functools import cached_property
 from itertools import accumulate
 
 import numpy as np
@@ -959,14 +960,28 @@ def _xor_same_node_count(
     return sum(node == rank_nodes[r ^ flip] for r, node in enumerate(rank_nodes))
 
 
+def _xor_exchange_counts(flip, total_ranks, local_rank_bits, rank_nodes, rank_owners):
+    """Directed swaps charged only across distinct physical ranks."""
+    if not flip:
+        return 0, 0
+    same_node = _xor_same_node_count(flip, total_ranks, local_rank_bits, rank_nodes)
+    same_owner = (
+        0
+        if rank_owners is None
+        else sum(owner == rank_owners[r ^ flip] for r, owner in enumerate(rank_owners))
+    )
+    return same_node - same_owner, total_ranks - same_node
+
+
 def _group_exchange_bytes(
     rank_wires: Sequence[int],
     rank_bits: int,
     local_rank_bits: int,
     payload: int,
     rank_nodes: tuple[int, ...] | None,
+    rank_owners: tuple[int, ...] | None = None,
 ) -> tuple[int, int]:
-    """Aggregate directed payload, excluding self transfers."""
+    """Aggregate directed payload, excluding transfers within a physical rank."""
     total_ranks = 1 << rank_bits
     group_size = 1 << len(rank_wires)
     if rank_nodes is None:
@@ -979,7 +994,15 @@ def _group_exchange_bytes(
             key = (rank & ~mask, node)
             counts[key] = counts.get(key, 0) + 1
         inside = sum(count * (count - 1) for count in counts.values())
-    return inside * payload, (total_ranks * (group_size - 1) - inside) * payload
+    within_owner = 0
+    if rank_owners is not None:
+        mask = sum(1 << (rank_bits - 1 - p) for p in rank_wires)
+        owners: dict[tuple[int, int], int] = {}
+        for rank, owner in enumerate(rank_owners):
+            key = (rank & ~mask, owner)
+            owners[key] = owners.get(key, 0) + 1
+        within_owner = sum(count * (count - 1) for count in owners.values())
+    return (inside - within_owner) * payload, (total_ranks * (group_size - 1) - inside) * payload
 
 
 def _rank_reorder_bytes(
@@ -987,6 +1010,7 @@ def _rank_reorder_bytes(
     node_bits: int,
     payload: int,
     rank_nodes: tuple[int, ...] | None,
+    rank_owners: tuple[int, ...] | None = None,
 ) -> tuple[int, int]:
     total_ranks = 1 << len(rank_axes)
     fixed = _fixed_rank_count(rank_axes, len(rank_axes))
@@ -995,6 +1019,11 @@ def _rank_reorder_bytes(
     else:
         same = sum(
             rank_nodes[_rank_remap(rank, rank_axes)] == node for rank, node in enumerate(rank_nodes)
+        )
+    if rank_owners is not None:
+        fixed = sum(
+            rank_owners[_rank_remap(rank, rank_axes)] == owner
+            for rank, owner in enumerate(rank_owners)
         )
     return (same - fixed) * payload, (total_ranks - same) * payload
 
@@ -1007,6 +1036,7 @@ def _permutation_exchange_stats(
     local_rank_bits,
     payload,
     rank_nodes,
+    rank_owners=None,
 ) -> tuple[int, int, int, int]:
     """Model the same exchanges as the rank-local permutation implementation."""
     cur_p2l = sorted(range(len(cur_l2p)), key=cur_l2p.__getitem__)
@@ -1018,14 +1048,19 @@ def _permutation_exchange_stats(
     ib = eb = ir = er = 0
     if changed:
         ib, eb = _group_exchange_bytes(
-            changed, rank_bits, local_rank_bits, payload // (1 << len(changed)), rank_nodes
+            changed,
+            rank_bits,
+            local_rank_bits,
+            payload // (1 << len(changed)),
+            rank_nodes,
+            rank_owners,
         )
         ir, er = int(ib > 0), int(eb > 0)
         for p, q in zip(changed, incoming, strict=True):
             after_rank[p] = q
     rank_axes = [after_rank.index(q) for q in target]
     if rank_axes != list(range(rank_bits)):
-        ib2, eb2 = _rank_reorder_bytes(rank_axes, node_bits, payload, rank_nodes)
+        ib2, eb2 = _rank_reorder_bytes(rank_axes, node_bits, payload, rank_nodes, rank_owners)
         ib, eb = ib + ib2, eb + eb2
         ir, er = ir + int(ib2 > 0), er + int(eb2 > 0)
     return ir, er, ib, eb
@@ -1039,6 +1074,7 @@ def _permute_shards(
     node_bits: int,
     local_rank_bits: int,
     rank_nodes: tuple[int, ...] | None = None,
+    rank_owners: tuple[int, ...] | None = None,
 ) -> tuple[int, int, int, int]:
     """Execute an All-to-All bit permutation across shards from cur_l2p to new_l2p.
 
@@ -1072,7 +1108,14 @@ def _permute_shards(
         shards[r] = permuted[r]
 
     return _permutation_exchange_stats(
-        cur_l2p, new_l2p, rank_bits, node_bits, local_rank_bits, bytes_per_shard, rank_nodes
+        cur_l2p,
+        new_l2p,
+        rank_bits,
+        node_bits,
+        local_rank_bits,
+        bytes_per_shard,
+        rank_nodes,
+        rank_owners,
     )
 
 
@@ -1684,10 +1727,6 @@ class MultiNodeStateSimulator:
         from ..compute.kernel import check_qubit_memory_budget, resolve_memory_budget_bytes
 
         tiled = self.topology.rank_tiles is not None
-        if tiled and not distributed_rank:
-            raise ValidationError(
-                "Unequal rank shards require run_distributed_rank or run_distributed."
-            )
         rank_bits = self.topology.tile_bits
         # Explicit membership drives communication accounting for non-prefix layouts.
         node_bits = self.topology.node_bits or 0
@@ -1702,7 +1741,7 @@ class MultiNodeStateSimulator:
                 f"MultiNodeStateSimulator requires {num_qubits} qubits, exceeding "
                 f"max_qubits={self.topology.max_qubits}."
             )
-        total_ranks = self.topology.total_ranks
+        total_ranks = self.topology.total_ranks if distributed_rank else 1 << rank_bits
         local_qubits = num_qubits - rank_bits
         # The in-process simulator holds all shards; an externally initialized
         # rank holds one shard and its send, receive and permutation workspace.
@@ -1712,7 +1751,7 @@ class MultiNodeStateSimulator:
                 raise ResourceError("No available accelerator memory for distributed execution.")
             device_mb = device_memory_bytes / 2**20
             max_memory_mb = device_mb if max_memory_mb is None else min(max_memory_mb, device_mb)
-        if tiled:
+        if tiled and distributed_rank:
             count = (
                 self.topology.rank_tiles[rank]
                 if rank is not None
@@ -1727,6 +1766,14 @@ class MultiNodeStateSimulator:
                     "Distributed tile workspace exceeds the per-rank memory budget."
                 )
             return node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits
+        if tiled:
+            # In-process execution owns all logical tiles plus ownership
+            # tables. Admission cannot use just the largest physical shard.
+            budget = resolve_memory_budget_bytes(max_memory_mb)
+            metadata = 512 * total_ranks
+            unit = 4 * np.dtype(self.topology.dtype).itemsize
+            if metadata >= budget or num_qubits >= ((budget - metadata) // unit).bit_length():
+                raise ResourceError("In-process tile workspace exceeds the memory budget.")
         check_qubit_memory_budget(
             local_qubits if distributed_rank else num_qubits,
             exponent_scale=1,
@@ -1738,6 +1785,24 @@ class MultiNodeStateSimulator:
             else "MultiNodeStateSimulator statevector",
         )
         return node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits
+
+    @cached_property
+    def _tile_placement(self):
+        """Node and physical rank of each logical tile for the in-process engine."""
+        if self.topology.rank_tiles is None:
+            return self.topology.rank_nodes, None
+        nodes = self.topology.rank_nodes
+        if nodes is None:
+            nodes = tuple(
+                r // self.topology.ranks_per_node for r in range(self.topology.total_ranks)
+            )
+        owners = tuple(
+            rank for rank, count in enumerate(self.topology.rank_tile_counts) for _ in range(count)
+        )
+        return tuple(nodes[rank] for rank in owners), owners
+
+    def _physical_state_bytes(self, tile_bytes):
+        return tuple(tile_bytes * count for count in self.topology.rank_tile_counts)
 
     def _init_shards(self, total_ranks: int, local_dim: int) -> list[np.ndarray]:
         dt = np.dtype(self.topology.dtype)
@@ -1774,7 +1839,7 @@ class MultiNodeStateSimulator:
 
         rank_wires = tuple(sorted(p for p in phys_wires if p < rank_bits))
         ib, eb = _group_exchange_bytes(
-            rank_wires, rank_bits, local_rank_bits, shards[0].nbytes, self.topology.rank_nodes
+            rank_wires, rank_bits, local_rank_bits, shards[0].nbytes, *self._tile_placement
         )
         return int(ib > 0), int(eb > 0), ib, eb
 
@@ -1810,7 +1875,7 @@ class MultiNodeStateSimulator:
         mat = _gate_matrix(op.name, [p.evaluate(resolved) for p in op.params], self._ops, op.matrix)
         return mat.astype(dt, copy=False) if mat.dtype != dt else mat
 
-    def run_shards(
+    def _run_tiles(
         self,
         circuit: Circuit,
         bindings: Mapping[str, object] | None = None,
@@ -1896,7 +1961,7 @@ class MultiNodeStateSimulator:
                         n,
                         node_bits,
                         local_rank_bits,
-                        self.topology.rank_nodes,
+                        *self._tile_placement,
                     )
                     shard_mat = _shards_as_matrix(shards)
                     intra_rounds += ir
@@ -1915,7 +1980,7 @@ class MultiNodeStateSimulator:
             shard_mat = _apply_gate_to_matrix(shard_mat, matrix, phys_wires, n, ops)
             rank_wires = tuple(sorted(p for p in phys_wires if p < rank_bits))
             ib, eb = _group_exchange_bytes(
-                rank_wires, rank_bits, local_rank_bits, bytes_per_shard, self.topology.rank_nodes
+                rank_wires, rank_bits, local_rank_bits, bytes_per_shard, *self._tile_placement
             )
             intra_rounds += int(ib > 0)
             inter_rounds += int(eb > 0)
@@ -1935,7 +2000,7 @@ class MultiNodeStateSimulator:
                 n,
                 node_bits,
                 local_rank_bits,
-                self.topology.rank_nodes,
+                *self._tile_placement,
             )
             shard_mat = _shards_as_matrix(shards)
             intra_rounds += ir
@@ -1961,14 +2026,37 @@ class MultiNodeStateSimulator:
             n_qubits=n,
             n_nodes=self.topology.n_nodes,
             ranks_per_node=self.topology.ranks_per_node,
-            total_ranks=total_ranks,
+            total_ranks=self.topology.total_ranks,
             node_rank_counts=self.topology.node_rank_counts,
             exchange_stats=stats,
-            memory_per_rank_bytes=shards[0].nbytes,
-            rank_state_bytes=(shards[0].nbytes,) * total_ranks,
+            memory_per_rank_bytes=shards[0].nbytes * self.topology.rank_tile_counts[0],
+            rank_state_bytes=self._physical_state_bytes(shards[0].nbytes),
         )
         self.last_report = report
         return shards, report, cur_l2p
+
+    def run_shards(
+        self,
+        circuit: Circuit,
+        bindings: Mapping[str, object] | None = None,
+        *,
+        restore_order: bool = True,
+    ) -> tuple[list[np.ndarray], MultiNodeSimReport, list[int]]:
+        """Return contiguous physical-rank shards, including unequal tile allocations."""
+        tiles, report, order = self._run_tiles(circuit, bindings, restore_order=restore_order)
+        if self.topology.rank_tiles is None:
+            return tiles, report, order
+        backing = _shards_as_matrix(tiles).reshape(-1)
+        dim = tiles[0].size
+        offsets = self.topology.tile_offsets
+        return (
+            [
+                backing[lo * dim : hi * dim]
+                for lo, hi in zip(offsets[:-1], offsets[1:], strict=True)
+            ],
+            report,
+            order,
+        )
 
     def simulate(
         self,
@@ -1976,7 +2064,7 @@ class MultiNodeStateSimulator:
         bindings: Mapping[str, object] | None = None,
     ) -> MultiNodeSimReport:
         """Simulate the circuit and return MultiNodeSimReport."""
-        _, report, _ = self.run_shards(circuit, bindings, restore_order=True)
+        _, report, _ = self._run_tiles(circuit, bindings, restore_order=True)
         return report
 
     def statevector(
@@ -1985,7 +2073,7 @@ class MultiNodeStateSimulator:
         bindings: Mapping[str, object] | None = None,
     ) -> np.ndarray:
         """Simulate circuit across multi-node shards and reconstruct full statevector."""
-        shards, _, _ = self.run_shards(circuit, bindings, restore_order=True)
+        shards, _, _ = self._run_tiles(circuit, bindings, restore_order=True)
         return _shards_as_matrix(shards).reshape(-1)
 
     def _expectation_from_shards(
@@ -2078,13 +2166,13 @@ class MultiNodeStateSimulator:
                     )
                 total += coeff * val
             else:
-                same = _xor_same_node_count(
-                    rank_flip, total_ranks, local_rank_bits, self.topology.rank_nodes
+                intra, inter = _xor_exchange_counts(
+                    rank_flip, total_ranks, local_rank_bits, *self._tile_placement
                 )
-                intra_rounds += int(same > 0)
-                inter_rounds += int(same < total_ranks)
-                intra_bytes += same * bytes_per_shard
-                inter_bytes += (total_ranks - same) * bytes_per_shard
+                intra_rounds += int(intra > 0)
+                inter_rounds += int(inter > 0)
+                intra_bytes += intra * bytes_per_shard
+                inter_bytes += inter * bytes_per_shard
                 total += coeff * _expectation_cross_rank(
                     shard_mat, rank_phases, rank_flip, local_pauli, local_qubits
                 )
@@ -2119,7 +2207,7 @@ class MultiNodeStateSimulator:
         bindings: Mapping[str, object] | None = None,
     ) -> float:
         """Compute <psi|O|psi> across multi-node shards."""
-        shards, report, cur_l2p = self.run_shards(circuit, bindings, restore_order=False)
+        shards, report, cur_l2p = self._run_tiles(circuit, bindings, restore_order=False)
         val, ir, nr, ib, nb = self._expectation_from_shards(
             shards, observable, circuit.num_qubits, cur_l2p
         )
@@ -2133,7 +2221,7 @@ class MultiNodeStateSimulator:
         bindings: Mapping[str, object] | None = None,
     ) -> np.ndarray:
         """Compute expectations for multiple observables from one multi-node run."""
-        shards, report, cur_l2p = self.run_shards(circuit, bindings, restore_order=False)
+        shards, report, cur_l2p = self._run_tiles(circuit, bindings, restore_order=False)
         shard_mat = _shards_as_matrix(shards)
         probs_cache: dict[str, np.ndarray] = {}
         results = np.empty(len(observables), dtype=np.float64)
@@ -2306,7 +2394,7 @@ class MultiNodeStateSimulator:
             if not np.any(values[b] != 0.0):
                 continue
             row_bindings = {name: float(col[b]) for name, col in columns.items()}
-            shards, _, _ = self.run_shards(circuit, row_bindings, restore_order=True)
+            shards, _, _ = self._run_tiles(circuit, row_bindings, restore_order=True)
             costate_shards = self._costate_shards(shards, obs, values[b], n)
 
             for op, angles in rev_ops_derivs:
@@ -2372,10 +2460,10 @@ class MultiNodeStateSimulator:
             self._validate_circuit_width(n)
         )
         if len(sub) == 0 or len(sub) == n:
-            self.run_shards(circuit, bindings, restore_order=False)
+            self._run_tiles(circuit, bindings, restore_order=False)
             return 0.0
 
-        shards, _, cur_l2p = self.run_shards(circuit, bindings, restore_order=False)
+        shards, _, cur_l2p = self._run_tiles(circuit, bindings, restore_order=False)
 
         if len(sub) <= n // 2:
             target_logical = sub
@@ -2444,7 +2532,7 @@ class MultiNodeStateSimulator:
         if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
             raise ValidationError("seed must be an integer or None.")
 
-        shards, report, _ = self.run_shards(circuit, bindings, restore_order=True)
+        shards, report, _ = self._run_tiles(circuit, bindings, restore_order=True)
         n = circuit.num_qubits
         _, _, _, total_ranks, local_qubits = self._validate_circuit_width(n)
         local_dim = 1 << local_qubits
@@ -2490,7 +2578,7 @@ class MultiNodeStateSimulator:
         fmt = f"0{n}b"
         result = {format(int(idx), fmt): int(cnt) for idx, cnt in zip(uniq, counts, strict=True)}
 
-        intra = total_ranks - self.topology.n_nodes
+        intra = self.topology.total_ranks - self.topology.n_nodes
         inter = self.topology.n_nodes - 1
         self._merge_readout_stats(report, int(intra > 0), int(inter > 0), intra * 8, inter * 8)
         return result
@@ -2511,10 +2599,10 @@ class MultiNodeStateSimulator:
                 f"Circuit widths must match ({circuit_a.num_qubits} != {circuit_b.num_qubits})."
             )
         n = circuit_a.num_qubits
-        _, _, _, total_ranks, _ = self._validate_circuit_width(n)
+        self._validate_circuit_width(n)
 
-        shards_a, report_a, _ = self.run_shards(circuit_a, bindings_a, restore_order=True)
-        shards_b, report_b, _ = self.run_shards(circuit_b, bindings_b, restore_order=True)
+        shards_a, report_a, _ = self._run_tiles(circuit_a, bindings_a, restore_order=True)
+        shards_b, report_b, _ = self._run_tiles(circuit_b, bindings_b, restore_order=True)
 
         mat_a = _shards_as_matrix(shards_a)
         mat_b = _shards_as_matrix(shards_b)
@@ -2525,7 +2613,7 @@ class MultiNodeStateSimulator:
         )
 
         es_b = report_b.exchange_stats
-        intra = total_ranks - self.topology.n_nodes
+        intra = self.topology.total_ranks - self.topology.n_nodes
         inter = self.topology.n_nodes - 1
         extra_ir = es_b.intra_node_rounds + int(intra > 0)
         extra_nr = es_b.inter_node_rounds + int(inter > 0)
@@ -2628,7 +2716,7 @@ class MultiNodeStateSimulator:
         local_dim = 1 << local_qubits
 
         if initial_circuit is not None:
-            shards, init_report, _ = self.run_shards(initial_circuit, restore_order=True)
+            shards, init_report, _ = self._run_tiles(initial_circuit, restore_order=True)
             es0 = init_report.exchange_stats
             intra_rounds = es0.intra_node_rounds
             inter_rounds = es0.inter_node_rounds
@@ -2670,8 +2758,8 @@ class MultiNodeStateSimulator:
                 (
                     coeff_val,
                     rank_flip,
-                    _xor_same_node_count(
-                        rank_flip, total_ranks, local_rank_bits, self.topology.rank_nodes
+                    _xor_exchange_counts(
+                        rank_flip, total_ranks, local_rank_bits, *self._tile_placement
                     ),
                     phases,
                     partner_idx,
@@ -2685,7 +2773,7 @@ class MultiNodeStateSimulator:
         def _apply_pauli_exp(
             coeff_val: float,
             rank_flip: int,
-            same_node_ranks: int,
+            exchange_counts: tuple[int, int],
             phases: np.ndarray,
             partner_idx: np.ndarray | None,
             non_i: tuple[tuple[int, str], ...],
@@ -2762,10 +2850,11 @@ class MultiNodeStateSimulator:
                 shard_mat = c * shard_mat + (neg_is * phases)[:, None] * p_ket
                 return
 
-            intra_rounds += int(same_node_ranks > 0)
-            inter_rounds += int(same_node_ranks < total_ranks)
-            intra_bytes += same_node_ranks * bytes_per_shard
-            inter_bytes += (total_ranks - same_node_ranks) * bytes_per_shard
+            intra, inter = exchange_counts
+            intra_rounds += int(intra > 0)
+            inter_rounds += int(inter > 0)
+            intra_bytes += intra * bytes_per_shard
+            inter_bytes += inter * bytes_per_shard
 
             p_src = shard_mat[partner_idx]
             if src_idx is None and local_phase is None:
@@ -2815,11 +2904,11 @@ class MultiNodeStateSimulator:
             n_qubits=n,
             n_nodes=self.topology.n_nodes,
             ranks_per_node=self.topology.ranks_per_node,
-            total_ranks=total_ranks,
+            total_ranks=self.topology.total_ranks,
             node_rank_counts=self.topology.node_rank_counts,
             exchange_stats=stats,
-            memory_per_rank_bytes=bytes_per_shard,
-            rank_state_bytes=(bytes_per_shard,) * total_ranks,
+            memory_per_rank_bytes=bytes_per_shard * self.topology.rank_tile_counts[0],
+            rank_state_bytes=self._physical_state_bytes(bytes_per_shard),
         )
         self.last_report = report
         return shard_mat.reshape(-1), report

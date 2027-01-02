@@ -128,6 +128,21 @@ This diagnostic does not assert that a single unknown quantum weight can
 be reused without loss, or that the channel preserves arbitrary compact
 group symmetries (arXiv:2612.30114).
 
+### Sampling the stabilizer Rényi entropy of an MPS
+
+The exact `audit_quantum_magic` uses a four-replica transfer environment,
+which can grow as the eighth power of bond dimension. For larger pure MPS
+weights, `estimate_m2_mps(state, shots=..., seed=..., max_memory_mb=...)`
+constructs a right-canonical Pauli-amplitude tensor train with squared
+virtual bond dimensions. It independently samples Pauli words according
+to their squared normalized expectations and estimates the normalized
+fourth moment. The returned entropy and fixed-sample confidence interval
+do not require a dense statevector or the four-replica environment.
+The entropy estimate itself is not unbiased, and relative accuracy can
+still require exponentially many draws for extensive magic. The interval
+covers sampling uncertainty only, not floating-point or prior truncation
+errors. Exact and approximate APIs remain distinct.
+
 ## Train on your own data
 
 Use the installed CLI with your own paths, field names, memory dimension and iteration budget. The shell variables below represent values you supply. Run `python -m openqml quantumai train --help` to see the arguments.

@@ -140,6 +140,33 @@ In the `portfolio` planner, each binary contraction tree has two child evaluatio
 
 Under memory pressure, the planner scores candidate binary slices against the full live schedule. Among candidates that fit the memory limit, it selects the lowest arithmetic cost; if none fit, it selects the lowest estimated peak. All slice assignments contribute to the final result. See [Pfeifer, Haegeman and Verstraete, Physical Review E](https://doi.org/10.1103/PhysRevE.90.033315).
 
+### Graph PEPS states
+
+`PEPSState` stores a pure state on an arbitrary undirected bond graph.
+The physical axis comes first in each core, followed by virtual axes in
+increasing neighbor order. It accepts heterogeneous local dimensions and
+supports one- and two-site operators; a nonlocal gate may create a new
+virtual edge rather than move qubits along a chain. A rectangular lattice
+is available as a convenience constructor.
+
+```python
+from openqml import Circuit, PEPSState
+
+state = PEPSState.rectangular(2, 3, [1, 0], max_memory_mb=64)
+circuit = Circuit(6).h(0).cx(0, 3).cx(3, 5)
+state = state.evolve(circuit)
+value = state.expectation("ZIIZIZ")
+```
+
+`amplitude`, `norm_squared`, `expectation_product` and `expectation`
+contract the graph through the tensor-network path optimizer and memory
+slicing. Exact contraction remains potentially exponential on loopy,
+high-entanglement graphs. An optional bond cap truncates each local SVD;
+the reported discarded squared singular norm is gauge-dependent, not a
+global fidelity bound. This implementation uses host tensors, not a
+belief-propagation environment or a GPU-resident PEPS engine. Decompose
+gates of arity greater than two before circuit evolution.
+
 ## CPU statevector kernels and compilation
 
 One-wire and adjacent two-wire gates execute through tensor views and batched GEMMs. Separated two-wire pairs use four input views and one reusable quarter-state product buffer without gathering indexed state copies. Larger local matrices use a bounded tiled path. Precomputed byte limits remove repeated MiB conversions from the hot admission path while keeping validation active.
@@ -379,10 +406,15 @@ weights from device names. The circuit must have at least `tile_bits` qubits.
 `total_rank_bits` is `None` for tiled layouts. Equal binary layouts retain the
 original one-shard-per-rank path. `rank_state_bytes` reports the state allocation
 across ranks, while `memory_per_rank_bytes` describes the calling rank (rank
-zero in the local convenience launcher). For unequal shards, use
-`run_distributed_rank`, `expectation_distributed_rank` or `run_distributed`.
-The in-process NumPy shard simulator and its differentiation methods still
-require equal binary shards.
+zero in the local convenience launcher or the in-process simulator).
+`run_shards` also supports unequal physical shards in one process, returning
+contiguous rank-owned slices in rank order. Statevector, expectation, sampling,
+Trotter, fidelity, entropy and adjoint VJP calculations use equal logical
+tiles internally. Communication estimates exclude transfers between tiles
+owned by the same process. Real rank-local execution remains available via
+`run_distributed_rank`, `expectation_distributed_rank` and `run_distributed`.
+These interfaces require an intact process group; they do not implement
+fault-tolerant job recovery.
 
 Enable `overlap_communication=True` in the topology on every rank to
 pipeline rank-local gate contraction. The default remains serial.

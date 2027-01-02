@@ -157,6 +157,135 @@ def _exact_m2_mps(state: TensorTrainState, budget: int) -> float:
     return max(0.0, -(log_scale + math.log(value)) / math.log(2))
 
 
+@dataclass(frozen=True, slots=True)
+class MagicEstimateResult:
+    """Pure-state M2 estimate with a fixed-sample confidence interval.
+
+    The Pauli fourth moment is estimated without bias; its logarithm need
+    not be unbiased. The statistical interval excludes numerical and
+    pre-existing MPS truncation errors.
+    """
+
+    num_qubits: int
+    shots: int
+    m2_sre: float
+    m2_lower: float
+    m2_upper: float
+    confidence: float
+    log_mean_pauli_fourth_moment: float
+
+
+def _pauli_amplitude_cores(state, budget):
+    # Hilbert-Schmidt normalized Pauli coefficients form a pure TT with
+    # local dimension 4 and squared virtual bonds, not fourth-power bonds.
+    sizes = [64 * a.shape[0] ** 2 * a.shape[2] ** 2 for a in state.cores]
+    input_bytes = state_bytes(state.cores)
+    require_bytes(
+        3 * input_bytes + 3 * sum(sizes) + 12 * max(sizes) + 1024 * state.n_sites,
+        budget,
+        "Pauli-amplitude canonicalization",
+    )
+    normalized = MPSTrajectory(state.n_sites, budget, initial=state).sites
+    paulis = (
+        np.eye(2, dtype=np.complex128),
+        np.array([[0, 1], [1, 0]], dtype=np.complex128),
+        np.array([[0, -1j], [1j, 0]], dtype=np.complex128),
+        np.diag([1.0, -1.0]),
+    )
+    cores = []
+    for a in normalized:
+        left, _, right = a.shape
+        core = np.empty((left**2, 4, right**2), dtype=np.complex128)
+        conjugate = a.conj()
+        for i, pauli in enumerate(paulis):
+            core[:, i, :] = np.einsum(
+                "lpr,mqs,qp->lmrs", a, conjugate, pauli, optimize=True
+            ).reshape(left**2, right**2) / math.sqrt(2.0)
+        cores.append(core)
+    del normalized
+    return TensorTrainState(cores).canonicalize().cores
+
+
+def estimate_m2_mps(
+    state: TensorTrainState,
+    *,
+    shots: int,
+    seed: int | None = None,
+    confidence: float = 0.95,
+    max_memory_mb: float | None = None,
+) -> MagicEstimateResult:
+    """Sample the Pauli distribution p(P) = |<P>|² / 2**n of a pure MPS.
+
+    The sampled variable |<P>|² lies in [0, 1], with mean equal to the
+    normalized fourth moment 2**(-M2). A right-canonical Pauli-amplitude
+    tensor train gives independent draws with log probabilities. Its
+    storage is O(sum_i chi_left² * chi_right²), rather than the chi**8
+    four-copy transfer environment of the exact contraction.
+
+    Hoeffding's fixed-sample interval can be very broad for extensive
+    magic; the number of shots needed for useful relative precision may
+    still grow exponentially. This function does not change the exact
+    semantics of audit_quantum_magic or accept mixed-state purifications.
+    """
+    if not isinstance(state, TensorTrainState) or any(d != 2 for d in state.phys_dims):
+        raise ValidationError("Magic estimation requires a pure qubit TensorTrainState.")
+    shots = integer(shots, "shots", 1)
+    confidence = float(confidence)
+    if not math.isfinite(confidence) or not 0.0 < confidence < 1.0:
+        raise ValidationError("confidence must be strictly between zero and one.")
+    budget = budget_bytes(max_memory_mb)
+    cores = _pauli_amplitude_cores(state, budget)
+    n = state.n_sites
+    rank = max(max(a.shape[0], a.shape[2]) for a in cores)
+    per_shot = 256 * rank + 256
+    available = budget - state_bytes(state.cores) - state_bytes(cores) - 512 * n
+    if available < per_shot:
+        raise ResourceError("Pauli-amplitude sampling workspace exceeds memory.")
+    capacity = min(shots, available // per_shot)
+    rng = np.random.default_rng(seed)
+    # Normalize the first boundary to suppress floating-point scale drift.
+    norm = float(np.linalg.norm(cores[0]))
+    if not math.isfinite(norm) or norm <= 0:
+        raise NumericalError("Invalid Pauli-amplitude normalization.")
+    cores[0] /= norm
+    log_sum = -math.inf
+    n_log2 = n * math.log(2.0)
+    for start in range(0, shots, capacity):
+        size = min(capacity, shots - start)
+        prefix = np.ones((size, 1), dtype=np.complex128)
+        log_p = np.zeros(size)
+        rows = np.arange(size)
+        for a in cores:
+            candidates = (prefix @ a.reshape(a.shape[0], -1)).reshape(size, 4, a.shape[2])
+            probs = np.sum(np.abs(candidates) ** 2, axis=2)
+            total = probs.sum(axis=1)
+            if not np.all(np.isfinite(total) & (total > 0)):
+                raise NumericalError("Invalid conditional Pauli probability.")
+            cdf = np.cumsum(probs, axis=1)
+            draw = np.minimum(rng.random(size) * total, np.nextafter(total, 0.0))
+            index = np.sum(draw[:, None] >= cdf, axis=1)
+            selected = probs[rows, index]
+            if not np.all(selected > 0):
+                raise NumericalError("Selected a zero-probability Pauli component.")
+            log_p += np.log(selected) - np.log(total)
+            prefix = candidates[rows, index] / np.sqrt(selected[:, None])
+        # Recover |<P>|² from its normalized Born probability in log space.
+        # Overshoots above one can only arise from floating-point roundoff.
+        log_values = np.minimum(log_p + n_log2, 0.0)
+        log_sum = float(np.logaddexp(log_sum, np.logaddexp.reduce(log_values)))
+    log_mean = min(0.0, log_sum - math.log(shots))
+    mean = math.exp(log_mean)
+    radius = math.sqrt((math.log(2.0) - math.log1p(-confidence)) / (2.0 * shots))
+    lo, hi = max(0.0, mean - radius), min(1.0, mean + radius)
+    log2 = math.log(2.0)
+    # The identity Pauli term alone implies M2 <= n.
+    lower = min(float(n), max(0.0, -math.log(hi) / log2))
+    upper = float(n) if lo == 0 else min(float(n), -math.log(lo) / log2)
+    return MagicEstimateResult(
+        n, shots, min(float(n), -log_mean / log2), lower, upper, confidence, log_mean
+    )
+
+
 def audit_quantum_magic(
     state_or_rho: np.ndarray | TensorTrainState,
     *,

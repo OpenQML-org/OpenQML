@@ -252,7 +252,9 @@ from .knowledge_sheaf_rag import sheaf_coboundary_energy as sheaf_coboundary_ene
 from .lpdo import LPDOState as LPDOState
 from .magic_reservoir import FeedbackQRCAndTDQELM as FeedbackQRCAndTDQELM
 from .magic_reservoir import MagicAuditResult as MagicAuditResult
+from .magic_reservoir import MagicEstimateResult as MagicEstimateResult
 from .magic_reservoir import audit_quantum_magic as audit_quantum_magic
+from .magic_reservoir import estimate_m2_mps as estimate_m2_mps
 from .magic_reservoir import exact_m2_mixed_fwht as exact_m2_mixed_fwht
 from .magic_reservoir import exact_m2_pure_fwht as exact_m2_pure_fwht
 from .magic_reservoir import pauli_operator_complexity as pauli_operator_complexity

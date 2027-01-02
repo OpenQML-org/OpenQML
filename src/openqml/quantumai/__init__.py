@@ -260,6 +260,8 @@ _EXPORTS: dict[str, str] = {
     "LudersUpdateResult": "quantum_logic_reasoning",
     "magic_sparsity_penalty": "bures_qfim_eftqc",
     "MagicAuditResult": "magic_reservoir",
+    "MagicEstimateResult": "magic_reservoir",
+    "estimate_m2_mps": "magic_reservoir",
     "MagicWignerCognitionEngine": "magic_wigner_cognition",
     "MagicWignerResult": "magic_wigner_cognition",
     "MagnusLieTextEncoder": "quantum_apex_autonomous",

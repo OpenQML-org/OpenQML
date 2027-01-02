@@ -790,8 +790,10 @@ def test_distributed_rank_topology_tile_contract():
 
     weighted = NodeTopologyConfig(n_nodes=3, rank_tiles=(1, 2, 5), max_memory_mb=1)
     sim = MultiNodeStateSimulator(weighted)
-    with pytest.raises(ValidationError, match="Unequal rank shards"):
-        sim.statevector(Circuit(3))
+    shards, report, _ = sim.run_shards(Circuit(3))
+    assert [shard.size for shard in shards] == [1, 2, 5]
+    assert report.rank_state_bytes == (16, 32, 80)
+    np.testing.assert_array_equal(sim.statevector(Circuit(3)), np.eye(1, 8)[0])
     with pytest.raises(ValidationError, match="tile bits"):
         sim._validate_circuit_width(2, distributed_rank=True)
     # Same circuit, but the larger shard does not fit the smaller memory budget.

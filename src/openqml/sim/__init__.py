@@ -84,6 +84,7 @@ _EXPORTS = {
     "ContractionPlan": (".tensor_net", "ContractionPlan"),
     "TensorNetworkReport": (".tensor_net", "TensorNetworkReport"),
     "TensorNetworkSimulator": (".tensor_net", "TensorNetworkSimulator"),
+    "PEPSState": (".peps", "PEPSState"),
     "DistributedStateConfig": (".distributed_state", "DistributedStateConfig"),
     "DistributedSimReport": (".distributed_state", "DistributedSimReport"),
     "DistributedStateSimulator": (".distributed_state", "DistributedStateSimulator"),
