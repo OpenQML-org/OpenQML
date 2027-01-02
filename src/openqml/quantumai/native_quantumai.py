@@ -54,6 +54,7 @@ from ._state_workspace import (
 
 if TYPE_CHECKING:
     from ..sim.tensor_train import TensorTrainState
+    from .momentum_qfi import MomentumQFIResult
 
 _TOKEN_RE = re.compile(
     r"[\u3400-\u9fff\u3040-\u30ff]|(?:(?![\u3400-\u9fff\u3040-\u30ff])\w)+|[^\w\s]"
@@ -225,6 +226,36 @@ class QuantumWeightState:
 
     def norm_squared(self) -> float:
         return float(np.real(mps_inner_product(self.sites, self.sites)))
+
+    def momentum_qfi_spectrum(
+        self,
+        generators: np.ndarray | Sequence[np.ndarray],
+        *,
+        modes: Sequence[int] | None = None,
+        max_memory_mb: float | None = None,
+        factorization_device: str = "cpu",
+    ) -> MomentumQFIResult:
+        """Inspect spatial quantum information in this learned pure-state weight.
+
+        The diagnostic neither modifies the learned tensors nor expands their
+        Hilbert space. Contiguous weight buffers are shared with the simulator
+        for the duration of the contraction.
+        """
+        from ..sim.tensor_train import TensorTrainState
+        from .momentum_qfi import momentum_qfi_spectrum
+
+        budget = budget_bytes(max_memory_mb)
+        extra = 256 * len(self.sites) + sum(
+            site.nbytes for site in self.sites if not site.flags.c_contiguous
+        )
+        require_bytes(state_bytes(self.sites) + extra, budget, "Weight momentum QFI")
+        return momentum_qfi_spectrum(
+            TensorTrainState(self.sites),
+            generators,
+            modes=modes,
+            max_memory_mb=(budget - extra) / (1024**2),
+            factorization_device=factorization_device,
+        )
 
     def to_mps(self, *, max_memory_mb=None) -> TensorTrainState:
         """Copy the learned weight into the simulator's tensor-train representation."""

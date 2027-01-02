@@ -57,6 +57,7 @@ from .bures_qfim_eftqc import estimate_eftqc_resources as estimate_eftqc_resourc
 from .bures_qfim_eftqc import magic_sparsity_penalty as magic_sparsity_penalty
 from .channel_learner import ChannelFitReport as ChannelFitReport
 from .channel_learner import QuantumChannelLearner as QuantumChannelLearner
+from .channel_program import DephasingCovarianceReport as DephasingCovarianceReport
 from .channel_program import QuantumChannelFitReport as QuantumChannelFitReport
 from .channel_program import QuantumChannelProgram as QuantumChannelProgram
 from .channel_program import QuantumChannelStep as QuantumChannelStep
@@ -272,6 +273,10 @@ from .mera_pt_symmetry import skew_hermitian_unitary as skew_hermitian_unitary
 from .mipt_critical_cognition import MIPTCriticalCognitionEngine as MIPTCriticalCognitionEngine
 from .mipt_critical_cognition import MIPTCriticalResult as MIPTCriticalResult
 from .mipt_critical_cognition import MIPTStudy as MIPTStudy
+from .momentum_qfi import KProducibleFidelityBound as KProducibleFidelityBound
+from .momentum_qfi import MomentumQFIResult as MomentumQFIResult
+from .momentum_qfi import momentum_qfi_from_local_qfim as momentum_qfi_from_local_qfim
+from .momentum_qfi import momentum_qfi_spectrum as momentum_qfi_spectrum
 from .native_quantumai import NativeQuantumAIConfig as NativeQuantumAIConfig
 from .native_quantumai import NativeQuantumPrediction as NativeQuantumPrediction
 from .native_quantumai import NativeQuantumStateAI as NativeQuantumStateAI

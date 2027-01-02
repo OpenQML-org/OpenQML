@@ -34,6 +34,34 @@ class QuantumChannelFitReport:
 
 
 @dataclass(frozen=True, slots=True)
+class DephasingCovarianceReport:
+    """One stage's computational-basis coherence/population conversion."""
+
+    stage: int
+    inputs: tuple[str, ...]
+    outputs: tuple[str, ...]
+    coherence_to_population: float
+    population_to_coherence: float
+    atol: float
+
+    @property
+    def residual(self) -> float:
+        """Frobenius norm of E composed with dephasing minus the reverse."""
+        return math.hypot(self.coherence_to_population, self.population_to_coherence)
+
+    @property
+    def is_covariant(self) -> bool:
+        return self.residual <= self.atol
+
+
+def _off_diagonal_gram_squared(vectors):
+    # Rows index Kraus operators; columns index one basis axis.
+    gram = vectors.T @ vectors.conj()
+    np.fill_diagonal(gram, 0.0)
+    return float(np.vdot(gram, gram).real)
+
+
+@dataclass(frozen=True, slots=True)
 class QuantumChannelStep:
     """Consume ordered quantum registers and produce new ordered registers.
 
@@ -244,6 +272,55 @@ class QuantumChannelProgram:
     @property
     def output_dim(self) -> int:
         return self._output_dim
+
+    def audit_dephasing_covariance(
+        self, *, atol: float = 1e-9, max_memory_mb: float | None = None
+    ) -> tuple[DephasingCovarianceReport, ...]:
+        """Check E Δ_in = Δ_out E independently at each local CPTP stage.
+
+        Δ is complete dephasing in the declared computational register
+        basis. Report the Hilbert-Schmidt superoperator residual, not a
+        diamond distance. This avoids assembling a global process matrix
+        or Choi matrix and supports rectangular Kraus operators. Individual
+        stage failure need not imply failure of the composed process, and
+        passing does not certify coherent single-copy weight reuse or
+        covariance under another symmetry (arXiv:2612.30114).
+        """
+        atol = float(atol)
+        if not math.isfinite(atol) or atol < 0:
+            raise ValidationError("atol must be finite and nonnegative.")
+        budget = min(self._budget, budget_bytes(max_memory_mb))
+        require_bytes(
+            self._operator_bytes + 512 * len(self._nodes), budget, "Dephasing covariance audit"
+        )
+        reports = []
+        for stage, node in enumerate(self._nodes):
+            rank, dout, din = node.operators.shape
+            d = max(din, dout)
+            require_bytes(
+                self._operator_bytes + 512 * len(self._nodes) + 64 * (d * d + rank * d),
+                budget,
+                "Local dephasing covariance audit",
+            )
+            # E_{aa,ij}, i != j: coherence converted to populations.
+            incoming = math.fsum(
+                _off_diagonal_gram_squared(node.operators[:, a, :]) for a in range(dout)
+            )
+            # E_{ab,ii}, a != b: populations converted to coherence.
+            outgoing = math.fsum(
+                _off_diagonal_gram_squared(node.operators[:, :, i]) for i in range(din)
+            )
+            reports.append(
+                DephasingCovarianceReport(
+                    stage,
+                    tuple(name for name, _ in node.selected),
+                    tuple(name for name, _ in node.produced),
+                    math.sqrt(incoming),
+                    math.sqrt(outgoing),
+                    atol,
+                )
+            )
+        return tuple(reports)
 
     def _workspace(self, batch):
         # Storage grows with the sum of local Kraus ranks, not their product.

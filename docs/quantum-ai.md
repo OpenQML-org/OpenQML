@@ -80,6 +80,54 @@ count grows; supply `twist_angles` to select a specific grid. The explicit
 matrix properties `Jx`, `Jy`, and `Jz` remain available on demand when
 their allocation fits the budget.
 
+### Momentum-resolved QFI and quantum-state weights
+
+`momentum_qfi_spectrum` computes local-generator QFI on an MPS using a
+bond-two Fourier MPO and the existing streamed centered-moment contraction.
+It accepts a broadcast Hermitian generator or one local matrix per site,
+including different site dimensions. Choose integer Fourier modes in
+`range(n_sites)` to avoid unnecessary contractions. Opposite modes share
+a contraction; evaluating the entire spectrum still requires work quadratic
+in the site count at fixed tensor ranks.
+
+```python
+def inspect_weights(model, generators, modes, k, *, max_memory_mb=None):
+    results = {}
+    for weight in model.weight_states:
+        spectrum = weight.momentum_qfi_spectrum(
+            generators, modes=modes, max_memory_mb=max_memory_mb
+        )
+        results[weight.label] = spectrum.k_producible_bound(k)
+    return results
+```
+
+This also works on the pure quantum-state weights of the sequence and
+transduction models through their individual `weight_state` properties.
+The bound is on fidelity to mixtures of states that factor over blocks of
+at most `k` sites, using the discrete Fourier basis and the maximum local
+generator spectral width (arXiv:2612.40099). It is not a fidelity bound for
+an arbitrary MPS of bond dimension `k`, nor does it account for shot noise
+or errors from earlier truncations.
+
+For mixed states, `SLDGeometryResult.local_momentum_spectrum` reuses an
+existing exact SLD-QFIM when coordinate j is the derivative generated
+by the Hermitian observable on ordered site j. It requires the maximum
+local spectral width. A generic parameter QFIM or LPDO purification
+variance must not be substituted for these local unitary coordinates.
+
+### Dephasing covariance of local channels
+
+`QuantumChannelProgram.audit_dephasing_covariance()` checks each stage
+in its declared computational basis, separating conversion of coherence
+to populations from conversion of populations to coherence. The two
+residuals are Frobenius norms of complementary blocks of the local
+superoperator, evaluated from the Kraus operators without storing a
+global Choi matrix. Preparation, discard and dimension-changing stages
+are supported. Individual stages may fail while their composition passes.
+This diagnostic does not assert that a single unknown quantum weight can
+be reused without loss, or that the channel preserves arbitrary compact
+group symmetries (arXiv:2612.30114).
+
 ## Train on your own data
 
 Use the installed CLI with your own paths, field names, memory dimension and iteration budget. The shell variables below represent values you supply. Run `python -m openqml quantumai train --help` to see the arguments.

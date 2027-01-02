@@ -13,12 +13,17 @@ Implements:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.linalg import expm
 
 from ._density_metrics import _sld_components
+
+if TYPE_CHECKING:
+    from .momentum_qfi import MomentumQFIResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +57,24 @@ class SLDGeometryResult:
     qfim: np.ndarray  # (m, m) real symmetric SLD-QFIM = 4 * Bures-Helstrom metric
     uhlmann_curvature: np.ndarray  # (m, m) real antisymmetric mean Uhlmann curvature
     bures_metric: np.ndarray  # (m, m) = 0.25 * qfim
+
+    def local_momentum_spectrum(
+        self,
+        *,
+        spectral_width: float,
+        modes: Sequence[int] | None = None,
+        max_memory_mb: float | None = None,
+    ) -> MomentumQFIResult:
+        """Resolve local unitary-generator SLD information in the Fourier basis.
+
+        Only valid when each coordinate generates a Hermitian unitary
+        rotation on a distinct ordered site, not for a generic parameter QFIM.
+        """
+        from .momentum_qfi import momentum_qfi_from_local_qfim
+
+        return momentum_qfi_from_local_qfim(
+            self.qfim, spectral_width=spectral_width, modes=modes, max_memory_mb=max_memory_mb
+        )
 
     def compatibility_costs(
         self, *, spectral_gaps=None, rtol: float | None = None
