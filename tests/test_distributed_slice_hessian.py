@@ -53,7 +53,7 @@ def _worker(rank, size, directory):
                     circuit,
                     obs,
                     size,
-                    Interconnect(1e10, 1e11, 1e13),
+                    Interconnect(1e10, 1e11, 1e13, 0),
                     max_memory_mb=64,
                     strategy="slices",
                     rematerialize=remat,

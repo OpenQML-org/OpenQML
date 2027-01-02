@@ -117,3 +117,23 @@ def test_disconnected_graph_and_qudit_readout():
         channel.probabilities(state.reduced_density([1])),
         atol=1e-11,
     )
+
+
+def test_long_tree_message_work_grows_with_edge_count():
+    # A GHZ path has correlations across a distance larger than a
+    # typical iterative BP limit. Direct message scheduling is exact.
+    width = 129
+    cores = []
+    for i in range(width):
+        if i in (0, width - 1):
+            cores.append(np.eye(2, dtype=complex))
+        else:
+            a = np.zeros((2, 2, 2), dtype=complex)
+            a[0, 0, 0] = a[1, 1, 1] = 1
+            cores.append(a)
+    state = PEPSState(cores, [(i, i + 1) for i in range(width - 1)], max_memory_mb=8)
+    env = state.belief_propagation(max_iterations=1)
+    assert env.converged and env.schedule == "forest"
+    assert env.message_updates == 2 * (width - 1)
+    rho = env.reduced_density([0, width - 1])
+    np.testing.assert_allclose(rho, np.diag([0.5, 0, 0, 0.5]), atol=1e-12)

@@ -184,8 +184,9 @@ exact_rho = state.reduced_density([0, 3])
 
 The default region includes connecting paths between requested sites.
 Pass `region=` with a larger set of sites to contract those internal bonds
-exactly instead of closing them with cavity messages. Connected tree
-regions are exact up to the convergence tolerance and numerical roundoff;
+exactly instead of closing them with cavity messages. A forest uses a two-pass dependency walk, computing each directed
+message once (independent of the iterative limit). Connected tree regions
+are exact up to numerical roundoff;
 loop environments are approximate and the undamped message residual is
 not a bound on observable error. A nonconverged environment raises an
 error by default; inspection is possible with `require_convergence=False`.

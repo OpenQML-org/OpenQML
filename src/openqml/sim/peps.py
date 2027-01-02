@@ -358,7 +358,7 @@ class PEPSState:
     ):
         """Build reusable double-layer messages for local contractions.
 
-        The converged environment is exact for connected regions in a
+        The two-pass forest environment is exact for connected regions in a
         tree and approximate for loopy boundaries. The residual measures
         message convergence, not the error of a physical observable.
         """
@@ -421,6 +421,46 @@ def _bp_message(ket, bra, links, target, messages, source):
     return gram / trace
 
 
+def _forest_order(neighbors):
+    """Return a parent-before-child walk, or None if the graph has a cycle."""
+    parents = [-2] * len(neighbors)
+    order = []
+    for root in range(len(neighbors)):
+        if parents[root] != -2:
+            continue
+        parents[root] = -1
+        pending = [root]
+        while pending:
+            i = pending.pop()
+            order.append(i)
+            for j in neighbors[i]:
+                if j == parents[i]:
+                    continue
+                if parents[j] != -2:
+                    return None
+                parents[j] = i
+                pending.append(j)
+    return parents, order
+
+
+def _forest_messages(state, parents, order):
+    """Every directed edge of a forest is solved once, in dependency order."""
+    messages = {}
+    for i in reversed(order):
+        j = parents[i]
+        if j >= 0:
+            ket = _scaled_core(state.cores[i])
+            messages[i, j] = _bp_message(ket, ket.conj(), state._neighbors[i], j, messages, i)
+    for i in order:
+        children = [j for j in state._neighbors[i] if parents[j] == i]
+        if children:
+            ket = _scaled_core(state.cores[i])
+            bra = ket.conj()
+            for j in children:
+                messages[i, j] = _bp_message(ket, bra, state._neighbors[i], j, messages, i)
+    return messages
+
+
 def _cluster_contract(state, region, operators, retained, messages, budget, reserved_bytes):
     active, keep = set(region), set(retained)
     # Boundary messages coexist with the local ket/bra arrays and
@@ -467,7 +507,8 @@ def _cluster_contract(state, region, operators, retained, messages, budget, rese
 class PEPSBPEnvironment:
     """Trace-normalized PSD cavity messages on directed virtual bonds.
 
-    Messages approximate the environment outside a queried cluster.
+    Messages approximate the environment outside a queried cluster. Forests
+    use a direct two-pass dependency schedule rather than iterative sweeps.
     Internal cluster bonds are contracted exactly. Build a new
     environment after updating the state (including in-place core edits).
     On loopy graphs a small residual does not certify physical accuracy.
@@ -513,32 +554,46 @@ class PEPSBPEnvironment:
         _need(state._resident + 2 * self._resident + peak, self._budget, "PEPS BP workspace")
         if any(not np.any(core) for core in state.cores):
             raise NumericalError("BP requires nonzero finite PEPS cores.")
-        messages = {edge: np.eye(d, dtype=np.complex128) / d for edge, d in directed_edges()}
+        _need(
+            state._resident + 2 * self._resident + peak + 128 * state.n_sites,
+            self._budget,
+            "PEPS BP scheduling workspace",
+        )
+        forest = _forest_order(state._neighbors)
         self.iterations = 0
         self.max_residual = 0.0
-        self.converged = not messages
-        if messages:
-            for iteration in range(1, max_iterations + 1):
-                updated = {}
-                residual = 0.0
-                for i, links in enumerate(state._neighbors):
-                    if not links:
-                        continue
-                    ket = _scaled_core(state.cores[i])
-                    bra = ket.conj()
-                    for j in links:
-                        old = messages[i, j]
-                        new = _bp_message(ket, bra, links, j, messages, i)
-                        # Use the undamped fixed-point defect: strong damping
-                        # must not be mistaken for convergence.
-                        residual = max(residual, float(np.linalg.norm(new - old)))
-                        updated[i, j] = (1 - damping) * new + damping * old if damping else new
-                messages = updated
-                self.iterations = iteration
-                self.max_residual = residual
-                if residual <= tolerance:
-                    self.converged = True
-                    break
+        self.converged = True
+        if forest is not None:
+            self.schedule = "forest"
+            messages = _forest_messages(state, *forest)
+            self.message_updates = len(messages)
+        else:
+            self.schedule = "synchronous"
+            messages = {edge: np.eye(d, dtype=np.complex128) / d for edge, d in directed_edges()}
+            self.converged = not messages
+            if messages:
+                for iteration in range(1, max_iterations + 1):
+                    updated = {}
+                    residual = 0.0
+                    for i, links in enumerate(state._neighbors):
+                        if not links:
+                            continue
+                        ket = _scaled_core(state.cores[i])
+                        bra = ket.conj()
+                        for j in links:
+                            old = messages[i, j]
+                            new = _bp_message(ket, bra, links, j, messages, i)
+                            # Use the undamped fixed-point defect: strong damping
+                            # must not be mistaken for convergence.
+                            residual = max(residual, float(np.linalg.norm(new - old)))
+                            updated[i, j] = (1 - damping) * new + damping * old if damping else new
+                    messages = updated
+                    self.iterations = iteration
+                    self.max_residual = residual
+                    if residual <= tolerance:
+                        self.converged = True
+                        break
+            self.message_updates = self.iterations * len(messages)
         if require_convergence and not self.converged:
             raise NumericalError(
                 f"PEPS BP did not converge in {self.iterations} iterations "
