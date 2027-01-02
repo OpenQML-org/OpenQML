@@ -164,7 +164,15 @@ slicing. Exact contraction remains potentially exponential on loopy,
 high-entanglement graphs. An optional bond cap truncates each local SVD;
 the reported discarded squared singular norm is gauge-dependent, not a
 global fidelity bound. Decompose gates of arity greater than two before
-circuit evolution. The graph state currently stores host tensors.
+circuit evolution. NumPy remains the default; pass `device="cuda"` (or
+`"cuda:1"`) to the constructor for device-resident PyTorch cores, or
+`state.to("cuda")` to transfer an existing state. Local gate matrices,
+two-site contractions and SVD splits, exact readout contractions and
+memory-slicing accumulators remain on that device. Use `return_tensor=True`
+on either reduced-density method to retain the result on-device; the
+default returns NumPy for compatibility. Scalar numerical checks and
+scalar observables may synchronize. The device path is complex128 and
+does not imply a custom PEPS GPU kernel or an autograd guarantee.
 
 ### Belief-propagation environments
 
@@ -191,8 +199,19 @@ loop environments are approximate and the undamped message residual is
 not a bound on observable error. A nonconverged environment raises an
 error by default; inspection is possible with `require_convergence=False`.
 Rebuild the environment after changing the PEPS. Both message and
-readout allocations are subject to memory admission. This is a CPU
-implementation, not a GPU-resident PEPS engine.
+readout allocations are subject to memory admission and use the state
+device, including the synchronous BP sweeps.
+
+For graphs with localized loops, opt into exact loop-core contraction
+with `state.belief_propagation(loop_correction=True)`. It peels
+acyclic fringes, solves their cavity messages once, and includes the
+cyclic 2-core of each queried component together with connecting paths.
+Every omitted branch then has a single tree boundary, so normalized
+readout is exact up to numerical roundoff, without waiting for loopy
+BP convergence. This is not a boundary-MPS or CTMRG approximation:
+on a dense 2D lattice the cyclic core can encompass nearly the entire
+graph, and exact readout may exceed the memory/work capacity.
+The default loopy BP approximation remains available.
 
 The learned `QuantumChannelReadout.measure` accepts either the exact
 PEPS state or its converged BP environment and the ordered measured

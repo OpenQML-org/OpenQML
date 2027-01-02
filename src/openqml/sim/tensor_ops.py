@@ -1,4 +1,4 @@
-"""Pure-NumPy tensor operations and memory-budgeted contraction path optimizer."""
+"""Tensor operations and memory-budgeted contraction path optimizer."""
 
 from __future__ import annotations
 
@@ -643,7 +643,17 @@ def _contract_pair(
     arr_b: np.ndarray,
     edges_b: tuple[Any, ...],
     out_edges: tuple[Any, ...],
+    *,
+    xp=np,
 ) -> np.ndarray:
+    # Both backends execute the same cached pair planning. The Torch path
+    # never stages an intermediate tensor through NumPy.
+    def transpose(array, axes):
+        return np.transpose(array, axes) if xp is np else array.permute(tuple(axes))
+
+    def contiguous(array):
+        return array.flags.c_contiguous if xp is np else array.is_contiguous()
+
     plan = _plan_pair_contraction(edges_a, edges_b, out_edges)
     kind = plan[0]
 
@@ -669,13 +679,13 @@ def _contract_pair(
             a_mat = arr_a if (arr_a.ndim == 1 or contract_a[0] == 1) else arr_a.T
             b_mat = arr_b if (arr_b.ndim == 1 or contract_b[0] == 0) else arr_b.T
             if swap_out and a_mat.ndim == 2 and b_mat.ndim == 2:
-                return np.matmul(b_mat.T, a_mat.T)
-            res = np.matmul(a_mat, b_mat)
+                return xp.matmul(b_mat.T, a_mat.T)
+            res = xp.matmul(a_mat, b_mat)
             if out_perm is None:
                 return res
             if res.ndim == 2:
                 return res.T
-            return np.transpose(res, out_perm)
+            return transpose(res, out_perm)
 
         fa_shape = tuple(sa[i] for i in free_a)
         fb_shape = tuple(sb[i] for i in free_b)
@@ -683,29 +693,29 @@ def _contract_pair(
         n_dim = math.prod(fb_shape)
         c_dim = math.prod(sa[i] for i in contract_a)
 
-        if a_mode == 0 and arr_a.flags.c_contiguous:
+        if a_mode == 0 and contiguous(arr_a):
             a_2d = arr_a.reshape(m_dim, c_dim)
-        elif a_mode == 1 and arr_a.flags.c_contiguous:
+        elif a_mode == 1 and contiguous(arr_a):
             a_2d = arr_a.reshape(c_dim, m_dim).T
         else:
-            a_2d = np.transpose(arr_a, perm_a).reshape(m_dim, c_dim)
+            a_2d = transpose(arr_a, perm_a).reshape(m_dim, c_dim)
 
-        if b_mode == 0 and arr_b.flags.c_contiguous:
+        if b_mode == 0 and contiguous(arr_b):
             b_2d = arr_b.reshape(c_dim, n_dim)
-        elif b_mode == 1 and arr_b.flags.c_contiguous:
+        elif b_mode == 1 and contiguous(arr_b):
             b_2d = arr_b.reshape(n_dim, c_dim).T
         else:
-            b_2d = np.transpose(arr_b, perm_b).reshape(c_dim, n_dim)
+            b_2d = transpose(arr_b, perm_b).reshape(c_dim, n_dim)
 
         if swap_out:
-            return np.matmul(b_2d.T, a_2d.T).reshape(*fb_shape, *fa_shape)
+            return xp.matmul(b_2d.T, a_2d.T).reshape(*fb_shape, *fa_shape)
 
-        res = np.matmul(a_2d, b_2d).reshape(*fa_shape, *fb_shape)
+        res = xp.matmul(a_2d, b_2d).reshape(*fa_shape, *fb_shape)
         if out_perm is None:
             return res
         if res.ndim == 2:
             return res.T
-        return np.transpose(res, out_perm)
+        return transpose(res, out_perm)
 
     if kind == "batched_gemm":
         (
@@ -730,81 +740,98 @@ def _contract_pair(
         n_dim = math.prod(fb_shape)
         c_dim = math.prod(sa[i] for i in contract_a)
 
-        if a_mode == 0 and arr_a.flags.c_contiguous:
+        if a_mode == 0 and contiguous(arr_a):
             a_3d = arr_a.reshape(b_dim, m_dim, c_dim)
-        elif a_mode == 1 and arr_a.flags.c_contiguous:
+        elif a_mode == 1 and contiguous(arr_a):
             a_3d = arr_a.reshape(b_dim, c_dim, m_dim).swapaxes(1, 2)
         else:
-            a_3d = np.transpose(arr_a, perm_a).reshape(b_dim, m_dim, c_dim)
+            a_3d = transpose(arr_a, perm_a).reshape(b_dim, m_dim, c_dim)
 
-        if b_mode == 0 and arr_b.flags.c_contiguous:
+        if b_mode == 0 and contiguous(arr_b):
             b_3d = arr_b.reshape(b_dim, c_dim, n_dim)
-        elif b_mode == 1 and arr_b.flags.c_contiguous:
+        elif b_mode == 1 and contiguous(arr_b):
             b_3d = arr_b.reshape(b_dim, n_dim, c_dim).swapaxes(1, 2)
         else:
-            b_3d = np.transpose(arr_b, perm_b).reshape(b_dim, c_dim, n_dim)
+            b_3d = transpose(arr_b, perm_b).reshape(b_dim, c_dim, n_dim)
 
-        res = np.matmul(a_3d, b_3d).reshape(*b_shape, *fa_shape, *fb_shape)
-        return res if out_perm is None else np.transpose(res, out_perm)
+        res = xp.matmul(a_3d, b_3d).reshape(*b_shape, *fa_shape, *fb_shape)
+        return res if out_perm is None else transpose(res, out_perm)
 
     if kind == "dot":
         _, same_order, contract_a, contract_b = plan
-        if same_order and arr_a.flags.c_contiguous and arr_b.flags.c_contiguous:
-            return np.asarray(np.dot(arr_a.ravel(), arr_b.ravel()))
+        if same_order and contiguous(arr_a) and contiguous(arr_b):
+            result = xp.dot(arr_a.ravel(), arr_b.ravel())
+            return np.asarray(result) if xp is np else result
         a_1d = (
             arr_a.ravel()
-            if contract_a == tuple(range(arr_a.ndim)) and arr_a.flags.c_contiguous
-            else np.transpose(arr_a, contract_a).reshape(-1)
+            if contract_a == tuple(range(arr_a.ndim)) and contiguous(arr_a)
+            else transpose(arr_a, contract_a).reshape(-1)
         )
         b_1d = (
             arr_b.ravel()
-            if contract_b == tuple(range(arr_b.ndim)) and arr_b.flags.c_contiguous
-            else np.transpose(arr_b, contract_b).reshape(-1)
+            if contract_b == tuple(range(arr_b.ndim)) and contiguous(arr_b)
+            else transpose(arr_b, contract_b).reshape(-1)
         )
-        return np.asarray(np.dot(a_1d, b_1d))
+        result = xp.dot(a_1d, b_1d)
+        return np.asarray(result) if xp is np else result
 
     if kind == "elemwise":
         _, perm_a_ew, perm_b_ew, out_perm = plan
-        a_ew = arr_a if perm_a_ew is None else np.transpose(arr_a, perm_a_ew)
-        b_ew = arr_b if perm_b_ew is None else np.transpose(arr_b, perm_b_ew)
+        a_ew = arr_a if perm_a_ew is None else transpose(arr_a, perm_a_ew)
+        b_ew = arr_b if perm_b_ew is None else transpose(arr_b, perm_b_ew)
         res = a_ew * b_ew
-        return res if out_perm is None else np.transpose(res, out_perm)
+        return res if out_perm is None else transpose(res, out_perm)
 
     if kind == "scalar":
         _, out_perm = plan
-        res = np.asarray(arr_a * arr_b)
-        return res if out_perm is None else np.transpose(res, out_perm)
+        res = arr_a * arr_b
+        if xp is np:
+            res = np.asarray(res)
+        return res if out_perm is None else transpose(res, out_perm)
 
     if kind == "outer":
         _, out_perm = plan
-        res = np.multiply.outer(arr_a, arr_b)
-        return res if out_perm is None else np.transpose(res, out_perm)
+        res = (
+            np.multiply.outer(arr_a, arr_b)
+            if xp is np
+            else xp.outer(arr_a.reshape(-1), arr_b.reshape(-1)).reshape(arr_a.shape + arr_b.shape)
+        )
+        return res if out_perm is None else transpose(res, out_perm)
 
     _, subs_a, subs_b, subs_out = plan
-    return np.einsum(arr_a, list(subs_a), arr_b, list(subs_b), list(subs_out), optimize=False)
+    if xp is np:
+        return np.einsum(arr_a, list(subs_a), arr_b, list(subs_b), list(subs_out), optimize=False)
+    return xp.einsum(arr_a, list(subs_a), arr_b, list(subs_b), list(subs_out))
 
 
 def _reduce_single_tensor_traces(
     arr: np.ndarray,
     edges: tuple[Any, ...],
     out_edges: tuple[Any, ...],
+    *,
+    xp=np,
 ) -> np.ndarray:
+    def transpose(array, axes):
+        return np.transpose(array, axes) if xp is np else array.permute(tuple(axes))
+
     if edges == out_edges and len(set(edges)) == len(edges):
         return arr
     set_in = set(edges)
     set_out = set(out_edges)
     if len(set_in) == len(edges) and len(set_out) == len(out_edges) and set_out <= set_in:
         if set_in == set_out:
-            return np.transpose(arr, [edges.index(e) for e in out_edges])
+            return transpose(arr, [edges.index(e) for e in out_edges])
         sum_axes = tuple(i for i, e in enumerate(edges) if e not in set_out)
         rem_edges = tuple(e for e in edges if e in set_out)
         reduced = arr.sum(axis=sum_axes)
         if rem_edges == out_edges:
             return reduced
-        return np.transpose(reduced, [rem_edges.index(e) for e in out_edges])
+        return transpose(reduced, [rem_edges.index(e) for e in out_edges])
     all_labels = list(dict.fromkeys((*edges, *out_edges)))
     sym = {edge: i for i, edge in enumerate(all_labels)}
-    return np.einsum(arr, [sym[e] for e in edges], [sym[e] for e in out_edges], optimize=False)
+    if xp is np:
+        return np.einsum(arr, [sym[e] for e in edges], [sym[e] for e in out_edges], optimize=False)
+    return xp.einsum(arr, [sym[e] for e in edges], [sym[e] for e in out_edges])
 
 
 def _execute_planned_path(
@@ -812,11 +839,13 @@ def _execute_planned_path(
     tensor_edges: Sequence[tuple[Any, ...]],
     plan: _PlannedPath,
     output_edges: tuple[Any, ...] = (),
+    *,
+    xp=np,
 ) -> np.ndarray:
     if not tensors:
         return np.array(1.0 + 0.0j)
     if len(tensors) == 1:
-        return _reduce_single_tensor_traces(tensors[0], tensor_edges[0], output_edges)
+        return _reduce_single_tensor_traces(tensors[0], tensor_edges[0], output_edges, xp=xp)
 
     active_arr: dict[int, np.ndarray] = {i: arr for i, arr in enumerate(tensors)}
     active_edges: dict[int, tuple[Any, ...]] = {i: tuple(e) for i, e in enumerate(tensor_edges)}
@@ -826,14 +855,14 @@ def _execute_planned_path(
         edges_a = active_edges.pop(tid_a)
         arr_b = active_arr.pop(tid_b)
         edges_b = active_edges.pop(tid_b)
-        active_arr[next_id] = _contract_pair(arr_a, edges_a, arr_b, edges_b, out_edges)
+        active_arr[next_id] = _contract_pair(arr_a, edges_a, arr_b, edges_b, out_edges, xp=xp)
         active_edges[next_id] = out_edges
         next_id += 1
     assert len(active_arr) == 1
     final_arr = next(iter(active_arr.values()))
     final_edges = next(iter(active_edges.values()))
     if final_edges != output_edges or len(set(final_edges)) != len(final_edges):
-        return _reduce_single_tensor_traces(final_arr, final_edges, output_edges)
+        return _reduce_single_tensor_traces(final_arr, final_edges, output_edges, xp=xp)
     return final_arr
 
 
@@ -1083,9 +1112,26 @@ class TensorContractionOptimizer:
         output_edges: tuple[Any, ...] = (),
         *,
         max_memory_bytes: int | None = None,
+        backend: str = "numpy",
     ) -> tuple[np.ndarray, ContractionCostReport]:
-        arrays = [np.asarray(t) for t in tensors]
-        itemsize = _infer_itemsize(arrays, self.itemsize)
+        if backend == "numpy":
+            xp = np
+            arrays = [np.asarray(t) for t in tensors]
+            itemsize = _infer_itemsize(arrays, self.itemsize)
+        elif backend == "torch":
+            import torch
+
+            xp = torch
+            arrays = list(tensors)
+            if any(not isinstance(a, torch.Tensor) for a in arrays):
+                raise ValidationError("Torch contraction requires device tensors.")
+            if arrays and any(
+                a.device != arrays[0].device or a.dtype != arrays[0].dtype for a in arrays
+            ):
+                raise ValidationError("Torch contraction tensors must share device and dtype.")
+            itemsize = arrays[0].element_size() if arrays else self.itemsize
+        else:
+            raise ValidationError("Unknown tensor contraction backend.")
         plan, report, sliced_edges, _ = self.plan_with_report(
             tensor_edges,
             size_dict,
@@ -1094,10 +1140,12 @@ class TensorContractionOptimizer:
             itemsize=itemsize,
         )
         if not arrays:
-            return np.array(1.0 + 0.0j), report
+            return xp.asarray(1.0 + 0.0j), report
 
         if not plan.sliced_indices:
-            res = _execute_planned_path(arrays, tensor_edges, plan, output_edges=output_edges)
+            res = _execute_planned_path(
+                arrays, tensor_edges, plan, output_edges=output_edges, xp=xp
+            )
             return res, report
 
         sliced_pos = {e: idx for idx, e in enumerate(plan.sliced_indices)}
@@ -1115,12 +1163,15 @@ class TensorContractionOptimizer:
                 for arr, spec in zip(arrays, tensor_slice_specs, strict=False)
             ]
             sub_res = _execute_planned_path(
-                sub_arrays, sliced_edges, plan, output_edges=output_edges
+                sub_arrays, sliced_edges, plan, output_edges=output_edges, xp=xp
             )
             if acc is None:
-                acc = np.array(sub_res, copy=True)
+                acc = np.array(sub_res, copy=True) if xp is np else sub_res.clone()
             else:
-                acc += sub_res
+                if xp is np:
+                    acc += sub_res
+                else:
+                    acc = acc + sub_res
         assert acc is not None
         return acc, report
 

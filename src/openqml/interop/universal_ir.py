@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -167,14 +168,43 @@ _CUSTOM_GATE_DECL_RE = re.compile(
 
 _QIR_NUM_QUBITS_RE = re.compile(r'"required_num_qubits"="(\d+)"')
 _QIR_NUM_RESULTS_RE = re.compile(r'"required_num_results"="(\d+)"')
-_QIR_CALL_RE = re.compile(r"call void @(__quantum__qis__\w+)\((.*)\)")
-_QIR_QUBIT_RE = re.compile(
-    r"%Qubit\*\s+(?:inttoptr\s*\(\s*i64\s+(\d+)\s+to\s+%Qubit\*\s*\)|null\b)"
+_QIR_CALL_RE = re.compile(
+    r"(?:(?:tail|musttail|notail)\s+)?call\s+void\s+@(__quantum__qis__\w+)\((.*)\)"
+    r"(?:\s+#\d+)?"
 )
-_QIR_RESULT_RE = re.compile(
-    r"%Result\*\s+(?:inttoptr\s*\(\s*i64\s+(\d+)\s+to\s+%Result\*\s*\)|null\b)"
+_QIR_DOUBLE_RE = re.compile(
+    r"double\s+(?:noundef\s+)?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+    r"|0x[0-9a-fA-F]{16})"
 )
-_QIR_DOUBLE_RE = re.compile(r"double\s+([-+0-9.eE]+)")
+
+
+def _qir_static_pointer(argument, kind):
+    # LLVM opaque pointers carry no qubit/result distinction. The QIS
+    # signature supplies that distinction; typed pointer kinds must agree.
+    pointer = rf"(?:%{kind}\*|ptr)"
+    match = re.fullmatch(
+        rf"(?P<type>{pointer})\s+(?:noundef\s+)?"
+        rf"(?:inttoptr\s*\(\s*i(?:32|64)\s+(?P<index>\d+)\s+to\s+"
+        rf"(?P=type)\s*\)|null)",
+        argument,
+    )
+    if not match:
+        raise ValidationError(f"Expected static QIR {kind} pointer, got {argument!r}.")
+    return int(match.group("index") or 0)
+
+
+def _qir_static_angle(argument):
+    match = _QIR_DOUBLE_RE.fullmatch(argument)
+    if not match:
+        raise ValidationError(f"Expected a constant QIR double, got {argument!r}.")
+    token = match.group(1)
+    value = (
+        struct.unpack(">d", bytes.fromhex(token[2:]))[0] if token.startswith("0x") else float(token)
+    )
+    if not math.isfinite(value):
+        raise ValidationError("QIR rotation angles must be finite.")
+    return value
+
 
 _QASM3_HEURISTIC_RE = re.compile(
     r"\b(qubit|bit|input\s+float|ctrl\s*@|negctrl\s*@|inv\s*@|pow\s*\()\b"
@@ -204,6 +234,7 @@ _QIR_QIS_1Q: dict[str, str] = {
     "__quantum__qis__t__body": "t",
     "__quantum__qis__t__adj": "tdg",
     "__quantum__qis__sx__body": "sx",
+    "__quantum__qis__sx__adj": "sxdg",
     "__quantum__qis__reset__body": "reset",
 }
 _QIR_QIS_ROT: dict[str, str] = {
@@ -215,6 +246,21 @@ _QIR_QIS_2Q: dict[str, str] = {
     "__quantum__qis__cnot__body": "cx",
     "__quantum__qis__cz__body": "cz",
     "__quantum__qis__swap__body": "swap",
+    "__quantum__qis__cy__body": "cy",
+    "__quantum__qis__ch__body": "ch",
+}
+_QIR_QIS_3Q = {
+    "__quantum__qis__ccx__body": "ccx",
+    "__quantum__qis__ccnot__body": "ccx",
+    "__quantum__qis__cswap__body": "cswap",
+}
+_QIR_QIS_ROT_2Q = {
+    "__quantum__qis__rxx__body": "rxx",
+    "__quantum__qis__ryy__body": "ryy",
+    "__quantum__qis__rzz__body": "rzz",
+    "__quantum__qis__crx__body": "crx",
+    "__quantum__qis__cry__body": "cry",
+    "__quantum__qis__crz__body": "crz",
 }
 
 
@@ -1024,8 +1070,39 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 )
             return qreg_offsets[rname] + idx
         if tok in qreg_offsets:
+            if qreg_sizes[tok] != 1:
+                raise ValidationError(f"Array operand {tok!r} must be broadcast before lowering.")
             return qreg_offsets[tok]
         raise ValidationError(f"Unsupported qubit operand {token!r} in modified gate.")
+
+    scalar_registers = {name for _, _, name, scalar in qreg_spans if scalar}
+
+    def _broadcast_statement(raw, match, gate_call, modifiers):
+        """Expand register operands lane by lane before modifier synthesis."""
+        tokens = [token.strip() for token in match.group(3).split(",")]
+        widths = {
+            qreg_sizes[token]
+            for token in tokens
+            if token in qreg_sizes and token not in scalar_registers
+        }
+        if not widths:
+            return None
+        if len(widths) != 1:
+            raise ValidationError("Modified gate array operands must have matching lengths.")
+        width = widths.pop()
+        indent = raw[: len(raw) - len(raw.lstrip())]
+        prefix = (" @ ".join(modifiers) + " @ ") if modifiers else ""
+        prefix += gate_call[: match.start(3)]
+        return (
+            indent
+            + prefix
+            + ", ".join(
+                f"{token}[{i}]" if token in qreg_sizes and token not in scalar_registers else token
+                for token in tokens
+            )
+            + ";"
+            for i in range(width)
+        )
 
     def _fmt_op(op: Operation) -> str:
         qubits = op.qubits
@@ -1301,7 +1378,12 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             emit(line)
 
     gate_brace_depth = 0
-    for raw_line in lines:
+    pending = [iter(lines)]
+    while pending:
+        raw_line = next(pending[-1], None)
+        if raw_line is None:
+            pending.pop()
+            continue
         stripped = raw_line.strip()
         if gate_brace_depth > 0:
             emit(raw_line)
@@ -1321,6 +1403,15 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         if not stripped:
             emit(raw_line)
             continue
+        if stripped.endswith(";"):
+            parts = [part.strip() for part in stripped[:-1].split("@")]
+            call = parts[-1]
+            broadcast_match = _GATE_CALL_RE.fullmatch(call)
+            if broadcast_match and (len(parts) > 1 or broadcast_match.group(1).lower() == "ecr"):
+                expanded = _broadcast_statement(raw_line, broadcast_match, call, parts[:-1])
+                if expanded is not None:
+                    pending.append(iter(expanded))
+                    continue
         # Handle `ecr q[0], q[1];` without modifiers
         if "@" not in stripped:
             m_ecr = _ECR_STMT_RE.match(stripped)
@@ -1471,58 +1562,77 @@ def _parse_qir_to_ir(qir_text: str) -> Circuit:
     max_q = -1
     max_r = -1
 
+    definitions = 0
     for line in qir_text.splitlines():
-        s = line.strip()
+        s = line.split(";", 1)[0].strip()
         if not s:
             continue
-        if s.startswith("br i1 ") or "@__quantum__rt__read_result" in s:
+        if s.startswith("define "):
+            definitions += 1
+            if definitions > 1:
+                raise ValidationError("Static QIR import requires a single entry function.")
+        if re.match(r"^(?:br|switch|indirectbr|invoke|callbr)\b", s) or (
+            "@__quantum__rt__read_result" in s and not s.startswith("declare ")
+        ):
             raise ValidationError(
                 "Adaptive QIR control flow cannot be parsed into a flat static Circuit."
             )
-        if not s.startswith("call void @__quantum__qis__"):
+        if s.startswith("declare "):
             continue
-        m_fn = _QIR_CALL_RE.match(s)
+        m_fn = _QIR_CALL_RE.fullmatch(s)
         if not m_fn:
-            raise ValidationError(f"Malformed QIR QIS instruction: {s!r}.")
+            if re.search(r"\bcall\b", s):
+                # Output recording only describes how to serialize result
+                # registers; it does not change the quantum evolution.
+                if re.match(
+                    r"^(?:(?:tail|musttail|notail)\s+)?call\s+void\s+"
+                    r"@__quantum__rt__(?:tuple_record_output|array_record_output|"
+                    r"result_record_output|initialize)\(",
+                    s,
+                ):
+                    continue
+                raise ValidationError(f"Unsupported or malformed static QIR call: {s!r}.")
+            continue
         fn_name, args_str = m_fn.group(1), m_fn.group(2)
-        q_idxs = [int(x) if x else 0 for x in _QIR_QUBIT_RE.findall(args_str)]
-        r_idxs = (
-            [int(x) if x else 0 for x in _QIR_RESULT_RE.findall(args_str)]
-            if "%Result*" in args_str
-            else []
-        )
-        for qi in q_idxs:
-            if qi > max_q:
-                max_q = qi
-        for ri in r_idxs:
-            if ri > max_r:
-                max_r = ri
+        args = [arg.strip() for arg in args_str.split(",")] if args_str.strip() else []
+        params = ()
+        r_idxs = ()
+        adjoint = fn_name.endswith("__adj")
+        rotation_body = fn_name.removesuffix("__adj") + "__body" if adjoint else fn_name
         if fn_name in _QIR_QIS_1Q:
-            if len(q_idxs) != 1 or r_idxs:
-                raise ValidationError(f"Invalid qubit/result arity in QIR instruction: {s!r}.")
-            ops.append(Operation(_QIR_QIS_1Q[fn_name], (q_idxs[0],)))
-        elif fn_name in _QIR_QIS_ROT:
-            if len(q_idxs) != 1 or r_idxs:
-                raise ValidationError(
-                    f"Invalid qubit/result arity in QIR rotation instruction: {s!r}."
-                )
-            m_ang = _QIR_DOUBLE_RE.search(args_str)
-            if not m_ang:
-                raise ValidationError(f"Could not parse rotation angle in QIR line: {s!r}.")
-            ops.append(Operation(_QIR_QIS_ROT[fn_name], (q_idxs[0],), (float(m_ang.group(1)),)))
+            gate, arity = _QIR_QIS_1Q[fn_name], 1
         elif fn_name in _QIR_QIS_2Q:
-            if len(q_idxs) != 2 or r_idxs:
-                raise ValidationError(f"Invalid qubit/result arity in QIR 2Q instruction: {s!r}.")
-            ops.append(Operation(_QIR_QIS_2Q[fn_name], (q_idxs[0], q_idxs[1])))
+            gate, arity = _QIR_QIS_2Q[fn_name], 2
+        elif fn_name in _QIR_QIS_3Q:
+            gate, arity = _QIR_QIS_3Q[fn_name], 3
+        elif rotation_body in _QIR_QIS_ROT or rotation_body in _QIR_QIS_ROT_2Q:
+            if not args:
+                raise ValidationError(f"Missing QIR rotation angle: {s!r}.")
+            if rotation_body in _QIR_QIS_ROT:
+                gate, arity = _QIR_QIS_ROT[rotation_body], 1
+            else:
+                gate, arity = _QIR_QIS_ROT_2Q[rotation_body], 2
+            angle = _qir_static_angle(args.pop(0))
+            params = (-angle if adjoint else angle,)
         elif fn_name == "__quantum__qis__mz__body":
-            if len(q_idxs) != 1 or len(r_idxs) != 1:
-                raise ValidationError(f"Invalid qubit/result arity in QIR measurement: {s!r}.")
-            ops.append(Operation("measure", (q_idxs[0],), clbits=(r_idxs[0],)))
+            if len(args) != 2:
+                raise ValidationError(f"Invalid QIR measurement arity: {s!r}.")
+            gate, arity = "measure", 1
+            r_idxs = (_qir_static_pointer(args.pop(), "Result"),)
         else:
             raise ValidationError(f"Unsupported QIR QIS instruction {fn_name!r}: {s!r}.")
+        if len(args) != arity:
+            raise ValidationError(f"Invalid QIR instruction arity: {s!r}.")
+        q_idxs = tuple(_qir_static_pointer(arg, "Qubit") for arg in args)
+        max_q = max(max_q, *q_idxs)
+        if r_idxs:
+            max_r = max(max_r, *r_idxs)
+        ops.append(Operation(gate, q_idxs, params, clbits=r_idxs))
 
     nq = int(m_nq.group(1)) if m_nq else max(1, max_q + 1)
     nr = int(m_nr.group(1)) if m_nr else max(0, max_r + 1)
+    if max_q >= nq or max_r >= nr:
+        raise ValidationError("QIR static pointer index exceeds the declared register size.")
     return Circuit(max(1, nq), operations=tuple(ops), num_clbits=nr)
 
 

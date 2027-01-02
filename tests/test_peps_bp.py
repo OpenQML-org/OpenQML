@@ -137,3 +137,101 @@ def test_long_tree_message_work_grows_with_edge_count():
     assert env.message_updates == 2 * (width - 1)
     rho = env.reduced_density([0, width - 1])
     np.testing.assert_allclose(rho, np.diag([0.5, 0, 0, 0.5]), atol=1e-12)
+
+
+def test_loop_core_correction_with_fringe_and_disconnected_components():
+    # Two separate cyclic components, a tree, and an isolated site.
+    edges = [
+        (0, 1),
+        (1, 2),
+        (2, 0),
+        (0, 3),
+        (3, 4),
+        (5, 6),
+        (5, 7),
+        (8, 9),
+        (9, 10),
+        (8, 10),
+        (10, 11),
+    ]
+    state = random_state(edges, (2,) * 13, seed=10)
+    env = state.belief_propagation(loop_correction=True, max_iterations=1)
+    assert env.schedule == "loop_core" and env.converged and env.iterations == 0
+    assert env.message_updates == 7
+    for sites in ([3], [4, 1], [6, 7], [4, 7, 11], [2, 4, 10], [12]):
+        np.testing.assert_allclose(
+            env.reduced_density(sites), state.reduced_density(sites), atol=2e-12
+        )
+    operators = {3: np.diag([1, -1]), 10: np.array([[0, -1j], [1j, 0]])}
+    np.testing.assert_allclose(
+        env.expectation_product(operators), state.expectation_product(operators), atol=2e-12
+    )
+    with pytest.raises(ResourceError):
+        env.reduced_density([0], max_memory_mb=0.001)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_device_peps_exact_and_bp_residency(device, monkeypatch):
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Real CUDA device unavailable")
+    edges = [(0, 1), (0, 2), (1, 3), (2, 3), (3, 4)]
+    state = random_state(edges, (2,) * 5, seed=9)
+    circuit = Circuit(5).h(1).cx(1, 4).rx(0.3, 0).cx(0, 2)
+    reference = state.evolve(circuit, max_bond_dim=3)
+    resident = state.to(device)
+
+    # A host conversion is allowed only at an explicit public readout.
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected host tensor conversion")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "cpu", forbidden)
+        patch.setattr(torch.Tensor, "numpy", forbidden)
+        resident = resident.evolve(circuit, max_bond_dim=3)
+        assert all(core.device.type == device for core in resident.cores)
+        rho = resident.reduced_density([4, 1], return_tensor=True)
+        assert rho.device.type == device
+        corrected = resident.belief_propagation(loop_correction=True, max_iterations=1)
+        assert all(value.device.type == device for value in corrected._messages.values())
+        corrected_rho = corrected.reduced_density([4, 1], return_tensor=True)
+        approximate = resident.belief_propagation(
+            max_iterations=300, damping=0.2, require_convergence=False
+        )
+        approximate_rho = approximate.reduced_density([1], return_tensor=True)
+        assert approximate_rho.device.type == device
+        torch.testing.assert_close(corrected_rho, rho, atol=2e-12, rtol=1e-10)
+    np.testing.assert_allclose(rho.cpu().numpy(), reference.reduced_density([4, 1]), atol=2e-12)
+    np.testing.assert_allclose(
+        resident.to(None).reduced_density([0, 2]), reference.reduced_density([0, 2]), atol=2e-12
+    )
+    np.testing.assert_allclose(
+        resident.expectation_product({1: np.array([[0, -1j], [1j, 0]])}),
+        reference.expectation_product({1: np.array([[0, -1j], [1j, 0]])}),
+        atol=2e-12,
+    )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_torch_contraction_uses_same_sliced_plan(device):
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Real CUDA device unavailable")
+    from openqml.sim.tensor_ops import TensorContractionOptimizer
+
+    rng = np.random.default_rng(12)
+    arrays = [rng.normal(size=(4, 4, 4)) + 1j * rng.normal(size=(4, 4, 4)) for _ in range(3)]
+    labels = [("a", "b", "x"), ("b", "c", "y"), ("c", "a", "z")]
+    sizes = dict.fromkeys("abcxyz", 4)
+    optimizer = TensorContractionOptimizer()
+    expected, _ = optimizer.contract(arrays, labels, sizes, ("x", "y", "z"))
+    actual, report = optimizer.contract(
+        [torch.tensor(a, device=device) for a in arrays],
+        labels,
+        sizes,
+        ("x", "y", "z"),
+        max_memory_bytes=5000,
+        backend="torch",
+    )
+    assert actual.device.type == device and report.sliced_indices
+    np.testing.assert_allclose(actual.cpu().numpy(), expected, atol=2e-12)
