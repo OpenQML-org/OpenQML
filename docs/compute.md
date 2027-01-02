@@ -667,9 +667,7 @@ import numpy as np
 from openqml import LindbladPlan
 
 plan = LindbladPlan(1, hamiltonians=("X",), damping_qubits=(0,), observables=("Z",))
-report = plan.extrapolate_readout(
-    np.array([[0.73]]), np.array([[0.4]]), 2.0, substeps=(2, 4, 8)
-)
+report = plan.extrapolate_readout(np.array([[0.73]]), np.array([[0.4]]), 2.0, substeps=(2, 4, 8))
 estimate = report.outputs
 ```
 

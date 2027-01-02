@@ -1045,7 +1045,11 @@ unsafe fn lsd_batch_entry(input: *const LsdBatchInput, correction: *mut u8) -> R
         (
             buffer(input.offsets, input.checks.checked_add(1).ok_or(1)?).ok_or(1)?,
             buffer(input.variables, input.edges).ok_or(1)?,
-            buffer(input.residuals, input.shots.checked_mul(input.checks).ok_or(1)?).ok_or(1)?,
+            buffer(
+                input.residuals,
+                input.shots.checked_mul(input.checks).ok_or(1)?,
+            )
+            .ok_or(1)?,
             buffer(input.orders, size).ok_or(1)?,
             buffer_mut(correction, size).ok_or(1)?,
         )
